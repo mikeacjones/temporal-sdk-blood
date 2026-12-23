@@ -1,0 +1,447 @@
+/// Unit tests for `temporal.activity` (`Activity`, `TestEnvironment`,
+/// `DynamicActivity`, `route_failure`) and `temporal.WorkerConfig` validation.
+namespace temporal.activity
+
+@derive(Copy, temporal.Data, Eq, Show)
+priv struct BatchJob {
+    pub total_steps: u64
+    pub fail_unauthorized_cancel: bool = false
+}
+
+@derive(temporal.Activities)
+priv service BatchProcessor {
+    fn run_batch(job: BatchJob) -> str fails { temporal.Failure }
+    fn handoff_async(ticket: str) -> str fails { temporal.Failure }
+}
+
+priv layer BatchProcessorLive: BatchProcessor needs { Activity } {
+    fn run_batch(job: BatchJob) -> str fails { temporal.Failure } {
+        if job.fail_unauthorized_cancel {
+            fail temporal.Failure.canceled("spurious cancel when not canceled")
+        }
+        let start_step: u64 = match try { heartbeat_details<u64>()? } {
+            .Ok(.Some(prev)) => prev,
+            _ => 0,
+        }
+        log_info("starting batch from step ${start_step}")
+        let step = start_step
+        while step < job.total_steps {
+            step += 1
+            heartbeat(step)
+            if is_canceled() {
+                let reason = cancellation_reason()
+                log_warn("batch canceled at step ${step}: ${reason}")
+                fail temporal.Failure.canceled("stopped at step ${step}")
+            }
+            if is_worker_shutdown() {
+                log_warn("worker shutting down at step ${step}")
+                return "shutdown-early:${step}"
+            }
+        }
+        log_debug("batch finished")
+        "completed:${step}:attempt=${info().attempt}"
+    }
+
+    fn handoff_async(ticket: str) -> str fails { temporal.Failure } {
+        log_info("handing off ticket=${ticket}")
+        complete_async<str>()?
+    }
+}
+
+priv layer EchoDynamicLive: DynamicActivity needs { Activity } {
+    fn execute(
+        activity_type: str,
+        args: temporal.Arguments,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        let label = temporal.Data.from_payload_values<str>(args.values.clone())?
+        heartbeat("dyn:${activity_type}:${label}")
+        temporal.Data.to_payload_value<str>("dyn-ok:${activity_type}:${label}:${info().activity_id}")
+    }
+}
+
+test "TestEnvironment executes activity with heartbeat resumption and contextual logs" {
+    let custom_info = Info {
+        attempt: 3,
+        activity_id: "batch-9",
+        activity_type: "BatchProcessor.run_batch",
+        ..TestEnvironment.default_info()
+    }
+    let env = TestEnvironment.new()
+        .with_info(move custom_info)
+        .with_heartbeat_details<u64>(2)
+    defer TestEnvironment.close(move env)
+
+    let out = provide { Activity.Live(env.session()), BatchProcessorLive } {
+        BatchProcessor.run_batch(BatchJob { total_steps: 5 })?
+    }
+
+    assert out == "completed:5:attempt=3"
+    let hbs = env.decoded_heartbeats<u64>()?
+    assert hbs == [3, 4, 5]
+    let logs = env.recorded_logs()
+    assert logs.len() == 2
+    assert std.text.contains(logs[0], "activity_id=batch-9")
+    assert std.text.contains(logs[0], "attempt=3")
+    assert std.text.contains(logs[0], "starting batch from step 2")
+}
+
+test "TestEnvironment cancel_on_heartbeat triggers cancellation deterministically with reason and details" {
+    let env = TestEnvironment.new()
+    defer TestEnvironment.close(move env)
+    env.cancel_on_heartbeat(2, .TimedOut)
+
+    let caught = try {
+        provide { Activity.Live(env.session()), BatchProcessorLive } {
+            let _ = BatchProcessor.run_batch(BatchJob { total_steps: 10 })?
+        }
+        false
+    } catch {
+        temporal.Failure { message, info: .Canceled { .. }, .. } =>
+            message == "stopped at step 2",
+        _ => ?,
+    }
+    assert caught
+    assert env.decoded_heartbeats<u64>()? == [1, 2]
+}
+
+test "TestEnvironment pre-triggered cancellation and worker shutdown wake waiters immediately" {
+    let cancel_env = TestEnvironment.new()
+    defer TestEnvironment.close(move cancel_env)
+    cancel_env.request_cancel(.Paused)
+    let (was_canceled, reason, details) = provide { Activity.Live(cancel_env.session()) } {
+        wait_for_cancellation()
+        (is_canceled(), cancellation_reason(), cancellation_details())
+    }
+    assert was_canceled
+    assert reason == .Some(.Paused)
+    assert details == .Some(CancelDetails { paused: true })
+
+    let shut_env = TestEnvironment.new()
+    defer TestEnvironment.close(move shut_env)
+    shut_env.request_worker_shutdown()
+    let shut_seen = provide { Activity.Live(shut_env.session()) } {
+        wait_for_worker_shutdown()
+        is_worker_shutdown()
+    }
+    assert shut_seen
+
+    let mid_shut = TestEnvironment.new()
+    defer TestEnvironment.close(move mid_shut)
+    mid_shut.shutdown_on_heartbeat(3)
+    let early = provide { Activity.Live(mid_shut.session()), BatchProcessorLive } {
+        BatchProcessor.run_batch(BatchJob { total_steps: 10 })?
+    }
+    assert early == "shutdown-early:3"
+    assert mid_shut.decoded_heartbeats<u64>()? == [1, 2, 3]
+}
+
+test "complete_async unwinds via FailureInfo.WillCompleteAsync and route_failure enforces cancel invariant" {
+    let env = TestEnvironment.new()
+    defer TestEnvironment.close(move env)
+    let routed = try {
+        provide { Activity.Live(env.session()), BatchProcessorLive } {
+            let _ = BatchProcessor.handoff_async("tkt-42")?
+        }
+        ExecutionResult.Completed { result: temporal.Payload.null() }
+    } catch {
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            let f = temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            }
+            assert TestEnvironment.is_async_completion(f)
+            route_failure(move f, false)
+        },
+    }
+    assert routed == .WillCompleteAsync
+    assert env.was_will_complete_async()
+
+    // Canceled failure when is_canceled == false MUST route as Failed (sdk-core invariant)!
+    let spurious = route_failure(temporal.Failure.canceled("not really canceled"), false)
+    assert spurious is .Failed { .. }
+
+    // Canceled failure when is_canceled == true routes as Canceled!
+    let real_cancel = route_failure(temporal.Failure.canceled("real cancel"), true)
+    assert real_cancel is .Canceled { .. }
+}
+
+test "DynamicActivity.Dispatch handles unmatched activities while preserving static typed dispatch" {
+    let env = TestEnvironment.new()
+        .with_info(Info { activity_id: "dyn-7", ..TestEnvironment.default_info() })
+    defer TestEnvironment.close(move env)
+
+    let (static_out, dynamic_out) = provide {
+        Activity.Live(env.session()),
+        EchoDynamicLive,
+        DynamicActivity.Dispatch,
+        BatchProcessorLive,
+        BatchProcessor.Dispatch,
+    } {
+        let s_val = temporal.ActivityDispatch.dispatch(
+            BatchProcessorActivities.run_batch.name,
+            temporal.Data.to_payload_values(BatchJob { total_steps: 1 }),
+        )?
+        let d_val = temporal.ActivityDispatch.dispatch(
+            "CustomUnregistered",
+            temporal.Data.to_payload_values<str>("hello"),
+        )?
+        (
+            temporal.Data.from_payload_value<str>(s_val)?,
+            temporal.Data.from_payload_value<str>(d_val)?,
+        )
+    }
+
+    assert static_out == "completed:1:attempt=1"
+    assert dynamic_out == "dyn-ok:CustomUnregistered:hello:dyn-7"
+    let hbs = env.recorded_heartbeats()
+    assert hbs.len() == 2
+}
+
+test "WorkerConfig.validate enforces Worker Deployment Versioning and PollerBehavior invariants" {
+    let good = temporal.WorkerConfig {
+        namespace_name: "default",
+        task_queue: "orders",
+        workflow_task_poller_behavior: .Autoscaling { minimum: 2, maximum: 50, initial: 5 },
+        activity_task_poller_behavior: .SimpleMaximum { maximum: 10 },
+        disable_eager_activity_execution: true,
+        no_remote_activities: true,
+        deployment_options: .Some(temporal.DeploymentOptions {
+            version: temporal.WorkerDeploymentVersion {
+                deployment_name: "orders-svc",
+                build_id: "v1.2.3",
+            },
+            use_worker_versioning: true,
+            default_versioning_behavior: .Pinned,
+        }),
+    }
+    temporal.WorkerConfig.validate(good)?
+    assert temporal.WorkerConfig.effective_eager_activity_reservations(good) == 0
+    assert !temporal.WorkerConfig.effective_remote_activities(good)
+
+    let bad_ver = temporal.WorkerConfig {
+        namespace_name: "default",
+        task_queue: "orders",
+        deployment_options: .Some(temporal.DeploymentOptions {
+            version: temporal.WorkerDeploymentVersion {
+                deployment_name: "orders-svc",
+                build_id: "v1.2.3",
+            },
+            use_worker_versioning: true,
+            default_versioning_behavior: .Unspecified,
+        }),
+    }
+    let rejected_ver = try {
+        temporal.WorkerConfig.validate(bad_ver)?
+        false
+    } catch {
+        temporal.CoreError.InvalidConfig { detail } =>
+            std.text.contains(detail, "default_versioning_behavior"),
+        _ => ?,
+    }
+    assert rejected_ver
+
+    let bad_poller = temporal.WorkerConfig {
+        namespace_name: "default",
+        task_queue: "orders",
+        workflow_task_poller_behavior: .Autoscaling { minimum: 2, maximum: 5, initial: 8 },
+    }
+    let rejected_poller = try {
+        temporal.WorkerConfig.validate(bad_poller)?
+        false
+    } catch {
+        temporal.CoreError.InvalidConfig { detail } =>
+            std.text.contains(detail, "Autoscaling.initial"),
+        _ => ?,
+    }
+    assert rejected_poller
+}
+
+test "P2_1 check_canceled succeeds before cancellation" {
+    let env = TestEnvironment.new()
+    defer TestEnvironment.close(move env)
+
+    provide { Activity.Live(env.session()) } {
+        check_canceled()?
+        assert !is_canceled()
+        assert cancellation_reason().is_none()
+        assert cancellation_details().is_none()
+        assert !is_worker_shutdown()
+    }
+
+    assert env.elapsed_sleep() == std.time.nanos(0)
+    assert env.recorded_heartbeats().is_empty()
+}
+
+test "P2_1 check_canceled preserves cancellation reason" {
+    let reasons: Vec<CancelReason> = [
+        .NotFound,
+        .Cancelled,
+        .TimedOut,
+        .WorkerShutdown,
+        .Paused,
+        .Reset,
+    ]
+    for reason in reasons {
+        let env = TestEnvironment.new()
+        defer TestEnvironment.close(move env)
+        env.request_cancel(reason)
+
+        let expected_details = CancelDetails.from_reason(reason)
+        let expected_reason_text = "${reason}"
+        let caught = try {
+            provide { Activity.Live(env.session()) } {
+                assert is_canceled()
+                assert cancellation_reason() == .Some(reason)
+                assert cancellation_details() == .Some(expected_details)
+                check_canceled()?
+            }
+            false
+        } catch {
+            temporal.Failure { message, info: .Canceled { .. }, .. } => {
+                assert std.text.contains(message, expected_reason_text)
+                true
+            },
+            _ => ?,
+        }
+        assert caught
+    }
+}
+
+test "P2_1 sleep advances virtual time without wall clock delay" {
+    let env = TestEnvironment.new()
+    defer TestEnvironment.close(move env)
+
+    let twenty_four_hours = std.time.seconds(86_400)
+    provide { Activity.Live(env.session()) } {
+        sleep(twenty_four_hours)?
+    }
+
+    assert env.elapsed_sleep() == twenty_four_hours
+}
+
+test "P2_1 sleep wakes on scheduled cancellation" {
+    let env = TestEnvironment.new()
+    defer TestEnvironment.close(move env)
+    env.cancel_after(std.time.seconds(3), .TimedOut)
+
+    let caught = try {
+        provide { Activity.Live(env.session()) } {
+            sleep(std.time.seconds(10))?
+        }
+        false
+    } catch {
+        temporal.Failure { message, info: .Canceled { .. }, .. } => {
+            assert std.text.contains(message, "TimedOut")
+            true
+        },
+        _ => ?,
+    }
+    assert caught
+    assert env.elapsed_sleep() == std.time.seconds(3)
+}
+
+test "P2_1 sleep checks cancellation before zero duration" {
+    let env = TestEnvironment.new()
+    defer TestEnvironment.close(move env)
+    env.request_cancel(.Reset)
+
+    let caught = try {
+        provide { Activity.Live(env.session()) } {
+            sleep(std.time.seconds(0))?
+        }
+        false
+    } catch {
+        temporal.Failure { message, info: .Canceled { .. }, .. } => {
+            assert std.text.contains(message, "Reset")
+            true
+        },
+        _ => ?,
+    }
+    assert caught
+    assert env.elapsed_sleep() == std.time.nanos(0)
+}
+
+test "P2_1 shutdown notification does not imply cancellation" {
+    let env = TestEnvironment.new()
+    defer TestEnvironment.close(move env)
+    env.request_worker_shutdown()
+
+    provide { Activity.Live(env.session()) } {
+        assert is_worker_shutdown()
+        assert !is_canceled()
+        check_canceled()?
+        sleep(std.time.seconds(2))?
+        assert is_worker_shutdown()
+        assert !is_canceled()
+    }
+
+    assert env.elapsed_sleep() == std.time.seconds(2)
+}
+
+test "P2_1 live session cancellation wakes blocked sleep" {
+    provide { std.tasks.PoolTasks } {
+        let (control, session) = Session.pair(TestEnvironment.default_info())
+        let control_rx = std.sync.Channel.new<Control>(1)
+        defer std.sync.Channel.close_drain(move control_rx) { move ctrl =>
+            Control.release(move ctrl)
+        }
+        let control_tx = control_rx.sink()
+        match control_tx.try_send(move control) {
+            .Ok(()) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => Control.release(move item),
+        }
+        std.sync.Sink.release(move control_tx)
+
+        let ready_rx = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move ready_rx)
+        let ready_tx = ready_rx.sink()
+        defer std.sync.Sink.release(move ready_tx)
+
+        let woke_canceled = scope {
+            let canceler = fork {
+                let _ = try { ready_rx.recv()? }
+                if try { control_rx.recv()? } is .Ok(ctrl) {
+                    ctrl.cancel(.Cancelled)
+                    Control.release(move ctrl)
+                }
+            }
+            defer canceler.join_ok()
+
+            try {
+                provide { Activity.Live(move session) } {
+                    let _ = ready_tx.try_send(())
+                    sleep(std.time.seconds(30))?
+                }
+                false
+            } catch {
+                temporal.Failure { message, info: .Canceled { .. }, .. } => {
+                    assert std.text.contains(message, "Cancelled")
+                    true
+                },
+                _ => ?,
+            }
+        }
+        assert woke_canceled
+
+        // Unexpected channel closure without cancellation reports an internal session failure.
+        let (dropped_control, orphan_session) = Session.pair(TestEnvironment.default_info())
+        Control.release(move dropped_control)
+        let saw_closed_error = try {
+            provide { Activity.Live(move orphan_session) } {
+                sleep(std.time.seconds(5))?
+            }
+            false
+        } catch {
+            temporal.Failure {
+                info: .Application { error_type, non_retryable, .. },
+                ..
+            } => error_type == "ActivitySessionClosed" && non_retryable,
+            _ => ?,
+        }
+        assert saw_closed_error
+    }
+}

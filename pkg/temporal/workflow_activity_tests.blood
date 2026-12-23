@@ -1,0 +1,468 @@
+/// Workflow `execute_activity` DataConverter/codec/size-limit integration tests and
+/// `std.Tape` shrinking property fuzz tests for `PayloadSizeLimits` and `DataConverter`.
+namespace temporal
+
+priv layer CodecAwareTestWorkflow(
+    exec_count: view Shared<Mutex<u64>>,
+    ring: temporal.codec.example.AesGcmKeyRing,
+    converter: DataConverter,
+): temporal.workflow.Workflow
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+{
+    fn info() -> temporal.workflow.Info {
+        temporal.workflow.Info {
+            workflow_id: "wf-conv-1",
+            run_id: "run-conv-1",
+            workflow_type: "CheckoutWorkflow",
+            task_queue: "checkout",
+            namespace_name: "staging",
+        }
+    }
+
+    fn now() -> std.time.Timestamp {
+        timestamp_from_ms(1_700_000_000_000)
+    }
+
+    fn sleep(_duration: std.time.Duration) fails { Failure } {}
+
+    fn random_u64() -> u64 {
+        7
+    }
+
+    fn uuid4() -> str {
+        "77777777-6666-4555-8444-333333333333"
+    }
+
+    fn patched(_patch_id: str) -> bool {
+        true
+    }
+
+    fn deprecate_patch(_patch_id: str) {}
+
+    fn is_canceled() -> bool {
+        false
+    }
+
+    fn all_handlers_finished() -> bool {
+        true
+    }
+
+    fn execute_activity_values(
+        activity_type: str,
+        input: Vec<PayloadValue>,
+        options: temporal.workflow.ActivityOptions,
+    ) -> PayloadValue fails { Failure, PayloadError } {
+        let workflow_info = temporal.workflow.Info {
+            workflow_id: "wf-conv-1",
+            run_id: "run-conv-1",
+            workflow_type: "CheckoutWorkflow",
+            task_queue: "checkout",
+            namespace_name: "staging",
+        }
+        let context = temporal.workflow.activity_serialization_context(
+            workflow_info,
+            activity_type,
+            options,
+        )
+        // Encode and check size limits BEFORE scheduling the activity.
+        let encoded_wire = converter.to_payloads(context.clone(), Arguments.from_values(input.clone()))?
+        Shared.with_mutex(exec_count) { mut count =>
+            count += 1
+        }
+        if activity_type != "echo_codec" {
+            fail Failure.non_retryable("unexpected activity: ${activity_type}", "UnknownActivity")
+        }
+        // Verify arguments arrived codec-encoded (encrypted), never plaintext.
+        let .Some(first) = encoded_wire.get_view(0) else {
+            fail Failure.non_retryable("missing first argument", "MissingArg")
+        }
+        let enc = first.encoding()?
+        if enc != .Some("binary/encrypted") {
+            fail Failure.non_retryable("expected binary/encrypted wire payload", "UnencryptedArg")
+        }
+        // Simulate worker-side decode + re-encode using the exact same Activity context & codec stack.
+        let wire_response = try {
+            provide {
+                PayloadConverter.Default,
+                CustomKvPayloadConverter,
+                temporal.NonceSource.Counter([8u8, 8u8, 8u8, 8u8]),
+                PayloadCodec.Identity,
+                PayloadCodec.Zlib(CompressionConfig.default()),
+                temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+                ExternalStorageDriver.None,
+                std.Log.Null,
+            } {
+                let worker_converter = DataConverter.default()
+                let decoded_arg = worker_converter.from_payloads<PayloadValue>(
+                    context.clone(),
+                    encoded_wire.clone(),
+                )?
+                worker_converter.to_payload(context.clone(), decoded_arg)?
+            }
+        } catch {
+            err => fail Failure.non_retryable(
+                "worker codec failed: ${std.text.show(err)}",
+                "WorkerCodecError",
+            ),
+        }
+        converter.from_payload<PayloadValue>(context, move wire_response)?
+    }
+}
+
+priv fn invoke_echo_workflow(
+    activity: ActivityRef<PayloadValue, PayloadValue>,
+    input: PayloadValue,
+    options: temporal.workflow.ActivityOptions,
+) -> PayloadValue needs { temporal.workflow.Workflow } fails { Failure } {
+    temporal.workflow.execute_activity(activity, input, options)?
+}
+
+test "execute_activity encodes/decodes via DataConverter inside Workflow layer with SerializationContext.Activity" {
+    let exec_count = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move exec_count)
+    let logs = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move logs)
+
+    let ring = test_key_ring()?
+    let custom_meta: Map<str, Vec<u8>> = Map.new()
+    custom_meta.insert("x-k", std.bytes.of_str("v"))
+    let input_value = PayloadValue.custom(
+        CUSTOM_KV_ENCODING,
+        move custom_meta,
+        std.bytes.of_str("secret-checkout-payload"),
+    )
+    let converter = DataConverter.default().with_limits(
+        PayloadSizeLimits.default().with_warn_bytes(16).with_error_bytes(8_192),
+    )
+
+    provide {
+        PayloadConverter.Default,
+        CustomKvPayloadConverter,
+        temporal.NonceSource.Counter([5u8, 5u8, 5u8, 5u8]),
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+        ExternalStorageDriver.None,
+        CaptureLog(move logs.share()),
+        CodecAwareTestWorkflow(exec_count, ring.clone(), converter),
+    } {
+        let options = temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(5),
+        }
+        let echo_activity: ActivityRef<PayloadValue, PayloadValue> = ActivityRef.new("echo_codec")
+        let out = invoke_echo_workflow(echo_activity, input_value, options)?
+        assert out == input_value
+    }
+
+    assert Shared.with_mutex(exec_count) { c => c } == 1
+    let captured = Shared.with_mutex(logs) { list => list.clone() }
+    assert captured.len() == 1
+    assert captured[0].contains("context=activity")
+    assert captured[0].contains("namespace=staging")
+    assert captured[0].contains("workflow_id=wf-conv-1")
+    assert captured[0].contains("workflow_type=CheckoutWorkflow")
+    assert captured[0].contains("activity_type=echo_codec")
+    assert captured[0].contains("task_queue=checkout")
+}
+
+test "execute_activity rejects oversized inputs before scheduling" {
+    let exec_count = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move exec_count)
+    let ring = test_key_ring()?
+    let tight = DataConverter.default().with_limits(
+        PayloadSizeLimits.default().with_warn_bytes(0).with_error_bytes(16),
+    )
+
+    provide {
+        DataServices,
+        CodecAwareTestWorkflow(exec_count, ring.clone(), tight),
+    } {
+        let options = temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(5),
+        }
+        let oversized = PayloadValue.bytes(Vec.filled(64, 0x42u8))
+
+        // Low-level Workflow service seam preserves the structured PayloadError.SizeLimitExceeded.
+        let low_level_rejected = try {
+            let _ = temporal.workflow.Workflow.execute_activity_values(
+                "echo_codec",
+                [oversized.clone()],
+                options,
+            )?
+            false
+        } catch {
+            PayloadError.SizeLimitExceeded { actual, limit } => actual > 64 && limit == 16,
+            _ => ?,
+        }
+        assert low_level_rejected
+
+        // Public execute_activity wrapper routes PayloadError through report_payload_error
+        // as a workflow-task Failure without exposing PayloadError in user fails rows.
+        let wrapper_rejected = try {
+            let _: PayloadValue = temporal.workflow.execute_activity(
+                "echo_codec",
+                oversized,
+                options,
+            )?
+            false
+        } catch {
+            Failure { message, .. } => message.contains("SizeLimitExceeded") || message.contains("16"),
+        }
+        assert wrapper_rejected
+    }
+
+    // Oversized input must fail BEFORE the activity is ever scheduled.
+    assert Shared.with_mutex(exec_count) { c => c } == 0
+}
+
+test "execute_activity rejects invalid ActivityOptions before encoding or scheduling" {
+    let exec_count = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move exec_count)
+    let ring = test_key_ring()?
+    let tight = DataConverter.default().with_limits(
+        PayloadSizeLimits.default().with_warn_bytes(0).with_error_bytes(1),
+    )
+
+    // Provide FailingPayloadConverter so any attempt to encode before validating options would fail with CodecError.
+    provide {
+        FailingPayloadConverter,
+        PayloadCodec.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+        CodecAwareTestWorkflow(exec_count, ring.clone(), tight),
+    } {
+        let rejected = try {
+            let _: PayloadValue = temporal.workflow.execute_activity(
+                "echo_codec",
+                PayloadValue.bytes(Vec.filled(128, 0xFFu8)),
+                temporal.workflow.ActivityOptions {},
+            )?
+            false
+        } catch {
+            Failure {
+                info: .Application { error_type, non_retryable, .. },
+                ..
+            } => error_type == "InvalidActivityOptions" && non_retryable,
+            _ => ?,
+        }
+        assert rejected
+    }
+
+    assert Shared.with_mutex(exec_count) { c => c } == 0
+}
+
+// -----------------------------------------------------------------------------
+// Property fuzz tests (std.Tape)
+// -----------------------------------------------------------------------------
+
+priv fn pick_ascii_string(mut random: std.Tape, max_len: u64) -> str {
+    let alphabet: str = "abcdefghijklmnopqrstuvwxyz"
+    let len = random.pick(max_len + 1)
+    let out: str = ""
+    for _ in 0..len {
+        let idx = random.pick(26)
+        out.push(alphabet[idx..idx + 1])
+    }
+    move out
+}
+
+priv fn pick_bytes(mut random: std.Tape, max_len: u64) -> Vec<u8> {
+    let len = random.pick(max_len + 1)
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(random.pick(256).to_u8())
+    }
+    move out
+}
+
+priv fn pick_context(mut random: std.Tape) -> SerializationContext {
+    match random.pick(3) {
+        0 => .Unspecified,
+        1 => .Workflow {
+            namespace_name: pick_ascii_string(mut random, 8),
+            workflow_id: pick_ascii_string(mut random, 10),
+            workflow_type: pick_ascii_string(mut random, 10),
+        },
+        _ => .Activity {
+            namespace_name: pick_ascii_string(mut random, 8),
+            workflow_id: pick_ascii_string(mut random, 10),
+            workflow_type: pick_ascii_string(mut random, 10),
+            activity_id: pick_ascii_string(mut random, 8),
+            activity_type: pick_ascii_string(mut random, 8),
+            task_queue: pick_ascii_string(mut random, 8),
+            is_local: random.pick(2) == 1,
+        },
+    }
+}
+
+priv fn pick_payload_value(mut random: std.Tape) -> PayloadValue {
+    match random.pick(5) {
+        0 => PayloadValue.null(),
+        1 => PayloadValue.bytes(pick_bytes(mut random, 48)),
+        2 => Data.to_payload_value(PaymentRequest {
+            account_id: pick_ascii_string(mut random, 12),
+            cents: random.pick(100_000).to_i64() - 50_000,
+            note: pick_ascii_string(mut random, 16),
+        }),
+        3 => PayloadValue.from_proto(
+            InvoiceProto {
+                invoice_id: random.pick(1_000_000).to_i64() - 500_000,
+                customer: pick_ascii_string(mut random, 12),
+                attachment: pick_bytes(mut random, 24),
+            },
+            .Binary,
+        ),
+        _ => PayloadValue.from_proto(
+            InvoiceProto {
+                invoice_id: random.pick(1_000_000).to_i64() - 500_000,
+                customer: pick_ascii_string(mut random, 12),
+                attachment: pick_bytes(mut random, 24),
+            },
+            .Json,
+        ),
+    }
+}
+
+priv fn pick_failure(mut random: std.Tape, depth: u32) -> Failure {
+    let message = pick_ascii_string(mut random, 24)
+    let source = pick_ascii_string(mut random, 10)
+    let stack_trace = pick_ascii_string(mut random, 24)
+    let detail_count = random.pick(3)
+    let details: Vec<Payload> = Vec.with_capacity(detail_count)
+    for _ in 0..detail_count {
+        details.push(Payload.binary(pick_bytes(mut random, 16)))
+    }
+    let info: FailureInfo = match random.pick(8) {
+        0 => .Application {
+            error_type: pick_ascii_string(mut random, 12),
+            non_retryable: random.pick(2) == 1,
+            details: move details,
+            next_retry_delay_ms: if random.pick(2) == 1 { .Some(random.pick(60_000)) } else { .None },
+            category: if random.pick(2) == 1 { .Benign } else { .Unspecified },
+        },
+        1 => .Timeout {
+            timeout_type: match random.pick(5) {
+                0 => .Unspecified,
+                1 => .StartToClose,
+                2 => .ScheduleToStart,
+                3 => .ScheduleToClose,
+                _ => .Heartbeat,
+            },
+            last_heartbeat_details: move details,
+        },
+        2 => .Canceled { details: move details },
+        3 => .Terminated,
+        4 => .Server { non_retryable: random.pick(2) == 1 },
+        5 => .ResetWorkflow { last_heartbeat_details: move details },
+        6 => .Activity {
+            scheduled_event_id: random.pick(1_000).to_i64(),
+            started_event_id: random.pick(1_000).to_i64(),
+            identity: pick_ascii_string(mut random, 10),
+            activity_type: pick_ascii_string(mut random, 10),
+            activity_id: pick_ascii_string(mut random, 10),
+            retry_state: if random.pick(2) == 1 { .MaximumAttemptsReached } else { .InProgress },
+        },
+        _ => .ChildWorkflowExecution {
+            namespace_name: pick_ascii_string(mut random, 8),
+            workflow_id: pick_ascii_string(mut random, 8),
+            run_id: pick_ascii_string(mut random, 8),
+            workflow_type: pick_ascii_string(mut random, 8),
+            initiated_event_id: random.pick(1_000).to_i64(),
+            started_event_id: random.pick(1_000).to_i64(),
+            retry_state: .NonRetryableFailure,
+        },
+    }
+    let cause: Option<Box<Failure>> = if depth > 0 && random.pick(2) == 1 {
+        .Some(Box.new(pick_failure(mut random, depth - 1)))
+    } else {
+        .None
+    }
+    Failure {
+        message: move message,
+        source: move source,
+        stack_trace: move stack_trace,
+        encoded_attributes: .None,
+        cause: move cause,
+        info: move info,
+    }
+}
+
+@tag("property")
+test "property: PayloadSizeLimits boundary and disabled-threshold laws" (_seed: u64, mut random: std.Tape) {
+    let actual = random.pick(1_000)
+    let warn = if random.pick(4) == 0 { 0 } else { random.pick(1_000) }
+    let error = if random.pick(4) == 0 { 0 } else { random.pick(1_000) }
+    let limits = PayloadSizeLimits.default().with_warn_bytes(warn).with_error_bytes(error)
+    let context = pick_context(mut random)
+
+    let outcome = try check_wire_bytes_size(limits, context, actual, 1)
+    if error > 0 && actual > error {
+        assert outcome == .Err(PayloadError.SizeLimitExceeded { actual, limit: error })
+    } else {
+        let .Ok(report) = outcome else {
+            assert false
+            return
+        }
+        assert report.actual_bytes == actual
+        assert report.warn_bytes == warn
+        assert report.error_bytes == error
+        let expect_warn = warn > 0 && actual > warn
+        assert report.has_warning() == expect_warn
+    }
+}
+
+@tag("property")
+test "property: DataConverter to_wire_payloads round-trip under stacked Zlib+ExampleAesGcm" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let count = random.pick(5)
+    let values: Vec<PayloadValue> = Vec.with_capacity(count)
+    for _ in 0..count {
+        values.push(pick_payload_value(mut random))
+    }
+    let context = pick_context(mut random)
+    let ring = test_key_ring()?
+
+    provide {
+        PayloadConverter.Default,
+        temporal.NonceSource.Counter([0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]),
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring),
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let converter = DataConverter.default()
+        let arguments = Arguments.from_values(values.clone())
+        let wire = converter.to_wire_payloads(context, arguments)?
+        let decoded = converter.from_wire_payloads<Arguments>(context, wire.view_of())?
+        assert Arguments.into_values(move decoded) == values
+    }
+}
+
+@tag("property")
+test "property: DataConverter encode_wire_failure round-trip under stacked Gzip+ExampleAesGcm+WithEncodedAttributes" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let failure = pick_failure(mut random, 2)
+    let context = pick_context(mut random)
+    let ring = test_key_ring()?
+
+    provide {
+        PayloadConverter.Default,
+        temporal.NonceSource.Counter([0x11u8, 0x22u8, 0x33u8, 0x44u8]),
+        PayloadCodec.Identity,
+        PayloadCodec.Gzip(CompressionConfig.default()),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring),
+        FailureConverter.WithEncodedAttributes,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let converter = DataConverter.default()
+        let wire = converter.encode_wire_failure(context, failure)?
+        let decoded = converter.decode_wire_failure(context, wire.view_of())?
+        assert decoded == failure
+    }
+}

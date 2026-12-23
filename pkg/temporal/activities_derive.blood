@@ -1,0 +1,838 @@
+/// Compile-time `@derive(temporal.Activities)` (on `service`) and
+/// `@derive(temporal.Activity)` (on standalone `fn`) derivers, plus self-stacking
+/// `ActivityDispatch` for zero-boilerplate, zero-`.defs()` activity declarations
+/// and Worker registration.
+///
+/// Supports zero-derive plain DTOs via structural codec generation
+/// (`auto_codec_derive.blood` + `auto_codec_emit.blood`) while preserving full
+/// compatibility with explicit `@derive(temporal.Data)`, `Proto<T>`, and `ProtoJson<T>`.
+namespace temporal
+
+/// Composable activity dispatch service consumed by Temporal Workers and in-memory
+/// test harnesses.
+///
+/// Derived `{Service}.Dispatch` and `{fn}.Dispatch` layers wrap `ActivityDispatch`
+/// left-to-right on top of [[ActivityDispatch.Empty]], matching activity names,
+/// decoding positional payloads, invoking the concrete service or function,
+/// encoding the return value, and delegating unmatched names to the inner layer.
+pub service ActivityDispatch {
+    /// Dispatch a Temporal activity invocation by `activity_type` and positional `input`
+    /// payloads, returning the encoded result [[PayloadValue]].
+    fn dispatch(
+        activity_type: str,
+        input: Vec<PayloadValue>,
+    ) -> PayloadValue fails { Failure, PayloadError }
+}
+
+/// Base [[ActivityDispatch]] layer that rejects any unmatched activity name with a
+/// non-retryable `UnknownActivity` [[Failure]].
+pub layer ActivityDispatch.Empty: ActivityDispatch {
+    fn dispatch(
+        activity_type: str,
+        _input: Vec<PayloadValue>,
+    ) -> PayloadValue fails { Failure, PayloadError } {
+        fail Failure.non_retryable("unknown activity: ${activity_type}", "UnknownActivity")
+    }
+}
+
+/// Decode positional activity input payloads into `T: Data`.
+pub fn decode_activity_input<T: Data>(
+    input: Vec<PayloadValue>,
+) -> T from {} fails { PayloadError } {
+    T.from_payload_values(input)?
+}
+
+/// Encode an activity return value `T: Data` into a single [[PayloadValue]].
+pub fn encode_activity_output<T: Data>(value: T) -> PayloadValue {
+    T.to_payload_value(value)
+}
+
+priv fn validate_activity_params(
+    schema: std.meta.Schema,
+    op_name: str,
+    params: Vec<std.meta.ParamSig>,
+) fails { std.meta.Refused } {
+    if params.len() > 4 {
+        fail std.meta.Refused {
+            field: op_name.clone(),
+            reason: "activity operation supports at most 4 parameters; group fields into a request struct",
+        }
+    }
+    for param in params {
+        if param.convention is .Inout {
+            fail std.meta.Refused {
+                field: op_name.clone(),
+                reason: "activity parameter '${param.name}' cannot be mut",
+            }
+        }
+        let param_node = std.meta.ty_node(schema, param.ty)
+        if param_node is .View { .. } || param_node is .Mut { .. } {
+            fail std.meta.Refused {
+                field: op_name.clone(),
+                reason: "activity parameter '${param.name}' must be an owned value type",
+            }
+        }
+    }
+}
+
+priv fn build_req_ty(
+    mut builder: std.meta.Builder,
+    unit_ty: std.meta.Ty,
+    params: Vec<std.meta.ParamSig>,
+) -> std.meta.Ty {
+    if params.len() == 0 {
+        unit_ty
+    } else if params.len() == 1 {
+        params[0].ty
+    } else {
+        let tuple_items: Vec<std.meta.Ty> = Vec.with_capacity(params.len())
+        for param in params {
+            tuple_items.push(param.ty)
+        }
+        std.meta.push_ty(mut builder, .Tuple { items: move tuple_items })
+    }
+}
+
+priv fn build_dispatch_arm_body(
+    mut builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    codec_uses: AutoCodecUses,
+    plan: AutoCodecPlan,
+    req_node: u64,
+    resp_node: u64,
+    decode_def: std.meta.Def,
+    encode_def: std.meta.Def,
+    callee_def: std.meta.Def,
+    member_name: Option<str>,
+    unit_ty: std.meta.Ty,
+    req_ty: std.meta.Ty,
+    resp_ty: std.meta.Ty,
+    params: Vec<std.meta.ParamSig>,
+    can_fail: bool,
+    mut next_id: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let input_param = std.meta.push_expr(mut builder, .Param { index: 1 })
+    let decoded = if auto_node_is_all_existing(plan, req_node) {
+        let decode_call = std.meta.push_expr(mut builder, .Call {
+            callee: decode_def,
+            type_args: [req_ty],
+            has_member: false,
+            member: "",
+            args: [std.meta.CallArg { convention: .Read, value: input_param }],
+        })
+        std.meta.push_expr(mut builder, .Propagate { value: decode_call })
+    } else {
+        emit_auto_decode_args(
+            mut builder,
+            schema,
+            codec_uses,
+            plan,
+            req_node,
+            input_param,
+            mut next_id,
+        )?
+    }
+
+    let call_args: Vec<std.meta.CallArg> = Vec.with_capacity(params.len())
+    let arg_names: Vec<str> = Vec.with_capacity(params.len())
+    for i in 0..params.len() {
+        let local_name = "__act_arg_${i}"
+        arg_names.push(local_name.clone())
+        let local_expr = std.meta.push_expr(mut builder, .Local { name: move local_name })
+        call_args.push(std.meta.CallArg {
+            convention: params[i].convention,
+            value: local_expr,
+        })
+    }
+
+    let op_call = match member_name {
+        .Some(member) => std.meta.push_expr(mut builder, .Call {
+            callee: callee_def,
+            type_args: [],
+            has_member: true,
+            member: member.clone(),
+            args: move call_args,
+        }),
+        .None => std.meta.push_expr(mut builder, .Call {
+            callee: callee_def,
+            type_args: [],
+            has_member: false,
+            member: "",
+            args: move call_args,
+        }),
+    }
+    let op_result = if can_fail {
+        std.meta.push_expr(mut builder, .Propagate { value: op_call })
+    } else {
+        op_call
+    }
+    let encode_call = if auto_node_is_all_existing(plan, resp_node) {
+        std.meta.push_expr(mut builder, .Call {
+            callee: encode_def,
+            type_args: [resp_ty],
+            has_member: false,
+            member: "",
+            args: [std.meta.CallArg { convention: .Read, value: op_result }],
+        })
+    } else {
+        emit_auto_encode_payload(
+            mut builder,
+            schema,
+            codec_uses,
+            plan,
+            resp_node,
+            op_result,
+            mut next_id,
+        )?
+    }
+
+    if params.len() == 0 {
+        std.meta.push_expr(mut builder, .Let {
+            ty: unit_ty,
+            value: decoded,
+            name: "__act_unit",
+            body: encode_call,
+        })
+    } else if params.len() == 1 {
+        std.meta.push_expr(mut builder, .Let {
+            ty: req_ty,
+            value: decoded,
+            name: "__act_arg_0",
+            body: encode_call,
+        })
+    } else {
+        std.meta.tuple_bind(mut builder, arg_names, decoded, encode_call)
+    }
+}
+
+priv fn build_dispatch_fallback_arm(
+    mut builder: std.meta.Builder,
+    dispatch_def: std.meta.Def,
+) -> std.meta.MatchArm {
+    let fallback_type = std.meta.push_expr(mut builder, .Param { index: 0 })
+    let fallback_input = std.meta.push_expr(mut builder, .Param { index: 1 })
+    let fallback_call = std.meta.push_expr(mut builder, .Call {
+        callee: dispatch_def,
+        type_args: [],
+        has_member: true,
+        member: "dispatch",
+        args: [
+            std.meta.CallArg { convention: .Read, value: fallback_type },
+            std.meta.CallArg { convention: .Read, value: fallback_input },
+        ],
+    })
+    let fallback_body = std.meta.push_expr(mut builder, .Propagate { value: fallback_call })
+    let fallback_pat = std.meta.wild_pat(mut builder)
+    std.meta.arm(mut builder, fallback_pat, fallback_body)
+}
+
+/// Compile-time derive for a `caps: []` activity contract `service` named by its
+/// domain noun (e.g., `pub service Billing`, NOT `BillingActivities`).
+///
+/// Emits three sibling items alongside `{T}`:
+/// 1. `struct {T}.Activities` with one typed `ActivityRef<Req, Resp>` field per op.
+/// 2. `const {T}Activities: {T}.Activities` for zero-`.defs()` workflow calls
+///    (`temporal.workflow.execute_activity(BillingActivities.charge, req, ...)`).
+/// 3. Self-stacking `layer {T}.Dispatch: ActivityDispatch needs { {T}, ActivityDispatch }`
+///    wiring concrete service implementations into Workers without manual routing tables.
+@deriver(
+    derive_activities,
+    outputs: ["struct {T}.Activities", "const {T}Activities", "layer {T}.Dispatch"],
+    uses: [
+        ActivityRef,
+        ActivityDispatch,
+        decode_activity_input,
+        encode_activity_output,
+        data_to_json_value,
+        auto_data_from_json,
+        auto_data_from_payload,
+        encode_activity_output,
+        AutoObjectBuilder,
+        AutoObjectBuilder.new,
+        AutoObjectBuilder.push_json,
+        AutoObjectBuilder.finish_json,
+        AutoObjectBuilder.finish_variant_json,
+        AutoListBuilder,
+        AutoListBuilder.new,
+        AutoListBuilder.push_json,
+        AutoListBuilder.finish_json,
+        DataObjectReader,
+        auto_reader_from_json,
+        DataObjectReader.has,
+        auto_reader_get_required_json,
+        DecodedEnumTag,
+        auto_encode_unit_variant_json,
+        auto_decode_enum_tag_json,
+        fail_unknown_enum_variant,
+        auto_json_to_payload_value,
+        auto_payload_to_json_value,
+        auto_is_json_null,
+        auto_json_null,
+        auto_payload_null,
+        auto_expect_list,
+        auto_expect_object_entries,
+        auto_expect_arg_count,
+        auto_expect_single_arg,
+        auto_empty_payload_values,
+        auto_single_payload_values,
+        auto_arg_at,
+        auto_new_vec,
+        auto_vec_push,
+        auto_new_map,
+        auto_map_insert,
+        auto_map_keys,
+        auto_map_get,
+        std.json.Value,
+        PayloadValue,
+        Option,
+        Vec,
+        Map,
+    ],
+)
+pub trait Activities {}
+
+/// Compile-time deriver backing `@derive(temporal.Activities)` on a non-empty `service`
+/// without mounted sub-services.
+pub fn derive_activities(schema: std.meta.Schema) -> std.meta.DerivePlan {
+    let target_info = std.meta.def_info(schema, schema.target)
+    let ops = match target_info.shape {
+        .Service { ops, mounts, .. } => {
+            if !mounts.is_empty() {
+                return .Refuse {
+                    field: "",
+                    reason: "@derive(temporal.Activities) does not support mounted sub-services",
+                }
+            }
+            ops
+        },
+        _ => return .Refuse {
+            field: "",
+            reason: "@derive(temporal.Activities) requires a service declaration",
+        },
+    }
+    if ops.is_empty() {
+        return .Refuse {
+            field: "",
+            reason: "@derive(temporal.Activities) requires at least one activity operation",
+        }
+    }
+
+    let service_name = target_info.name
+    if service_name.ends_with("Activities") {
+        return .Refuse {
+            field: "",
+            reason: "rename service '${service_name}' to its domain noun without the 'Activities' suffix so @derive(temporal.Activities) emits '${service_name}' cleanly without stuttering",
+        }
+    }
+
+    let builder = std.meta.builder(schema)
+    let codec_uses = build_auto_codec_uses(schema.uses, 4)
+    let unit_ty = std.meta.push_ty(mut builder, .Unit)
+    let target_ty = std.meta.named_ty(mut builder, schema.target)
+    let dispatch_ty = std.meta.named_ty(mut builder, schema.uses[1])
+    let struct_ty = std.meta.push_ty(mut builder, .Emitted { item: 0 })
+    let struct_def = std.meta.emitted_def(0)
+
+    let req_tys: Vec<std.meta.Ty> = Vec.with_capacity(ops.len())
+    let resp_tys: Vec<std.meta.Ty> = Vec.with_capacity(ops.len())
+    let plan_roots: Vec<std.meta.Ty> = Vec.with_capacity(ops.len() * 2)
+    let plan_paths: Vec<str> = Vec.with_capacity(ops.len() * 2)
+    for op in ops {
+        let op_name = op.sig.name
+        try {
+            validate_activity_params(schema, op_name, op.sig.params)?
+        } catch {
+            refused => return .Refuse { field: refused.field, reason: refused.reason },
+        }
+        let req_ty = build_req_ty(mut builder, unit_ty, op.sig.params)
+        let resp_ty = op.sig.return_type
+        req_tys.push(req_ty)
+        resp_tys.push(resp_ty)
+        plan_roots.push(req_ty)
+        plan_paths.push("${service_name}.${op_name}.input")
+        plan_roots.push(resp_ty)
+        plan_paths.push("${service_name}.${op_name}.output")
+    }
+
+    let plan = try {
+        build_auto_codec_plan(mut builder, schema, plan_roots, plan_paths)?
+    } catch {
+        refused => return .Refuse { field: refused.field, reason: refused.reason },
+    }
+
+    let struct_fields: Vec<std.meta.StructField> = Vec.with_capacity(ops.len())
+    let const_inits: Vec<std.meta.FieldInit> = Vec.with_capacity(ops.len())
+    let arms: Vec<std.meta.MatchArm> = Vec.with_capacity(ops.len() + 1)
+    let next_id: u64 = 0
+
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let op_name = op.sig.name
+        let req_ty = req_tys[i]
+        let resp_ty = resp_tys[i]
+        let req_node = plan.roots[i * 2]
+        let resp_node = plan.roots[i * 2 + 1]
+        let activity_name = "${service_name}.${op_name}"
+
+        let ref_ty = std.meta.push_ty(mut builder, .Named {
+            def: schema.uses[0],
+            args: [req_ty, resp_ty],
+        })
+        struct_fields.push(std.meta.StructField {
+            name: op_name.clone(),
+            ty: ref_ty,
+        })
+
+        let name_expr = std.meta.push_expr(mut builder, .Str { value: activity_name.clone() })
+        let ref_init = std.meta.push_expr(mut builder, .StructInit {
+            ty: schema.uses[0],
+            type_args: [req_ty, resp_ty],
+            fields: [std.meta.FieldInit { name: "name", value: name_expr }],
+        })
+        const_inits.push(std.meta.FieldInit {
+            name: op_name.clone(),
+            value: ref_init,
+        })
+
+        let arm_body = try {
+            build_dispatch_arm_body(
+                mut builder,
+                schema,
+                codec_uses,
+                plan,
+                req_node,
+                resp_node,
+                schema.uses[2],
+                schema.uses[3],
+                schema.target,
+                .Some(op_name.clone()),
+                unit_ty,
+                req_ty,
+                resp_ty,
+                op.sig.params,
+                !op.sig.fails.is_empty(),
+                mut next_id,
+            )?
+        } catch {
+            refused => return .Refuse { field: refused.field, reason: refused.reason },
+        }
+        let arm_pat = std.meta.push_pat(mut builder, .Str { value: activity_name })
+        arms.push(std.meta.arm(mut builder, arm_pat, arm_body))
+    }
+
+    arms.push(build_dispatch_fallback_arm(mut builder, schema.uses[1]))
+
+    let scrutinee = std.meta.push_expr(mut builder, .Param { index: 0 })
+    let dispatch_body = std.meta.push_expr(mut builder, .Match {
+        scrutinee,
+        arms: move arms,
+    })
+    let const_init = std.meta.push_expr(mut builder, .StructInit {
+        ty: struct_def,
+        type_args: [],
+        fields: move const_inits,
+    })
+
+    std.meta.items(builder, [
+        .Struct {
+            name: "${service_name}.Activities",
+            fields: move struct_fields,
+        },
+        .Const {
+            name: "${service_name}Activities",
+            ty: struct_ty,
+            value: const_init,
+        },
+        .Layer {
+            name: "${service_name}.Dispatch",
+            params: [],
+            needs: [target_ty, dispatch_ty],
+            ops: [
+                std.meta.ImplFn {
+                    name: "dispatch",
+                    overflow: .Default,
+                    body: dispatch_body,
+                },
+            ],
+            target: .Some(schema.uses[1]),
+        },
+    ])
+}
+
+/// Compile-time derive for a standalone single-function activity (`@derive(temporal.Activity)`).
+///
+/// Emits five sibling items alongside function `{T}`:
+/// 1. `const {T}_activity: ActivityRef<Req, Resp>` for zero-`.defs()` workflow calls.
+/// 2. Self-stacking `layer {T}.Dispatch: ActivityDispatch needs { ..., ActivityDispatch }`.
+/// 3. `fn {T}.encode_input(input: Req) -> Vec<PayloadValue>` pure structural encoder.
+/// 4. `fn {T}.decode_output(move value: PayloadValue) -> Result<Resp, PayloadError>` pure decoder.
+/// 5. `fn {T}.codec() -> StructuralCodec<Req, Resp>` returning the pure structural codec pair.
+@deriver(
+    derive_activity,
+    outputs: [
+        "const {T}_activity",
+        "layer {T}.Dispatch",
+        "fn {T}.encode_input",
+        "fn {T}.decode_output",
+        "fn {T}.codec",
+        "fn {T}.decode_input",
+        "fn {T}.encode_output",
+        "fn {T}.resolution_codec",
+        "fn {T}.target",
+    ],
+    uses: [
+        ActivityRef,
+        ActivityDispatch,
+        decode_activity_input,
+        encode_activity_output,
+        data_to_json_value,
+        auto_data_from_json,
+        auto_data_from_payload,
+        encode_activity_output,
+        AutoObjectBuilder,
+        AutoObjectBuilder.new,
+        AutoObjectBuilder.push_json,
+        AutoObjectBuilder.finish_json,
+        AutoObjectBuilder.finish_variant_json,
+        AutoListBuilder,
+        AutoListBuilder.new,
+        AutoListBuilder.push_json,
+        AutoListBuilder.finish_json,
+        DataObjectReader,
+        auto_reader_from_json,
+        DataObjectReader.has,
+        auto_reader_get_required_json,
+        DecodedEnumTag,
+        auto_encode_unit_variant_json,
+        auto_decode_enum_tag_json,
+        fail_unknown_enum_variant,
+        auto_json_to_payload_value,
+        auto_payload_to_json_value,
+        auto_is_json_null,
+        auto_json_null,
+        auto_payload_null,
+        auto_expect_list,
+        auto_expect_object_entries,
+        auto_expect_arg_count,
+        auto_expect_single_arg,
+        auto_empty_payload_values,
+        auto_single_payload_values,
+        auto_arg_at,
+        auto_new_vec,
+        auto_vec_push,
+        auto_new_map,
+        auto_map_insert,
+        auto_map_keys,
+        auto_map_get,
+        std.json.Value,
+        PayloadValue,
+        Option,
+        Vec,
+        Map,
+        StructuralCodec,
+        PayloadError,
+        Result,
+        CodedActivity,
+        ActivityResolutionCodec,
+        StructuralCodec.with_data_result,
+    ],
+)
+pub trait Activity {}
+
+/// Compile-time deriver backing `@derive(temporal.Activity)` on a standalone `fn`.
+pub fn derive_activity(schema: std.meta.Schema) -> std.meta.DerivePlan {
+    let target_info = std.meta.def_info(schema, schema.target)
+    let sig = match target_info.shape {
+        .Fn { sig, .. } => sig,
+        _ => return .Refuse {
+            field: "",
+            reason: "@derive(temporal.Activity) requires a function declaration",
+        },
+    }
+
+    let fn_name = sig.name
+    try {
+        validate_activity_params(schema, fn_name, sig.params)?
+    } catch {
+        refused => return .Refuse { field: refused.field, reason: refused.reason },
+    }
+
+    let builder = std.meta.builder(schema)
+    let codec_uses = build_auto_codec_uses(schema.uses, 4)
+    let structural_codec_def = schema.uses[48]
+    let payload_err_def = schema.uses[49]
+    let result_def = schema.uses[50]
+    let unit_ty = std.meta.push_ty(mut builder, .Unit)
+    let dispatch_ty = std.meta.named_ty(mut builder, schema.uses[1])
+    let req_ty = build_req_ty(mut builder, unit_ty, sig.params)
+    let resp_ty = sig.return_type
+
+    let plan = try {
+        build_auto_codec_plan(
+            mut builder,
+            schema,
+            [req_ty, resp_ty],
+            ["${fn_name}.input", "${fn_name}.output"],
+        )?
+    } catch {
+        refused => return .Refuse { field: refused.field, reason: refused.reason },
+    }
+    let req_node = plan.roots[0]
+    let resp_node = plan.roots[1]
+    let next_id: u64 = 0
+
+    let ref_ty = std.meta.push_ty(mut builder, .Named {
+        def: schema.uses[0],
+        args: [req_ty, resp_ty],
+    })
+    let name_expr = std.meta.push_expr(mut builder, .Str { value: fn_name.clone() })
+    let ref_init = std.meta.push_expr(mut builder, .StructInit {
+        ty: schema.uses[0],
+        type_args: [req_ty, resp_ty],
+        fields: [std.meta.FieldInit { name: "name", value: name_expr }],
+    })
+
+    let arm_body = try {
+        build_dispatch_arm_body(
+            mut builder,
+            schema,
+            codec_uses,
+            plan,
+            req_node,
+            resp_node,
+            schema.uses[2],
+            schema.uses[3],
+            schema.target,
+            .None,
+            unit_ty,
+            req_ty,
+            resp_ty,
+            sig.params,
+            !sig.fails.is_empty(),
+            mut next_id,
+        )?
+    } catch {
+        refused => return .Refuse { field: refused.field, reason: refused.reason },
+    }
+    let arm_pat = std.meta.push_pat(mut builder, .Str { value: fn_name.clone() })
+    let match_arm = std.meta.arm(mut builder, arm_pat, arm_body)
+    let fallback_arm = build_dispatch_fallback_arm(mut builder, schema.uses[1])
+
+    let scrutinee = std.meta.push_expr(mut builder, .Param { index: 0 })
+    let dispatch_body = std.meta.push_expr(mut builder, .Match {
+        scrutinee,
+        arms: [match_arm, fallback_arm],
+    })
+
+    let layer_needs: Vec<std.meta.Ty> = Vec.with_capacity(sig.needs.len() + 1)
+    for need_def in sig.needs {
+        layer_needs.push(std.meta.named_ty(mut builder, need_def))
+    }
+    layer_needs.push(dispatch_ty)
+
+    // Emit pure `fn {T}.encode_input(input: Req) -> Vec<PayloadValue>`
+    let pv_ty = std.meta.named_ty(mut builder, codec_uses.payload_val_ty)
+    let vec_pv_ty = std.meta.push_ty(mut builder, .Named {
+        def: codec_uses.vec_ty,
+        args: [pv_ty],
+    })
+    let enc_p0 = std.meta.param(mut builder, 0)
+    let enc_body = try {
+        emit_auto_encode_args(
+            mut builder,
+            schema,
+            codec_uses,
+            plan,
+            req_node,
+            enc_p0,
+            mut next_id,
+        )?
+    } catch {
+        refused => return .Refuse { field: refused.field, reason: refused.reason },
+    }
+
+    // Emit pure `fn {T}.decode_output(move value: PayloadValue) -> Result<Resp, PayloadError>`
+    let payload_err_ty = std.meta.named_ty(mut builder, payload_err_def)
+    let result_resp_ty = std.meta.push_ty(mut builder, .Named {
+        def: result_def,
+        args: [resp_ty, payload_err_ty],
+    })
+    let dec_p0 = std.meta.param(mut builder, 0)
+    let dec_expr = try {
+        emit_auto_decode_payload(
+            mut builder,
+            schema,
+            codec_uses,
+            plan,
+            resp_node,
+            dec_p0,
+            mut next_id,
+        )?
+    } catch {
+        refused => return .Refuse { field: refused.field, reason: refused.reason },
+    }
+    let dec_body = emit_auto_decode_result_body(
+        mut builder,
+        result_def,
+        resp_ty,
+        payload_err_ty,
+        dec_expr,
+        true,
+    )
+
+    // Emit pure `fn {T}.codec() -> StructuralCodec<Req, Resp>`
+    let codec_ty = std.meta.push_ty(mut builder, .Named {
+        def: structural_codec_def,
+        args: [req_ty, resp_ty],
+    })
+    let enc_fn_expr = std.meta.push_expr(mut builder, .Def {
+        target: std.meta.emitted_def(2),
+        type_args: [],
+    })
+    let dec_fn_expr = std.meta.push_expr(mut builder, .Def {
+        target: std.meta.emitted_def(3),
+        type_args: [],
+    })
+    let base_codec_body = std.meta.push_expr(mut builder, .StructInit {
+        ty: structural_codec_def,
+        type_args: [req_ty, resp_ty],
+        fields: [
+            std.meta.FieldInit { name: "encode", value: enc_fn_expr },
+            std.meta.FieldInit { name: "decode", value: dec_fn_expr },
+        ],
+    })
+    let with_data_result_def = schema.uses[53]
+    let codec_body = if auto_node_is_all_existing(plan, resp_node) {
+        auto_call(
+            mut builder,
+            with_data_result_def,
+            [req_ty, resp_ty],
+            [std.meta.read_arg(base_codec_body)],
+        )
+    } else {
+        base_codec_body
+    }
+
+    // Emit reverse structural codec items (`decode_input`, `encode_output`, `resolution_codec`)
+    let resolution_codec_def = schema.uses[52]
+    let resolution_emit = try {
+        emit_activity_resolution_codec(
+            mut builder,
+            schema,
+            codec_uses,
+            plan,
+            req_node,
+            resp_node,
+            fn_name,
+            req_ty,
+            resp_ty,
+            pv_ty,
+            vec_pv_ty,
+            payload_err_ty,
+            result_def,
+            resolution_codec_def,
+            5,
+            6,
+            7,
+            mut next_id,
+        )?
+    } catch {
+        refused => return .Refuse { field: refused.field, reason: refused.reason },
+    }
+
+    // Emit pure `fn {T}.target() -> CodedActivity<Req, Resp>`
+    let coded_activity_def = schema.uses[51]
+    let coded_activity_ty = std.meta.push_ty(mut builder, .Named {
+        def: coded_activity_def,
+        args: [req_ty, resp_ty],
+    })
+    let target_name_expr = std.meta.push_expr(mut builder, .Str { value: fn_name.clone() })
+    let target_codec_call = std.meta.push_expr(mut builder, .Call {
+        callee: std.meta.emitted_def(4),
+        member: "",
+        type_args: [],
+        args: [],
+        has_member: false,
+    })
+    let target_body = std.meta.push_expr(mut builder, .StructInit {
+        ty: coded_activity_def,
+        type_args: [req_ty, resp_ty],
+        fields: [
+            std.meta.FieldInit { name: "name", value: target_name_expr },
+            std.meta.FieldInit { name: "codec", value: target_codec_call },
+            std.meta.FieldInit { name: "resolution", value: resolution_emit.some_resolution_expr },
+        ],
+    })
+
+    std.meta.items(builder, [
+        .Const {
+            name: "${fn_name}_activity",
+            ty: ref_ty,
+            value: ref_init,
+        },
+        .Layer {
+            name: "${fn_name}.Dispatch",
+            params: [],
+            needs: move layer_needs,
+            ops: [
+                std.meta.ImplFn {
+                    name: "dispatch",
+                    overflow: .Default,
+                    body: dispatch_body,
+                },
+            ],
+            target: .Some(schema.uses[1]),
+        },
+        .Fn {
+            name: "${fn_name}.encode_input",
+            params: [
+                std.meta.ParamSig {
+                    name: "input",
+                    ty: req_ty,
+                    convention: .Read,
+                    attrs: [],
+                    refined: .None,
+                },
+            ],
+            return_type: vec_pv_ty,
+            needs: [],
+            overflow: .Default,
+            body: enc_body,
+        },
+        .Fn {
+            name: "${fn_name}.decode_output",
+            params: [
+                std.meta.ParamSig {
+                    name: "value",
+                    ty: pv_ty,
+                    convention: .Move,
+                    attrs: [],
+                    refined: .None,
+                },
+            ],
+            return_type: result_resp_ty,
+            needs: [],
+            overflow: .Default,
+            body: dec_body,
+        },
+        .Fn {
+            name: "${fn_name}.codec",
+            params: [],
+            return_type: codec_ty,
+            needs: [],
+            overflow: .Default,
+            body: codec_body,
+        },
+        move resolution_emit.decode_input_item,
+        move resolution_emit.encode_output_item,
+        move resolution_emit.resolution_codec_item,
+        .Fn {
+            name: "${fn_name}.target",
+            params: [],
+            return_type: coded_activity_ty,
+            needs: [],
+            overflow: .Default,
+            body: target_body,
+        },
+    ])
+}
