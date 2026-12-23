@@ -1,0 +1,199 @@
+/// Deep payload conversion service, intermediate `PayloadValue` representation,
+/// and Temporal's canonical `PayloadConverter.Default` chain.
+namespace temporal
+
+/// Serialization format for Protobuf payloads (`binary/protobuf` vs `json/protobuf`).
+@derive(Copy, Eq, Show)
+pub enum ProtoFormat {
+    Binary,
+    Json,
+}
+
+/// Typed intermediate value converted to and from wire [[Payload]] instances by
+/// [[PayloadConverter]].
+@derive(Eq, Show)
+pub enum PayloadValue {
+    Null,
+    Bytes { data: Vec<u8> },
+    Proto { message_type: str, format: ProtoFormat, data: Vec<u8> },
+    Json { data: Vec<u8> },
+    Raw { payload: Payload },
+    Custom { encoding: str, metadata: Map<str, Vec<u8>>, data: Vec<u8> },
+}
+
+/// Construct a null [[PayloadValue]] (`binary/null`).
+pub fn PayloadValue.null() -> PayloadValue {
+    .Null
+}
+
+/// Construct a raw binary [[PayloadValue]] (`binary/plain`).
+pub fn PayloadValue.bytes(move data: Vec<u8>) -> PayloadValue {
+    .Bytes { data: move data }
+}
+
+/// Construct a JSON [[PayloadValue]] (`json/plain`) from raw UTF-8 JSON text.
+pub fn PayloadValue.json_raw(json: str) -> PayloadValue {
+    .Json { data: std.bytes.of_str(json) }
+}
+
+/// Encode any `std.Json` value into a JSON [[PayloadValue]].
+pub fn PayloadValue.from_json<T: std.Json>(value: T) -> PayloadValue {
+    PayloadValue.json_raw(std.json.encode(value))
+}
+
+/// Encode any [[ProtoMessage]] value into a Protobuf [[PayloadValue]] in either
+/// binary wire format (default) or canonical Proto3 JSON format.
+pub fn PayloadValue.from_proto<T: ProtoMessage>(
+    value: T,
+    format: ProtoFormat = .Binary,
+) -> PayloadValue {
+    let data = match format {
+        .Binary => T.encode_proto(value),
+        .Json => std.bytes.of_str(T.encode_proto_json(value)),
+    }
+    .Proto { message_type: T.message_type(value), format, data: move data }
+}
+
+/// Wrap an already-encoded wire [[Payload]] for pass-through conversion.
+pub fn PayloadValue.raw(move payload: Payload) -> PayloadValue {
+    .Raw { payload: move payload }
+}
+
+/// Construct a custom-encoded [[PayloadValue]] intended for custom [[PayloadConverter]] layers.
+pub fn PayloadValue.custom(
+    encoding: str,
+    move metadata: Map<str, Vec<u8>>,
+    move data: Vec<u8>,
+) -> PayloadValue {
+    .Custom {
+        encoding: encoding.clone(),
+        metadata: move metadata,
+        data: move data,
+    }
+}
+
+priv fn validate_utf8_bytes(bytes: [u8]) fails { PayloadError } {
+    try { std.bytes.validate_utf8(bytes)? } catch {
+        std.Malformed { .. } => fail PayloadError.InvalidUtf8,
+    }
+}
+
+priv fn require_message_type(payload: Payload) -> str fails { PayloadError } {
+    let .Some(message_type) = payload.message_type()? else {
+        fail PayloadError.MissingMetadata { key: "messageType" }
+    }
+    if message_type.is_empty() {
+        fail PayloadError.MissingMetadata { key: "messageType" }
+    }
+    move message_type
+}
+
+/// Deep 2-operation payload conversion service translating between typed [[PayloadValue]]
+/// values and Temporal wire [[Payload]] messages.
+///
+/// Applications extend conversion by writing wrapping layers
+/// (`layer Custom: PayloadConverter needs { PayloadConverter }`) and stacking them inside
+/// `provide { PayloadConverter.Default, CustomA, CustomB }`, where rightmost layers
+/// intercept first and delegate unhandled values or encodings to the inner converter.
+pub service PayloadConverter default PayloadConverter.Default {
+    fn to_payload(context: SerializationContext, move value: PayloadValue) -> Payload fails { PayloadError }
+    fn from_payload(context: SerializationContext, payload: Payload) -> PayloadValue fails { PayloadError }
+}
+
+/// Default payload converter layer implementing Temporal's canonical encoding chain:
+/// `binary/null`, `binary/plain`, `json/protobuf`, `binary/protobuf`, `json/plain`,
+/// plus `Raw` payload pass-through.
+pub layer PayloadConverter.Default: PayloadConverter {
+    fn to_payload(_context: SerializationContext, move value: PayloadValue) -> Payload fails { PayloadError } {
+        match move value {
+            .Null => Payload.null(),
+            .Bytes { data } => Payload.binary(move data),
+            .Proto { message_type, format, data } => {
+                if message_type.is_empty() {
+                    fail PayloadError.MissingMetadata { key: "messageType" }
+                }
+                match format {
+                    .Json => {
+                        validate_utf8_bytes(data.view_of())?
+                        try {
+                            let _ = std.json.Value.parse_bytes(data.view_of())?
+                        } catch {
+                            bad => fail PayloadError.InvalidJson { detail: bad.format() },
+                        }
+                        let meta: Map<str, Vec<u8>> = Map.new()
+                        meta.insert("encoding", std.bytes.of_str("json/protobuf"))
+                        meta.insert("messageType", std.bytes.of_str(message_type))
+                        Payload { metadata: move meta, data: move data }
+                    }
+                    .Binary => Payload.proto_binary(message_type, move data),
+                }
+            }
+            .Json { data } => {
+                validate_utf8_bytes(data.view_of())?
+                let meta: Map<str, Vec<u8>> = Map.new()
+                meta.insert("encoding", std.bytes.of_str("json/plain"))
+                Payload { metadata: move meta, data: move data }
+            }
+            .Raw { payload } => move payload,
+            .Custom { encoding, .. } => fail PayloadError.UnsupportedEncoding {
+                encoding: move encoding,
+            },
+        }
+    }
+
+    fn from_payload(_context: SerializationContext, payload: Payload) -> PayloadValue fails { PayloadError } {
+        let encoding = payload.encoding()? ?? ""
+        match encoding {
+            "binary/null" => .Null,
+            "binary/plain" => .Bytes { data: payload.data.clone() },
+            "json/protobuf" => {
+                let message_type = require_message_type(payload)?
+                validate_utf8_bytes(payload.data.view_of())?
+                .Proto {
+                    message_type: move message_type,
+                    format: .Json,
+                    data: payload.data.clone(),
+                }
+            }
+            "binary/protobuf" => {
+                let message_type = require_message_type(payload)?
+                .Proto {
+                    message_type: move message_type,
+                    format: .Binary,
+                    data: payload.data.clone(),
+                }
+            }
+            "json/plain" => {
+                validate_utf8_bytes(payload.data.view_of())?
+                .Json { data: payload.data.clone() }
+            }
+            _ => fail PayloadError.UnsupportedEncoding { encoding: move encoding },
+        }
+    }
+}
+
+/// Convert a sequence of [[PayloadValue]] items into wire [[Payload]] messages through the
+/// ambient [[PayloadConverter]].
+pub fn to_payloads(
+    context: SerializationContext,
+    move values: Vec<PayloadValue>,
+) -> Vec<Payload> needs { PayloadConverter } fails { PayloadError } {
+    let out: Vec<Payload> = Vec.with_capacity(values.len())
+    for value in move values {
+        out.push(PayloadConverter.to_payload(context, move value)?)
+    }
+    move out
+}
+
+/// Convert a sequence of wire [[Payload]] messages into [[PayloadValue]] items through the
+/// ambient [[PayloadConverter]].
+pub fn from_payloads(
+    context: SerializationContext,
+    payloads: Vec<Payload>,
+) -> Vec<PayloadValue> needs { PayloadConverter } fails { PayloadError } {
+    let out: Vec<PayloadValue> = Vec.with_capacity(payloads.len())
+    for payload in payloads {
+        out.push(PayloadConverter.from_payload(context, payload)?)
+    }
+    move out
+}

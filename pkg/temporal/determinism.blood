@@ -1,0 +1,255 @@
+/// Deterministic workflow primitives: SplitMix64 PRNG and RFC 9562 UUID v4 generator,
+/// workflow versioning patch ledger, typed suspension signals, task failures, and
+/// workflow-versus-task failure routing policy.
+namespace temporal.workflow
+
+priv const SPLITMIX_GAMMA: u64 = 0x9e3779b97f4a7c15
+priv const SPLITMIX_MUL_1: u64 = 0xbf58476d1ce4e5b9
+priv const SPLITMIX_MUL_2: u64 = 0x94d049bb133111eb
+
+/// Deterministic SplitMix64 pseudo-random number generator seeded by a workflow run.
+///
+/// Zero degenerate states: seed `0` produces full-entropy non-zero output.
+@derive(Copy, Eq, Show)
+pub struct DeterministicRandom {
+    priv state: u64
+}
+
+/// Construct a deterministic PRNG initialized with `seed`.
+pub fn DeterministicRandom.new(seed: u64) -> DeterministicRandom {
+    DeterministicRandom { state: seed }
+}
+
+/// Replace the PRNG state with a new `seed` (e.g., on `UpdateRandomSeed` activation jobs).
+pub fn DeterministicRandom.reseed(mut random: DeterministicRandom, seed: u64) {
+    random.state = seed
+}
+
+/// Advance the SplitMix64 state and return the next pseudo-random `u64`.
+@overflow(wrap)
+pub fn DeterministicRandom.next_u64(mut random: DeterministicRandom) -> u64 {
+    random.state = random.state + SPLITMIX_GAMMA
+    let z = random.state
+    let z1 = (z ^ (z >> 30)) * SPLITMIX_MUL_1
+    let z2 = (z1 ^ (z1 >> 27)) * SPLITMIX_MUL_2
+    z2 ^ (z2 >> 31)
+}
+
+/// Draw two deterministic `u64` values and format a canonical lowercase RFC 9562 UUID v4
+/// (`8-4-4-4-12`, 36 ASCII bytes).
+pub fn DeterministicRandom.next_uuid4(mut random: DeterministicRandom) -> str {
+    let hi = random.next_u64()
+    let lo = random.next_u64()
+
+    // Byte 6 (bits 15..8 of `hi`): version 4 -> `(b6 & 0x0f) | 0x40`.
+    // Byte 8 (bits 63..56 of `lo`): RFC 4122/9562 variant `0b10` -> `(b8 & 0x3f) | 0x80`.
+    let hi_v4 = (hi & 0xffffffffffff0fff) | 0x0000000000004000
+    let lo_v4 = (lo & 0x3fffffffffffffff) | 0x8000000000000000
+
+    let out = std.text.with_capacity(36)
+    std.text.push_hex_u64(mut out, hi_v4 >> 32, 8)
+    out.push("-")
+    std.text.push_hex_u64(mut out, (hi_v4 >> 16) & 0xffff, 4)
+    out.push("-")
+    std.text.push_hex_u64(mut out, hi_v4 & 0xffff, 4)
+    out.push("-")
+    std.text.push_hex_u64(mut out, lo_v4 >> 48, 4)
+    out.push("-")
+    std.text.push_hex_u64(mut out, lo_v4 & 0xffffffffffff, 12)
+    out
+}
+
+/// Result of evaluating a workflow versioning patch check.
+@derive(Copy, Eq, Show)
+pub struct PatchDecision {
+    pub has_patch: bool
+    pub emit_marker: bool
+}
+
+/// Per-run ledger tracking notified, memoized, and deprecated workflow patches.
+pub struct PatchLedger {
+    priv notified: Set<str>
+    priv memoized: Map<str, bool>
+    priv deprecated_emitted: Set<str>
+}
+
+/// Construct an empty patch ledger for a new workflow run.
+pub fn PatchLedger.new() -> PatchLedger {
+    PatchLedger {
+        notified: Set.new(),
+        memoized: Map.new(),
+        deprecated_emitted: Set.new(),
+    }
+}
+
+/// Record that the Temporal history contains a patch marker for `patch_id`.
+pub fn PatchLedger.notify_has_patch(mut ledger: PatchLedger, patch_id: str) {
+    let _ = ledger.notified.insert(patch_id.clone())
+}
+
+/// Evaluate whether `patch_id` is active and whether a `SetPatchMarker` command must be emitted.
+///
+/// The first decision per `patch_id` is memoized for the remainder of the run so a patch never
+/// flips between replay and live execution, and at most one marker is emitted per `patch_id`.
+pub fn PatchLedger.patched(mut ledger: PatchLedger, patch_id: str, is_replaying: bool) -> PatchDecision {
+    if ledger.memoized.get_cloned(patch_id) is .Some(has_patch) {
+        return PatchDecision { has_patch, emit_marker: false }
+    }
+
+    let has_patch = !is_replaying || ledger.notified.contains(patch_id)
+    ledger.memoized.insert(patch_id.clone(), has_patch)
+    let emit_marker = has_patch && !ledger.deprecated_emitted.contains(patch_id)
+    PatchDecision { has_patch, emit_marker }
+}
+
+/// Mark `patch_id` as deprecated, returning `true` only the first time no patch marker has
+/// already been emitted for `patch_id`, so callers emit at most one `SetPatchMarker` command.
+pub fn PatchLedger.deprecate_patch(mut ledger: PatchLedger, patch_id: str) -> bool {
+    if ledger.memoized.get_cloned(patch_id) is .Some(true) {
+        let _ = ledger.deprecated_emitted.insert(patch_id.clone())
+        return false
+    }
+    ledger.deprecated_emitted.insert(patch_id.clone())
+}
+
+/// Return whether `notify_has_patch` has been recorded for `patch_id`.
+pub fn PatchLedger.is_notified(ledger: PatchLedger, patch_id: str) -> bool {
+    ledger.notified.contains(patch_id)
+}
+
+/// Reason a workflow execution cooperatively suspended awaiting an activation resolution.
+@derive(Copy, Eq, Show)
+pub enum SuspendReason {
+    Timer { seq: u32 },
+    Activity { seq: u32 },
+    Condition,
+    Signal,
+    Mutex { id: u32 },
+    Semaphore { id: u32 },
+    Queue { id: u32 },
+    Select,
+}
+
+/// Typed suspension signal raised in `fails { Suspend }` when a workflow awaits an external event.
+@derive(Copy, Eq, Show)
+pub struct Suspend {
+    pub reason: SuspendReason
+}
+
+/// Classification of workflow task failures (which fail the current task rather than the workflow).
+@derive(Copy, Eq, Show)
+pub enum TaskFailureKind {
+    NonDeterminism,
+    ReadOnlyViolation,
+    InvalidState,
+    CodecError,
+    ExternalStorageFailure,
+    UserTaskFailure,
+}
+
+/// Structured workflow task failure with an optional underlying `temporal.Failure` cause.
+@derive(Eq, Show)
+pub struct TaskFailure {
+    pub kind: TaskFailureKind
+    pub message: str
+    pub cause: Option<temporal.Failure> = .None
+}
+
+/// Construct a `NonDeterminism` workflow task failure.
+pub fn TaskFailure.non_determinism(message: str) -> TaskFailure {
+    TaskFailure { kind: .NonDeterminism, message: message.clone() }
+}
+
+/// Construct a `ReadOnlyViolation` workflow task failure.
+pub fn TaskFailure.read_only_violation(message: str) -> TaskFailure {
+    TaskFailure { kind: .ReadOnlyViolation, message: message.clone() }
+}
+
+/// Construct an `InvalidState` workflow task failure.
+pub fn TaskFailure.invalid_state(message: str) -> TaskFailure {
+    TaskFailure { kind: .InvalidState, message: message.clone() }
+}
+
+/// Construct a `CodecError` workflow task failure.
+pub fn TaskFailure.codec_error(message: str) -> TaskFailure {
+    TaskFailure { kind: .CodecError, message: message.clone() }
+}
+
+/// Construct an `ExternalStorageFailure` workflow task failure.
+pub fn TaskFailure.external_storage(message: str) -> TaskFailure {
+    TaskFailure { kind: .ExternalStorageFailure, message: message.clone() }
+}
+
+/// Construct a `UserTaskFailure` workflow task failure.
+pub fn TaskFailure.user(message: str) -> TaskFailure {
+    TaskFailure { kind: .UserTaskFailure, message: message.clone() }
+}
+
+/// Attach a `temporal.Failure` cause to this task failure, consuming both values.
+pub fn TaskFailure.with_cause(move failure: TaskFailure, move cause: temporal.Failure) -> TaskFailure {
+    TaskFailure { cause: .Some(move cause), ..failure }
+}
+
+/// Convert this `TaskFailure` into a `temporal.Failure`, preserving its message,
+/// kind-specific `error_type`, and optional cause chain.
+pub fn TaskFailure.to_failure(failure: TaskFailure) -> temporal.Failure {
+    let error_type = match failure.kind {
+        .NonDeterminism => "NonDeterminism",
+        .ReadOnlyViolation => "ReadOnlyViolation",
+        .InvalidState => "InvalidState",
+        .CodecError => "CodecError",
+        .ExternalStorageFailure => "ExternalStorageFailure",
+        .UserTaskFailure => "UserTaskFailure",
+    }
+    let base = temporal.Failure.application(failure.message, error_type)
+    if failure.cause is .Some(inner) {
+        base.with_cause(inner.clone())
+    } else {
+        base
+    }
+}
+
+/// Disposition deciding how the workflow runner completes an activation after a failure.
+@derive(Copy, Eq, Show)
+pub enum FailureDisposition {
+    CancelWorkflow,
+    FailWorkflow,
+    FailTask,
+}
+
+/// Policy deciding whether a workflow-level `temporal.Failure` cancels the workflow,
+/// fails the workflow execution, or fails only the current workflow task.
+@derive(Eq, Show)
+pub struct FailureRoutingPolicy {
+    pub workflow_failure_error_types: Vec<str> = []
+    pub task_failure_error_types: Vec<str> = []
+}
+
+/// Default failure routing policy (empty allowlist and override list: all non-canceled
+/// failures fail the workflow).
+pub fn FailureRoutingPolicy.default() -> FailureRoutingPolicy {
+    FailureRoutingPolicy {}
+}
+
+/// Classify `failure` according to `policy` and whether cancellation has been requested for
+/// the workflow execution.
+pub fn FailureRoutingPolicy.classify(
+    policy: FailureRoutingPolicy,
+    failure: temporal.Failure,
+    workflow_canceled: bool,
+) -> FailureDisposition {
+    if workflow_canceled && failure.is_canceled() {
+        return .CancelWorkflow
+    }
+    let error_type = failure.error_type()
+    if !error_type.is_empty() && policy.task_failure_error_types.contains(error_type) {
+        return .FailTask
+    }
+    if policy.workflow_failure_error_types.is_empty() {
+        return .FailWorkflow
+    }
+    if !error_type.is_empty() && policy.workflow_failure_error_types.contains(error_type) {
+        return .FailWorkflow
+    }
+    .FailTask
+}

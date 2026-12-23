@@ -1,0 +1,356 @@
+/// Pure-Blood RFC 8439 ChaCha20-Poly1305 `PayloadCodec` wrapping layer with key-ID rotation
+/// and canonical `temporal.NonceSource` service.
+///
+/// Implements the ADR-0002/0005 canonical wrapping-layer composition law:
+/// - `encode` delegates to the inner `PayloadCodec` first, then encrypts each serialized
+///   `temporal.api.common.v1.Payload` under the active key in `ChaCha20KeyRing`.
+/// - `decode` decrypts payloads tagged `encoding = "binary/encrypted"` first (passing all
+///   other payloads through unchanged), then delegates to the inner `PayloadCodec`.
+///
+/// Security status: Verified against the official RFC 8439 section 2.8.2 AEAD test vector
+/// and `std.Tape` property fuzzing. However, Blood `0.0.28`'s `std.crypto` primitives are
+/// pre-alpha and unaudited; evaluate your threat model or integrate an audited KMS, HSM, or
+/// remote Temporal codec server behind `PayloadCodec` for high-assurance production workloads.
+namespace temporal
+
+priv const CHACHA20_ENCODING_ENCRYPTED: str = "binary/encrypted"
+priv const CHACHA20_METADATA_KEY_ID: str = "encryption-key-id"
+priv const CHACHA20_NONCE_LEN: u64 = 12
+priv const CHACHA20_TAG_LEN: u64 = 16
+priv const CHACHA20_MIN_CIPHERTEXT_LEN: u64 = 28
+
+/// Pluggable 96-bit nonce source for AEAD `PayloadCodec` layers such as
+/// `PayloadCodec.ChaCha20Poly1305` and `temporal.codec.example.PayloadCodec.ExampleAesGcm`.
+///
+/// Keeping nonce generation behind a pure Blood `service` lets `pkg/temporal` remain at
+/// `caps: []` with zero ambient randomness while callers inject a deterministic counter in
+/// tests (`NonceSource.Counter` / `NonceSource.CounterFrom`) or a host-backed CSPRNG layer
+/// in external packages. Defaults to [[NonceSource.Disabled]] so decode-only callers never
+/// need to manufacture a dummy nonce generator. Callers must never reuse a `(key, nonce)` pair.
+pub service NonceSource default NonceSource.Disabled {
+    fn next_nonce(context: SerializationContext) -> [u8; 12] fails { PayloadError }
+}
+
+/// Default [[NonceSource]] rejecting all encryption attempts with `PayloadError.CodecError`
+/// so decode-only callers do not need to supply a nonce generator.
+pub layer NonceSource.Disabled: NonceSource {
+    fn next_nonce(_context: SerializationContext) -> [u8; 12] fails { PayloadError } {
+        fail PayloadError.CodecError {
+            codec: CHACHA20_ENCODING_ENCRYPTED,
+            detail: "encoding requires a configured NonceSource",
+        }
+    }
+}
+
+priv fn new_nonce_counter_state(initial: u64) -> Shared<Mutex<Option<u64>>> {
+    Shared.new_mutex(.Some(initial))
+}
+
+priv fn release_nonce_counter_state(move state: Shared<Mutex<Option<u64>>>) {
+    Shared.release_mutex(move state)
+}
+
+priv fn next_counter_nonce(
+    state: Shared<Mutex<Option<u64>>>,
+    prefix: [u8; 4],
+) -> [u8; 12] fails { PayloadError } {
+    let value: u64 = Shared.with_mutex(state) { mut counter =>
+        let .Some(current) = counter else {
+            fail PayloadError.CodecError {
+                codec: CHACHA20_ENCODING_ENCRYPTED,
+                detail: "nonce counter exhausted",
+            }
+        }
+        counter = if current == std.u64.MAX { .None } else { .Some(current + 1) }
+        current
+    }
+    [
+        prefix[0],
+        prefix[1],
+        prefix[2],
+        prefix[3],
+        ((value >> 56) & 0xFFu64).to_u8(),
+        ((value >> 48) & 0xFFu64).to_u8(),
+        ((value >> 40) & 0xFFu64).to_u8(),
+        ((value >> 32) & 0xFFu64).to_u8(),
+        ((value >> 24) & 0xFFu64).to_u8(),
+        ((value >> 16) & 0xFFu64).to_u8(),
+        ((value >> 8) & 0xFFu64).to_u8(),
+        (value & 0xFFu64).to_u8(),
+    ]
+}
+
+/// Deterministic `NonceSource` producing unique 12-byte nonces from a 4-byte `prefix` and an
+/// internal monotonic big-endian `u64` counter starting at `0`.
+///
+/// Fails with `PayloadError.CodecError` after emitting `std.u64.MAX` rather than wrapping or
+/// reusing nonces.
+pub layer NonceSource.Counter(prefix: [u8; 4]): NonceSource {
+    let state: Shared<Mutex<Option<u64>>> = new_nonce_counter_state(0)
+    defer release_nonce_counter_state(move state)
+
+    fn next_nonce(_context: SerializationContext) -> [u8; 12] fails { PayloadError } {
+        next_counter_nonce(state, prefix)?
+    }
+}
+
+/// Deterministic `NonceSource` starting its 64-bit big-endian counter at `initial`.
+///
+/// Emits a nonce for `initial` and increments up to `std.u64.MAX`, then fails all subsequent
+/// calls with `PayloadError.CodecError` rather than wrapping or reusing nonces.
+pub layer NonceSource.CounterFrom(prefix: [u8; 4], initial: u64): NonceSource {
+    let state: Shared<Mutex<Option<u64>>> = new_nonce_counter_state(initial)
+    defer release_nonce_counter_state(move state)
+
+    fn next_nonce(_context: SerializationContext) -> [u8; 12] fails { PayloadError } {
+        next_counter_nonce(state, prefix)?
+    }
+}
+
+/// Key ring holding an active 256-bit ChaCha20-Poly1305 encryption key ID and all keys
+/// accepted for decryption across key rotations.
+///
+/// Always constructed through validated constructors so `active_key_id` is non-empty and
+/// guaranteed to exist in the ring's key table.
+pub struct ChaCha20KeyRing {
+    priv active_key_id: str
+    priv keys: Map<str, [u8; 32]>
+}
+
+/// Create a new `ChaCha20KeyRing` with a single active 256-bit key.
+///
+/// Fails with `PayloadError.CodecError` if `key_id` is empty.
+pub fn ChaCha20KeyRing.from_key(
+    key_id: str,
+    key: [u8; 32],
+) -> ChaCha20KeyRing fails { PayloadError } {
+    ChaCha20KeyRing { active_key_id: "", keys: Map.new() }.with_active_key(key_id, key)?
+}
+
+/// Register an additional decryption key while preserving the current `active_key_id`.
+///
+/// Enables zero-downtime key rotation: construct a ring with the new active key via
+/// `from_key`, then add previous key versions via `with_key` so existing encrypted payloads
+/// continue to decode cleanly. Fails with `PayloadError.CodecError` if `key_id` is empty.
+pub fn ChaCha20KeyRing.with_key(
+    move ring: ChaCha20KeyRing,
+    key_id: str,
+    key: [u8; 32],
+) -> ChaCha20KeyRing fails { PayloadError } {
+    if key_id.is_empty() {
+        fail PayloadError.CodecError {
+            codec: CHACHA20_ENCODING_ENCRYPTED,
+            detail: "encryption key id must not be empty",
+        }
+    }
+    ring.keys.insert(key_id.clone(), key)
+    move ring
+}
+
+/// Register `key` under `key_id` and promote `key_id` to be the active encryption key while
+/// retaining all previously registered keys for decryption.
+///
+/// Fails with `PayloadError.CodecError` if `key_id` is empty.
+pub fn ChaCha20KeyRing.with_active_key(
+    move ring: ChaCha20KeyRing,
+    key_id: str,
+    key: [u8; 32],
+) -> ChaCha20KeyRing fails { PayloadError } {
+    let updated = ring.with_key(key_id, key)?
+    ChaCha20KeyRing {
+        active_key_id: key_id.clone(),
+        keys: move updated.keys,
+    }
+}
+
+/// Return the active encryption key identifier.
+pub fn ChaCha20KeyRing.active_key_id(ring: ChaCha20KeyRing) -> str {
+    ring.active_key_id.clone()
+}
+
+/// Return whether `key_id` is registered in this key ring.
+pub fn ChaCha20KeyRing.contains_key(ring: ChaCha20KeyRing, key_id: str) -> bool {
+    ring.keys.contains(key_id)
+}
+
+/// Return the number of keys registered in this key ring.
+pub fn ChaCha20KeyRing.len(ring: ChaCha20KeyRing) -> u64 {
+    ring.keys.len()
+}
+
+priv fn chacha20_encrypt_payloads(
+    key_ring: ChaCha20KeyRing,
+    context: SerializationContext,
+    move payloads: Vec<Payload>,
+) -> Vec<Payload> needs { NonceSource } fails { PayloadError } {
+    let .Some(active_key) = key_ring.keys.lookup(key_ring.active_key_id) else {
+        fail PayloadError.CodecError {
+            codec: CHACHA20_ENCODING_ENCRYPTED,
+            detail: "active encryption key is missing from key ring",
+        }
+    }
+    let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+    for payload in move payloads {
+        let raw = temporal.proto.encode_payload(payload)
+        let nonce = NonceSource.next_nonce(context)?
+        let wire = std.bytes.Bytes.with_capacity(CHACHA20_NONCE_LEN + raw.len() + CHACHA20_TAG_LEN)
+        wire.push_bytes(nonce)
+        try {
+            std.crypto.chacha20_poly1305_seal(
+                active_key,
+                nonce,
+                key_ring.active_key_id,
+                raw.view_of(),
+                mut wire,
+            )?
+        } catch {
+            err => fail PayloadError.CodecError {
+                codec: CHACHA20_ENCODING_ENCRYPTED,
+                detail: "ChaCha20-Poly1305 seal failed: ${std.text.show(err)}",
+            },
+        }
+        let metadata: Map<str, Vec<u8>> = Map.new()
+        metadata.insert("encoding", std.bytes.of_str(CHACHA20_ENCODING_ENCRYPTED))
+        metadata.insert(CHACHA20_METADATA_KEY_ID.clone(), std.bytes.of_str(key_ring.active_key_id))
+        out.push(Payload {
+            metadata: move metadata,
+            data: std.bytes.Bytes.into_vec(move wire),
+        })
+    }
+    move out
+}
+
+priv fn chacha20_decrypt_payloads(
+    key_ring: ChaCha20KeyRing,
+    move payloads: Vec<Payload>,
+) -> Vec<Payload> fails { PayloadError } {
+    let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+    for payload in move payloads {
+        let is_encrypted = match payload.metadata.get_view("encoding") {
+            .Some(raw) => std.bytes.eq(raw.view_of(), CHACHA20_ENCODING_ENCRYPTED),
+            .None => false,
+        }
+        if !is_encrypted {
+            out.push(move payload)
+            continue
+        }
+        let .Some(key_id_bytes) = payload.metadata.get_view(CHACHA20_METADATA_KEY_ID) else {
+            fail PayloadError.MissingMetadata { key: CHACHA20_METADATA_KEY_ID }
+        }
+        let key_id = try { std.text.from_utf8_slice(key_id_bytes.view_of())? } catch {
+            std.Malformed { .. } => fail PayloadError.CodecError {
+                codec: CHACHA20_ENCODING_ENCRYPTED,
+                detail: "encryption-key-id metadata is not valid UTF-8",
+            },
+        }
+        if key_id.is_empty() {
+            fail PayloadError.CodecError {
+                codec: CHACHA20_ENCODING_ENCRYPTED,
+                detail: "encryption-key-id metadata must not be empty",
+            }
+        }
+        let .Some(key) = key_ring.keys.lookup(key_id) else {
+            fail PayloadError.CodecError {
+                codec: CHACHA20_ENCODING_ENCRYPTED,
+                detail: "unknown encryption-key-id: ${key_id}",
+            }
+        }
+        let wire = payload.data.view_of()
+        if wire.len() < CHACHA20_MIN_CIPHERTEXT_LEN {
+            fail PayloadError.CodecError {
+                codec: CHACHA20_ENCODING_ENCRYPTED,
+                detail: "encrypted payload data is truncated",
+            }
+        }
+        let nonce: [u8; 12] = [
+            wire[0],
+            wire[1],
+            wire[2],
+            wire[3],
+            wire[4],
+            wire[5],
+            wire[6],
+            wire[7],
+            wire[8],
+            wire[9],
+            wire[10],
+            wire[11],
+        ]
+        let sealed = wire[CHACHA20_NONCE_LEN..wire.len()]
+        let plaintext = std.bytes.Bytes.with_capacity(sealed.len() - CHACHA20_TAG_LEN)
+        try {
+            std.crypto.chacha20_poly1305_open(key, nonce, key_id, sealed, mut plaintext)?
+        } catch {
+            err => fail PayloadError.CodecError {
+                codec: CHACHA20_ENCODING_ENCRYPTED,
+                detail: "ChaCha20-Poly1305 open failed: ${std.text.show(err)}",
+            },
+        }
+        let decoded = try { temporal.proto.decode_payload(plaintext.view_of())? } catch {
+            err => fail PayloadError.CodecError {
+                codec: CHACHA20_ENCODING_ENCRYPTED,
+                detail: "decrypted payload is not valid protobuf: ${std.text.show(err)}",
+            },
+        }
+        out.push(move decoded)
+    }
+    move out
+}
+
+/// Wrapping `PayloadCodec` layer encrypting serialized payloads with RFC 8439
+/// ChaCha20-Poly1305 (`binary/encrypted`, wire layout `nonce[12] || ciphertext || tag[16]`,
+/// AAD = `encryption-key-id` UTF-8 bytes) and key-ID rotation via `ChaCha20KeyRing`.
+///
+/// Obeys ADR-0002/0005 wrapping-layer order: `encode` delegates to the inner `PayloadCodec`
+/// first, then encrypts; `decode` decrypts matching `binary/encrypted` payloads first
+/// (passing non-encrypted payloads through unchanged), then delegates to the inner
+/// `PayloadCodec`.
+///
+/// Note: Verified against the official RFC 8439 section 2.8.2 AEAD test vector, but relies
+/// on Blood `0.0.28`'s pre-alpha unaudited `std.crypto` implementation.
+pub layer PayloadCodec.ChaCha20Poly1305(
+    key_ring: ChaCha20KeyRing,
+): PayloadCodec needs { PayloadCodec, NonceSource } {
+    fn encode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let inner = PayloadCodec.encode(context, move payloads)?
+        chacha20_encrypt_payloads(key_ring, context, move inner)?
+    }
+
+    fn decode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let decoded = chacha20_decrypt_payloads(key_ring, move payloads)?
+        PayloadCodec.decode(context, move decoded)?
+    }
+}
+
+/// Decode-only wrapping `PayloadCodec` layer for RFC 8439 ChaCha20-Poly1305.
+///
+/// Binds [[NonceSource.Disabled]] internally so decode-only callers never need to supply
+/// a nonce generator or counter. Any `encode` attempt fails cleanly with
+/// `PayloadError.CodecError` without producing ciphertext.
+pub layer PayloadCodec.ChaCha20Poly1305DecodeOnly(
+    key_ring: ChaCha20KeyRing,
+): PayloadCodec needs { PayloadCodec } {
+    fn encode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let inner = PayloadCodec.encode(context, move payloads)?
+        provide { NonceSource.Disabled } {
+            chacha20_encrypt_payloads(key_ring, context, move inner)?
+        }
+    }
+
+    fn decode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let decoded = chacha20_decrypt_payloads(key_ring, move payloads)?
+        PayloadCodec.decode(context, move decoded)?
+    }
+}

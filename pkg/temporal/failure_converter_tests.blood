@@ -1,0 +1,890 @@
+/// Unit, layer-composition, cross-mode compatibility, negative-path, wire-byte,
+/// and shrinking property tests for `temporal.FailureConverter`, `FailureConverter.Default`,
+/// `FailureConverter.WithEncodedAttributes`, and `to_wire_failure_bytes`/`from_wire_failure_bytes`.
+namespace temporal
+
+priv const TEST_XOR_ENCODING: str = "binary/test-xor"
+priv const TEST_XOR_MASK: u8 = 0x5Au8
+
+priv fn failure_context_tag(context: SerializationContext) -> str {
+    match context {
+        .Unspecified => "unspecified",
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            "workflow:${namespace_name}:${workflow_id}:${workflow_type}"
+        }
+        .Activity {
+            namespace_name,
+            workflow_id,
+            workflow_type,
+            activity_id,
+            activity_type,
+            task_queue,
+            is_local,
+        } => {
+            "activity:${namespace_name}:${workflow_id}:${workflow_type}:${activity_id}:${activity_type}:${task_queue}:${is_local}"
+        }
+        .Nexus { endpoint, service, operation, is_input } => {
+            "nexus:${endpoint}:${service}:${operation}:${is_input}"
+        }
+    }
+}
+
+priv fn xor_bytes(input: [u8], mask: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    for byte in input {
+        out.push(byte ^ mask)
+    }
+    move out
+}
+
+/// Transforming test `PayloadCodec` that serializes each payload to protobuf, XOR-obfuscates
+/// every byte (guaranteeing plaintext strings never appear on the wire), and binds the active
+/// `SerializationContext` into metadata so decode fails if contexts ever diverge.
+priv layer XorContextCodec: PayloadCodec {
+    fn encode(context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        let tag = failure_context_tag(context)
+        let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let raw = temporal.proto.encode_payload(payload)
+            let obfuscated = xor_bytes(raw.view_of(), TEST_XOR_MASK)
+            let metadata: Map<str, Vec<u8>> = Map.new()
+            metadata.insert("encoding", std.bytes.of_str(TEST_XOR_ENCODING))
+            metadata.insert("x-codec-context", std.bytes.of_str(tag))
+            out.push(Payload { metadata: move metadata, data: move obfuscated })
+        }
+        move out
+    }
+
+    fn decode(context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        let expected_tag = failure_context_tag(context)
+        let expected_bytes = std.bytes.of_str(expected_tag)
+        let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let encoding = payload.encoding()? ?? ""
+            if encoding != TEST_XOR_ENCODING {
+                out.push(move payload)
+                continue
+            }
+            let .Some(recorded) = payload.metadata.get_view("x-codec-context") else {
+                fail PayloadError.CodecError {
+                    codec: "XorContextCodec",
+                    detail: "missing x-codec-context metadata",
+                }
+            }
+            if !std.bytes.eq(recorded.view_of(), expected_bytes.view_of()) {
+                fail PayloadError.CodecError {
+                    codec: "XorContextCodec",
+                    detail: "serialization context mismatch during codec decode",
+                }
+            }
+            let raw = xor_bytes(payload.data.view_of(), TEST_XOR_MASK)
+            let decoded = temporal.proto.decode_payload(raw.view_of())?
+            out.push(move decoded)
+        }
+        move out
+    }
+}
+
+/// Wrapping `PayloadConverter` that tags `json/plain` payloads with the active
+/// `SerializationContext` and verifies it matches on decode, proving `FailureConverter`
+/// propagates `SerializationContext` to both `PayloadConverter` and `PayloadCodec`.
+priv layer ContextCheckingPayloadConverter: PayloadConverter needs { PayloadConverter } {
+    fn to_payload(context: SerializationContext, move value: PayloadValue) -> Payload fails { PayloadError } {
+        let payload = PayloadConverter.to_payload(context, move value)?
+        if (payload.encoding()? ?? "") == "json/plain" {
+            let metadata = payload.metadata.clone()
+            metadata.insert("x-converter-context", std.bytes.of_str(failure_context_tag(context)))
+            return Payload { metadata: move metadata, data: payload.data.clone() }
+        }
+        move payload
+    }
+
+    fn from_payload(context: SerializationContext, payload: Payload) -> PayloadValue fails { PayloadError } {
+        if payload.metadata.get_view("x-converter-context") is .Some(recorded) {
+            let expected = std.bytes.of_str(failure_context_tag(context))
+            if !std.bytes.eq(recorded.view_of(), expected.view_of()) {
+                fail PayloadError.CodecError {
+                    codec: "ContextCheckingPayloadConverter",
+                    detail: "serialization context mismatch during converter decode",
+                }
+            }
+        }
+        PayloadConverter.from_payload(context, payload)?
+    }
+}
+
+/// Custom wrapping `FailureConverter` layer composing over an inner `FailureConverter`.
+/// Stamps `source` with a context-derived prefix on outbound conversion and validates/strips
+/// it on inbound conversion.
+priv layer SourceTaggingFailureConverter: FailureConverter needs { FailureConverter } {
+    fn to_wire_failure(context: SerializationContext, failure: Failure) -> Failure fails { PayloadError } {
+        let prefix = "tagged[${failure_context_tag(context)}]:"
+        let tagged = Failure { source: "${prefix}${failure.source}", ..failure.clone() }
+        FailureConverter.to_wire_failure(context, tagged)?
+    }
+
+    fn from_wire_failure(context: SerializationContext, failure: Failure) -> Failure fails { PayloadError } {
+        let decoded = FailureConverter.from_wire_failure(context, failure)?
+        let prefix = "tagged[${failure_context_tag(context)}]:"
+        if !decoded.source.starts_with(prefix) {
+            fail PayloadError.InvalidFailureAttributes {
+                detail: "missing custom failure converter source prefix",
+            }
+        }
+        let stripped = decoded.source[prefix.len()..decoded.source.len()].clone()
+        Failure { source: move stripped, ..decoded }
+    }
+}
+
+/// Faulty codec that returns an empty list on `encode` and 2 items on `decode` to test
+/// cardinality enforcement for single-payload `encoded_attributes`.
+priv layer BadCardinalityCodec: PayloadCodec {
+    fn encode(_context: SerializationContext, move _payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        []
+    }
+
+    fn decode(_context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        let out: Vec<Payload> = []
+        for payload in move payloads {
+            out.push(payload.clone())
+            out.push(move payload)
+        }
+        move out
+    }
+}
+
+priv fn assert_all_wire_nodes_encoded(failure: Failure, expected_encoding: str) fails { PayloadError } {
+    assert failure.message == ENCODED_FAILURE_MESSAGE
+    assert failure.stack_trace == ""
+    let .Some(attributes) = failure.encoded_attributes else {
+        assert false
+        return
+    }
+    assert (attributes.encoding()? ?? "") == expected_encoding
+    if failure.cause is .Some(inner) {
+        assert_all_wire_nodes_encoded(inner.view(), expected_encoding)?
+    }
+}
+
+priv fn assert_payload_list_has_encoding(payloads: Vec<Payload>, expected_encoding: str) fails { PayloadError } {
+    assert !payloads.is_empty()
+    for payload in payloads {
+        assert (payload.encoding()? ?? "") == expected_encoding
+    }
+}
+
+priv fn expect_invalid_failure_attributes(
+    context: SerializationContext,
+    move attributes_payload: Payload,
+) -> bool needs { FailureConverter } fails { PayloadError } {
+    let wire = Failure {
+        message: ENCODED_FAILURE_MESSAGE,
+        encoded_attributes: .Some(move attributes_payload),
+    }
+    try {
+        let _ = FailureConverter.from_wire_failure(context, wire)?
+        false
+    } catch {
+        PayloadError.InvalidFailureAttributes { .. } => true,
+        _ => ?,
+    }
+}
+
+priv fn expect_recursion_limit<T>(
+    move result: Result<T, PayloadError>,
+) -> bool fails { PayloadError } {
+    match move result {
+        .Ok(_) => false,
+        .Err(PayloadError.RecursionLimitExceeded { limit }) => limit == temporal.proto.DEFAULT_MAX_DEPTH,
+        .Err(other) => fail move other,
+    }
+}
+
+priv fn build_cause_chain(nested_causes: u32) -> Failure {
+    let chain = Failure { message: "leaf" }
+    for _ in 0..nested_causes {
+        chain = Failure { message: "node" }.with_cause(move chain)
+    }
+    move chain
+}
+
+priv fn draw_fc_text(mut random: std.Tape, max_len: u64) -> str {
+    let len = random.pick(max_len + 1)
+    let bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        let pick = random.pick(32).to_u8()
+        let ch: u8 = match pick {
+            p if p < 26 => 'a' + p,
+            26 => ' ',
+            27 => '\n',
+            28 => '"',
+            29 => '\\',
+            30 => ':',
+            _ => '/',
+        }
+        bytes.push_byte(ch)
+    }
+    std.bytes.Bytes.into_str(move bytes) ?? ""
+}
+
+priv fn draw_fc_payload(mut random: std.Tape) -> Payload {
+    match random.pick(3) {
+        0 => Payload.null(),
+        1 => {
+            let len = random.pick(17)
+            let out: Vec<u8> = Vec.with_capacity(len)
+            for _ in 0..len {
+                out.push(random.pick(256).to_u8())
+            }
+            Payload.binary(move out)
+        }
+        _ => Payload.from_json(draw_fc_text(mut random, 16)),
+    }
+}
+
+priv fn draw_fc_payloads(mut random: std.Tape, max_count: u64) -> Vec<Payload> {
+    let count = random.pick(max_count + 1)
+    let out: Vec<Payload> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(draw_fc_payload(mut random))
+    }
+    move out
+}
+
+priv fn draw_fc_context(mut random: std.Tape) -> SerializationContext {
+    match random.pick(3) {
+        0 => .Unspecified,
+        1 => .Workflow {
+            namespace_name: draw_fc_text(mut random, 8),
+            workflow_id: draw_fc_text(mut random, 10),
+            workflow_type: draw_fc_text(mut random, 10),
+        },
+        _ => .Activity {
+            namespace_name: draw_fc_text(mut random, 8),
+            workflow_id: draw_fc_text(mut random, 10),
+            workflow_type: draw_fc_text(mut random, 10),
+            activity_id: draw_fc_text(mut random, 8),
+            activity_type: draw_fc_text(mut random, 10),
+            task_queue: draw_fc_text(mut random, 10),
+            is_local: random.bool(),
+        },
+    }
+}
+
+priv fn draw_fc_info(mut random: std.Tape) -> FailureInfo {
+    match random.pick(9) {
+        0 => .Unspecified,
+        1 => {
+            let delay: Option<u64> = if random.bool() { .Some(random.pick(60_000)) } else { .None }
+            let category: FailureCategory = if random.bool() { .Benign } else { .Unspecified }
+            .Application {
+                error_type: draw_fc_text(mut random, 12),
+                non_retryable: random.bool(),
+                details: draw_fc_payloads(mut random, 3),
+                next_retry_delay_ms: delay,
+                category,
+            }
+        }
+        2 => {
+            let timeout_type: TimeoutType = match random.pick(5) {
+                1 => .StartToClose,
+                2 => .ScheduleToStart,
+                3 => .ScheduleToClose,
+                4 => .Heartbeat,
+                _ => .Unspecified,
+            }
+            .Timeout {
+                timeout_type,
+                last_heartbeat_details: draw_fc_payloads(mut random, 2),
+            }
+        }
+        3 => .Canceled { details: draw_fc_payloads(mut random, 2) },
+        4 => .Terminated,
+        5 => .Server { non_retryable: random.bool() },
+        6 => .ResetWorkflow { last_heartbeat_details: draw_fc_payloads(mut random, 2) },
+        7 => .Activity {
+            scheduled_event_id: random.pick(1_000).to_i64(),
+            started_event_id: random.pick(1_000).to_i64(),
+            identity: draw_fc_text(mut random, 10),
+            activity_type: draw_fc_text(mut random, 10),
+            activity_id: draw_fc_text(mut random, 10),
+            retry_state: .MaximumAttemptsReached,
+        },
+        _ => .ChildWorkflowExecution {
+            namespace_name: draw_fc_text(mut random, 8),
+            workflow_id: draw_fc_text(mut random, 8),
+            run_id: draw_fc_text(mut random, 8),
+            workflow_type: draw_fc_text(mut random, 8),
+            initiated_event_id: random.pick(1_000).to_i64(),
+            started_event_id: random.pick(1_000).to_i64(),
+            retry_state: .NonRetryableFailure,
+        },
+    }
+}
+
+priv fn draw_domain_failure(mut random: std.Tape, max_depth: u32) -> Failure {
+    let cause: Option<Box<Failure>> = if max_depth > 0 && random.bool() {
+        .Some(Box.new(draw_domain_failure(mut random, max_depth - 1)))
+    } else {
+        .None
+    }
+    Failure {
+        message: draw_fc_text(mut random, 24),
+        source: draw_fc_text(mut random, 10),
+        stack_trace: draw_fc_text(mut random, 32),
+        encoded_attributes: .None,
+        cause: move cause,
+        info: draw_fc_info(mut random),
+    }
+}
+
+test "FailureConverter.Default round-trips with Identity codec across all failure kinds" {
+    let context = SerializationContext.Workflow {
+        namespace_name: "default",
+        workflow_id: "wf-identity",
+        workflow_type: "OrderWorkflow",
+    }
+    let root = Failure.non_retryable("card declined", "CardDeclined")
+        .with_source("BloodSDK")
+        .with_stack_trace("charge.blood:42")
+        .with_category(.Benign)
+        .with_next_retry_delay_ms(5_000)
+        .with_details([Payload.json_raw("{\"code\":402}"), Payload.binary([1u8, 2u8, 3u8])])
+
+    let timeout_mid = Failure.timeout("heartbeat missed", .Heartbeat)
+        .with_source("Server")
+        .with_stack_trace("heartbeat.blood:11")
+        .with_last_heartbeat_details([Payload.json_raw("99")])
+        .with_cause(move root)
+
+    let canceled_outer = Failure.canceled("operator canceled")
+        .with_details([Payload.json_raw("\"manual\"")])
+        .with_cause(move timeout_mid)
+
+    // Providing service defaults resolves FailureConverter.Default ->
+    // PayloadConverter.Default + PayloadCodec.Identity.
+    provide { PayloadConverter.Default, PayloadCodec.Identity, FailureConverter.Default } {
+        let wire = FailureConverter.to_wire_failure(context, canceled_outer)?
+        assert wire == canceled_outer
+        let round_tripped = FailureConverter.from_wire_failure(context, wire)?
+        assert round_tripped == canceled_outer
+
+        // Also exercise ResetWorkflow, Terminated, Server, Activity, ChildWorkflow, and Unspecified.
+        let other_cases: Vec<Failure> = [
+            Failure { message: "plain unspecified", source: "BloodSDK", stack_trace: "line 1" },
+            Failure.terminated("admin terminated"),
+            Failure.server("transient error", true),
+            Failure.reset_workflow("workflow reset")
+                .with_last_heartbeat_details([Payload.null(), Payload.json_raw("\"checkpoint\"")]),
+            Failure.activity("activity failed", "Charge", "act-1"),
+            Failure.child_workflow("child failed", "prod", "wf-child", "run-1", "ChildWf"),
+        ]
+        for item in other_cases {
+            let encoded = FailureConverter.to_wire_failure(context, item)?
+            assert encoded == item
+            let decoded = FailureConverter.from_wire_failure(context, encoded)?
+            assert decoded == item
+        }
+    }
+}
+
+test "FailureConverter.Default recursively encodes and decodes payload lists and existing encoded_attributes via PayloadCodec" {
+    let context = SerializationContext.Activity {
+        namespace_name: "payments",
+        workflow_id: "wf-42",
+        workflow_type: "CheckoutWorkflow",
+        activity_id: "act-7",
+        activity_type: "ChargeCard",
+        task_queue: "payments-tq",
+        is_local: false,
+    }
+
+    let reset_leaf = Failure.reset_workflow("reset leaf")
+        .with_last_heartbeat_details([Payload.json_raw("\"reset-secret-payload\"")])
+    let canceled_node = Failure.canceled("canceled node")
+        .with_details([Payload.json_raw("\"cancel-secret-payload\"")])
+        .with_cause(move reset_leaf)
+    let timeout_node = Failure.timeout("timeout node", .Heartbeat)
+        .with_last_heartbeat_details([Payload.json_raw("\"heartbeat-secret-payload\"")])
+        .with_cause(move canceled_node)
+    let app_root = Failure.application("plaintext message", "AppError")
+        .with_source("BloodSDK")
+        .with_stack_trace("plaintext stack trace")
+        .with_details([Payload.json_raw("\"app-secret-payload\"")])
+        .with_cause(move timeout_node)
+
+    provide { PayloadConverter.Default, XorContextCodec, FailureConverter.Default } {
+        let wire = FailureConverter.to_wire_failure(context, app_root)?
+
+        // Default leaves message and stack_trace in plaintext.
+        assert wire.message == "plaintext message"
+        assert wire.stack_trace == "plaintext stack trace"
+        assert wire.encoded_attributes.is_none()
+
+        // Every payload list across the entire cause chain must be codec-encoded.
+        let cursor = wire.clone()
+        let checked: u32 = 0
+        loop {
+            match cursor.info {
+                .Application { details, .. } => assert_payload_list_has_encoding(details, TEST_XOR_ENCODING)?,
+                .Timeout { last_heartbeat_details, .. } => {
+                    assert_payload_list_has_encoding(last_heartbeat_details, TEST_XOR_ENCODING)?
+                }
+                .Canceled { details } => assert_payload_list_has_encoding(details, TEST_XOR_ENCODING)?,
+                .ResetWorkflow { last_heartbeat_details } => {
+                    assert_payload_list_has_encoding(last_heartbeat_details, TEST_XOR_ENCODING)?
+                }
+                _ => assert false,
+            }
+            checked += 1
+            let .Some(next) = cursor.cause else {
+                break
+            }
+            cursor = next.view().to_owned()
+        }
+        assert checked == 4
+
+        // Round-trip restores original payloads cleanly.
+        let decoded = FailureConverter.from_wire_failure(context, wire)?
+        assert decoded == app_root
+
+        // If input to Default.to_wire_failure already carries encoded_attributes,
+        // Default encodes that payload through PayloadCodec as well.
+        let pre_encoded = Failure {
+            message: ENCODED_FAILURE_MESSAGE,
+            encoded_attributes: .Some(Payload.json_raw("{\"message\":\"pre-existing\",\"stack_trace\":\"pre-trace\"}")),
+        }
+        let wire_pre = FailureConverter.to_wire_failure(context, pre_encoded)?
+        let .Some(wire_pre_attrs) = wire_pre.encoded_attributes else {
+            assert false
+            return
+        }
+        assert (wire_pre_attrs.encoding()? ?? "") == TEST_XOR_ENCODING
+
+        // Decoding it restores message and stack_trace and clears encoded_attributes.
+        let decoded_pre = FailureConverter.from_wire_failure(context, wire_pre)?
+        assert decoded_pre.message == "pre-existing"
+        assert decoded_pre.stack_trace == "pre-trace"
+        assert decoded_pre.encoded_attributes.is_none()
+    }
+}
+
+test "FailureConverter.WithEncodedAttributes hides plaintext across cause chains, supports Default inbound compatibility, and propagates context" {
+    let context = SerializationContext.Workflow {
+        namespace_name: "prod",
+        workflow_id: "wf-secret-99",
+        workflow_type: "SensitiveWorkflow",
+    }
+
+    let secret_inner_msg = "TOP_SECRET_SSN_123_45_6789"
+    let secret_inner_trace = "secret_module.blood:777"
+    let secret_outer_msg = "SENSITIVE_PAYMENT_TOKEN_XYZ"
+    let secret_outer_trace = "billing_handler.blood:204"
+
+    let inner = Failure.non_retryable(secret_inner_msg, "SecretError")
+        .with_source("BloodSDK")
+        .with_stack_trace(secret_inner_trace)
+        .with_details([Payload.json_raw("\"INNER_SECRET_DETAIL\"")])
+
+    let outer = Failure.activity(secret_outer_msg, "ProcessSecret", "act-99")
+        .with_source("Server")
+        .with_stack_trace(secret_outer_trace)
+        .with_cause(move inner)
+
+    let wire_bytes: Vec<u8> = []
+
+    provide {
+        PayloadConverter.Default,
+        ContextCheckingPayloadConverter,
+        XorContextCodec,
+        FailureConverter.WithEncodedAttributes,
+    } {
+        let wire_failure = FailureConverter.to_wire_failure(context, outer)?
+        assert_all_wire_nodes_encoded(wire_failure, TEST_XOR_ENCODING)?
+
+        wire_bytes = to_wire_failure_bytes(context, outer)?
+
+        // Plaintext messages, stack traces, and details must NOT appear anywhere in raw wire bytes.
+        assert std.bytes.rfind(wire_bytes.view_of(), secret_outer_msg).is_none()
+        assert std.bytes.rfind(wire_bytes.view_of(), secret_outer_trace).is_none()
+        assert std.bytes.rfind(wire_bytes.view_of(), secret_inner_msg).is_none()
+        assert std.bytes.rfind(wire_bytes.view_of(), secret_inner_trace).is_none()
+        assert std.bytes.rfind(wire_bytes.view_of(), "INNER_SECRET_DETAIL").is_none()
+        assert std.bytes.rfind(wire_bytes.view_of(), ENCODED_FAILURE_MESSAGE).is_some()
+
+        // WithEncodedAttributes -> WithEncodedAttributes round-trips losslessly.
+        let restored = from_wire_failure_bytes(context, wire_bytes.view_of())?
+        assert restored == outer
+
+        // Mismatched SerializationContext fails in PayloadCodec / PayloadConverter.
+        let wrong_context = SerializationContext.Workflow {
+            namespace_name: "staging",
+            workflow_id: "wf-other",
+            workflow_type: "OtherWorkflow",
+        }
+        let context_rejected = try {
+            let _ = from_wire_failure_bytes(wrong_context, wire_bytes.view_of())?
+            false
+        } catch {
+            PayloadError.CodecError { .. } => true,
+            _ => ?,
+        }
+        assert context_rejected
+    }
+
+    // Inbound compatibility: a peer using FailureConverter.Default (with matching codec & converter)
+    // decodes wire failures produced by WithEncodedAttributes across the entire cause chain.
+    provide {
+        PayloadConverter.Default,
+        ContextCheckingPayloadConverter,
+        XorContextCodec,
+        FailureConverter.Default,
+    } {
+        let decoded_by_default = from_wire_failure_bytes(context, wire_bytes.view_of())?
+        assert decoded_by_default == outer
+    }
+}
+
+test "FailureConverter.WithEncodedAttributes preserves empty strings, special characters, and forward-compatible peer JSON" {
+    let context = SerializationContext.Unspecified
+    let tricky = Failure.application("", "EmptyMessage")
+        .with_stack_trace("")
+        .with_cause(
+            Failure.application("quote \" slash \\ newline \n unicode 🚀", "SpecialChars")
+                .with_stack_trace("frame 1\n\tframe 2 \"quoted\""),
+        )
+
+    provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Gzip(CompressionConfig.default()),
+        FailureConverter.WithEncodedAttributes,
+    } {
+        let wire = FailureConverter.to_wire_failure(context, tricky)?
+        assert_all_wire_nodes_encoded(wire, "binary/gzip")?
+        let bytes = to_wire_failure_bytes(context, tricky)?
+        let restored = from_wire_failure_bytes(context, bytes.view_of())?
+        assert restored == tricky
+    }
+
+    // Verify exact Temporal JSON schema emitted in encoded_attributes with Identity codec.
+    provide { PayloadConverter.Default, PayloadCodec.Identity, FailureConverter.WithEncodedAttributes } {
+        let sample = Failure.application("sensitive message", "SecretError")
+            .with_stack_trace("at secret.blood:10")
+        let wire_identity = FailureConverter.to_wire_failure(context, sample)?
+        assert wire_identity.message == ENCODED_FAILURE_MESSAGE
+        assert wire_identity.stack_trace == ""
+        let .Some(wire_attrs) = wire_identity.encoded_attributes else {
+            assert false
+            return
+        }
+        assert (wire_attrs.encoding()? ?? "") == "json/plain"
+        let parsed_attrs = std.json.Value.parse_bytes(wire_attrs.data.view_of()) catch {
+            bad => fail PayloadError.InvalidJson { detail: bad.format() },
+        }
+        assert parsed_attrs.is_object()
+        assert parsed_attrs.get("message")?.as_str() == .Some("sensitive message")
+        assert parsed_attrs.get("stack_trace")?.as_str() == .Some("at secret.blood:10")
+    }
+
+    // Forward-compatible / partial encoded_attributes objects from other Temporal SDKs.
+    provide { PayloadConverter.Default, PayloadCodec.Identity, FailureConverter.Default } {
+        let msg_only = Failure {
+            message: ENCODED_FAILURE_MESSAGE,
+            stack_trace: "ignored-wire-trace",
+            encoded_attributes: .Some(Payload.json_raw("{\"message\":\"from-go-sdk\"}")),
+        }
+        let dec_msg_only = FailureConverter.from_wire_failure(context, msg_only)?
+        assert dec_msg_only.message == "from-go-sdk"
+        assert dec_msg_only.stack_trace == ""
+        assert dec_msg_only.encoded_attributes.is_none()
+
+        let trace_only = Failure {
+            message: ENCODED_FAILURE_MESSAGE,
+            encoded_attributes: .Some(Payload.json_raw("{\"stack_trace\":\"go.line:10\"}")),
+        }
+        let dec_trace_only = FailureConverter.from_wire_failure(context, trace_only)?
+        assert dec_trace_only.message == ""
+        assert dec_trace_only.stack_trace == "go.line:10"
+
+        let with_extra_fields = Failure {
+            message: ENCODED_FAILURE_MESSAGE,
+            encoded_attributes: .Some(Payload.json_raw(
+                "{\"message\":\"hello\",\"stack_trace\":\"trace\",\"future_attr\":{\"nested\":true}}",
+            )),
+        }
+        let dec_extra = FailureConverter.from_wire_failure(context, with_extra_fields)?
+        assert dec_extra.message == "hello"
+        assert dec_extra.stack_trace == "trace"
+    }
+}
+
+test "custom FailureConverter wrapping layers compose via provide and wire-byte helpers" {
+    let context = SerializationContext.Workflow {
+        namespace_name: "custom-ns",
+        workflow_id: "wf-custom",
+        workflow_type: "CustomWf",
+    }
+    let domain = Failure.application("custom wrapped error", "CustomError")
+        .with_source("BloodSDK")
+        .with_stack_trace("custom.blood:15")
+        .with_details([Payload.json_raw("{\"attempt\":3}")])
+        .with_cause(Failure.server("upstream timeout", false))
+
+    // Compose CustomFailureConverter over FailureConverter.Default.
+    provide {
+        PayloadConverter.Default,
+        XorContextCodec,
+        FailureConverter.Default,
+        SourceTaggingFailureConverter,
+    } {
+        let wire = FailureConverter.to_wire_failure(context, domain)?
+        assert wire.source == "tagged[workflow:custom-ns:wf-custom:CustomWf]:BloodSDK"
+        assert wire.message == "custom wrapped error"
+
+        let bytes = to_wire_failure_bytes(context, domain)?
+        let restored = from_wire_failure_bytes(context, bytes.view_of())?
+        assert restored == domain
+    }
+
+    // Compose CustomFailureConverter over FailureConverter.WithEncodedAttributes + Zlib codec.
+    provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        FailureConverter.WithEncodedAttributes,
+        SourceTaggingFailureConverter,
+    } {
+        let wire = FailureConverter.to_wire_failure(context, domain)?
+        assert wire.source == "tagged[workflow:custom-ns:wf-custom:CustomWf]:BloodSDK"
+        assert wire.message == ENCODED_FAILURE_MESSAGE
+        assert wire.stack_trace == ""
+
+        let bytes = to_wire_failure_bytes(context, domain)?
+        let restored = from_wire_failure_bytes(context, bytes.view_of())?
+        assert restored == domain
+    }
+}
+
+test "negative paths: malformed encoded_attributes, unsupported encodings, invalid wire bytes, and codec errors" {
+    let context = SerializationContext.Unspecified
+
+    // Corrupted JSON, non-object JSON, non-string fields, duplicate bad key, and invalid UTF-8
+    // all fail with PayloadError.InvalidFailureAttributes under both Default and WithEncodedAttributes.
+    let invalid_json_cases: Vec<str> = [
+        "",
+        "{not valid json",
+        "{} trailing",
+        "null",
+        "true",
+        "42",
+        "\"just a string\"",
+        "[1, 2, 3]",
+        "{\"message\": 123}",
+        "{\"message\": null}",
+        "{\"message\": true}",
+        "{\"message\": []}",
+        "{\"message\": {}}",
+        "{\"stack_trace\": 99}",
+        "{\"stack_trace\": null}",
+        "{\"stack_trace\": false}",
+        "{\"stack_trace\": [\"a\"]}",
+        "{\"message\": 1, \"message\": \"ok\"}",
+        "{\"stack_trace\": 1, \"stack_trace\": \"ok\"}",
+    ]
+
+    for bad_json in invalid_json_cases {
+        provide { PayloadConverter.Default, PayloadCodec.Identity, FailureConverter.Default } {
+            assert expect_invalid_failure_attributes(context, move Payload.json_raw(bad_json))?
+        }
+        provide { PayloadConverter.Default, PayloadCodec.Identity, FailureConverter.WithEncodedAttributes } {
+            assert expect_invalid_failure_attributes(context, move Payload.json_raw(bad_json))?
+        }
+    }
+
+    provide { PayloadConverter.Default, PayloadCodec.Identity, FailureConverter.Default } {
+        // Invalid UTF-8 in json/plain data fails InvalidFailureAttributes.
+        let bad_utf8_data_meta: Map<str, Vec<u8>> = Map.new()
+        bad_utf8_data_meta.insert("encoding", std.bytes.of_str("json/plain"))
+        let bad_utf8_data = Payload { metadata: move bad_utf8_data_meta, data: [0xFFu8, 0xFEu8] }
+        assert expect_invalid_failure_attributes(context, move bad_utf8_data)?
+
+        // Invalid UTF-8 in encoding metadata fails InvalidFailureAttributes.
+        let bad_utf8_enc_meta: Map<str, Vec<u8>> = Map.new()
+        bad_utf8_enc_meta.insert("encoding", [0xFFu8, 0xFEu8])
+        let bad_utf8_enc = Payload { metadata: move bad_utf8_enc_meta, data: std.bytes.of_str("{}") }
+        assert expect_invalid_failure_attributes(context, bad_utf8_enc.clone())?
+
+        // Invalid UTF-8 in encoding metadata also maps to InvalidFailureAttributes when a
+        // PayloadCodec inspects the payload or decodes a wrapped payload with bad UTF-8.
+        provide { PayloadConverter.Default, XorContextCodec, FailureConverter.Default } {
+            assert expect_invalid_failure_attributes(context, bad_utf8_enc.clone())?
+
+            // Codec-decoded inner payload with invalid UTF-8 in metadata["encoding"].
+            let encoded_bad_list = PayloadCodec.encode(context, [move bad_utf8_enc])?
+            assert expect_invalid_failure_attributes(context, encoded_bad_list[0].clone())?
+
+            // Hand-crafted XOR-wrapped protobuf payload containing an invalid UTF-8 metadata key.
+            let raw_bad_key_proto: Vec<u8> = [0x0Au8, 0x04u8, 0x0Au8, 0x02u8, 0xFFu8, 0xFEu8]
+            let wrapped_bad_key_meta: Map<str, Vec<u8>> = Map.new()
+            wrapped_bad_key_meta.insert("encoding", std.bytes.of_str(TEST_XOR_ENCODING))
+            wrapped_bad_key_meta.insert("x-codec-context", std.bytes.of_str(failure_context_tag(context)))
+            let wrapped_bad_key = Payload {
+                metadata: move wrapped_bad_key_meta,
+                data: xor_bytes(raw_bad_key_proto.view_of(), TEST_XOR_MASK),
+            }
+            assert expect_invalid_failure_attributes(context, move wrapped_bad_key)?
+        }
+
+        // Unsupported encoding in encoded_attributes fails PayloadError.UnsupportedEncoding.
+        let unknown_meta: Map<str, Vec<u8>> = Map.new()
+        unknown_meta.insert("encoding", std.bytes.of_str("custom/unsupported"))
+        let unsupported_cases: Vec<(Payload, str)> = [
+            (Payload { metadata: move unknown_meta, data: [] }, "custom/unsupported"),
+            (Payload.binary([1u8, 2u8]), "binary/plain"),
+            (Payload.null(), "binary/null"),
+            (Payload { metadata: Map.new(), data: [] }, ""),
+        ]
+        for (bad_payload, expected_enc) in move unsupported_cases {
+            let wire = Failure {
+                message: ENCODED_FAILURE_MESSAGE,
+                encoded_attributes: .Some(move bad_payload),
+            }
+            let hit_unsupported = try {
+                let _ = FailureConverter.from_wire_failure(context, wire)?
+                false
+            } catch {
+                PayloadError.UnsupportedEncoding { encoding } => encoding == expected_enc,
+                _ => ?,
+            }
+            assert hit_unsupported
+        }
+
+        // Invalid protobuf bytes passed to from_wire_failure_bytes fail InvalidProtobuf.
+        let hit_bad_proto = try {
+            let _ = from_wire_failure_bytes(context, [0x80u8])?
+            false
+        } catch {
+            PayloadError.InvalidProtobuf { .. } => true,
+            _ => ?,
+        }
+        assert hit_bad_proto
+    }
+
+    // Faulty codec returning wrong payload count for encoded_attributes fails CodecError.
+    provide { PayloadConverter.Default, BadCardinalityCodec, FailureConverter.WithEncodedAttributes } {
+        let encode_failed = try {
+            let _ = FailureConverter.to_wire_failure(context, Failure.application("boom", "Err"))?
+            false
+        } catch {
+            PayloadError.CodecError { .. } => true,
+            _ => ?,
+        }
+        assert encode_failed
+
+        let decode_failed = try {
+            let wire = Failure {
+                message: ENCODED_FAILURE_MESSAGE,
+                encoded_attributes: .Some(Payload.json_raw("{\"message\":\"ok\"}")),
+            }
+            let _ = FailureConverter.from_wire_failure(context, wire)?
+            false
+        } catch {
+            PayloadError.CodecError { .. } => true,
+            _ => ?,
+        }
+        assert decode_failed
+    }
+}
+
+test "negative paths: excessive cause-chain depth fails RecursionLimitExceeded" {
+    let context = SerializationContext.Unspecified
+
+    // Exactly DEFAULT_MAX_DEPTH nested causes (chain_len = DEFAULT_MAX_DEPTH + 1) succeeds.
+    let ok_chain = build_cause_chain(temporal.proto.DEFAULT_MAX_DEPTH)
+    provide { PayloadConverter.Default, PayloadCodec.Identity, FailureConverter.Default } {
+        let wire = FailureConverter.to_wire_failure(context, ok_chain)?
+        let restored = FailureConverter.from_wire_failure(context, wire)?
+        assert restored.chain_len() == temporal.proto.DEFAULT_MAX_DEPTH.to_u64() + 1
+    }
+    provide { PayloadConverter.Default, PayloadCodec.Identity, FailureConverter.WithEncodedAttributes } {
+        let wire = FailureConverter.to_wire_failure(context, ok_chain)?
+        let restored = FailureConverter.from_wire_failure(context, wire)?
+        assert restored.chain_len() == temporal.proto.DEFAULT_MAX_DEPTH.to_u64() + 1
+    }
+
+    // One level deeper exceeds DEFAULT_MAX_DEPTH -> fails RecursionLimitExceeded everywhere.
+    let too_deep = Failure { message: "overflow" }.with_cause(move ok_chain)
+
+    provide { PayloadConverter.Default, PayloadCodec.Identity, FailureConverter.Default } {
+        assert expect_recursion_limit(move (try FailureConverter.to_wire_failure(context, too_deep)))?
+        assert expect_recursion_limit(move (try FailureConverter.from_wire_failure(context, too_deep)))?
+        assert expect_recursion_limit(move (try to_wire_failure_bytes(context, too_deep)))?
+
+        let deep_raw_bytes = temporal.proto.encode_failure(too_deep)
+        assert expect_recursion_limit(move (try from_wire_failure_bytes(context, deep_raw_bytes.view_of())))?
+    }
+
+    provide { PayloadConverter.Default, PayloadCodec.Identity, FailureConverter.WithEncodedAttributes } {
+        assert expect_recursion_limit(move (try FailureConverter.to_wire_failure(context, too_deep)))?
+        assert expect_recursion_limit(move (try FailureConverter.from_wire_failure(context, too_deep)))?
+    }
+}
+
+@tag("property")
+test "FailureConverter.Default round-trips arbitrary failure cause chains through codec and wire bytes" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let context = draw_fc_context(mut random)
+    let failure = draw_domain_failure(mut random, 4)
+
+    provide { PayloadConverter.Default, XorContextCodec, FailureConverter.Default } {
+        let wire = FailureConverter.to_wire_failure(context, failure)?
+        assert wire.message == failure.message
+        assert wire.stack_trace == failure.stack_trace
+        let restored = FailureConverter.from_wire_failure(context, wire)?
+        assert restored == failure
+
+        let wire_bytes = to_wire_failure_bytes(context, failure)?
+        let restored_from_bytes = from_wire_failure_bytes(context, wire_bytes.view_of())?
+        assert restored_from_bytes == failure
+    }
+}
+
+@tag("property")
+test "FailureConverter.WithEncodedAttributes round-trips arbitrary failure cause chains losslessly across both converters" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let context = draw_fc_context(mut random)
+    let failure = draw_domain_failure(mut random, 4)
+
+    let wire_bytes: Vec<u8> = []
+    provide {
+        PayloadConverter.Default,
+        ContextCheckingPayloadConverter,
+        XorContextCodec,
+        FailureConverter.WithEncodedAttributes,
+    } {
+        let wire = FailureConverter.to_wire_failure(context, failure)?
+        assert_all_wire_nodes_encoded(wire, TEST_XOR_ENCODING)?
+        let restored = FailureConverter.from_wire_failure(context, wire)?
+        assert restored == failure
+
+        wire_bytes = to_wire_failure_bytes(context, failure)?
+        let restored_from_bytes = from_wire_failure_bytes(context, wire_bytes.view_of())?
+        assert restored_from_bytes == failure
+    }
+
+    // Verify Default inbound compatibility on the same generated wire bytes.
+    provide {
+        PayloadConverter.Default,
+        ContextCheckingPayloadConverter,
+        XorContextCodec,
+        FailureConverter.Default,
+    } {
+        let decoded_by_default = from_wire_failure_bytes(context, wire_bytes.view_of())?
+        assert decoded_by_default == failure
+    }
+}

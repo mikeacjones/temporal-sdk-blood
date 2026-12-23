@@ -1,0 +1,257 @@
+/// Bidirectional Temporal `FailureConverter` service, canonical `Default` and
+/// `WithEncodedAttributes` layers, and Protobuf3 wire-byte conversion helpers.
+namespace temporal
+
+/// Placeholder wire `Failure.message` set by `FailureConverter.WithEncodedAttributes`
+/// after moving `message` and `stack_trace` into `encoded_attributes`.
+pub const ENCODED_FAILURE_MESSAGE: str = "Encoded failure"
+
+@derive(std.Json)
+priv struct EncodedFailureAttributes {
+    pub message: str = ""
+    pub stack_trace: str = ""
+}
+
+/// Bidirectional service translating between domain [[Failure]] values and wire-ready
+/// [[Failure]] values (applying [[PayloadCodec]] to embedded payloads and optionally
+/// encoding `message` and `stack_trace` inside `encoded_attributes`).
+///
+/// Dependencies (`PayloadConverter`, `PayloadCodec`) belong on implementing layers rather
+/// than on the service operations so custom wrapping layers compose cleanly via `provide`.
+pub service FailureConverter default FailureConverter.Default {
+    fn to_wire_failure(context: SerializationContext, failure: Failure) -> Failure fails { PayloadError }
+    fn from_wire_failure(context: SerializationContext, failure: Failure) -> Failure fails { PayloadError }
+}
+
+@derive(Copy, Eq)
+priv enum FailureMode {
+    Encode,
+    EncodeWithAttributes,
+    Decode,
+}
+
+priv fn transform_payload_list(
+    context: SerializationContext,
+    payloads: Vec<Payload>,
+    encode: bool,
+) -> Vec<Payload> needs { PayloadCodec } fails { PayloadError } {
+    if payloads.is_empty() {
+        return []
+    }
+    if encode {
+        PayloadCodec.encode(context, payloads.clone())?
+    } else {
+        PayloadCodec.decode(context, payloads.clone())?
+    }
+}
+
+priv fn transform_single_payload(
+    context: SerializationContext,
+    move payload: Payload,
+    encode: bool,
+) -> Payload needs { PayloadCodec } fails { PayloadError } {
+    let op = if encode { "encode" } else { "decode" }
+    let transformed = if encode {
+        PayloadCodec.encode(context, [move payload])?
+    } else {
+        PayloadCodec.decode(context, [move payload])?
+    }
+    if transformed.len() != 1 {
+        fail PayloadError.CodecError {
+            codec: "PayloadCodec",
+            detail: "PayloadCodec.${op} returned ${transformed.len()} payloads for encoded_attributes, expected 1",
+        }
+    }
+    transformed.pop() catch {
+        NotFound => fail PayloadError.CodecError {
+            codec: "PayloadCodec",
+            detail: "PayloadCodec.${op} returned empty payload list for encoded_attributes",
+        },
+    }
+}
+
+priv fn transform_failure_info(
+    context: SerializationContext,
+    info: FailureInfo,
+    encode: bool,
+) -> FailureInfo needs { PayloadCodec } fails { PayloadError } {
+    match info {
+        .Application {
+            error_type,
+            non_retryable,
+            details,
+            next_retry_delay_ms,
+            category,
+        } => .Application {
+            error_type: error_type.clone(),
+            non_retryable,
+            details: transform_payload_list(context, details, encode)?,
+            next_retry_delay_ms,
+            category,
+        },
+        .Timeout { timeout_type, last_heartbeat_details } => .Timeout {
+            timeout_type,
+            last_heartbeat_details: transform_payload_list(context, last_heartbeat_details, encode)?,
+        },
+        .Canceled { details } => .Canceled {
+            details: transform_payload_list(context, details, encode)?,
+        },
+        .ResetWorkflow { last_heartbeat_details } => .ResetWorkflow {
+            last_heartbeat_details: transform_payload_list(context, last_heartbeat_details, encode)?,
+        },
+        _ => info.clone(),
+    }
+}
+
+priv fn decode_encoded_attributes(
+    context: SerializationContext,
+    attributes_payload: Payload,
+) -> (str, str) needs { PayloadConverter, PayloadCodec } fails { PayloadError } {
+    let parsed = try {
+        let decoded_payload = transform_single_payload(context, attributes_payload.clone(), false)?
+        let converted = PayloadConverter.from_payload(context, decoded_payload)?
+        payload_value_to_json<std.json.Value>(converted)?
+    } catch {
+        PayloadError.InvalidUtf8 => fail PayloadError.InvalidFailureAttributes {
+            detail: "encoded_attributes payload contains invalid UTF-8",
+        },
+        PayloadError.InvalidJson { detail } => fail PayloadError.InvalidFailureAttributes {
+            detail: "invalid encoded_attributes JSON: ${detail}",
+        },
+        _ => ?,
+    }
+    match parsed {
+        .Object { keys, values } => {
+            let message: str = ""
+            let stack_trace: str = ""
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if key == "message" || key == "stack_trace" {
+                    let .Some(text) = values[i].as_str() else {
+                        fail PayloadError.InvalidFailureAttributes {
+                            detail: "encoded_attributes.${key} must be a JSON string",
+                        }
+                    }
+                    if key == "message" {
+                        message = move text
+                    } else {
+                        stack_trace = move text
+                    }
+                }
+            }
+            (move message, move stack_trace)
+        }
+        _ => fail PayloadError.InvalidFailureAttributes {
+            detail: "encoded_attributes JSON must be an object",
+        },
+    }
+}
+
+priv fn convert_failure_at_depth(
+    context: SerializationContext,
+    failure: Failure,
+    mode: FailureMode,
+    depth: u32,
+) -> Failure needs { PayloadConverter, PayloadCodec } fails { PayloadError } {
+    if depth > temporal.proto.DEFAULT_MAX_DEPTH {
+        fail PayloadError.RecursionLimitExceeded { limit: temporal.proto.DEFAULT_MAX_DEPTH }
+    }
+    let (message, stack_trace, encoded_attributes): (str, str, Option<Payload>) = match mode {
+        .EncodeWithAttributes => {
+            let attributes_payload = PayloadConverter.to_payload(
+                context,
+                PayloadValue.from_json(EncodedFailureAttributes {
+                    message: failure.message.clone(),
+                    stack_trace: failure.stack_trace.clone(),
+                }),
+            )?
+            (
+                ENCODED_FAILURE_MESSAGE,
+                "",
+                .Some(transform_single_payload(context, move attributes_payload, true)?),
+            )
+        }
+        .Encode => {
+            let existing_attrs: Option<Payload> = match failure.encoded_attributes {
+                .Some(existing) => .Some(transform_single_payload(context, existing.clone(), true)?),
+                .None => .None,
+            }
+            (failure.message.clone(), failure.stack_trace.clone(), move existing_attrs)
+        }
+        .Decode => {
+            let (decoded_msg, decoded_trace) = match failure.encoded_attributes {
+                .Some(attributes_payload) => decode_encoded_attributes(context, attributes_payload)?,
+                .None => (failure.message.clone(), failure.stack_trace.clone()),
+            }
+            (move decoded_msg, move decoded_trace, .None)
+        }
+    }
+    let info = transform_failure_info(context, failure.info, mode != .Decode)?
+    let cause: Option<Box<Failure>> = match failure.cause {
+        .Some(inner) => .Some(Box.new(convert_failure_at_depth(
+            context,
+            inner.view(),
+            mode,
+            depth + 1,
+        )?)),
+        .None => .None,
+    }
+    Failure {
+        message: move message,
+        source: failure.source.clone(),
+        stack_trace: move stack_trace,
+        encoded_attributes: move encoded_attributes,
+        cause: move cause,
+        info: move info,
+    }
+}
+
+/// Default Temporal `FailureConverter` layer.
+///
+/// Leaves `message` and `stack_trace` in plaintext on outbound conversion while applying
+/// [[PayloadCodec]] recursively to `details`, `last_heartbeat_details`, and any existing
+/// `encoded_attributes` across the cause chain. On inbound conversion, also decodes
+/// `encoded_attributes` sent by a peer configured with [[FailureConverter.WithEncodedAttributes]].
+pub layer FailureConverter.Default: FailureConverter needs { PayloadConverter, PayloadCodec } {
+    fn to_wire_failure(context: SerializationContext, failure: Failure) -> Failure fails { PayloadError } {
+        convert_failure_at_depth(context, failure, .Encode, 0)?
+    }
+
+    fn from_wire_failure(context: SerializationContext, failure: Failure) -> Failure fails { PayloadError } {
+        convert_failure_at_depth(context, failure, .Decode, 0)?
+    }
+}
+
+/// Confidentiality-preserving Temporal `FailureConverter` layer that moves `message` and
+/// `stack_trace` into `encoded_attributes` (encoded via [[PayloadConverter]] and
+/// [[PayloadCodec]]) and replaces wire `message` with [[ENCODED_FAILURE_MESSAGE]] and
+/// wire `stack_trace` with `""` across the entire cause chain.
+pub layer FailureConverter.WithEncodedAttributes: FailureConverter needs { PayloadConverter, PayloadCodec } {
+    fn to_wire_failure(context: SerializationContext, failure: Failure) -> Failure fails { PayloadError } {
+        convert_failure_at_depth(context, failure, .EncodeWithAttributes, 0)?
+    }
+
+    fn from_wire_failure(context: SerializationContext, failure: Failure) -> Failure fails { PayloadError } {
+        convert_failure_at_depth(context, failure, .Decode, 0)?
+    }
+}
+
+/// Convert a domain [[Failure]] through the ambient [[FailureConverter]] and encode the
+/// resulting wire failure into Protobuf3 bytes (`temporal.api.failure.v1.Failure`).
+pub fn to_wire_failure_bytes(
+    context: SerializationContext,
+    failure: Failure,
+) -> Vec<u8> needs { FailureConverter } fails { PayloadError } {
+    let wire = FailureConverter.to_wire_failure(context, failure)?
+    temporal.proto.encode_failure(wire)
+}
+
+/// Decode Protobuf3 bytes (`temporal.api.failure.v1.Failure`) and convert the resulting
+/// wire failure back into a domain [[Failure]] through the ambient [[FailureConverter]].
+pub fn from_wire_failure_bytes(
+    context: SerializationContext,
+    bytes: [u8],
+) -> Failure needs { FailureConverter } fails { PayloadError } {
+    let wire = temporal.proto.decode_failure(bytes)?
+    FailureConverter.from_wire_failure(context, wire)?
+}

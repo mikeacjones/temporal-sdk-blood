@@ -1,0 +1,994 @@
+/// Unit and property tests for `ExternalStorageDriver`, wire reference encoding/decoding,
+/// reference codec wrapping, `TMPRL1105`/`TMPRL1106` error semantics, `Engine`
+/// `EXTERNAL_STORAGE_FAILURE` (`force_cause = 38`) routing, and `WorkerConfig.storage_drivers`.
+namespace temporal
+
+// ============================================================================
+// Test helper codecs & workflow runners
+// ============================================================================
+
+/// Codec that allocates a brand-new `Payload` wrapping the protobuf-encoded inner
+/// payload (dropping all original metadata and `external_payloads`), matching real
+/// encrypting codecs and upstream `sdk-rust`'s `WrappingCodec`.
+priv layer WrappingTestCodec: PayloadCodec {
+    fn encode(
+        _context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let meta: Map<str, Vec<u8>> = Map.new()
+            meta.insert("encoding", std.bytes.of_str("binary/wrapped-test"))
+            out.push(Payload {
+                metadata: move meta,
+                data: temporal.proto.encode_payload(payload),
+                external_payloads: [],
+            })
+        }
+        move out
+    }
+
+    fn decode(
+        _context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            if payload.encoding()? == .Some("binary/wrapped-test") {
+                out.push(temporal.proto.decode_payload(payload.data.view_of())?)
+            } else {
+                out.push(move payload)
+            }
+        }
+        move out
+    }
+}
+
+/// Codec that fails with `CodecError` if `decode` is ever invoked (proves unmarked
+/// payloads never reach `PayloadCodec.decode` during retrieval).
+priv layer NoDecodeTestCodec: PayloadCodec {
+    fn encode(
+        _context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        move payloads
+    }
+
+    fn decode(
+        _context: SerializationContext,
+        move _payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        fail PayloadError.CodecError {
+            codec: "NoDecodeTestCodec",
+            detail: "decode should not have been called",
+        }
+    }
+}
+
+/// Codec returning `count` empty payloads on every encode/decode call.
+priv layer MiscountingTestCodec(count: u64): PayloadCodec {
+    fn encode(
+        _context: SerializationContext,
+        move _payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let out: Vec<Payload> = Vec.with_capacity(count)
+        for _ in 0..count {
+            out.push(Payload.null())
+        }
+        move out
+    }
+
+    fn decode(
+        _context: SerializationContext,
+        move _payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let out: Vec<Payload> = Vec.with_capacity(count)
+        for _ in 0..count {
+            out.push(Payload.null())
+        }
+        move out
+    }
+}
+
+priv fn storage_test_workflow_context() -> SerializationContext {
+    .Workflow {
+        namespace_name: "default",
+        workflow_id: "wf-ext-1",
+        workflow_type: "StorageTestWorkflow",
+    }
+}
+
+priv fn make_init_activation(
+    run_id: str,
+    move arguments: Vec<Payload>,
+    move search_attributes: Map<str, Payload> = Map.new(),
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: 1_000,
+        is_replaying: false,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: "StorageTestWorkflow",
+                workflow_id: "wf-ext-1",
+                arguments: move arguments,
+                randomness_seed: 7,
+                headers: Map.new(),
+                namespace_name: "default",
+                task_queue: "storage-q",
+                search_attributes: move search_attributes,
+            },
+        ],
+    }
+}
+
+// ============================================================================
+// Wire contract & proto3 field 3 tests
+// ============================================================================
+
+test "ExternalStorageReference uses camelCase Proto3 JSON wire shape and parses cross-SDK fixtures" {
+    let claim_data: Map<str, str> = Map.new()
+    claim_data.insert("bucket", "b")
+    claim_data.insert("key", "v0/ns/default")
+
+    let ref_payload = create_external_storage_reference_payload("aws.s3driver", claim_data, 385)
+    let body = std.text.from_utf8_slice(ref_payload.data.view_of())?
+    assert body.contains("\"driverName\"")
+    assert body.contains("\"claimData\"")
+    assert !body.contains("driver_name")
+    assert !body.contains("claim_data")
+
+    assert ref_payload.encoding()? == .Some("json/protobuf")
+    assert ref_payload.message_type()? == .Some("temporal.api.sdk.v1.ExternalStorageReference")
+    assert ref_payload.external_payloads == [ExternalPayloadDetails { size_bytes: 385 }]
+    assert is_plain_external_storage_reference(ref_payload)
+    assert !is_marked_external_storage_reference(ref_payload)
+
+    let parsed = parse_external_storage_reference(ref_payload)?
+    assert parsed.driver_name == "aws.s3driver"
+    assert parsed.claim_data.get_cloned("bucket") == .Some("b")
+    assert parsed.claim_data.get_cloned("key") == .Some("v0/ns/default")
+
+    // Exact cross-SDK fixture from Go / Rust SDKs (compact, keys in reversed order).
+    let go_meta: Map<str, Vec<u8>> = Map.new()
+    go_meta.insert("encoding", std.bytes.of_str("json/protobuf"))
+    go_meta.insert(
+        "messageType",
+        std.bytes.of_str("temporal.api.sdk.v1.ExternalStorageReference"),
+    )
+    let go_payload = Payload {
+        metadata: move go_meta,
+        data: std.bytes.of_str(
+            "{\"claimData\":{\"bucket\":\"test-bucket\",\"hash_algorithm\":\"sha256\",\"key\":\"v0/ns/default\"},\"driverName\":\"aws.s3driver\"}",
+        ),
+        external_payloads: [],
+    }
+    assert is_plain_external_storage_reference(go_payload)
+    let go_ref = parse_external_storage_reference(go_payload)?
+    assert go_ref.driver_name == "aws.s3driver"
+    assert go_ref.claim_data.len() == 3
+    assert go_ref.claim_data.get_cloned("bucket") == .Some("test-bucket")
+    assert go_ref.claim_data.get_cloned("hash_algorithm") == .Some("sha256")
+    assert go_ref.claim_data.get_cloned("key") == .Some("v0/ns/default")
+
+    // Wrong encoding or wrong messageType is NOT recognized as a plain reference.
+    let wrong_type = Payload.proto_json("temporal.api.common.v1.Payload", "{}")
+    assert !is_plain_external_storage_reference(wrong_type)
+    let wrong_enc = Payload.proto_binary("temporal.api.sdk.v1.ExternalStorageReference", [])
+    assert !is_plain_external_storage_reference(wrong_enc)
+
+    // Only exact "true" marker marks a reference.
+    let false_marker_meta: Map<str, Vec<u8>> = Map.new()
+    false_marker_meta.insert(EXTERNAL_STORAGE_REFERENCE_MARKER_KEY.clone(), std.bytes.of_str("false"))
+    let false_marked = Payload { metadata: move false_marker_meta, data: [] }
+    assert !is_marked_external_storage_reference(false_marked)
+    assert !is_marked_external_storage_reference(Payload.null())
+}
+
+// ============================================================================
+// Memory driver, threshold, dedup, integrity, and max size tests
+// ============================================================================
+
+test "ExternalStorageDriver.Memory offloads >= threshold, leaves < threshold inline, deduplicates, and verifies integrity" {
+    let store = MemoryExternalStore.new()
+    defer MemoryExternalStore.release(move store)
+
+    let converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default().with_payload_size_threshold(64),
+    )
+    let context = storage_test_workflow_context()
+
+    provide { DataServices } {
+        provide { ExternalStorageDriver.WithMemoryStore(store) } {
+            let small = Payload.json_raw("\"ok\"")
+            let large_text = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            let large = Payload.json_raw("\"${large_text}\"")
+            let expected_large_size = large.encoded_size().to_i64()
+            assert small.encoded_size() < 64
+            assert large.encoded_size() >= 64
+
+            // Store [small, large, large]: small stays inline, both large share one content-addressed blob.
+            let stored = converter.store_external_payloads(
+                context,
+                [small.clone(), large.clone(), large.clone()],
+            )?
+            assert stored.len() == 3
+            assert stored[0] == small
+            assert !is_external_storage_reference(stored[0])
+            assert is_plain_external_storage_reference(stored[1])
+            assert is_plain_external_storage_reference(stored[2])
+            assert stored[1] == stored[2]
+            assert stored[1].external_payloads == [ExternalPayloadDetails { size_bytes: expected_large_size }]
+            assert store.len() == 1
+            assert store.store_calls() == 1
+
+            // Proto3 wire round-trip preserves external_payloads and reference payload byte-for-byte.
+            let wire = temporal.proto.encode_payloads(stored)
+            assert temporal.proto.encoded_payloads_size(stored) == wire.len()
+            let decoded_wire = temporal.proto.decode_payloads(wire.view_of())?
+            assert decoded_wire == stored
+
+            // Retrieve restores exact original payloads.
+            let retrieved = converter.retrieve_external_payloads(context, move decoded_wire)?
+            assert retrieved == [small.clone(), large.clone(), large.clone()]
+            assert store.retrieve_calls() == 1
+
+            // Corrupt stored blob -> IntegrityCheckFailed.
+            let parsed_ref = parse_external_storage_reference(stored[1])?
+            let .Some(blob_key) = parsed_ref.claim_data.get_cloned("key") else {
+                assert false
+                return
+            }
+            store.corrupt_entry(blob_key, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+            let integrity_failed = try {
+                let _ = converter.retrieve_external_payloads(context, [stored[1].clone()])?
+                false
+            } catch {
+                ExternalStorageError.IntegrityCheckFailed { driver, .. } => driver == "memory",
+                _ => ?,
+            }
+            assert integrity_failed
+        }
+    }
+}
+
+test "DataConverter enforces max_external_payload_size and allows offloaded payloads above wire error_bytes" {
+    let context = storage_test_workflow_context()
+    let body = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+    // 1. Payload exceeding max_external_payload_size fails with PayloadTooLarge.
+    let tiny_max_converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default()
+            .with_payload_size_threshold(16)
+            .with_max_external_payload_size(40),
+    )
+    provide { DataServices } {
+        provide { ExternalStorageDriver.Memory } {
+            let too_large = try {
+                let _ = tiny_max_converter.to_payload_with_storage(context, body)?
+                false
+            } catch {
+                ExternalStorageError.PayloadTooLarge { actual, limit } => actual > 40 && limit == 40,
+                _ => ?,
+            }
+            assert too_large
+        }
+    }
+
+    // 2. Payload > wire limits.error_bytes succeeds when offloaded into a compact reference.
+    let tight_wire_converter = DataConverter.default()
+        .with_limits(PayloadSizeLimits.default().with_warn_bytes(0).with_error_bytes(512))
+        .with_external_storage(
+            ExternalStorageConfig.default()
+                .with_payload_size_threshold(128)
+                .with_max_external_payload_size(65_536),
+        )
+    let big_string = std.text.with_capacity(1_024)
+    for _ in 0..16 {
+        big_string.push(body)
+    }
+    provide { DataServices } {
+        provide { ExternalStorageDriver.Memory } {
+            let wire_ref = tight_wire_converter.to_payload_with_storage(context, big_string)?
+            assert is_plain_external_storage_reference(wire_ref)
+            assert wire_ref.encoded_size() <= 512
+            let round_tripped = tight_wire_converter.from_payload_with_storage<str>(
+                context,
+                move wire_ref,
+            )?
+            assert round_tripped == big_string
+        }
+    }
+}
+
+// ============================================================================
+// Reference codec wrapping, TMPRL1105, and TMPRL1106 tests
+// ============================================================================
+
+test "encode_references wraps plain references via PayloadCodec, preserves external_payloads, and reads transparently" {
+    let store = MemoryExternalStore.new()
+    defer MemoryExternalStore.release(move store)
+
+    let context = storage_test_workflow_context()
+    let writer_converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default()
+            .with_payload_size_threshold(32)
+            .with_encode_references(true),
+    )
+    // Reader has encode_references = false, yet must still decode marked references transparently.
+    let reader_converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default()
+            .with_payload_size_threshold(32)
+            .with_encode_references(false),
+    )
+
+    let big_value = "a-payload-that-is-well-above-thirty-two-bytes-for-reference-codec-testing"
+    let encoded_ref = provide { DataServices } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            writer_converter.to_payload_with_storage(context, big_value)?
+        }
+    }
+
+    assert is_marked_external_storage_reference(encoded_ref)
+    assert !is_plain_external_storage_reference(encoded_ref)
+    assert encoded_ref.encoding()? == .Some("binary/wrapped-test")
+    // Outer encoded payload MUST preserve external_payloads even though WrappingTestCodec allocates a fresh Payload.
+    assert encoded_ref.external_payloads.len() == 1
+    assert encoded_ref.external_payloads[0].size_bytes > 32
+
+    // Transparent decode + retrieve on reader.
+    let decoded_value = provide { DataServices } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            reader_converter.from_payload_with_storage<str>(context, encoded_ref.clone())?
+        }
+    }
+    assert decoded_value == big_value
+
+    // Plain references never invoke PayloadCodec.decode during retrieve_external_payloads.
+    let plain_converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default()
+            .with_payload_size_threshold(16)
+            .with_encode_references(false),
+    )
+    provide { DataServices } {
+        provide { NoDecodeTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            let plain_ref = plain_converter.to_payload_with_storage(context, big_value)?
+            assert is_plain_external_storage_reference(plain_ref)
+            let retrieved = plain_converter.retrieve_external_payloads(context, [move plain_ref])?
+            assert retrieved.len() == 1
+            assert !is_external_storage_reference(retrieved[0])
+        }
+    }
+}
+
+test "TMPRL1105 NotConfigured and TMPRL1106 UndecodableReference error semantics" {
+    let store = MemoryExternalStore.new()
+    defer MemoryExternalStore.release(move store)
+    let context = storage_test_workflow_context()
+
+    let plain_ref = create_external_storage_reference_payload("memory", Map.new(), 100)
+    let encoded_ref = provide { DataServices } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            let converter = DataConverter.default().with_external_storage(
+                ExternalStorageConfig.default()
+                    .with_payload_size_threshold(0)
+                    .with_encode_references(true),
+            )
+            converter.to_payload_with_storage(context, "secret-data")?
+        }
+    }
+
+    // 1. Plain reference with ExternalStorageDriver.None -> TMPRL1105.
+    provide { DataServices } {
+        let saw_1105 = try {
+            let _ = DataConverter.default().retrieve_external_payloads(context, [plain_ref.clone()])?
+            false
+        } catch {
+            ExternalStorageError.NotConfigured => {
+                let msg = ExternalStorageError.NotConfigured.message()
+                let failure = ExternalStorageError.NotConfigured.to_failure()
+                msg.contains("TMPRL1105") && failure.message.contains("TMPRL1105")
+            },
+            _ => ?,
+        }
+        assert saw_1105
+    }
+
+    // 2. Marked reference with ExternalStorageDriver.None -> TMPRL1105 (even without running codec).
+    provide { DataServices } {
+        provide { NoDecodeTestCodec } {
+            let saw_1105_marked = try {
+                let _ = DataConverter.default().retrieve_external_payloads(context, [encoded_ref.clone()])?
+                false
+            } catch {
+                ExternalStorageError.NotConfigured => true,
+                _ => ?,
+            }
+            assert saw_1105_marked
+        }
+    }
+
+    // 3. Marked reference decoded with wrong codec (Identity leaves it non-plain) -> TMPRL1106.
+    provide { DataServices } {
+        provide { ExternalStorageDriver.WithMemoryStore(store) } {
+            let saw_1106 = try {
+                let _ = DataConverter.default().retrieve_external_payloads(context, [encoded_ref.clone()])?
+                false
+            } catch {
+                ExternalStorageError.UndecodableReference => {
+                    let msg = ExternalStorageError.UndecodableReference.message()
+                    let failure = ExternalStorageError.UndecodableReference.to_failure()
+                    msg.contains("TMPRL1106") && failure.message.contains("TMPRL1106")
+                },
+                _ => ?,
+            }
+            assert saw_1106
+        }
+    }
+
+    // 4. Corrupted marked payload (codec decode throws PayloadError) -> TMPRL1106.
+    let corrupted_meta: Map<str, Vec<u8>> = Map.new()
+    corrupted_meta.insert("encoding", std.bytes.of_str("binary/wrapped-test"))
+    corrupted_meta.insert(
+        EXTERNAL_STORAGE_REFERENCE_MARKER_KEY.clone(),
+        std.bytes.of_str(EXTERNAL_STORAGE_REFERENCE_MARKER_VALUE),
+    )
+    let corrupted = Payload {
+        metadata: move corrupted_meta,
+        data: [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+    }
+    provide { DataServices } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            let saw_corrupted_1106 = try {
+                let _ = DataConverter.default().retrieve_external_payloads(context, [move corrupted])?
+                false
+            } catch {
+                ExternalStorageError.UndecodableReference => true,
+                _ => ?,
+            }
+            assert saw_corrupted_1106
+        }
+    }
+
+    // 5. Miscounting codec returning 0 or 2 payloads on marked decode -> TMPRL1106.
+    for count in [0u64, 2u64] {
+        provide { DataServices } {
+            provide { MiscountingTestCodec(count), ExternalStorageDriver.WithMemoryStore(store) } {
+                let saw_miscount_1106 = try {
+                    let _ = DataConverter.default().retrieve_external_payloads(context, [encoded_ref.clone()])?
+                    false
+                } catch {
+                    ExternalStorageError.UndecodableReference => true,
+                    _ => ?,
+                }
+                assert saw_miscount_1106
+            }
+        }
+    }
+
+    // 6. Driver mismatch when reference names a different driver -> DriverMismatch.
+    let other_driver_ref = create_external_storage_reference_payload("other.driver", Map.new(), 10)
+    provide { DataServices } {
+        provide { ExternalStorageDriver.WithMemoryStore(store) } {
+            let saw_mismatch = try {
+                let _ = DataConverter.default().retrieve_external_payloads(context, [move other_driver_ref])?
+                false
+            } catch {
+                ExternalStorageError.DriverMismatch { expected, actual } => {
+                    expected == "memory" && actual == "other.driver"
+                },
+                _ => ?,
+            }
+            assert saw_mismatch
+        }
+    }
+}
+
+// ============================================================================
+// Command-specific SerializationContext reference binding tests
+// ============================================================================
+
+priv fn format_context_binding_tag(context: SerializationContext) -> str {
+    match context {
+        .Unspecified => "unspecified",
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            "wf:${namespace_name}|${workflow_id}|${workflow_type}"
+        },
+        .Activity {
+            namespace_name,
+            workflow_id,
+            workflow_type,
+            activity_id,
+            activity_type,
+            task_queue,
+            is_local,
+        } => {
+            "act:${namespace_name}|${workflow_id}|${workflow_type}|${activity_id}|${activity_type}|${task_queue}|${is_local}"
+        },
+        .Nexus { endpoint, service, operation, is_input } => {
+            "nexus:${endpoint}|${service}|${operation}|${is_input}"
+        },
+    }
+}
+
+/// Context-binding `PayloadCodec` that stamps the exact `SerializationContext` tag
+/// on `encode` and rejects any mismatched `SerializationContext` on `decode` (simulating
+/// per-workflow/per-activity AEAD associated data with `encode_references: true`).
+priv layer ContextBindingTestCodec: PayloadCodec {
+    fn encode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let tag = format_context_binding_tag(context)
+        let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let meta: Map<str, Vec<u8>> = Map.new()
+            meta.insert("encoding", std.bytes.of_str("binary/context-bound-test"))
+            meta.insert("x-bound-ctx", std.bytes.of_str(tag))
+            out.push(Payload {
+                metadata: move meta,
+                data: temporal.proto.encode_payload(payload),
+                external_payloads: [],
+            })
+        }
+        move out
+    }
+
+    fn decode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let expected_tag = format_context_binding_tag(context)
+        let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            if payload.encoding()? == .Some("binary/context-bound-test") {
+                let actual_tag = match payload.metadata.get_view("x-bound-ctx") {
+                    .Some(raw) => std.text.from_utf8_slice(raw.view_of()) catch {
+                        _ => fail PayloadError.CodecError {
+                            codec: "ContextBindingTestCodec",
+                            detail: "malformed x-bound-ctx utf8",
+                        },
+                    },
+                    .None => "",
+                }
+                if actual_tag != expected_tag {
+                    fail PayloadError.CodecError {
+                        codec: "ContextBindingTestCodec",
+                        detail: "context mismatch: encoded='${actual_tag}' vs decode='${expected_tag}'",
+                    }
+                }
+                out.push(temporal.proto.decode_payload(payload.data.view_of())?)
+            } else {
+                out.push(move payload)
+            }
+        }
+        move out
+    }
+}
+
+test "Engine.activate_with_storage binds command external references to child, activity, local-activity, and continue-as-new SerializationContext" {
+    let store = MemoryExternalStore.new()
+    defer MemoryExternalStore.release(move store)
+
+    let storage_converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default()
+            .with_payload_size_threshold(16)
+            .with_encode_references(true),
+    )
+
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide { ContextBindingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig { data_converter: storage_converter },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            let remote_arg = "large-remote-activity-input-bound-to-activity-ctx"
+            let local_arg = "large-local-activity-input-bound-to-local-act-ctx"
+            let child_arg = "large-child-workflow-input-bound-to-child-wf-ctx"
+            let child_memo_val = "large-child-workflow-memo-bound-to-child-wf-ctx"
+            let can_arg = "large-continue-as-new-input-bound-to-can-wf-ctx"
+            let can_memo_val = "large-continue-as-new-memo-bound-to-can-wf-ctx"
+
+            scope {
+                let carrier = fork {
+                    if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+                        let (state, wake_rx, turn_tx, driver) = session.split()
+                        defer temporal.workflow.CarrierDriver.release(move driver)
+                        if driver.await_initialize() {
+                            let view_state = driver.share_state()
+                            let outcome = provide {
+                                temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                                temporal.workflow.View.Live(move view_state),
+                            } {
+                                try {
+                                    let _ = temporal.workflow.start_activity(
+                                        ActivityRef<str, str> { name: "ChargeCard" },
+                                        remote_arg,
+                                        temporal.workflow.ActivityOptions {
+                                            start_to_close_timeout: std.time.seconds(5),
+                                            task_queue: "billing-tq",
+                                        },
+                                    )?
+                                    let _ = temporal.workflow.start_local_activity(
+                                        ActivityRef<str, str> { name: "AuditLog" },
+                                        local_arg,
+                                        temporal.workflow.LocalActivityOptions {
+                                            start_to_close_timeout: std.time.seconds(5),
+                                        },
+                                    )?
+                                    let _ = temporal.workflow.start_child_workflow(
+                                        WorkflowRef<str, str> { name: "ChildStorageWf" },
+                                        child_arg,
+                                        temporal.workflow.ChildWorkflowOptions {
+                                            workflow_id: "wf-child-99",
+                                            namespace_name: "child-ns",
+                                            memo: [memo_set("child-note", child_memo_val)],
+                                        },
+                                    )?
+                                    let _: str = temporal.workflow.continue_as_new_by_name(
+                                        "ContinuedStorageWf",
+                                        can_arg,
+                                        temporal.workflow.ContinueAsNewOptions {
+                                            memo: [memo_set("can-note", can_memo_val)],
+                                        },
+                                    )?
+                                    temporal.workflow.Outcome.completed("unreachable")
+                                } catch {
+                                    Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                        temporal.workflow.Outcome.Failed {
+                                            failure: Failure {
+                                                message: move message,
+                                                source: move source,
+                                                stack_trace: move stack_trace,
+                                                encoded_attributes: move encoded_attributes,
+                                                cause: move cause,
+                                                info: move info,
+                                            },
+                                        },
+                                }
+                            }
+                            driver.finish(move outcome)
+                        } else {
+                            temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+                        }
+                    }
+                }
+                defer std.tasks.Task.join_ok(move carrier)
+
+                let parent_init = temporal.activation.WorkflowActivation {
+                    run_id: "run-parent-ctx",
+                    timestamp_ms: 1_000,
+                    is_replaying: false,
+                    jobs: [
+                        .InitializeWorkflow {
+                            workflow_type: "ParentStorageWf",
+                            workflow_id: "wf-parent-1",
+                            arguments: [],
+                            randomness_seed: 11,
+                            headers: Map.new(),
+                            namespace_name: "prod",
+                            task_queue: "parent-tq",
+                        },
+                    ],
+                }
+                let turn1 = engine.activate_with_storage(parent_init)
+                let .Successful { commands: cmds1, .. } = move turn1 else {
+                    assert false
+                    return
+                }
+                assert cmds1.len() == 3
+
+                // 1. Remote ScheduleActivity: reference & payload bound to Activity context (activity_id="1", task_queue="billing-tq", is_local=false).
+                let .ScheduleActivity { activity_id: rem_id, arguments: rem_args, .. } = cmds1[0].clone() else {
+                    assert false
+                    return
+                }
+                assert rem_id == "1"
+                assert rem_args.len() == 1
+                assert is_marked_external_storage_reference(rem_args[0])
+                let expected_rem_context = SerializationContext.Activity {
+                    namespace_name: "prod",
+                    workflow_id: "wf-parent-1",
+                    workflow_type: "ParentStorageWf",
+                    activity_id: "1",
+                    activity_type: "ChargeCard",
+                    task_queue: "billing-tq",
+                    is_local: false,
+                }
+                let decoded_rem = storage_converter.from_payload_with_storage<str>(
+                    expected_rem_context,
+                    rem_args[0].clone(),
+                )?
+                assert decoded_rem == remote_arg
+
+                // Verify parent workflow context is rejected with TMPRL1106 (proving reference was NOT encoded with parent context).
+                let parent_context = SerializationContext.Workflow {
+                    namespace_name: "prod",
+                    workflow_id: "wf-parent-1",
+                    workflow_type: "ParentStorageWf",
+                }
+                let rem_wrong_context_1106 = try {
+                    let _ = storage_converter.retrieve_external_payloads(parent_context, [rem_args[0].clone()])?
+                    false
+                } catch {
+                    ExternalStorageError.UndecodableReference => true,
+                    _ => ?,
+                }
+                assert rem_wrong_context_1106
+
+                // 2. ScheduleLocalActivity: reference & payload bound to LocalActivity context (activity_id="2", task_queue="parent-tq", is_local=true).
+                let .ScheduleLocalActivity { activity_id: loc_id, arguments: loc_args, .. } = cmds1[1].clone() else {
+                    assert false
+                    return
+                }
+                assert loc_id == "2"
+                assert loc_args.len() == 1
+                assert is_marked_external_storage_reference(loc_args[0])
+                let expected_loc_context = SerializationContext.Activity {
+                    namespace_name: "prod",
+                    workflow_id: "wf-parent-1",
+                    workflow_type: "ParentStorageWf",
+                    activity_id: "2",
+                    activity_type: "AuditLog",
+                    task_queue: "parent-tq",
+                    is_local: true,
+                }
+                let decoded_loc = storage_converter.from_payload_with_storage<str>(
+                    expected_loc_context,
+                    loc_args[0].clone(),
+                )?
+                assert decoded_loc == local_arg
+
+                // 3. StartChildWorkflowExecution: input + memo bound to child's Workflow context; feed directly into child Engine.activate_with_storage!
+                let .StartChildWorkflowExecution {
+                    namespace_name: c_ns,
+                    workflow_id: c_id,
+                    workflow_type: c_type,
+                    input: c_input,
+                    memo: c_memo,
+                    ..
+                } = cmds1[2].clone() else {
+                    assert false
+                    return
+                }
+                assert c_ns == "child-ns"
+                assert c_id == "wf-child-99"
+                assert c_type == "ChildStorageWf"
+                assert c_input.len() == 1
+                assert is_marked_external_storage_reference(c_input[0])
+                let .Some(c_memo_ref) = c_memo.get_cloned("child-note") else {
+                    assert false
+                    return
+                }
+                assert is_marked_external_storage_reference(c_memo_ref)
+
+                let child_resolved = temporal.workflow.retrieve_activation_external_payloads(
+                    storage_converter,
+                    SerializationContext.Unspecified,
+                    temporal.activation.WorkflowActivation {
+                        run_id: "child-run-1",
+                        timestamp_ms: 1_500,
+                        is_replaying: false,
+                        jobs: [
+                            .InitializeWorkflow {
+                                workflow_type: c_type.clone(),
+                                workflow_id: c_id.clone(),
+                                arguments: c_input,
+                                randomness_seed: 1,
+                                headers: Map.new(),
+                                namespace_name: c_ns.clone(),
+                                task_queue: "parent-tq",
+                                memo: c_memo,
+                            },
+                        ],
+                    },
+                )?
+                let expected_child_context = SerializationContext.Workflow {
+                    namespace_name: "child-ns",
+                    workflow_id: "wf-child-99",
+                    workflow_type: "ChildStorageWf",
+                }
+                if child_resolved.jobs[0] is .InitializeWorkflow { arguments: c_res_args, memo: c_res_memo, .. } {
+                    assert storage_converter.from_payload<str>(expected_child_context, c_res_args[0].clone())? == child_arg
+                    let .Some(c_res_note) = c_res_memo.get_cloned("child-note") else {
+                        assert false
+                        return
+                    }
+                    assert storage_converter.from_payload<str>(expected_child_context, c_res_note)? == child_memo_val
+                } else {
+                    assert false
+                }
+
+                // 4. Turn 2: ResolveChildWorkflowExecutionStart -> triggers ContinueAsNewWorkflowExecution bound to ContinuedStorageWf!
+                let turn2 = engine.activate_with_storage(temporal.activation.WorkflowActivation {
+                    run_id: "run-parent-ctx",
+                    timestamp_ms: 2_000,
+                    is_replaying: false,
+                    jobs: [
+                        .ResolveChildWorkflowExecutionStart {
+                            seq: 1,
+                            status: .Succeeded { run_id: "child-run-1" },
+                        },
+                    ],
+                })
+                let .Successful { commands: cmds2, .. } = move turn2 else {
+                    assert false
+                    return
+                }
+                assert cmds2.len() == 1
+                let .ContinueAsNewWorkflowExecution {
+                    workflow_type: can_type,
+                    arguments: can_args,
+                    memo: can_memo,
+                    ..
+                } = cmds2[0].clone() else {
+                    assert false
+                    return
+                }
+                assert can_type == "ContinuedStorageWf"
+                assert can_args.len() == 1
+                assert is_marked_external_storage_reference(can_args[0])
+
+                let can_resolved = temporal.workflow.retrieve_activation_external_payloads(
+                    storage_converter,
+                    SerializationContext.Unspecified,
+                    temporal.activation.WorkflowActivation {
+                        run_id: "run-continued-2",
+                        timestamp_ms: 2_500,
+                        is_replaying: false,
+                        jobs: [
+                            .InitializeWorkflow {
+                                workflow_type: can_type,
+                                workflow_id: "wf-parent-1",
+                                arguments: can_args,
+                                randomness_seed: 2,
+                                headers: Map.new(),
+                                namespace_name: "prod",
+                                task_queue: "parent-tq",
+                                memo: can_memo,
+                            },
+                        ],
+                    },
+                )?
+                let expected_can_context = SerializationContext.Workflow {
+                    namespace_name: "prod",
+                    workflow_id: "wf-parent-1",
+                    workflow_type: "ContinuedStorageWf",
+                }
+                if can_resolved.jobs[0] is .InitializeWorkflow { arguments: can_res_args, memo: can_res_memo, .. } {
+                    assert storage_converter.from_payload<str>(expected_can_context, can_res_args[0].clone())? == can_arg
+                    let .Some(can_res_note) = can_res_memo.get_cloned("can-note") else {
+                        assert false
+                        return
+                    }
+                    assert storage_converter.from_payload<str>(expected_can_context, can_res_note)? == can_memo_val
+                } else {
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// WorkerConfig.storage_drivers validation test
+// ============================================================================
+
+test "WorkerConfig.validate accepts non-empty storage_drivers and rejects empty entries" {
+    let valid = WorkerConfig {
+        namespace_name: "default",
+        task_queue: "storage-q",
+        storage_drivers: ["memory", "aws.s3driver"],
+    }
+    valid.validate()?
+
+    let invalid = WorkerConfig {
+        namespace_name: "default",
+        task_queue: "storage-q",
+        storage_drivers: ["memory", ""],
+    }
+    let rejected = try {
+        invalid.validate()?
+        false
+    } catch {
+        CoreError.InvalidConfig { detail } => detail.contains("storage_drivers"),
+        _ => ?,
+    }
+    assert rejected
+}
+
+// ============================================================================
+// Property fuzz test (`std.Tape`)
+// ============================================================================
+
+@tag("property")
+test "property external storage and Payload.external_payloads round-trip losslessly" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let encode_refs = random.pick(2) == 1
+    let threshold = random.pick(96)
+    let payload_count = random.pick(4) + 1
+    let payloads: Vec<Payload> = Vec.with_capacity(payload_count)
+
+    for _ in 0..payload_count {
+        let len = random.pick(140)
+        let data: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0..len {
+            data.push(random.pick(256).to_u8())
+        }
+        let detail_count = random.pick(3)
+        let ext: Vec<ExternalPayloadDetails> = Vec.with_capacity(detail_count)
+        for _ in 0..detail_count {
+            let signed_size = random.pick(1_000_000).to_i64() - 500
+            ext.push(ExternalPayloadDetails { size_bytes: signed_size })
+        }
+        let meta: Map<str, Vec<u8>> = Map.new()
+        meta.insert("encoding", std.bytes.of_str("binary/plain"))
+        let payload = Payload {
+            metadata: move meta,
+            data: move data,
+            external_payloads: move ext,
+        }
+        // Verify field 3 proto3 wire round-trip and exact wire size.
+        let wire = temporal.proto.encode_payload(payload)
+        assert temporal.proto.encoded_payload_size(payload) == wire.len()
+        let decoded = temporal.proto.decode_payload(wire.view_of())?
+        assert decoded == payload
+        payloads.push(move payload)
+    }
+
+    let converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default()
+            .with_payload_size_threshold(threshold)
+            .with_encode_references(encode_refs),
+    )
+    let context = storage_test_workflow_context()
+
+    provide { DataServices } {
+        provide { WrappingTestCodec, ExternalStorageDriver.Memory } {
+            let stored = converter.store_external_payloads(context, payloads.clone())?
+            assert stored.len() == payloads.len()
+            for i in 0..payloads.len() {
+                if payloads[i].encoded_size() >= threshold {
+                    if encode_refs {
+                        assert is_marked_external_storage_reference(stored[i])
+                    } else {
+                        assert is_plain_external_storage_reference(stored[i])
+                    }
+                    assert stored[i].external_payloads.len() == 1
+                    assert stored[i].external_payloads[0].size_bytes == payloads[i].encoded_size().to_i64()
+                } else {
+                    assert stored[i] == payloads[i]
+                }
+            }
+            let wire_stored = temporal.proto.encode_payloads(stored)
+            assert temporal.proto.encoded_payloads_size(stored) == wire_stored.len()
+            let decoded_stored = temporal.proto.decode_payloads(wire_stored.view_of())?
+            let retrieved = converter.retrieve_external_payloads(context, move decoded_stored)?
+            assert retrieved == payloads
+        }
+    }
+}
+
+test "parse_external_storage_reference accepts snake_case aliases and clears claimData on null" {
+    let snake = Payload.proto_json(
+        EXTERNAL_STORAGE_REFERENCE_MESSAGE_TYPE,
+        "{\"driver_name\":\"aws.s3driver\",\"claim_data\":{\"bucket\":\"b1\",\"key\":\"k1\"}}",
+    )
+    let parsed_snake = parse_external_storage_reference(snake)?
+    assert parsed_snake.driver_name == "aws.s3driver"
+    assert parsed_snake.claim_data.len() == 2
+    assert parsed_snake.claim_data.get_cloned("bucket") == .Some("b1")
+    assert parsed_snake.claim_data.get_cloned("key") == .Some("k1")
+
+    let cleared = Payload.proto_json(
+        EXTERNAL_STORAGE_REFERENCE_MESSAGE_TYPE,
+        "{\"driverName\":\"memory\",\"claimData\":{\"sha256\":\"abc\"},\"claimData\":null}",
+    )
+    let parsed_cleared = parse_external_storage_reference(cleared)?
+    assert parsed_cleared.driver_name == "memory"
+    assert parsed_cleared.claim_data.is_empty()
+}

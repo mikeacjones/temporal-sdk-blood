@@ -1,0 +1,677 @@
+/// Standalone `@derive(temporal.Data)` compile-time deriver and JSON-value
+/// bridging helpers (`data_to_json_value`, `data_from_json_value`).
+///
+/// Enables `@derive(temporal.Data)` on user structs and enums (unit, 1-tuple,
+/// multi-tuple, and record variants, nested structs, field defaults, omitted
+/// `Option<T>` fields, and `Bytes`) with ZERO `std.Json` requirement while
+/// preserving exact RFC 8259 JSON compatibility with `std.Json`.
+namespace temporal
+
+priv const PROTO_TYPE_SENTINEL: str = "__temporal_proto_type"
+priv const PROTO_JSON_SENTINEL: str = "__temporal_proto_json"
+priv const PROTO_BYTES_SENTINEL: str = "__temporal_proto_bytes"
+
+priv fn bytes_to_json_list(bytes: [u8]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for byte in bytes {
+        std.buf.push(mut items, std.json.Value.from_u64(byte.to_u64()))
+    }
+    .List { items: move items }
+}
+
+priv fn json_list_to_bytes(items: [std.json.Value]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(items.len())
+    for item in items {
+        let .Some(n) = item.as_u64() else {
+            return .None
+        }
+        if n > 255 {
+            return .None
+        }
+        out.push(n.to_u8())
+    }
+    .Some(move out)
+}
+
+/// Convert any [[Data]] value into a structured `std.json.Value` for recursive
+/// composition inside `@derive(temporal.Data)` structs, enums, `Vec<T>`, `Option<T>`,
+/// and `Map<str, T>`.
+pub fn data_to_json_value<T: Data>(value: T) -> std.json.Value {
+    match T.to_payload_value(value) {
+        .Null => .Null,
+        .Json { data } => {
+            try { std.json.decode_bytes<std.json.Value>(data.view_of())? } catch {
+                std.json.Bad { .. } => .Null,
+            }
+        },
+        .Bytes { data } => bytes_to_json_list(data.view_of()),
+        .Proto { message_type, format, data } => {
+            let keys = std.buf.one<str>(PROTO_TYPE_SENTINEL.clone())
+            let values = std.buf.one<std.json.Value>(.Str { value: move message_type })
+            match format {
+                .Json => {
+                    std.buf.push(mut keys, PROTO_JSON_SENTINEL.clone())
+                    let parsed = try {
+                        std.json.decode_bytes<std.json.Value>(data.view_of())?
+                    } catch {
+                        std.json.Bad { .. } => .Null,
+                    }
+                    std.buf.push(mut values, move parsed)
+                },
+                .Binary => {
+                    std.buf.push(mut keys, PROTO_BYTES_SENTINEL.clone())
+                    std.buf.push(mut values, bytes_to_json_list(data.view_of()))
+                },
+            }
+            .Object { keys: move keys, values: move values }
+        },
+        .Raw { payload } => {
+            let is_json = match try payload.encoding() {
+                .Ok(.Some(enc)) => enc == "json/plain",
+                _ => false,
+            }
+            if is_json {
+                try { std.json.decode_bytes<std.json.Value>(payload.data.view_of())? } catch {
+                    std.json.Bad { .. } => bytes_to_json_list(payload.data.view_of()),
+                }
+            } else {
+                bytes_to_json_list(payload.data.view_of())
+            }
+        },
+        .Custom { data, .. } => bytes_to_json_list(data.view_of()),
+    }
+}
+
+priv fn try_decode_proto_sentinel(
+    keys: [str],
+    values: [std.json.Value],
+) -> Option<PayloadValue> {
+    if keys.len() != 2 || values.len() != 2 || keys[0] != PROTO_TYPE_SENTINEL {
+        return .None
+    }
+    let .Str { value: message_type } = values[0] else {
+        return .None
+    }
+    if keys[1] == PROTO_JSON_SENTINEL {
+        return .Some(.Proto {
+            message_type: message_type.clone(),
+            format: .Json,
+            data: std.bytes.of_str(std.json.encode(values[1])),
+        })
+    }
+    if keys[1] == PROTO_BYTES_SENTINEL {
+        if values[1] is .List { items } {
+            if json_list_to_bytes(items.view_of()) is .Some(raw) {
+                return .Some(.Proto {
+                    message_type: message_type.clone(),
+                    format: .Binary,
+                    data: move raw,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Reconstruct any [[Data]] value from a structured `std.json.Value`.
+pub fn data_from_json_value<T: Data>(value: std.json.Value) -> T from {} fails { PayloadError } {
+    if value is .Null {
+        let null_attempt = try T.from_payload_value(.Null)
+        match move null_attempt {
+            .Ok(decoded) => return move decoded,
+            .Err(_) => return T.from_payload_value(PayloadValue.json_raw("null"))?,
+        }
+    }
+    if value is .Object { keys, values } {
+        if try_decode_proto_sentinel(keys.view_of(), values.view_of()) is .Some(proto_pv) {
+            return T.from_payload_value(proto_pv)?
+        }
+    }
+    let json_pv = PayloadValue.json_raw(std.json.encode(value))
+    let json_attempt = try T.from_payload_value(json_pv)
+    match move json_attempt {
+        .Ok(decoded) => move decoded,
+        .Err(.UnsupportedEncoding { encoding }) if encoding == "json/plain" => {
+            if value is .List { items } {
+                if json_list_to_bytes(items.view_of()) is .Some(raw) {
+                    return T.from_payload_value(.Bytes { data: move raw })?
+                }
+            }
+            fail PayloadError.UnsupportedEncoding { encoding }
+        },
+        .Err(err) => fail move err,
+    }
+}
+
+/// Helper builder called by code emitted from `@derive(temporal.Data)`.
+pub struct DataObjectBuilder {
+    priv keys: buf<str>
+    priv values: buf<std.json.Value>
+}
+
+/// Create an empty [[DataObjectBuilder]].
+pub fn DataObjectBuilder.new() -> DataObjectBuilder {
+    DataObjectBuilder {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+}
+
+/// Append a field `(key, value)` encoded via [[Data]] to `builder`.
+pub fn DataObjectBuilder.push<T: Data>(
+    mut builder: DataObjectBuilder,
+    key: str,
+    value: T,
+) {
+    std.buf.push(mut builder.keys, key.clone())
+    std.buf.push(mut builder.values, data_to_json_value(value))
+}
+
+/// Finish building a struct JSON [[PayloadValue]].
+pub fn DataObjectBuilder.finish_payload(move builder: DataObjectBuilder) -> PayloadValue {
+    let obj = std.json.Value.Object {
+        keys: move builder.keys,
+        values: move builder.values,
+    }
+    PayloadValue.json_raw(std.json.encode(obj))
+}
+
+/// Finish building a tagged non-unit enum variant JSON [[PayloadValue]] matching
+/// `std.Json`'s `{"VariantName":{...}}` wire representation.
+pub fn DataObjectBuilder.finish_variant_payload(
+    move builder: DataObjectBuilder,
+    variant: str,
+) -> PayloadValue {
+    let inner = std.json.Value.Object {
+        keys: move builder.keys,
+        values: move builder.values,
+    }
+    let outer = std.json.Value.Object {
+        keys: std.buf.one<str>(variant.clone()),
+        values: std.buf.one<std.json.Value>(move inner),
+    }
+    PayloadValue.json_raw(std.json.encode(outer))
+}
+
+/// Encode a unit enum variant matching `std.Json`'s `"VariantName"` wire representation.
+pub fn data_unit_variant_payload(variant: str) -> PayloadValue {
+    PayloadValue.from_json(variant)
+}
+
+/// Helper reader called by code emitted from `@derive(temporal.Data)`.
+pub struct DataObjectReader {
+    priv fields: Map<str, std.json.Value>
+}
+
+/// Parse a `std.json.Value` (which must be an `.Object`) into a [[DataObjectReader]].
+pub fn DataObjectReader.from_json_value(
+    value: std.json.Value,
+) -> DataObjectReader fails { PayloadError } {
+    let .Object { keys, values } = value else {
+        fail PayloadError.InvalidJson { detail: "expected JSON object" }
+    }
+    let map: Map<str, std.json.Value> = Map.new()
+    for i in 0..keys.len() {
+        map.insert(keys[i].clone(), values[i].clone())
+    }
+    DataObjectReader { fields: move map }
+}
+
+/// Parse a `json/plain` [[PayloadValue]] object into a [[DataObjectReader]].
+pub fn DataObjectReader.from_payload(
+    value: PayloadValue,
+) -> DataObjectReader fails { PayloadError } {
+    let json_val = payload_value_to_json<std.json.Value>(value)?
+    DataObjectReader.from_json_value(json_val)?
+}
+
+/// Return whether `reader` contains a member named `key`.
+pub fn DataObjectReader.has(reader: DataObjectReader, key: str) -> bool {
+    reader.fields.contains(key)
+}
+
+/// Return whether `reader` contains a non-`null` JSON member named `key`
+/// (treating both absent keys and explicit `null` values as omitted per proto3-JSON).
+pub fn DataObjectReader.has_non_null(reader: DataObjectReader, key: str) -> bool {
+    match reader.fields.get_view(key) {
+        .Some(.Null) | .None => false,
+        .Some(_) => true,
+    }
+}
+
+/// Return a cloned `std.json.Value` for member `key` if present.
+pub fn DataObjectReader.get_json_value(
+    reader: DataObjectReader,
+    key: str,
+) -> Option<std.json.Value> {
+    reader.fields.get_cloned(key)
+}
+
+/// Decode required member `key` via [[Data]], failing `PayloadError.InvalidJson` if absent.
+pub fn DataObjectReader.get_required<T: Data>(
+    reader: DataObjectReader,
+    key: str,
+) -> T from {} fails { PayloadError } {
+    let .Some(raw) = reader.fields.get_cloned(key) else {
+        fail PayloadError.InvalidJson { detail: "missing required field '${key}'" }
+    }
+    data_from_json_value<T>(raw)?
+}
+
+/// Decode an omitted `Option<T>` field as `.None`.
+pub fn data_default_none<T: Data>() -> T from {} fails { PayloadError } {
+    data_from_json_value<T>(.Null)?
+}
+
+/// Decode an omitted `Vec<T>` field with a computed default as `[]`.
+pub fn data_default_empty_vec<T: Data>() -> T from {} fails { PayloadError } {
+    data_from_json_value<T>(.List { items: std.buf.new<std.json.Value>() })?
+}
+
+/// Decode an omitted `Map<str, T>` field with a computed default as `{}`.
+pub fn data_default_empty_map<T: Data>() -> T from {} fails { PayloadError } {
+    data_from_json_value<T>(.Object {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    })?
+}
+
+/// Decoded outer enum discriminant tag and payload value for `@derive(temporal.Data)`.
+pub struct DecodedEnumTag {
+    pub tag: str
+    pub fields: std.json.Value
+}
+
+/// Decode a `json/plain` enum [[PayloadValue]] into its discriminant `tag` and inner value.
+pub fn decode_enum_tag(value: PayloadValue) -> DecodedEnumTag fails { PayloadError } {
+    let json_val = payload_value_to_json<std.json.Value>(value)?
+    match move json_val {
+        .Str { value: tag } => DecodedEnumTag { tag: move tag, fields: .Null },
+        .Object { keys, values } => {
+            if keys.len() != 1 || values.len() != 1 {
+                fail PayloadError.InvalidJson {
+                    detail: "expected single-entry enum object, got ${keys.len()} entries",
+                }
+            }
+            DecodedEnumTag {
+                tag: keys[0].clone(),
+                fields: values[0].clone(),
+            }
+        },
+        _ => fail PayloadError.InvalidJson {
+            detail: "expected enum tag string or single-entry object",
+        },
+    }
+}
+
+/// Construct a `PayloadError.InvalidJson` for an unknown enum variant tag.
+pub fn fail_unknown_enum_variant(enum_name: str, tag: str) -> PayloadError {
+    PayloadError.InvalidJson {
+        detail: "unknown variant '${tag}' for enum ${enum_name}",
+    }
+}
+
+// ============================================================================
+// Standalone `@derive(temporal.Data)` compile-time deriver
+// ============================================================================
+
+// `uses` index layout on `trait Data`:
+// 0: DataObjectBuilder.new
+// 1: DataObjectBuilder.push
+// 2: DataObjectBuilder.finish_payload
+// 3: DataObjectBuilder.finish_variant_payload
+// 4: data_unit_variant_payload
+// 5: DataObjectReader.from_payload
+// 6: DataObjectReader.from_json_value
+// 7: DataObjectReader.has
+// 8: DataObjectReader.get_required
+// 9: data_default_none
+// 10: decode_enum_tag
+// 11: fail_unknown_enum_variant
+// 12: DataObjectBuilder (struct)
+// 13: DataObjectReader (struct)
+// 14: DecodedEnumTag (struct)
+// 15: data_default_empty_vec
+// 16: data_default_empty_map
+
+priv fn emit_field_decode_expr(
+    mut builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    reader_local: str,
+    field: std.meta.Field,
+) -> std.meta.Expr {
+    let reader_expr = std.meta.local(mut builder, reader_local)
+    let key_expr = std.meta.str_lit(mut builder, field.name)
+    let get_call = std.meta.push_expr(mut builder, .Call {
+        callee: schema.uses[8],
+        type_args: [field.ty],
+        has_member: false,
+        member: "",
+        args: [
+            std.meta.read_arg(reader_expr),
+            std.meta.read_arg(key_expr),
+        ],
+    })
+    let required_expr = std.meta.push_expr(mut builder, .Propagate { value: get_call })
+
+    // Determine fallback expression if the field is absent from JSON.
+    let fallback_opt: Option<std.meta.Expr> = match field.default {
+        .Literal { value } => .Some(std.meta.push_expr(mut builder, .Lit { lit: value.clone() })),
+        .Required | .Computed => {
+            if std.meta.is_instance(schema, field.ty, "std.Option", 1) {
+                let call = std.meta.push_expr(mut builder, .Call {
+                    callee: schema.uses[9],
+                    type_args: [field.ty],
+                    has_member: false,
+                    member: "",
+                    args: [],
+                })
+                .Some(std.meta.push_expr(mut builder, .Propagate { value: call }))
+            } else if field.default is .Computed && std.meta.is_instance(schema, field.ty, "std.Vec", 1) {
+                let call = std.meta.push_expr(mut builder, .Call {
+                    callee: schema.uses[15],
+                    type_args: [field.ty],
+                    has_member: false,
+                    member: "",
+                    args: [],
+                })
+                .Some(std.meta.push_expr(mut builder, .Propagate { value: call }))
+            } else if field.default is .Computed && std.meta.is_instance(schema, field.ty, "std.Map", 2) {
+                let call = std.meta.push_expr(mut builder, .Call {
+                    callee: schema.uses[16],
+                    type_args: [field.ty],
+                    has_member: false,
+                    member: "",
+                    args: [],
+                })
+                .Some(std.meta.push_expr(mut builder, .Propagate { value: call }))
+            } else {
+                .None
+            }
+        },
+    }
+
+    let .Some(fallback_expr) = fallback_opt else {
+        return required_expr
+    }
+    let reader_expr2 = std.meta.local(mut builder, reader_local)
+    let key_expr2 = std.meta.str_lit(mut builder, field.name)
+    let has_call = std.meta.push_expr(mut builder, .Call {
+        callee: schema.uses[7],
+        type_args: [],
+        has_member: false,
+        member: "",
+        args: [
+            std.meta.read_arg(reader_expr2),
+            std.meta.read_arg(key_expr2),
+        ],
+    })
+    std.meta.if_expr(mut builder, has_call, required_expr, fallback_expr)
+}
+
+priv fn emit_encode_object_body(
+    mut builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    fields: Vec<std.meta.Field>,
+    field_exprs: Vec<std.meta.Expr>,
+    variant_name: Option<str>,
+) -> std.meta.Expr {
+    let builder_ty = std.meta.named_ty(mut builder, schema.uses[12])
+    let new_call = std.meta.push_expr(mut builder, .Call {
+        callee: schema.uses[0],
+        type_args: [],
+        has_member: false,
+        member: "",
+        args: [],
+    })
+    let stmts: Vec<std.meta.Expr> = Vec.with_capacity(fields.len())
+    for i in 0..fields.len() {
+        let b_ref = std.meta.local(mut builder, "__data_obj")
+        let key_lit = std.meta.str_lit(mut builder, fields[i].name)
+        let push_call = std.meta.push_expr(mut builder, .Call {
+            callee: schema.uses[1],
+            type_args: [fields[i].ty],
+            has_member: false,
+            member: "",
+            args: [
+                std.meta.inout_arg(b_ref),
+                std.meta.read_arg(key_lit),
+                std.meta.read_arg(field_exprs[i]),
+            ],
+        })
+        stmts.push(push_call)
+    }
+    let b_final = std.meta.local(mut builder, "__data_obj")
+    let finish_call = match variant_name {
+        .Some(vname) => {
+            let v_lit = std.meta.str_lit(mut builder, vname)
+            std.meta.push_expr(mut builder, .Call {
+                callee: schema.uses[3],
+                type_args: [],
+                has_member: false,
+                member: "",
+                args: [
+                    std.meta.CallArg { convention: .Move, value: b_final },
+                    std.meta.read_arg(v_lit),
+                ],
+            })
+        },
+        .None => std.meta.push_expr(mut builder, .Call {
+            callee: schema.uses[2],
+            type_args: [],
+            has_member: false,
+            member: "",
+            args: [std.meta.CallArg { convention: .Move, value: b_final }],
+        }),
+    }
+    let body = std.meta.block_tail(mut builder, stmts, finish_call)
+    std.meta.let_expr(mut builder, "__data_obj", builder_ty, new_call, body)
+}
+
+priv fn emit_decode_fields_into(
+    mut builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    reader_local: str,
+    fields: Vec<std.meta.Field>,
+    final_expr: std.meta.Expr,
+) -> std.meta.Expr {
+    let acc = final_expr
+    let i = fields.len()
+    while i > 0 {
+        i -= 1
+        let field_local = std.meta.numbered("__df_", i)
+        let decode_val = emit_field_decode_expr(mut builder, schema, reader_local, fields[i])
+        acc = std.meta.let_expr(mut builder, field_local, fields[i].ty, decode_val, acc)
+    }
+    acc
+}
+
+/// Compile-time deriver for standalone `@derive(temporal.Data)` on non-linear,
+/// non-generic structs and enums (zero `std.Json` required).
+pub fn derive_data(schema: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(schema)?
+        std.meta.check_target_non_generic(schema, "temporal.Data")?
+    } catch {
+        refused => return .Refuse { field: refused.field, reason: refused.reason },
+    }
+    let target_info = std.meta.def_info(schema, schema.target)
+    let builder = std.meta.builder(schema)
+    let reader_ty = std.meta.named_ty(mut builder, schema.uses[13])
+    let tag_ty = std.meta.named_ty(mut builder, schema.uses[14])
+
+    match target_info.shape {
+        .Struct { fields, .. } => {
+            let p_to = std.meta.param(mut builder, 0)
+            let field_exprs: Vec<std.meta.Expr> = Vec.with_capacity(fields.len())
+            for field in fields {
+                field_exprs.push(std.meta.field_expr(mut builder, p_to, field.name))
+            }
+            let to_body = emit_encode_object_body(
+                mut builder,
+                schema,
+                fields,
+                field_exprs,
+                .None,
+            )
+
+            let p_from = std.meta.param(mut builder, 0)
+            let reader_call = std.meta.push_expr(mut builder, .Call {
+                callee: schema.uses[5],
+                type_args: [],
+                has_member: false,
+                member: "",
+                args: [std.meta.read_arg(p_from)],
+            })
+            let reader_ok = std.meta.push_expr(mut builder, .Propagate { value: reader_call })
+
+            let inits: Vec<std.meta.FieldInit> = Vec.with_capacity(fields.len())
+            for i in 0..fields.len() {
+                let loc = std.meta.local(mut builder, std.meta.numbered("__df_", i))
+                inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: loc })
+            }
+            let struct_expr = std.meta.push_expr(mut builder, .StructInit {
+                ty: schema.target,
+                type_args: [],
+                fields: move inits,
+            })
+            let decoded_fields = emit_decode_fields_into(
+                mut builder,
+                schema,
+                "__data_rdr",
+                fields,
+                struct_expr,
+            )
+            let from_body = std.meta.let_expr(mut builder, "__data_rdr", reader_ty, reader_ok, decoded_fields)
+
+            std.meta.emit(builder, [
+                std.meta.ImplFn { name: "to_payload_value", overflow: .Default, body: to_body },
+                std.meta.ImplFn { name: "from_payload_value", overflow: .Default, body: from_body },
+            ])
+        },
+        .Enum { variants, .. } => {
+            // Encode arm per variant
+            let to_arms: Vec<std.meta.MatchArm> = Vec.with_capacity(variants.len())
+            for variant in variants {
+                let pat = std.meta.variant_bind_pat(
+                    mut builder,
+                    schema.target,
+                    variant.name,
+                    "__ev",
+                    variant.fields,
+                )
+                let arm_body = if variant.fields.is_empty() {
+                    let v_lit = std.meta.str_lit(mut builder, variant.name)
+                    std.meta.push_expr(mut builder, .Call {
+                        callee: schema.uses[4],
+                        type_args: [],
+                        has_member: false,
+                        member: "",
+                        args: [std.meta.read_arg(v_lit)],
+                    })
+                } else {
+                    let ops = std.meta.local_ops("__ev", variant.fields)
+                    let f_exprs: Vec<std.meta.Expr> = Vec.with_capacity(ops.len())
+                    for op in ops {
+                        f_exprs.push(std.meta.read_op(mut builder, op))
+                    }
+                    emit_encode_object_body(
+                        mut builder,
+                        schema,
+                        variant.fields,
+                        f_exprs,
+                        .Some(variant.name.clone()),
+                    )
+                }
+                to_arms.push(std.meta.arm(mut builder, pat, arm_body))
+            }
+            let p_to = std.meta.param(mut builder, 0)
+            let to_body = std.meta.match_expr(mut builder, p_to, to_arms)
+
+            // Decode arm per variant
+            let p_from = std.meta.param(mut builder, 0)
+            let tag_call = std.meta.push_expr(mut builder, .Call {
+                callee: schema.uses[10],
+                type_args: [],
+                has_member: false,
+                member: "",
+                args: [std.meta.read_arg(p_from)],
+            })
+            let tag_ok = std.meta.push_expr(mut builder, .Propagate { value: tag_call })
+
+            let from_arms: Vec<std.meta.MatchArm> = Vec.with_capacity(variants.len() + 1)
+            for variant in variants {
+                let pat = std.meta.str_pat(mut builder, variant.name)
+                let arm_body = if variant.fields.is_empty() {
+                    std.meta.enum_unit(mut builder, schema.target, variant.name)
+                } else {
+                    let tag_local = std.meta.local(mut builder, "__data_tag")
+                    let fields_val = std.meta.field_expr(mut builder, tag_local, "fields")
+                    let rdr_call = std.meta.push_expr(mut builder, .Call {
+                        callee: schema.uses[6],
+                        type_args: [],
+                        has_member: false,
+                        member: "",
+                        args: [std.meta.read_arg(fields_val)],
+                    })
+                    let rdr_ok = std.meta.push_expr(mut builder, .Propagate { value: rdr_call })
+
+                    let inits: Vec<std.meta.FieldInit> = Vec.with_capacity(variant.fields.len())
+                    for i in 0..variant.fields.len() {
+                        let loc = std.meta.local(mut builder, std.meta.numbered("__df_", i))
+                        inits.push(std.meta.FieldInit { name: variant.fields[i].name.clone(), value: loc })
+                    }
+                    let ctor_expr = if variant.positional {
+                        std.meta.positional_variant(mut builder, schema.target, variant.name, inits)
+                    } else {
+                        std.meta.push_expr(mut builder, .EnumInit {
+                            ty: schema.target,
+                            type_args: [],
+                            variant: variant.name.clone(),
+                            fields: move inits,
+                        })
+                    }
+                    let decoded_fields = emit_decode_fields_into(
+                        mut builder,
+                        schema,
+                        "__data_rdr",
+                        variant.fields,
+                        ctor_expr,
+                    )
+                    std.meta.let_expr(mut builder, "__data_rdr", reader_ty, rdr_ok, decoded_fields)
+                }
+                from_arms.push(std.meta.arm(mut builder, pat, arm_body))
+            }
+
+            let unknown_pat = std.meta.bind_pat(mut builder, "__unknown_tag")
+            let enum_name_lit = std.meta.str_lit(mut builder, target_info.name)
+            let unknown_local = std.meta.local(mut builder, "__unknown_tag")
+            let err_call = std.meta.push_expr(mut builder, .Call {
+                callee: schema.uses[11],
+                type_args: [],
+                has_member: false,
+                member: "",
+                args: [
+                    std.meta.read_arg(enum_name_lit),
+                    std.meta.read_arg(unknown_local),
+                ],
+            })
+            let fail_expr = std.meta.push_expr(mut builder, .Fail { value: err_call })
+            from_arms.push(std.meta.arm(mut builder, unknown_pat, fail_expr))
+
+            let tag_local_for_match = std.meta.local(mut builder, "__data_tag")
+            let tag_str_expr = std.meta.field_expr(mut builder, tag_local_for_match, "tag")
+            let match_tag = std.meta.match_expr(mut builder, tag_str_expr, from_arms)
+            let from_body = std.meta.let_expr(mut builder, "__data_tag", tag_ty, tag_ok, match_tag)
+
+            std.meta.emit(builder, [
+                std.meta.ImplFn { name: "to_payload_value", overflow: .Default, body: to_body },
+                std.meta.ImplFn { name: "from_payload_value", overflow: .Default, body: from_body },
+            ])
+        },
+        _ => .Refuse {
+            field: "",
+            reason: "@derive(temporal.Data) requires a struct or enum declaration",
+        },
+    }
+}

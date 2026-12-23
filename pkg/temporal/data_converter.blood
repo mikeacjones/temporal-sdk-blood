@@ -1,0 +1,698 @@
+/// Unified Temporal `DataConverter` pipeline facade composing `PayloadConverter`,
+/// `PayloadCodec`, `FailureConverter`, `PayloadSizeLimits`, and `std.Log.warn`.
+namespace temporal
+
+/// Default bundle of Temporal serialization and logging layers for `provide` blocks.
+///
+/// Individual layers (such as a custom `PayloadCodec` or `PayloadConverter`) can be
+/// stacked directly after `DataServices` in the same `provide { DataServices, MyCodec }`.
+pub bundle DataServices = {
+    PayloadConverter.Default,
+    PayloadCodec.Identity,
+    FailureConverter.Default,
+    ExternalStorageDriver.None,
+    ClientInterceptor.Identity,
+    WorkflowInbound.Identity,
+    std.Log.Null,
+}
+
+/// Service bundle required by Temporal `Client`, `WorkflowHandle`, and `UpdateHandle`
+/// operations that serialize payloads or failures.
+pub bundle ClientEffects = {
+    Core,
+    PayloadConverter,
+    PayloadCodec,
+    FailureConverter,
+    ExternalStorageDriver,
+    ClientInterceptor,
+    std.Log,
+}
+
+/// Service bundle required by Temporal Worker execution loops and runtimes.
+pub bundle WorkerEffects = {
+    Core,
+    PayloadConverter,
+    PayloadCodec,
+    FailureConverter,
+    ExternalStorageDriver,
+    WorkflowInbound,
+    std.Log,
+    std.tasks.Tasks,
+}
+
+/// Unified configuration and facade for Temporal payload and failure conversion.
+///
+/// Operations resolve [[PayloadConverter]], [[PayloadCodec]], [[FailureConverter]], and
+/// `std.Log` from the ambient Blood effect context (`provide` layers) while enforcing
+/// post-codec Protobuf3 wire-size checks against `limits` and emitting `std.Log.warn`
+/// whenever a [[SizeCheckReport]] crosses `limits.warn_bytes`.
+@derive(Copy, Eq, Show)
+pub struct DataConverter {
+    pub limits: PayloadSizeLimits = PayloadSizeLimits.default()
+    pub external_storage: Option<ExternalStorageConfig> = .None
+}
+
+/// Construct a `DataConverter` with default Temporal payload size limits (512 KiB / 2 MiB).
+pub fn DataConverter.default() -> DataConverter {
+    DataConverter {}
+}
+
+/// Return a copy of `converter` configured with `limits`.
+pub fn DataConverter.with_limits(
+    converter: DataConverter,
+    limits: PayloadSizeLimits,
+) -> DataConverter {
+    DataConverter { limits, ..converter }
+}
+
+/// Return a copy of `converter` configured with external payload storage `config`.
+pub fn DataConverter.with_external_storage(
+    converter: DataConverter,
+    config: ExternalStorageConfig,
+) -> DataConverter {
+    DataConverter { external_storage: .Some(config), ..converter }
+}
+
+/// Return a copy of `converter` with external payload storage disabled.
+pub fn DataConverter.without_external_storage(
+    converter: DataConverter,
+) -> DataConverter {
+    DataConverter { external_storage: .None, ..converter }
+}
+
+/// Emit a structured `std.Log.warn` entry when `report` contains a [[SizeWarning]].
+pub fn emit_size_warning(report: SizeCheckReport) needs { std.Log } {
+    let .Some(warning) = report.warning else {
+        return
+    }
+    if !std.Log.enabled(.Warn, "") {
+        return
+    }
+    let fields: Vec<std.log.Field> = [
+        .Uint("actual_bytes", warning.actual_bytes),
+        .Uint("warn_bytes", warning.warn_bytes),
+        .Uint("error_bytes", warning.error_bytes),
+        .Uint("payload_count", warning.payload_count),
+    ]
+    match warning.context {
+        .Unspecified => fields.push(.Str("context", "unspecified")),
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            fields.push(.Str("context", "workflow"))
+            fields.push(.Str("namespace", namespace_name))
+            fields.push(.Str("workflow_id", workflow_id))
+            fields.push(.Str("workflow_type", workflow_type))
+        }
+        .Activity {
+            namespace_name,
+            workflow_id,
+            workflow_type,
+            activity_id,
+            activity_type,
+            task_queue,
+            is_local,
+        } => {
+            fields.push(.Str("context", "activity"))
+            fields.push(.Str("namespace", namespace_name))
+            fields.push(.Str("workflow_id", workflow_id))
+            fields.push(.Str("workflow_type", workflow_type))
+            fields.push(.Str("activity_id", activity_id))
+            fields.push(.Str("activity_type", activity_type))
+            fields.push(.Str("task_queue", task_queue))
+            fields.push(.Bool("is_local", is_local))
+        }
+        .Nexus { endpoint, service, operation, is_input } => {
+            fields.push(.Str("context", "nexus"))
+            fields.push(.Str("endpoint", endpoint))
+            fields.push(.Str("service", service))
+            fields.push(.Str("operation", operation))
+            fields.push(.Bool("is_input", is_input))
+        }
+    }
+    let message = "Temporal payload wire size (${warning.actual_bytes} bytes) exceeded warning threshold (${warning.warn_bytes} bytes)"
+    std.Log.warn(message, fields.view_of())
+}
+
+priv fn transform_single_wire_payload(
+    context: SerializationContext,
+    move payload: Payload,
+    encode: bool,
+) -> Payload needs { PayloadCodec } fails { PayloadError } {
+    let (op, transformed) = if encode {
+        ("encode", PayloadCodec.encode(context, [move payload])?)
+    } else {
+        ("decode", PayloadCodec.decode(context, [move payload])?)
+    }
+    let count = transformed.len()
+    if count == 1 {
+        if transformed.try_pop() is .Some(only) {
+            return move only
+        }
+    }
+    fail PayloadError.CodecError {
+        codec: "PayloadCodec",
+        detail: "PayloadCodec.${op} returned ${count} payloads, expected 1",
+    }
+}
+
+priv fn convert_payload_value_to_wire(
+    context: SerializationContext,
+    move value: PayloadValue,
+) -> Payload needs { PayloadConverter } fails { PayloadError } {
+    match move value {
+        .Raw { payload } => move payload,
+        other => PayloadConverter.to_payload(context, move other)?,
+    }
+}
+
+priv fn map_external_storage_error(error: ExternalStorageError) -> PayloadError {
+    PayloadError.CodecError {
+        codec: "ExternalStorage",
+        detail: error.message(),
+    }
+}
+
+priv fn decode_single_converted_payload<T: Data>(
+    context: SerializationContext,
+    move payload: Payload,
+) -> T needs { PayloadConverter, PayloadCodec } fails { PayloadError } {
+    let decoded = transform_single_wire_payload(context, move payload, false)?
+    if T.from_raw_payload(decoded) is .Some(raw_value) {
+        return move raw_value
+    }
+    let converted = PayloadConverter.from_payload(context, decoded)?
+    T.from_payload_value(converted)?
+}
+
+priv fn decode_converted_payloads<T: Data>(
+    context: SerializationContext,
+    move payloads: Vec<Payload>,
+) -> T needs { PayloadConverter, PayloadCodec } fails { PayloadError } {
+    let decoded = PayloadCodec.decode(context, move payloads)?
+    if decoded.len() == 1 {
+        if T.from_raw_payload(decoded[0]) is .Some(raw_value) {
+            return move raw_value
+        }
+    }
+    let values = from_payloads(context, decoded)?
+    T.from_payload_values(values)?
+}
+
+priv fn encode_single_before_storage<T: Data>(
+    context: SerializationContext,
+    value: T,
+) -> Payload needs { PayloadConverter, PayloadCodec } fails { PayloadError } {
+    let wire = convert_payload_value_to_wire(context, T.to_payload_value(value))?
+    transform_single_wire_payload(context, move wire, true)?
+}
+
+priv fn finish_single_after_storage(
+    converter: DataConverter,
+    context: SerializationContext,
+    move offloaded_list: Vec<Payload>,
+) -> Payload needs { std.Log } fails { PayloadError } {
+    let .Some(final_payload) = offloaded_list.try_pop() else {
+        fail PayloadError.CodecError {
+            codec: "ExternalStorage",
+            detail: "store_external_payloads returned empty list for 1 payload",
+        }
+    }
+    let report = check_payload_wire_size(converter.limits, context, final_payload)?
+    emit_size_warning(report)
+    move final_payload
+}
+
+priv fn unwrap_single_retrieved_payload(
+    move retrieved_list: Vec<Payload>,
+) -> Payload fails { PayloadError } {
+    let .Some(retrieved) = retrieved_list.try_pop() else {
+        fail PayloadError.CodecError {
+            codec: "ExternalStorage",
+            detail: "retrieve_external_payloads returned empty list for 1 payload",
+        }
+    }
+    move retrieved
+}
+
+priv fn encode_payloads_before_storage<T: Data>(
+    context: SerializationContext,
+    arguments: T,
+) -> Vec<Payload> needs { PayloadConverter, PayloadCodec } fails { PayloadError } {
+    let values = T.to_payload_values(arguments)
+    let converted: Vec<Payload> = Vec.with_capacity(values.len())
+    for value in move values {
+        converted.push(convert_payload_value_to_wire(context, move value)?)
+    }
+    PayloadCodec.encode(context, move converted)?
+}
+
+priv fn finish_payloads_after_storage(
+    converter: DataConverter,
+    context: SerializationContext,
+    move offloaded: Vec<Payload>,
+) -> Vec<Payload> needs { std.Log } fails { PayloadError } {
+    let report = check_payloads_wire_size(converter.limits, context, offloaded)?
+    emit_size_warning(report)
+    move offloaded
+}
+
+/// Convert any [[Data]] value through [[PayloadConverter]] (bypassed for raw [[Payload]]),
+/// apply [[PayloadCodec]], offload through [[ExternalStorageDriver]] when configured,
+/// enforce post-offload [[PayloadSizeLimits]], and emit `std.Log.warn` on warnings.
+pub fn DataConverter.to_payload<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    value: T,
+) -> Payload
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { PayloadError }
+{
+    let encoded = encode_single_before_storage(context, value)?
+    let offloaded_list = try { converter.store_external_payloads(context, [move encoded])? } catch {
+        err => fail map_external_storage_error(err),
+    }
+    finish_single_after_storage(converter, context, move offloaded_list)?
+}
+
+/// Retrieve any external storage reference through [[ExternalStorageDriver]], then decode
+/// the wire [[Payload]] through [[PayloadCodec]] and [[PayloadConverter]] (bypassed when
+/// `T` is [[Payload]]) into any [[Data]] value.
+pub fn DataConverter.from_payload<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    move payload: Payload,
+) -> T
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver }
+    fails { PayloadError }
+{
+    let retrieved_list = try {
+        converter.retrieve_external_payloads(context, [move payload])?
+    } catch {
+        err => fail map_external_storage_error(err),
+    }
+    let retrieved = unwrap_single_retrieved_payload(move retrieved_list)?
+    decode_single_converted_payload<T>(context, move retrieved)?
+}
+
+/// Convert any [[Data]] value (`()`, single value, tuple, or [[Arguments]]) into wire
+/// [[Payload]] messages through [[PayloadConverter]], [[PayloadCodec]],
+/// [[ExternalStorageDriver]], and [[PayloadSizeLimits]], emitting `std.Log.warn` on warnings.
+pub fn DataConverter.to_payloads<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    arguments: T,
+) -> Vec<Payload>
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { PayloadError }
+{
+    let encoded = encode_payloads_before_storage(context, arguments)?
+    let offloaded = try { converter.store_external_payloads(context, move encoded)? } catch {
+        err => fail map_external_storage_error(err),
+    }
+    finish_payloads_after_storage(converter, context, move offloaded)?
+}
+
+/// Retrieve any external storage references through [[ExternalStorageDriver]], then decode
+/// wire [[Payload]] messages through [[PayloadCodec]] and [[PayloadConverter]] into any
+/// [[Data]] value (`()`, single value, tuple, or [[Arguments]]).
+pub fn DataConverter.from_payloads<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    move payloads: Vec<Payload>,
+) -> T
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver }
+    fails { PayloadError }
+{
+    let retrieved = try { converter.retrieve_external_payloads(context, move payloads)? } catch {
+        err => fail map_external_storage_error(err),
+    }
+    decode_converted_payloads<T>(context, move retrieved)?
+}
+
+/// Convert any [[Data]] value through [[PayloadConverter]], [[PayloadCodec]],
+/// [[ExternalStorageDriver]], and [[PayloadSizeLimits]] into
+/// `temporal.api.common.v1.Payloads` Protobuf3 wire bytes.
+pub fn DataConverter.to_wire_payloads<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    arguments: T,
+) -> Vec<u8>
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { PayloadError }
+{
+    let encoded = converter.to_payloads(context, arguments)?
+    temporal.proto.encode_payloads(encoded)
+}
+
+/// Decode `temporal.api.common.v1.Payloads` Protobuf3 wire bytes through
+/// [[ExternalStorageDriver]], [[PayloadCodec]], and [[PayloadConverter]] into any
+/// [[Data]] value.
+pub fn DataConverter.from_wire_payloads<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    bytes: [u8],
+) -> T
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver }
+    fails { PayloadError }
+{
+    let payloads = temporal.proto.decode_payloads(bytes)?
+    converter.from_payloads<T>(context, move payloads)?
+}
+
+/// Convert a domain [[Failure]] to a wire-ready [[Failure]] via [[FailureConverter]],
+/// offload eligible nested payloads via [[ExternalStorageDriver]], enforce post-offload
+/// Protobuf3 wire-size limits against `converter.limits`, and emit `std.Log.warn` on warnings.
+pub fn DataConverter.encode_failure(
+    converter: DataConverter,
+    context: SerializationContext,
+    failure: Failure,
+) -> Failure
+    needs { FailureConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { PayloadError }
+{
+    let wire = FailureConverter.to_wire_failure(context, failure)?
+    let stored = try { store_failure_external_payloads(converter, context, wire)? } catch {
+        err => fail map_external_storage_error(err),
+    }
+    let report = check_failure_wire_size(converter.limits, context, stored)?
+    emit_size_warning(report)
+    move stored
+}
+
+/// Retrieve any external storage references nested inside a wire [[Failure]] via
+/// [[ExternalStorageDriver]], then convert it back into a domain [[Failure]] via
+/// [[FailureConverter]].
+pub fn DataConverter.decode_failure(
+    converter: DataConverter,
+    context: SerializationContext,
+    failure: Failure,
+) -> Failure
+    needs { FailureConverter, PayloadCodec, ExternalStorageDriver }
+    fails { PayloadError }
+{
+    let retrieved = try { retrieve_failure_external_payloads(converter, context, failure)? } catch {
+        err => fail map_external_storage_error(err),
+    }
+    FailureConverter.from_wire_failure(context, retrieved)?
+}
+
+/// Convert a domain [[Failure]] through [[FailureConverter]], [[ExternalStorageDriver]],
+/// and [[PayloadSizeLimits]] into `temporal.api.failure.v1.Failure` Protobuf3 wire bytes.
+pub fn DataConverter.encode_wire_failure(
+    converter: DataConverter,
+    context: SerializationContext,
+    failure: Failure,
+) -> Vec<u8>
+    needs { FailureConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { PayloadError }
+{
+    let wire = converter.encode_failure(context, failure)?
+    temporal.proto.encode_failure(wire)
+}
+
+/// Decode `temporal.api.failure.v1.Failure` Protobuf3 wire bytes, retrieve any nested
+/// external storage references, and convert back into a domain [[Failure]] via
+/// [[FailureConverter]].
+pub fn DataConverter.decode_wire_failure(
+    converter: DataConverter,
+    context: SerializationContext,
+    bytes: [u8],
+) -> Failure
+    needs { FailureConverter, PayloadCodec, ExternalStorageDriver }
+    fails { PayloadError }
+{
+    let wire = temporal.proto.decode_failure(bytes)?
+    converter.decode_failure(context, wire)?
+}
+
+// ============================================================================
+// Two-pass External Storage integration
+// ============================================================================
+
+/// Offload payloads meeting `converter.external_storage.payload_size_threshold` through
+/// [[ExternalStorageDriver]], replacing them with plain (or codec-encoded & marked when
+/// `encode_references == true`) external storage reference payloads carrying
+/// `Payload.external_payloads` size metadata.
+pub fn DataConverter.store_external_payloads(
+    converter: DataConverter,
+    context: SerializationContext,
+    move payloads: Vec<Payload>,
+) -> Vec<Payload>
+    needs { PayloadCodec, ExternalStorageDriver }
+    fails { ExternalStorageError }
+{
+    let .Some(storage_config) = converter.external_storage else {
+        return move payloads
+    }
+
+    let eligible_indices: Vec<u64> = []
+    let eligible_sizes: Vec<i64> = []
+    let to_store: Vec<Payload> = []
+    let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+
+    let idx: u64 = 0
+    for payload in move payloads {
+        if is_external_storage_reference(payload) {
+            out.push(move payload)
+            idx += 1
+            continue
+        }
+        let wire_size = payload.encoded_size()
+        if wire_size >= storage_config.payload_size_threshold {
+            if storage_config.max_external_payload_size > 0
+                && wire_size > storage_config.max_external_payload_size
+            {
+                fail ExternalStorageError.PayloadTooLarge {
+                    actual: wire_size,
+                    limit: storage_config.max_external_payload_size,
+                }
+            }
+            eligible_indices.push(idx)
+            eligible_sizes.push(wire_size.to_i64())
+            to_store.push(move payload)
+            out.push(Payload.null())
+        } else {
+            out.push(move payload)
+        }
+        idx += 1
+    }
+
+    if to_store.is_empty() {
+        return move out
+    }
+
+    let driver_name = ExternalStorageDriver.driver_name()
+    if driver_name.is_empty() {
+        fail ExternalStorageError.NotConfigured
+    }
+
+    let expected_count = to_store.len()
+    let claims = ExternalStorageDriver.store(context, move to_store)?
+    if claims.len() != expected_count {
+        fail ExternalStorageError.StoreFailed {
+            driver: move driver_name,
+            detail: "driver returned ${claims.len()} claims for ${expected_count} payloads",
+        }
+    }
+
+    let claim_pos: u64 = 0
+    for claim in move claims {
+        let target_idx = eligible_indices[claim_pos]
+        let original_size = eligible_sizes[claim_pos]
+        let reference = create_external_storage_reference_payload(
+            driver_name,
+            claim.claim_data,
+            original_size,
+        )
+        let final_ref = if storage_config.encode_references {
+            let preserved_details = reference.external_payloads.clone()
+            let encoded_list = try {
+                PayloadCodec.encode(context, [move reference])?
+            } catch {
+                err => fail ExternalStorageError.StoreFailed {
+                    driver: driver_name.clone(),
+                    detail: "PayloadCodec.encode failed on external storage reference: ${std.text.show(err)}",
+                },
+            }
+            if encoded_list.len() != 1 {
+                fail ExternalStorageError.StoreFailed {
+                    driver: driver_name.clone(),
+                    detail: "PayloadCodec.encode returned ${encoded_list.len()} payloads for 1 external storage reference",
+                }
+            }
+            let .Some(encoded_ref) = encoded_list.try_pop() else {
+                fail ExternalStorageError.StoreFailed {
+                    driver: driver_name.clone(),
+                    detail: "PayloadCodec.encode returned empty list for external storage reference",
+                }
+            }
+            mark_external_storage_reference(mut encoded_ref)
+            if encoded_ref.external_payloads.is_empty() {
+                encoded_ref.external_payloads = move preserved_details
+            }
+            move encoded_ref
+        } else {
+            move reference
+        }
+        out[target_idx] = move final_ref
+        claim_pos += 1
+    }
+
+    move out
+}
+
+/// Resolve any plain or codec-marked external storage references in `payloads` through
+/// [[PayloadCodec]] (for marked references only) and [[ExternalStorageDriver]].
+///
+/// Fails with `TMPRL1105` (`NotConfigured`) when any reference is present and
+/// [[ExternalStorageDriver]] is `.None`, and `TMPRL1106` (`UndecodableReference`) when a
+/// marked payload does not decode to a single valid plain reference.
+pub fn DataConverter.retrieve_external_payloads(
+    _converter: DataConverter,
+    context: SerializationContext,
+    move payloads: Vec<Payload>,
+) -> Vec<Payload>
+    needs { PayloadCodec, ExternalStorageDriver }
+    fails { ExternalStorageError }
+{
+    let has_reference = for payload in payloads {
+        if is_external_storage_reference(payload) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_reference {
+        return move payloads
+    }
+
+    let active_driver = ExternalStorageDriver.driver_name()
+    if active_driver.is_empty() {
+        fail ExternalStorageError.NotConfigured
+    }
+
+    let ref_indices: Vec<u64> = []
+    let claims: Vec<ExternalStorageClaim> = []
+    let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+
+    let idx: u64 = 0
+    for payload in move payloads {
+        let resolved = if is_marked_external_storage_reference(payload) {
+            let preserved_details = payload.external_payloads.clone()
+            let decoded_list = try {
+                PayloadCodec.decode(context, [move payload])?
+            } catch {
+                _ => fail ExternalStorageError.UndecodableReference,
+            }
+            if decoded_list.len() != 1 {
+                fail ExternalStorageError.UndecodableReference
+            }
+            let .Some(decoded_ref) = decoded_list.try_pop() else {
+                fail ExternalStorageError.UndecodableReference
+            }
+            if !is_plain_external_storage_reference(decoded_ref) {
+                fail ExternalStorageError.UndecodableReference
+            }
+            if decoded_ref.external_payloads.is_empty() {
+                decoded_ref.external_payloads = move preserved_details
+            }
+            move decoded_ref
+        } else {
+            move payload
+        }
+
+        if is_plain_external_storage_reference(resolved) {
+            let parsed = parse_external_storage_reference(resolved)?
+            if parsed.driver_name != active_driver {
+                fail ExternalStorageError.DriverMismatch {
+                    expected: active_driver.clone(),
+                    actual: move parsed.driver_name,
+                }
+            }
+            ref_indices.push(idx)
+            claims.push(ExternalStorageClaim { claim_data: move parsed.claim_data })
+            out.push(Payload.null())
+        } else {
+            out.push(move resolved)
+        }
+        idx += 1
+    }
+
+    if claims.is_empty() {
+        return move out
+    }
+
+    let expected_count = claims.len()
+    let retrieved = ExternalStorageDriver.retrieve(context, claims)?
+    if retrieved.len() != expected_count {
+        fail ExternalStorageError.RetrieveFailed {
+            driver: move active_driver,
+            detail: "driver returned ${retrieved.len()} payloads for ${expected_count} claims",
+        }
+    }
+
+    let pos: u64 = 0
+    for item in move retrieved {
+        out[ref_indices[pos]] = move item
+        pos += 1
+    }
+    move out
+}
+
+/// End-to-end payload encoding with external storage offloading:
+/// `PayloadConverter` -> `PayloadCodec.encode` -> `store_external_payloads` -> `PayloadSizeLimits`.
+pub fn DataConverter.to_payload_with_storage<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    value: T,
+) -> Payload
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { PayloadError, ExternalStorageError }
+{
+    let encoded = encode_single_before_storage(context, value)?
+    let offloaded_list = converter.store_external_payloads(context, [move encoded])?
+    finish_single_after_storage(converter, context, move offloaded_list)?
+}
+
+/// End-to-end payload decoding with external storage retrieval:
+/// `retrieve_external_payloads` -> `PayloadCodec.decode` -> `PayloadConverter`.
+pub fn DataConverter.from_payload_with_storage<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    move payload: Payload,
+) -> T
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver }
+    fails { PayloadError, ExternalStorageError }
+{
+    let retrieved_list = converter.retrieve_external_payloads(context, [move payload])?
+    let retrieved = unwrap_single_retrieved_payload(move retrieved_list)?
+    decode_single_converted_payload<T>(context, move retrieved)?
+}
+
+/// End-to-end multi-payload encoding with external storage offloading:
+/// `PayloadConverter` -> `PayloadCodec.encode` -> `store_external_payloads` -> `PayloadSizeLimits`.
+pub fn DataConverter.to_payloads_with_storage<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    arguments: T,
+) -> Vec<Payload>
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { PayloadError, ExternalStorageError }
+{
+    let encoded = encode_payloads_before_storage(context, arguments)?
+    let offloaded = converter.store_external_payloads(context, move encoded)?
+    finish_payloads_after_storage(converter, context, move offloaded)?
+}
+
+/// End-to-end multi-payload decoding with external storage retrieval:
+/// `retrieve_external_payloads` -> `PayloadCodec.decode` -> `PayloadConverter`.
+pub fn DataConverter.from_payloads_with_storage<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    move payloads: Vec<Payload>,
+) -> T
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver }
+    fails { PayloadError, ExternalStorageError }
+{
+    let retrieved = converter.retrieve_external_payloads(context, move payloads)?
+    decode_converted_payloads<T>(context, move retrieved)?
+}

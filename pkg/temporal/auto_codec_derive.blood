@@ -1,0 +1,861 @@
+/// Compile-time structural codec planner (`std.meta.def_info` +
+/// `std.meta.instantiated_shape`) for zero-derive plain DTOs across
+/// `@derive(temporal.Activity)`, `@derive(temporal.Activities)`,
+/// `@derive(temporal.Workflow)`, and `@derive(temporal.WorkflowFn)`.
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal
+
+/// Classification of a concrete type node in an [[AutoCodecPlan]].
+@derive(Copy)
+priv enum AutoCodecKind {
+    Existing,
+    Struct,
+    Enum,
+    Option,
+    Vector,
+    StringMap,
+    Tuple,
+}
+
+/// Planned concrete type node with its structural shape and child node indices.
+priv struct AutoCodecNode {
+    pub ty: std.meta.Ty
+    pub kind: AutoCodecKind
+    pub path: str
+    pub def: Option<std.meta.Def>
+    pub type_name: str
+    pub type_args: Vec<std.meta.Ty>
+    pub fields: Vec<std.meta.Field>
+    pub variants: Vec<std.meta.Variant>
+    pub children: Vec<u64>
+}
+
+/// Validated structural codec plan for one or more root endpoint types.
+priv struct AutoCodecPlan {
+    pub nodes: Vec<AutoCodecNode>
+    pub roots: Vec<u64>
+}
+
+/// Read a `std.meta.TyNode` safely from `builder.types` first (which includes
+/// types appended by `std.meta.instantiated_shape`) before falling back to `schema`.
+priv fn auto_ty_node(
+    builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    ty: std.meta.Ty,
+) -> std.meta.TyNode {
+    if ty.id < builder.types.len() {
+        builder.types[ty.id].clone()
+    } else {
+        std.meta.ty_node(schema, ty)
+    }
+}
+
+/// Inspect the concrete shape of `def` applied to `args`, substituting generic
+/// arguments into struct fields and enum variants when `args` is non-empty.
+priv fn inspect_auto_codec_shape(
+    mut builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    def: std.meta.Def,
+    args: Vec<std.meta.Ty>,
+) -> std.meta.DefShape {
+    if args.is_empty() {
+        std.meta.def_info(schema, def).shape
+    } else {
+        std.meta.instantiated_shape(mut builder, schema, def, args)
+    }
+}
+
+priv fn auto_scalar_key(kind: std.meta.Scalar) -> str {
+    match kind {
+        .I8 => "i8",
+        .I16 => "i16",
+        .I32 => "i32",
+        .I64 => "i64",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+        .F32 => "f32",
+        .F64 => "f64",
+        _ => "scalar",
+    }
+}
+
+/// Compute a canonical structural identity key distinguishing concrete generic
+/// specializations such as `Page<Order>` vs `Page<Receipt>`.
+priv fn auto_type_key(
+    builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    ty: std.meta.Ty,
+) -> str {
+    match auto_ty_node(builder, schema, ty) {
+        .Unit => "unit",
+        .Bool => "bool",
+        .Str => "str",
+        .Scalar { kind } => "scalar:${auto_scalar_key(kind)}",
+        .Named { def, args } => {
+            if args.is_empty() {
+                "named:${def.id}"
+            } else {
+                let parts: Vec<str> = Vec.with_capacity(args.len())
+                for arg in args {
+                    parts.push(auto_type_key(builder, schema, arg))
+                }
+                let joined = ""
+                for i in 0..parts.len() {
+                    if i > 0 {
+                        joined.push(",")
+                    }
+                    joined.push(parts[i])
+                }
+                "named:${def.id}<${joined}>"
+            }
+        },
+        .Tuple { items } => {
+            let joined = ""
+            for i in 0..items.len() {
+                if i > 0 {
+                    joined.push(",")
+                }
+                joined.push(auto_type_key(builder, schema, items[i]))
+            }
+            "tuple:(${joined})"
+        },
+        _ => "ty:${ty.id}",
+    }
+}
+
+/// Return whether `path` names a built-in `std.*` or `temporal.*` type that
+/// already provides a canonical `temporal.Data` implementation (including
+/// protobuf wrappers `temporal.Proto` / `temporal.ProtoJson` and `temporal.Json`).
+priv fn is_builtin_existing_data_path(path: str) -> bool {
+    path == "std.json.Value"
+        || path == "std.bytes.Bytes"
+        || path == "std.time.Duration"
+        || path == "std.time.Timestamp"
+        || path == "temporal.Payload"
+        || path == "temporal.PayloadValue"
+        || path == "temporal.Arguments"
+        || path == "temporal.Json"
+        || path == "temporal.Proto"
+        || path == "temporal.ProtoJson"
+        || path == "temporal.Failure"
+        || path == "temporal.SearchAttributes"
+        || path == "temporal.SearchAttributeValue"
+        || path == "temporal.workflow.Info"
+        || path == "temporal.workflow.Metadata"
+        || path == "temporal.workflow.EnhancedStackTrace"
+        || path == "temporal.workflow.Priority"
+}
+
+/// Return whether `path` names `std.Option`.
+priv fn is_option_path(path: str) -> bool {
+    path == "std.Option" || path == "Option"
+}
+
+/// Return whether `path` names `std.Vec`.
+priv fn is_vec_path(path: str) -> bool {
+    path == "std.Vec" || path == "Vec"
+}
+
+/// Return whether `path` names `std.Map`.
+priv fn is_map_path(path: str) -> bool {
+    path == "std.Map" || path == "Map"
+}
+
+/// Return whether `ty` is `str`.
+priv fn is_str_ty(
+    builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    ty: std.meta.Ty,
+) -> bool {
+    auto_ty_node(builder, schema, ty) is .Str
+}
+
+/// Validate and classify one type node, recursively planning all reachable
+/// children and detecting unsupported shapes and recursive DTO cycles.
+priv fn plan_auto_codec_node(
+    mut builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    mut nodes: Vec<AutoCodecNode>,
+    mut key_to_index: Map<str, u64>,
+    mut active_keys: Vec<str>,
+    ty: std.meta.Ty,
+    path: str,
+) -> u64 fails { std.meta.Refused } {
+    let key = auto_type_key(builder, schema, ty)
+    for active in active_keys {
+        if active == key {
+            fail std.meta.Refused {
+                field: path.clone(),
+                reason: "recursive DTO cycle at '${path}' is not supported by automatic structural codec",
+            }
+        }
+    }
+    if key_to_index.get_cloned(key) is .Some(existing_idx) {
+        return existing_idx
+    }
+
+    let node_ty = auto_ty_node(builder, schema, ty)
+    match move node_ty {
+        .Unit | .Bool | .Str | .Scalar { .. } => {
+            let idx = nodes.len()
+            nodes.push(AutoCodecNode {
+                ty,
+                kind: .Existing,
+                path: path.clone(),
+                def: .None,
+                type_name: "",
+                type_args: [],
+                fields: [],
+                variants: [],
+                children: [],
+            })
+            key_to_index.insert(key, idx)
+            idx
+        },
+        .Tuple { items } => {
+            if items.len() < 2 || items.len() > 4 {
+                fail std.meta.Refused {
+                    field: path.clone(),
+                    reason: "tuple at '${path}' must have 2 to 4 elements; group larger payloads into a struct",
+                }
+            }
+            active_keys.push(key.clone())
+            let children: Vec<u64> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let child_idx = plan_auto_codec_node(
+                    mut builder,
+                    schema,
+                    mut nodes,
+                    mut key_to_index,
+                    mut active_keys,
+                    items[i],
+                    "${path}.${i}",
+                )?
+                children.push(child_idx)
+            }
+            match try active_keys.pop() {
+                .Ok(_) | .Err(_) => {},
+            }
+            let idx = nodes.len()
+            nodes.push(AutoCodecNode {
+                ty,
+                kind: .Tuple,
+                path: path.clone(),
+                def: .None,
+                type_name: "",
+                type_args: move items,
+                fields: [],
+                variants: [],
+                children: move children,
+            })
+            key_to_index.insert(key, idx)
+            idx
+        },
+        .Named { def, args } => {
+            let info = std.meta.def_info(schema, def)
+            if is_builtin_existing_data_path(info.path) {
+                let idx = nodes.len()
+                nodes.push(AutoCodecNode {
+                    ty,
+                    kind: .Existing,
+                    path: path.clone(),
+                    def: .Some(def),
+                    type_name: info.name.clone(),
+                    type_args: move args,
+                    fields: [],
+                    variants: [],
+                    children: [],
+                })
+                key_to_index.insert(key, idx)
+                return idx
+            }
+
+            if is_option_path(info.path) && args.len() == 1 {
+                active_keys.push(key.clone())
+                let child_idx = plan_auto_codec_node(
+                    mut builder,
+                    schema,
+                    mut nodes,
+                    mut key_to_index,
+                    mut active_keys,
+                    args[0],
+                    "${path}?",
+                )?
+                match try active_keys.pop() {
+                .Ok(_) | .Err(_) => {},
+            }
+                let idx = nodes.len()
+                nodes.push(AutoCodecNode {
+                    ty,
+                    kind: .Option,
+                    path: path.clone(),
+                    def: .Some(def),
+                    type_name: info.name.clone(),
+                    type_args: move args,
+                    fields: [],
+                    variants: [],
+                    children: [child_idx],
+                })
+                key_to_index.insert(key, idx)
+                return idx
+            }
+
+            if is_vec_path(info.path) && args.len() == 1 {
+                active_keys.push(key.clone())
+                let child_idx = plan_auto_codec_node(
+                    mut builder,
+                    schema,
+                    mut nodes,
+                    mut key_to_index,
+                    mut active_keys,
+                    args[0],
+                    "${path}[]",
+                )?
+                match try active_keys.pop() {
+                .Ok(_) | .Err(_) => {},
+            }
+                let idx = nodes.len()
+                nodes.push(AutoCodecNode {
+                    ty,
+                    kind: .Vector,
+                    path: path.clone(),
+                    def: .Some(def),
+                    type_name: info.name.clone(),
+                    type_args: move args,
+                    fields: [],
+                    variants: [],
+                    children: [child_idx],
+                })
+                key_to_index.insert(key, idx)
+                return idx
+            }
+
+            if is_map_path(info.path) && args.len() == 2 {
+                if !is_str_ty(builder, schema, args[0]) {
+                    fail std.meta.Refused {
+                        field: path.clone(),
+                        reason: "unsupported non-string Map key at '${path}'; Temporal JSON objects require Map<str, T>",
+                    }
+                }
+                active_keys.push(key.clone())
+                let child_idx = plan_auto_codec_node(
+                    mut builder,
+                    schema,
+                    mut nodes,
+                    mut key_to_index,
+                    mut active_keys,
+                    args[1],
+                    "${path}[*]",
+                )?
+                match try active_keys.pop() {
+                .Ok(_) | .Err(_) => {},
+            }
+                let idx = nodes.len()
+                nodes.push(AutoCodecNode {
+                    ty,
+                    kind: .StringMap,
+                    path: path.clone(),
+                    def: .Some(def),
+                    type_name: info.name.clone(),
+                    type_args: move args,
+                    fields: [],
+                    variants: [],
+                    children: [child_idx],
+                })
+                key_to_index.insert(key, idx)
+                return idx
+            }
+
+            let concrete_shape = inspect_auto_codec_shape(mut builder, schema, def, args)
+            match move concrete_shape {
+                .Struct { r#linear, fields } => {
+                    if r#linear {
+                        fail std.meta.Refused {
+                            field: path.clone(),
+                            reason: "linear struct '${info.path}' at '${path}' cannot cross Temporal payload boundaries",
+                        }
+                    }
+                    active_keys.push(key.clone())
+                    let children: Vec<u64> = Vec.with_capacity(fields.len())
+                    for field in fields {
+                        let field_path = "${path}.${field.name}"
+                        if field.private {
+                            fail std.meta.Refused {
+                                field: field_path.clone(),
+                                reason: "inaccessible private field '${field_path}' on '${info.path}' cannot be structurally encoded; make it pub or implement temporal.Data",
+                            }
+                        }
+                        if field.may_borrow {
+                            fail std.meta.Refused {
+                                field: field_path.clone(),
+                                reason: "borrowed field '${field_path}' on '${info.path}' cannot cross Temporal payload boundaries",
+                            }
+                        }
+                        let child_idx = plan_auto_codec_node(
+                            mut builder,
+                            schema,
+                            mut nodes,
+                            mut key_to_index,
+                            mut active_keys,
+                            field.ty,
+                            field_path,
+                        )?
+                        children.push(child_idx)
+                    }
+                    match try active_keys.pop() {
+                .Ok(_) | .Err(_) => {},
+            }
+                    let idx = nodes.len()
+                    nodes.push(AutoCodecNode {
+                        ty,
+                        kind: .Struct,
+                        path: path.clone(),
+                        def: .Some(def),
+                        type_name: info.name.clone(),
+                        type_args: move args,
+                        fields: move fields,
+                        variants: [],
+                        children: move children,
+                    })
+                    key_to_index.insert(key, idx)
+                    idx
+                },
+                .Enum { r#linear, variants } => {
+                    if r#linear {
+                        fail std.meta.Refused {
+                            field: path.clone(),
+                            reason: "linear enum '${info.path}' at '${path}' cannot cross Temporal payload boundaries",
+                        }
+                    }
+                    active_keys.push(key.clone())
+                    let children: Vec<u64> = []
+                    for variant in variants {
+                        for field in variant.fields {
+                            let field_path = "${path}.${variant.name}.${field.name}"
+                            if field.private {
+                                fail std.meta.Refused {
+                                    field: field_path.clone(),
+                                    reason: "inaccessible private field '${field_path}' on enum '${info.path}' cannot be structurally encoded",
+                                }
+                            }
+                            if field.may_borrow {
+                                fail std.meta.Refused {
+                                    field: field_path.clone(),
+                                    reason: "borrowed field '${field_path}' on enum '${info.path}' cannot cross Temporal payload boundaries",
+                                }
+                            }
+                            let child_idx = plan_auto_codec_node(
+                                mut builder,
+                                schema,
+                                mut nodes,
+                                mut key_to_index,
+                                mut active_keys,
+                                field.ty,
+                                field_path,
+                            )?
+                            children.push(child_idx)
+                        }
+                    }
+                    match try active_keys.pop() {
+                .Ok(_) | .Err(_) => {},
+            }
+                    let idx = nodes.len()
+                    nodes.push(AutoCodecNode {
+                        ty,
+                        kind: .Enum,
+                        path: path.clone(),
+                        def: .Some(def),
+                        type_name: info.name.clone(),
+                        type_args: move args,
+                        fields: [],
+                        variants: move variants,
+                        children: move children,
+                    })
+                    key_to_index.insert(key, idx)
+                    idx
+                },
+                .Service { .. } => fail std.meta.Refused {
+                    field: path.clone(),
+                    reason: "service type '${info.path}' at '${path}' cannot be serialized as a Temporal payload",
+                },
+                .Trait { .. } => fail std.meta.Refused {
+                    field: path.clone(),
+                    reason: "trait type '${info.path}' at '${path}' cannot be serialized as a Temporal payload",
+                },
+                .Fn { .. } => fail std.meta.Refused {
+                    field: path.clone(),
+                    reason: "function type '${info.path}' at '${path}' cannot be serialized as a Temporal payload",
+                },
+                .Refined { refined } => {
+                    plan_auto_codec_node(
+                        mut builder,
+                        schema,
+                        mut nodes,
+                        mut key_to_index,
+                        mut active_keys,
+                        refined.base,
+                        path,
+                    )?
+                },
+                .Other => fail std.meta.Refused {
+                    field: path.clone(),
+                    reason: "unsupported opaque type '${info.path}' at '${path}' cannot be structurally encoded",
+                },
+            }
+        },
+        .View { .. } | .Mut { .. } => fail std.meta.Refused {
+            field: path.clone(),
+            reason: "borrowed or mutable type at '${path}' cannot cross Temporal payload boundaries",
+        },
+        .Fn { .. } | .Closure { .. } | .ClosureFrom { .. } => fail std.meta.Refused {
+            field: path.clone(),
+            reason: "function or closure type at '${path}' cannot be serialized as a Temporal payload",
+        },
+        .Param { .. } | .SelfType => fail std.meta.Refused {
+            field: path.clone(),
+            reason: "unresolved generic type parameter at '${path}' cannot be structurally encoded",
+        },
+        _ => fail std.meta.Refused {
+            field: path.clone(),
+            reason: "unsupported type at '${path}' cannot be structurally encoded",
+        },
+    }
+}
+
+/// Build a validated structural codec plan for `roots` with matching diagnostic `paths`.
+priv fn build_auto_codec_plan(
+    mut builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    roots: Vec<std.meta.Ty>,
+    paths: Vec<str>,
+) -> AutoCodecPlan fails { std.meta.Refused } {
+    let nodes: Vec<AutoCodecNode> = []
+    let key_to_index: Map<str, u64> = Map.new()
+    let active_keys: Vec<str> = []
+    let root_indices: Vec<u64> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() {
+        let root_path = if i < paths.len() {
+            paths[i].clone()
+        } else {
+            "root_${i}"
+        }
+        let idx = plan_auto_codec_node(
+            mut builder,
+            schema,
+            mut nodes,
+            mut key_to_index,
+            mut active_keys,
+            roots[i],
+            root_path,
+        )?
+        root_indices.push(idx)
+    }
+    AutoCodecPlan {
+        nodes: move nodes,
+        roots: move root_indices,
+    }
+}
+
+/// Return whether every node reachable from `root_idx` is `.Existing` (built-in `Data`).
+priv fn auto_node_is_all_existing(plan: AutoCodecPlan, root_idx: u64) -> bool {
+    let node = plan.nodes[root_idx]
+    match node.kind {
+        .Existing => true,
+        .Option | .Vector | .StringMap | .Tuple => {
+            for child in node.children {
+                if !auto_node_is_all_existing(plan, child) {
+                    return false
+                }
+            }
+            true
+        },
+        .Struct | .Enum => false,
+    }
+}
+
+/// Resolved `schema.uses` definitions required by `auto_codec_emit.blood`.
+priv struct AutoCodecUses {
+    pub data_to_json: std.meta.Def
+    pub auto_data_from_json: std.meta.Def
+    pub auto_data_from_payload: std.meta.Def
+    pub encode_existing_payload: std.meta.Def
+    pub obj_builder_ty: std.meta.Def
+    pub obj_builder_new: std.meta.Def
+    pub obj_builder_push: std.meta.Def
+    pub obj_builder_finish_json: std.meta.Def
+    pub obj_builder_finish_variant: std.meta.Def
+    pub list_builder_ty: std.meta.Def
+    pub list_builder_new: std.meta.Def
+    pub list_builder_push: std.meta.Def
+    pub list_builder_finish: std.meta.Def
+    pub reader_ty: std.meta.Def
+    pub reader_from_json: std.meta.Def
+    pub reader_has: std.meta.Def
+    pub reader_get_required: std.meta.Def
+    pub enum_tag_ty: std.meta.Def
+    pub encode_unit_variant: std.meta.Def
+    pub decode_enum_tag: std.meta.Def
+    pub fail_unknown_variant: std.meta.Def
+    pub json_to_payload: std.meta.Def
+    pub payload_to_json: std.meta.Def
+    pub is_json_null: std.meta.Def
+    pub json_null: std.meta.Def
+    pub payload_null: std.meta.Def
+    pub expect_list: std.meta.Def
+    pub expect_entries: std.meta.Def
+    pub expect_arg_count: std.meta.Def
+    pub expect_single_arg: std.meta.Def
+    pub empty_args: std.meta.Def
+    pub single_args: std.meta.Def
+    pub arg_at: std.meta.Def
+    pub new_vec: std.meta.Def
+    pub vec_push: std.meta.Def
+    pub new_map: std.meta.Def
+    pub map_insert: std.meta.Def
+    pub map_keys: std.meta.Def
+    pub map_get: std.meta.Def
+    pub json_val_ty: std.meta.Def
+    pub payload_val_ty: std.meta.Def
+    pub option_ty: std.meta.Def
+    pub vec_ty: std.meta.Def
+    pub map_ty: std.meta.Def
+}
+
+/// Construct [[AutoCodecUses]] from a contiguous 44-entry slice of `schema.uses`
+/// starting at `offset`.
+priv fn build_auto_codec_uses(uses: Vec<std.meta.Def>, offset: u64) -> AutoCodecUses {
+    AutoCodecUses {
+        data_to_json: uses[offset],
+        auto_data_from_json: uses[offset + 1],
+        auto_data_from_payload: uses[offset + 2],
+        encode_existing_payload: uses[offset + 3],
+        obj_builder_ty: uses[offset + 4],
+        obj_builder_new: uses[offset + 5],
+        obj_builder_push: uses[offset + 6],
+        obj_builder_finish_json: uses[offset + 7],
+        obj_builder_finish_variant: uses[offset + 8],
+        list_builder_ty: uses[offset + 9],
+        list_builder_new: uses[offset + 10],
+        list_builder_push: uses[offset + 11],
+        list_builder_finish: uses[offset + 12],
+        reader_ty: uses[offset + 13],
+        reader_from_json: uses[offset + 14],
+        reader_has: uses[offset + 15],
+        reader_get_required: uses[offset + 16],
+        enum_tag_ty: uses[offset + 17],
+        encode_unit_variant: uses[offset + 18],
+        decode_enum_tag: uses[offset + 19],
+        fail_unknown_variant: uses[offset + 20],
+        json_to_payload: uses[offset + 21],
+        payload_to_json: uses[offset + 22],
+        is_json_null: uses[offset + 23],
+        json_null: uses[offset + 24],
+        payload_null: uses[offset + 25],
+        expect_list: uses[offset + 26],
+        expect_entries: uses[offset + 27],
+        expect_arg_count: uses[offset + 28],
+        expect_single_arg: uses[offset + 29],
+        empty_args: uses[offset + 30],
+        single_args: uses[offset + 31],
+        arg_at: uses[offset + 32],
+        new_vec: uses[offset + 33],
+        vec_push: uses[offset + 34],
+        new_map: uses[offset + 35],
+        map_insert: uses[offset + 36],
+        map_keys: uses[offset + 37],
+        map_get: uses[offset + 38],
+        json_val_ty: uses[offset + 39],
+        payload_val_ty: uses[offset + 40],
+        option_ty: uses[offset + 41],
+        vec_ty: uses[offset + 42],
+        map_ty: uses[offset + 43],
+    }
+}
+
+priv fn auto_fresh(mut next_id: u64, prefix: str) -> str {
+    let id = next_id
+    next_id += 1
+    "${prefix}_${id}"
+}
+
+priv fn auto_call(
+    mut builder: std.meta.Builder,
+    callee: std.meta.Def,
+    type_args: Vec<std.meta.Ty>,
+    args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(mut builder, .Call {
+        callee,
+        type_args: type_args.clone(),
+        has_member: false,
+        member: "",
+        args: args.clone(),
+    })
+}
+
+/// Wrap `decode_expr` (which may propagate `PayloadError`) into a pure
+/// `Result<ok_ty, PayloadError>` expression.
+priv fn emit_auto_decode_result_body(
+    mut builder: std.meta.Builder,
+    result_def: std.meta.Def,
+    ok_ty: std.meta.Ty,
+    err_ty: std.meta.Ty,
+    decode_expr: std.meta.Expr,
+    can_fail: bool,
+) -> std.meta.Expr {
+    let ok_expr = std.meta.push_expr(mut builder, .EnumInit {
+        ty: result_def,
+        type_args: [ok_ty, err_ty],
+        variant: "Ok",
+        fields: [std.meta.FieldInit { name: "value", value: decode_expr }],
+    })
+    if !can_fail {
+        return ok_expr
+    }
+    let err_pat = std.meta.bind_pat(mut builder, "__ac_err")
+    let err_loc = std.meta.local(mut builder, "__ac_err")
+    let err_move = std.meta.push_expr(mut builder, .Move { value: err_loc })
+    let err_expr = std.meta.push_expr(mut builder, .EnumInit {
+        ty: result_def,
+        type_args: [ok_ty, err_ty],
+        variant: "Err",
+        fields: [std.meta.FieldInit { name: "error", value: err_move }],
+    })
+    std.meta.push_expr(mut builder, .Try {
+        body: ok_expr,
+        arms: [std.meta.arm(mut builder, err_pat, err_expr)],
+        pass_on: false,
+    })
+}
+
+/// Emit an expression decoding positional `raw_args_expr` (`Vec<PayloadValue>`)
+/// into `plan.nodes[node_idx].ty`, preserving zero-arg `()`, single-arg, and
+/// 2..4-tuple positional argument semantics.
+priv fn emit_auto_decode_args(
+    mut builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    uses: AutoCodecUses,
+    plan: AutoCodecPlan,
+    node_idx: u64,
+    raw_args_expr: std.meta.Expr,
+    mut next_id: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let node = plan.nodes[node_idx]
+    if auto_ty_node(builder, schema, node.ty) is .Unit {
+        return std.meta.push_expr(mut builder, .Unit)
+    }
+    if node.kind is .Tuple {
+        let count_lit = std.meta.u64_lit(mut builder, node.children.len())
+        let path_lit = std.meta.str_lit(mut builder, node.path)
+        let check_call = auto_call(
+            mut builder,
+            uses.expect_arg_count,
+            [],
+            [
+                std.meta.read_arg(raw_args_expr),
+                std.meta.read_arg(count_lit),
+                std.meta.read_arg(path_lit),
+            ],
+        )
+        let check_prop = std.meta.push_expr(mut builder, .Propagate { value: check_call })
+        let items: Vec<std.meta.Expr> = Vec.with_capacity(node.children.len())
+        for i in 0..node.children.len() {
+            let idx_lit = std.meta.u64_lit(mut builder, i)
+            let pv_at = auto_call(
+                mut builder,
+                uses.arg_at,
+                [],
+                [std.meta.read_arg(raw_args_expr), std.meta.read_arg(idx_lit)],
+            )
+            items.push(emit_auto_decode_payload(
+                mut builder,
+                schema,
+                uses,
+                plan,
+                node.children[i],
+                pv_at,
+                mut next_id,
+            )?)
+        }
+        let tup = std.meta.push_expr(mut builder, .Tuple { items: move items })
+        return std.meta.block_tail(mut builder, [check_prop], tup)
+    }
+    let path_lit = std.meta.str_lit(mut builder, node.path)
+    let single_call = auto_call(
+        mut builder,
+        uses.expect_single_arg,
+        [],
+        [std.meta.read_arg(raw_args_expr), std.meta.read_arg(path_lit)],
+    )
+    let single_ok = std.meta.push_expr(mut builder, .Propagate { value: single_call })
+    emit_auto_decode_payload(mut builder, schema, uses, plan, node_idx, single_ok, mut next_id)?
+}
+
+/// Emit an expression encoding `value_expr` (`Req`) into positional `Vec<PayloadValue>`.
+priv fn emit_auto_encode_args(
+    mut builder: std.meta.Builder,
+    schema: std.meta.Schema,
+    uses: AutoCodecUses,
+    plan: AutoCodecPlan,
+    node_idx: u64,
+    value_expr: std.meta.Expr,
+    mut next_id: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let node = plan.nodes[node_idx]
+    if auto_ty_node(builder, schema, node.ty) is .Unit {
+        return auto_call(mut builder, uses.empty_args, [], [])
+    }
+    if node.kind is .Tuple {
+        let tup_name = auto_fresh(mut next_id, "__ac_atup")
+        let out_name = auto_fresh(mut next_id, "__ac_avec")
+        let pv_ty = std.meta.named_ty(mut builder, uses.payload_val_ty)
+        let vec_pv_ty = std.meta.push_ty(mut builder, .Named {
+            def: uses.vec_ty,
+            args: [pv_ty],
+        })
+        let new_vec = auto_call(mut builder, uses.new_vec, [pv_ty], [])
+        let stmts: Vec<std.meta.Expr> = Vec.with_capacity(node.children.len())
+        for i in 0..node.children.len() {
+            let tup_loc = std.meta.local(mut builder, tup_name)
+            let elem_expr = std.meta.field_expr(mut builder, tup_loc, "${i}")
+            let enc_pv = emit_auto_encode_payload(
+                mut builder,
+                schema,
+                uses,
+                plan,
+                node.children[i],
+                elem_expr,
+                mut next_id,
+            )?
+            let out_loc = std.meta.local(mut builder, out_name)
+            stmts.push(auto_call(
+                mut builder,
+                uses.vec_push,
+                [pv_ty],
+                [
+                    std.meta.inout_arg(out_loc),
+                    std.meta.CallArg { convention: .Move, value: enc_pv },
+                ],
+            ))
+        }
+        let out_final = std.meta.push_expr(mut builder, .Move {
+            value: std.meta.local(mut builder, out_name),
+        })
+        let block = std.meta.block_tail(mut builder, stmts, out_final)
+        let with_out = std.meta.let_expr(mut builder, out_name, vec_pv_ty, new_vec, block)
+        return std.meta.let_expr(mut builder, tup_name, node.ty, value_expr, with_out)
+    }
+    let single_pv = emit_auto_encode_payload(
+        mut builder,
+        schema,
+        uses,
+        plan,
+        node_idx,
+        value_expr,
+        mut next_id,
+    )?
+    auto_call(mut builder, uses.single_args, [], [std.meta.read_arg(single_pv)])
+}

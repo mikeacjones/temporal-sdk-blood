@@ -1,0 +1,618 @@
+/// Pure-Blood (`caps: []`, zero FFI) Temporal Codec Server HTTP protocol,
+/// Proto3-JSON `{ "payloads": [...] }` encoder/decoder, `CodecServerHandler`,
+/// `RemoteCodecTransport` (+ `RemoteCodecTransport.Loopback`), and
+/// `PayloadCodec.Remote` client layer.
+namespace temporal
+
+@derive(std.Json)
+priv struct WireJsonPayload {
+    pub metadata: Map<str, str> = Map.new()
+    pub data: str = ""
+}
+
+@derive(std.Json)
+priv struct WireJsonPayloads {
+    pub payloads: Vec<WireJsonPayload> = []
+}
+
+/// Encode `payloads` as Temporal Codec Server Proto3-JSON (`{ "payloads": [...] }`)
+/// with Base64-encoded metadata values and payload data bytes.
+pub fn encode_payloads_proto_json(payloads: [Payload]) -> str {
+    let wire_list: Vec<WireJsonPayload> = Vec.with_capacity(payloads.len())
+    for p in payloads {
+        let meta: Map<str, str> = Map.new()
+        let keys = p.metadata.keys_view()
+        let indices: Vec<u64> = Vec.with_capacity(keys.len())
+        for i in 0..keys.len() {
+            indices.push(i)
+        }
+        indices.sort_by { a, b => std.text.cmp(keys[a], keys[b]) }
+        for idx in indices {
+            let key = keys[idx]
+            if p.metadata.get_view(key) is .Some(val_bytes) {
+                meta.insert(
+                    key.clone(),
+                    temporal.proto.encode_proto_bytes_json(val_bytes.view_of()),
+                )
+            }
+        }
+        wire_list.push(WireJsonPayload {
+            metadata: move meta,
+            data: temporal.proto.encode_proto_bytes_json(p.data),
+        })
+    }
+    std.json.encode(WireJsonPayloads { payloads: move wire_list })
+}
+
+/// Decode Temporal Codec Server Proto3-JSON (`{ "payloads": [...] }`) into `Vec<Payload>`.
+pub fn decode_payloads_proto_json(json_text: str) -> Vec<Payload> fails { PayloadError } {
+    let wire = try { std.json.decode<WireJsonPayloads>(json_text)? } catch {
+        std.json.Bad { .. } => fail PayloadError.InvalidJson {
+            detail: "invalid codec server payloads JSON",
+        },
+    }
+    let out: Vec<Payload> = Vec.with_capacity(wire.payloads.len())
+    for item in wire.payloads {
+        let meta: Map<str, Vec<u8>> = Map.new()
+        for key in item.metadata.keys_view() {
+            if item.metadata.get_view(key) is .Some(b64_val) {
+                let decoded = temporal.proto.decode_proto_bytes_json(b64_val)?
+                meta.insert(key.clone(), move decoded)
+            }
+        }
+        let data = temporal.proto.decode_proto_bytes_json(item.data)?
+        out.push(Payload { metadata: move meta, data: move data })
+    }
+    move out
+}
+
+/// Configuration for a Temporal Codec Server (`CodecServerHandler` / `CodecServer`).
+@derive(Eq, Show)
+pub struct CodecServerConfig {
+    pub allowed_origins: Vec<str> = []
+    pub auth_token: Option<str> = .None
+    pub namespace_header: str = "X-Namespace"
+}
+
+/// Protocol-level HTTP request passed into [[CodecServerHandler.handle_request]].
+@derive(Eq, Show)
+pub struct CodecHttpRequest {
+    pub method: str
+    pub path: str
+    pub headers: Map<str, str> = Map.new()
+    pub body: Vec<u8> = []
+}
+
+/// Protocol-level HTTP response returned by [[CodecServerHandler.handle_request]]
+/// and [[RemoteCodecTransport.post_json]].
+@derive(Eq, Show)
+pub struct CodecHttpResponse {
+    pub status: u16
+    pub headers: Map<str, str> = Map.new()
+    pub body: Vec<u8> = []
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let raw: [u8] = text
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => text.clone(),
+    }
+}
+
+priv fn find_header_ci(headers: Map<str, str>, name: str) -> Option<str> {
+    let target = ascii_lower(name)
+    for key in headers.keys_view() {
+        if ascii_lower(key) == target {
+            if headers.get_view(key) is .Some(val) {
+                return .Some(val.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn strip_query(path: str) -> str {
+    let raw: [u8] = path
+    for i in 0..raw.len() {
+        if raw[i] == '?' {
+            let prefix: view str = path[0..i]
+            return prefix.to_owned()
+        }
+    }
+    path.clone()
+}
+
+priv fn resolve_cors_origin(allowed_origins: [str], req_headers: Map<str, str>) -> Option<str> {
+    if allowed_origins.len() == 0 {
+        return .None
+    }
+    let origin = find_header_ci(req_headers, "Origin") ?? ""
+    for allowed in allowed_origins {
+        if allowed == "*" {
+            return .Some("*")
+        }
+        if !origin.is_empty() && allowed == origin {
+            return .Some(origin.clone())
+        }
+    }
+    .None
+}
+
+priv fn apply_cors_headers(
+    mut headers: Map<str, str>,
+    config: CodecServerConfig,
+    req_headers: Map<str, str>,
+) {
+    if resolve_cors_origin(config.allowed_origins.view_of(), req_headers) is .Some(origin) {
+        headers.insert("Access-Control-Allow-Origin", move origin)
+        headers.insert(
+            "Access-Control-Allow-Headers",
+            "content-type,x-namespace,authorization",
+        )
+        headers.insert("Access-Control-Allow-Methods", "POST,OPTIONS")
+    }
+}
+
+priv fn error_response(
+    status: u16,
+    message: str,
+    config: CodecServerConfig,
+    req_headers: Map<str, str>,
+) -> CodecHttpResponse {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Content-Type", "application/json")
+    apply_cors_headers(mut headers, config, req_headers)
+    CodecHttpResponse {
+        status,
+        headers: move headers,
+        body: std.bytes.of_str("{\"error\":\"${message}\"}"),
+    }
+}
+
+/// Pure-Blood (`caps: []`) Temporal Codec Server HTTP request handler supporting
+/// `POST /encode`, `POST /decode`, CORS `OPTIONS` preflight, `X-Namespace` ->
+/// `SerializationContext`, and optional Bearer `Authorization` validation.
+@derive(Eq, Show)
+pub struct CodecServerHandler {
+    pub config: CodecServerConfig = CodecServerConfig {}
+}
+
+/// Construct a [[CodecServerHandler]] with `config`.
+pub fn CodecServerHandler.new(
+    config: CodecServerConfig = CodecServerConfig {},
+) -> CodecServerHandler {
+    CodecServerHandler { config: config.clone() }
+}
+
+/// Handle a single Codec Server HTTP request using the ambient [[PayloadCodec]].
+pub fn CodecServerHandler.handle_request(
+    handler: CodecServerHandler,
+    request: CodecHttpRequest,
+) -> CodecHttpResponse needs { PayloadCodec } {
+    let cfg = handler.config
+    let method = request.method.trim()
+    let clean_path = strip_query(request.path)
+
+    if method == "OPTIONS" {
+        let headers: Map<str, str> = Map.new()
+        apply_cors_headers(mut headers, cfg, request.headers)
+        return CodecHttpResponse {
+            status: 204u16,
+            headers: move headers,
+            body: [],
+        }
+    }
+
+    let is_encode = clean_path == "/encode" || clean_path.ends_with("/encode")
+    let is_decode = clean_path == "/decode" || clean_path.ends_with("/decode")
+    if !is_encode && !is_decode {
+        return error_response(404u16, "not found", cfg, request.headers)
+    }
+
+    if method != "POST" {
+        return error_response(405u16, "method not allowed", cfg, request.headers)
+    }
+
+    if cfg.auth_token is .Some(expected) {
+        let got = find_header_ci(request.headers, "Authorization") ?? ""
+        let bearer = "Bearer ${expected}"
+        if got != bearer && got != expected {
+            return error_response(401u16, "unauthorized", cfg, request.headers)
+        }
+    }
+
+    let ns_header = if cfg.namespace_header.is_empty() {
+        "X-Namespace"
+    } else {
+        cfg.namespace_header.clone()
+    }
+    let context: SerializationContext = match find_header_ci(request.headers, ns_header) {
+        .Some(ns) if !ns.is_empty() => .Workflow {
+            namespace_name: move ns,
+            workflow_id: "",
+            workflow_type: "",
+        },
+        _ => .Unspecified,
+    }
+
+    let body_text = match try { std.text.from_utf8(request.body)? } {
+        .Ok(text) => move text,
+        .Err(_) => return error_response(400u16, "invalid utf-8 body", cfg, request.headers),
+    }
+
+    let payloads = match try { decode_payloads_proto_json(body_text)? } {
+        .Ok(items) => move items,
+        .Err(_) => return error_response(400u16, "invalid payloads json", cfg, request.headers),
+    }
+
+    let transformed = if is_encode {
+        let out = match try { PayloadCodec.encode(context, move payloads)? } {
+            .Ok(res) => move res,
+            .Err(_) => return error_response(400u16, "codec encode failed", cfg, request.headers),
+        }
+        move out
+    } else {
+        let out = match try { PayloadCodec.decode(context, move payloads)? } {
+            .Ok(res) => move res,
+            .Err(_) => return error_response(400u16, "codec decode failed", cfg, request.headers),
+        }
+        move out
+    }
+
+    let resp_json = encode_payloads_proto_json(transformed.view_of())
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Content-Type", "application/json")
+    apply_cors_headers(mut headers, cfg, request.headers)
+    CodecHttpResponse {
+        status: 200u16,
+        headers: move headers,
+        body: std.bytes.of_str(resp_json),
+    }
+}
+
+/// Pure transport boundary used by [[PayloadCodec.Remote]] to communicate with a
+/// Temporal Codec Server (`RemoteCodecTransport.Loopback` for hermetic tests, or
+/// `temporal.codec_server.RemoteCodecTransport.Http` for live HTTP/1.1).
+pub service RemoteCodecTransport {
+    fn post_json(
+        endpoint: str,
+        path: str,
+        headers: Map<str, str>,
+        body: Vec<u8>,
+    ) -> CodecHttpResponse fails { PayloadError }
+}
+
+/// Pure-Blood in-memory loopback [[RemoteCodecTransport]] dispatching directly to
+/// [[CodecServerHandler]] over the ambient [[PayloadCodec]] (`caps: []`, zero sockets).
+pub layer RemoteCodecTransport.Loopback(
+    config: CodecServerConfig,
+): RemoteCodecTransport needs { PayloadCodec } {
+    fn post_json(
+        _endpoint: str,
+        path: str,
+        headers: Map<str, str>,
+        body: Vec<u8>,
+    ) -> CodecHttpResponse fails { PayloadError } {
+        let handler = CodecServerHandler.new(config)
+        handler.handle_request(CodecHttpRequest {
+            method: "POST",
+            path: path.clone(),
+            headers: headers.clone(),
+            body: body.clone(),
+        })
+    }
+}
+
+/// Resolved configuration for a remote Temporal Codec Server client
+/// (`PayloadCodec.Remote`, `PayloadCodec.OptionalRemote`, and
+/// `EnvClientConfigProfile.to_remote_codec_config`).
+///
+/// Intentionally omits `Show` so `auth` credentials are never printed in logs or
+/// debug output.
+@derive(Eq)
+pub struct RemoteCodecConfig {
+    pub endpoint: str
+    pub auth: str = ""
+    pub namespace_name: str = ""
+}
+
+priv fn format_authorization_header(auth: str) -> Option<str> {
+    if auth.trim().is_empty() {
+        .None
+    } else if auth.contains(" ") {
+        .Some(auth.clone())
+    } else {
+        .Some("Bearer ${auth}")
+    }
+}
+
+priv fn validate_endpoint_port(endpoint: str, port_str: str) fails { EnvConfigError } {
+    if port_str.is_empty() {
+        fail EnvConfigError.InvalidConfig {
+            detail: "remote codec endpoint '${endpoint}' has an empty port",
+        }
+    }
+    let parsed_port = try { std.num.parse_u64(port_str)? } catch {
+        std.Malformed { .. } | std.Overflow => fail EnvConfigError.InvalidConfig {
+            detail: "invalid port in remote codec endpoint '${endpoint}'",
+        },
+    }
+    if parsed_port == 0 || parsed_port > 65_535 {
+        fail EnvConfigError.InvalidConfig {
+            detail: "port out of range in remote codec endpoint '${endpoint}'",
+        }
+    }
+}
+
+/// Validate transport-agnostic integrity of `config`.
+///
+/// Rejects empty or malformed endpoint URLs, unsupported schemes (accepting `http://`
+/// and `https://`), userinfo, query/fragment suffixes, invalid port numbers, and CR/LF
+/// header injection in `endpoint`, `auth`, or `namespace_name`. Transport-specific
+/// limitations (such as plain-TCP HTTP/IPv4-only restrictions) are enforced by each
+/// [[RemoteCodecTransport]] implementation.
+pub fn RemoteCodecConfig.validate(config: RemoteCodecConfig) fails { EnvConfigError } {
+    if config.endpoint.trim().is_empty() {
+        fail EnvConfigError.InvalidConfig {
+            detail: "remote codec endpoint must not be empty",
+        }
+    }
+    if config.endpoint.contains("\r")
+        || config.endpoint.contains("\n")
+        || config.endpoint.contains(" ")
+        || config.endpoint.contains("\t")
+    {
+        fail EnvConfigError.InvalidConfig {
+            detail: "remote codec endpoint '${config.endpoint}' must not contain whitespace or control characters",
+        }
+    }
+
+    let lowered = ascii_lower(config.endpoint)
+    let scheme_len: u64 = if lowered.starts_with("http://") {
+        7
+    } else if lowered.starts_with("https://") {
+        8
+    } else if config.endpoint.contains("://") {
+        fail EnvConfigError.InvalidConfig {
+            detail: "unsupported remote codec endpoint scheme in '${config.endpoint}' (expected http:// or https://)",
+        }
+    } else {
+        fail EnvConfigError.InvalidConfig {
+            detail: "malformed remote codec endpoint '${config.endpoint}' (expected http://<host>[:<port>][/<path>] or https://<host>[:<port>][/<path>])",
+        }
+    }
+
+    let rest: view str = config.endpoint[scheme_len..config.endpoint.len()]
+    if rest.contains("?") || rest.contains("#") {
+        fail EnvConfigError.InvalidConfig {
+            detail: "remote codec endpoint '${config.endpoint}' must not contain query or fragment components",
+        }
+    }
+
+    let slash_index = rest.len()
+    let raw_rest: [u8] = rest
+    for i in 0..raw_rest.len() {
+        if raw_rest[i] == '/' {
+            slash_index = i
+            break
+        }
+    }
+    let authority: view str = rest[0..slash_index]
+    if authority.is_empty() {
+        fail EnvConfigError.InvalidConfig {
+            detail: "remote codec endpoint '${config.endpoint}' is missing a host",
+        }
+    }
+    if authority.contains("@") {
+        fail EnvConfigError.InvalidConfig {
+            detail: "remote codec endpoint '${config.endpoint}' must not contain userinfo",
+        }
+    }
+
+    if authority.starts_with("[") {
+        let close_index = authority.len()
+        let authority_bytes: [u8] = authority
+        for i in 1..authority_bytes.len() {
+            if authority_bytes[i] == ']' {
+                close_index = i
+                break
+            }
+        }
+        if close_index >= authority.len() || close_index <= 1 {
+            fail EnvConfigError.InvalidConfig {
+                detail: "malformed IPv6 host in remote codec endpoint '${config.endpoint}'",
+            }
+        }
+        if close_index + 1 < authority.len() {
+            if authority_bytes[close_index + 1] != ':' {
+                fail EnvConfigError.InvalidConfig {
+                    detail: "malformed host:port authority in remote codec endpoint '${config.endpoint}'",
+                }
+            }
+            let port_str: view str = authority[close_index + 2..authority.len()]
+            validate_endpoint_port(config.endpoint, port_str)?
+        }
+    } else {
+        if authority.contains("[") || authority.contains("]") {
+            fail EnvConfigError.InvalidConfig {
+                detail: "malformed host in remote codec endpoint '${config.endpoint}'",
+            }
+        }
+        let colon_index = authority.len()
+        let colon_count: u64 = 0
+        let authority_bytes: [u8] = authority
+        for i in 0..authority_bytes.len() {
+            if authority_bytes[i] == ':' {
+                if colon_count == 0 {
+                    colon_index = i
+                }
+                colon_count += 1
+            }
+        }
+        if colon_count > 1 {
+            fail EnvConfigError.InvalidConfig {
+                detail: "malformed host:port authority in remote codec endpoint '${config.endpoint}'",
+            }
+        }
+        let host_part: view str = authority[0..colon_index]
+        if host_part.is_empty() {
+            fail EnvConfigError.InvalidConfig {
+                detail: "remote codec endpoint '${config.endpoint}' is missing a host",
+            }
+        }
+        if colon_count == 1 {
+            let port_str: view str = authority[colon_index + 1..authority.len()]
+            validate_endpoint_port(config.endpoint, port_str)?
+        }
+    }
+
+    if config.auth.contains("\r") || config.auth.contains("\n") {
+        fail EnvConfigError.InvalidConfig {
+            detail: "remote codec auth must not contain CR or LF",
+        }
+    }
+    if config.namespace_name.contains("\r") || config.namespace_name.contains("\n") {
+        fail EnvConfigError.InvalidConfig {
+            detail: "remote codec namespace_name must not contain CR or LF",
+        }
+    }
+}
+
+priv fn resolve_namespace_header(
+    context: SerializationContext,
+    fallback_namespace: str,
+) -> Option<str> {
+    match context {
+        .Workflow { namespace_name, .. } => {
+            if !namespace_name.is_empty() {
+                .Some(namespace_name.clone())
+            } else if !fallback_namespace.is_empty() {
+                .Some(fallback_namespace.clone())
+            } else {
+                .None
+            }
+        },
+        .Activity { namespace_name, .. } => {
+            if !namespace_name.is_empty() {
+                .Some(namespace_name.clone())
+            } else if !fallback_namespace.is_empty() {
+                .Some(fallback_namespace.clone())
+            } else {
+                .None
+            }
+        },
+        // Nexus payloads must never emit X-Namespace even when a default namespace is configured.
+        .Nexus { .. } => .None,
+        .Unspecified => {
+            if !fallback_namespace.is_empty() {
+                .Some(fallback_namespace.clone())
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn remote_codec_call(
+    config: RemoteCodecConfig,
+    path: str,
+    context: SerializationContext,
+    payloads: Vec<Payload>,
+) -> Vec<Payload> needs { RemoteCodecTransport } fails { PayloadError } {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Content-Type", "application/json")
+    if format_authorization_header(config.auth) is .Some(auth_header) {
+        headers.insert("Authorization", move auth_header)
+    }
+    if resolve_namespace_header(context, config.namespace_name) is .Some(namespace_value) {
+        headers.insert("X-Namespace", move namespace_value)
+    }
+    let body_json = encode_payloads_proto_json(payloads.view_of())
+    let resp = RemoteCodecTransport.post_json(
+        config.endpoint,
+        path,
+        headers,
+        std.bytes.of_str(body_json),
+    )?
+    if resp.status != 200u16 {
+        fail PayloadError.CodecError {
+            codec: "remote",
+            detail: "remote codec ${path} failed with HTTP status ${resp.status}",
+        }
+    }
+    let resp_text = try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail PayloadError.InvalidJson {
+            detail: "remote codec response is not valid UTF-8",
+        },
+    }
+    decode_payloads_proto_json(resp_text)?
+}
+
+/// Remote [[PayloadCodec]] client calling a Temporal Codec Server (`POST /encode`
+/// and `POST /decode`) through [[RemoteCodecTransport]] using a [[RemoteCodecConfig]].
+///
+/// Sends `Authorization` once when `config.auth` is non-empty and propagates
+/// `X-Namespace` once from `SerializationContext` (falling back to
+/// `config.namespace_name`, and omitting `X-Namespace` for Nexus contexts).
+pub layer PayloadCodec.Remote(
+    config: RemoteCodecConfig,
+): PayloadCodec needs { RemoteCodecTransport } {
+    fn encode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        remote_codec_call(config, "/encode", context, payloads)?
+    }
+
+    fn decode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        remote_codec_call(config, "/decode", context, payloads)?
+    }
+}
+
+/// Scoped [[PayloadCodec]] layer that routes payloads through [[RemoteCodecTransport]]
+/// when `config` is `.Some(remote_config)` and transparently delegates to the outer
+/// [[PayloadCodec]] when `config` is `.None`.
+pub layer PayloadCodec.OptionalRemote(
+    config: Option<RemoteCodecConfig>,
+): PayloadCodec needs { PayloadCodec, RemoteCodecTransport } {
+    fn encode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        match config {
+            .Some(remote_config) => remote_codec_call(
+                remote_config,
+                "/encode",
+                context,
+                payloads,
+            )?,
+            .None => PayloadCodec.encode(context, move payloads)?,
+        }
+    }
+
+    fn decode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        match config {
+            .Some(remote_config) => remote_codec_call(
+                remote_config,
+                "/decode",
+                context,
+                payloads,
+            )?,
+            .None => PayloadCodec.decode(context, move payloads)?,
+        }
+    }
+}

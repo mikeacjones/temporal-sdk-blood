@@ -1,0 +1,168 @@
+/// Production Temporal compression `PayloadCodec` wrapping layers (`Zlib` and `Gzip`).
+///
+/// Implements the ADR-0002 canonical wrapping-layer composition law:
+/// - `encode` delegates to the inner `PayloadCodec` first, then wraps each encoded payload.
+/// - `decode` unwraps matching payloads first (passing non-matching payloads through unchanged),
+///   then delegates to the inner `PayloadCodec`.
+namespace temporal
+
+/// Default upper bound on decompressed bytes per payload (16 MiB).
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 16_777_216
+
+priv const ENCODING_ZLIB: str = "binary/zlib"
+priv const ENCODING_GZIP: str = "binary/gzip"
+
+/// Configuration for `PayloadCodec.Zlib` and `PayloadCodec.Gzip`.
+@derive(Copy, Eq, Show)
+pub struct CompressionConfig {
+    /// Maximum allowed decompressed size in bytes for a single payload.
+    ///
+    /// Payloads expanding beyond this cap are rejected with `PayloadError.SizeLimitExceeded`
+    /// to defend against decompression bombs.
+    pub max_decompressed_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES
+    /// Minimum serialized Protobuf3 payload byte size required before compressing.
+    ///
+    /// When `> 0`, payloads whose serialized size is strictly less than `min_bytes`
+    /// (and whose own encoding does not collide with the codec's encoding tag) pass
+    /// through uncompressed while preserving clean round-trip on decode.
+    pub min_bytes: u64 = 0
+}
+
+/// Default compression configuration (`max_decompressed_bytes = 16 MiB`, `min_bytes = 0`).
+pub fn CompressionConfig.default() -> CompressionConfig {
+    CompressionConfig {}
+}
+
+/// Fluent override for `max_decompressed_bytes`.
+pub fn CompressionConfig.with_max_decompressed_bytes(
+    move config: CompressionConfig,
+    max_decompressed_bytes: u64,
+) -> CompressionConfig {
+    CompressionConfig { max_decompressed_bytes, ..config }
+}
+
+/// Fluent override for `min_bytes`.
+pub fn CompressionConfig.with_min_bytes(
+    move config: CompressionConfig,
+    min_bytes: u64,
+) -> CompressionConfig {
+    CompressionConfig { min_bytes, ..config }
+}
+
+@derive(Copy)
+priv enum CompressionFormat {
+    Zlib,
+    Gzip,
+}
+
+priv fn has_encoding_tag(payload: Payload, tag: str) -> bool {
+    match payload.metadata.get_view("encoding") {
+        .Some(raw) => std.bytes.eq(raw.view_of(), tag),
+        .None => false,
+    }
+}
+
+priv fn compress_payloads(
+    format: CompressionFormat,
+    config: CompressionConfig,
+    move payloads: Vec<Payload>,
+) -> Vec<Payload> {
+    let tag = match format {
+        .Zlib => ENCODING_ZLIB,
+        .Gzip => ENCODING_GZIP,
+    }
+    let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+    for payload in move payloads {
+        if config.min_bytes > 0
+            && temporal.proto.encoded_payload_size(payload) < config.min_bytes
+            && !has_encoding_tag(payload, tag)
+        {
+            out.push(move payload)
+            continue
+        }
+        let raw = temporal.proto.encode_payload(payload)
+        let compressed = match format {
+            .Zlib => std.compress.deflate.deflate_zlib(raw.view_of()),
+            .Gzip => std.compress.gzip.compress(raw.view_of()),
+        }
+        let metadata: Map<str, Vec<u8>> = Map.new()
+        metadata.insert("encoding", std.bytes.of_str(tag))
+        out.push(Payload { metadata: move metadata, data: move compressed })
+    }
+    move out
+}
+
+priv fn decompress_payloads(
+    format: CompressionFormat,
+    config: CompressionConfig,
+    move payloads: Vec<Payload>,
+) -> Vec<Payload> fails { PayloadError } {
+    let tag = match format {
+        .Zlib => ENCODING_ZLIB,
+        .Gzip => ENCODING_GZIP,
+    }
+    let limit = config.max_decompressed_bytes
+    let actual = if limit < std.u64.MAX { limit + 1 } else { std.u64.MAX }
+    let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+    for payload in move payloads {
+        if !has_encoding_tag(payload, tag) {
+            out.push(move payload)
+            continue
+        }
+        let data = payload.data.view_of()
+        let decompressed = match format {
+            .Zlib => try {
+                std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: limit })?
+            } catch {
+                std.compress.deflate.Error.OutputTooLarge => fail PayloadError.SizeLimitExceeded { actual, limit },
+                err => fail PayloadError.CodecError {
+                    codec: ENCODING_ZLIB,
+                    detail: "invalid zlib stream: ${std.text.show(err)}",
+                },
+            },
+            .Gzip => try {
+                std.compress.gzip.decompress(data, limit)?
+            } catch {
+                std.compress.gzip.Error.OutputTooLarge => fail PayloadError.SizeLimitExceeded { actual, limit },
+                err => fail PayloadError.CodecError {
+                    codec: ENCODING_GZIP,
+                    detail: "invalid gzip stream: ${std.text.show(err)}",
+                },
+            },
+        }
+        let decoded = try { temporal.proto.decode_payload(decompressed.view_of())? } catch {
+            err => fail PayloadError.CodecError {
+                codec: tag.clone(),
+                detail: "decompressed payload is not valid protobuf: ${std.text.show(err)}",
+            },
+        }
+        out.push(move decoded)
+    }
+    move out
+}
+
+/// Wrapping `PayloadCodec` layer compressing payloads with RFC 1950 zlib (`binary/zlib`).
+pub layer PayloadCodec.Zlib(config: CompressionConfig): PayloadCodec needs { PayloadCodec } {
+    fn encode(context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        let inner = PayloadCodec.encode(context, move payloads)?
+        compress_payloads(.Zlib, config, move inner)
+    }
+
+    fn decode(context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        let decoded = decompress_payloads(.Zlib, config, move payloads)?
+        PayloadCodec.decode(context, move decoded)?
+    }
+}
+
+/// Wrapping `PayloadCodec` layer compressing payloads with RFC 1952 gzip (`binary/gzip`).
+pub layer PayloadCodec.Gzip(config: CompressionConfig): PayloadCodec needs { PayloadCodec } {
+    fn encode(context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        let inner = PayloadCodec.encode(context, move payloads)?
+        compress_payloads(.Gzip, config, move inner)
+    }
+
+    fn decode(context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        let decoded = decompress_payloads(.Gzip, config, move payloads)?
+        PayloadCodec.decode(context, move decoded)?
+    }
+}

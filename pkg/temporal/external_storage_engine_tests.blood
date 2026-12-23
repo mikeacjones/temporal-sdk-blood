@@ -1,0 +1,828 @@
+/// Engine-level external storage tests covering `EXTERNAL_STORAGE_FAILURE` (`force_cause = 38`)
+/// routing, `Engine.replay_with_storage` inbound-only retrieval, and `search_attributes`
+/// preservation in `store_completion_external_payloads`.
+namespace temporal
+
+priv fn assert_failed_with_external_storage_cause(
+    completion: temporal.activation.WorkflowActivationCompletion,
+    expected_run_id: str,
+    expected_substring: str,
+) fails { PayloadError } {
+    match completion {
+        .Failed { run_id, failure, force_cause } => {
+            assert run_id == expected_run_id
+            assert force_cause == .ExternalStorageFailure
+            assert failure.message.contains(expected_substring)
+            // Verify wire encoding contains field 2 varint 38 and NEVER FailWorkflowExecution.
+            let wire = temporal.proto.encode_workflow_activation_completion(completion)
+            let decoded = temporal.proto.decode_workflow_activation_completion(wire.view_of())?
+            assert decoded == completion
+        },
+        .Successful { .. } => assert false,
+    }
+}
+
+test "Engine routes all external storage errors to Failed with force_cause ExternalStorageFailure (38)" {
+    let store = MemoryExternalStore.new()
+    defer MemoryExternalStore.release(move store)
+    let context = storage_test_workflow_context()
+
+    let storage_converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default()
+            .with_payload_size_threshold(16)
+            .with_encode_references(true),
+    )
+
+    // Pre-store an encoded reference for workflow input.
+    let input_ref = provide { DataServices } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            storage_converter.to_payload_with_storage(context, "hello-external-workflow-input")?
+        }
+    }
+
+    // 1. Plain Engine.activate (without storage) receiving a reference -> TMPRL1105 + ExternalStorageFailure (38).
+    provide { DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move engine)
+        defer temporal.workflow.release_carrier_handoff(move handoff)
+
+        let comp = engine.activate(make_init_activation("run-no-storage", [input_ref.clone()]))
+        assert_failed_with_external_storage_cause(comp, "run-no-storage", "TMPRL1105")?
+    }
+
+    // 2. Engine.activate_with_storage with ExternalStorageDriver.None -> TMPRL1105 + ExternalStorageFailure.
+    provide { DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move engine)
+        defer temporal.workflow.release_carrier_handoff(move handoff)
+
+        let comp = engine.activate_with_storage(
+            make_init_activation("run-driver-none", [input_ref.clone()]),
+        )
+        assert_failed_with_external_storage_cause(comp, "run-driver-none", "TMPRL1105")?
+    }
+
+    // 3. Engine.activate_with_storage with undecodable marked reference -> TMPRL1106 + ExternalStorageFailure.
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide { ExternalStorageDriver.WithMemoryStore(store) } {
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig { data_converter: storage_converter },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            let comp = engine.activate_with_storage(
+                make_init_activation("run-undecodable", [input_ref.clone()]),
+            )
+            assert_failed_with_external_storage_cause(comp, "run-undecodable", "TMPRL1106")?
+        }
+    }
+
+    // 4. Engine.activate_with_storage retrieve failure -> ExternalStorageFailure (38).
+    store.set_fail_retrieve(.Some("simulated-s3-outage"))
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig { data_converter: storage_converter },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            let comp = engine.activate_with_storage(
+                make_init_activation("run-retrieve-fail", [input_ref.clone()]),
+            )
+            assert_failed_with_external_storage_cause(comp, "run-retrieve-fail", "simulated-s3-outage")?
+        }
+    }
+    store.set_fail_retrieve(.None)
+
+    // 5. Engine.activate_with_storage end-to-end happy path: retrieves encoded input ref and offloads output.
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig { data_converter: storage_converter },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            scope {
+                let carrier = fork {
+                    if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+                        let (state, wake_rx, turn_tx, driver) = session.split()
+                        defer temporal.workflow.CarrierDriver.release(move driver)
+                        if driver.await_initialize() {
+                            let view_state = driver.share_state()
+                            let arg_res = try {
+                                Data.from_payload_values<str>(driver.initial_arguments())?
+                            }
+                            let outcome = provide {
+                                temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                                temporal.workflow.View.Live(move view_state),
+                            } {
+                                match move arg_res {
+                                    .Ok(arg) => temporal.workflow.Outcome.completed("echo:${arg}"),
+                                    .Err(err) => temporal.workflow.Outcome.PayloadFailed { error: move err },
+                                }
+                            }
+                            driver.finish(move outcome)
+                        } else {
+                            temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+                        }
+                    }
+                }
+                defer std.tasks.Task.join_ok(move carrier)
+
+                let comp = engine.activate_with_storage(
+                    make_init_activation("run-happy-storage", [input_ref.clone()]),
+                )
+                match move comp {
+                    .Successful { run_id, commands, .. } => {
+                        assert run_id == "run-happy-storage"
+                        assert commands.len() == 1
+                        let .CompleteWorkflowExecution { result } = commands[0].clone() else {
+                            assert false
+                            return
+                        }
+                        assert is_marked_external_storage_reference(result)
+                        assert result.external_payloads.len() == 1
+                        let decoded_res = storage_converter.from_payload_with_storage<str>(
+                            context,
+                            move result,
+                        )?
+                        assert decoded_res == "echo:hello-external-workflow-input"
+                    },
+                    .Failed { .. } => assert false,
+                }
+            }
+        }
+    }
+
+    // 6. Engine.activate_with_storage store failure during completion -> ExternalStorageFailure (38), never FailWorkflowExecution.
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig { data_converter: storage_converter },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            store.set_fail_store(.Some("simulated-disk-full"))
+            scope {
+                let carrier = fork {
+                    if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+                        let (state, wake_rx, turn_tx, driver) = session.split()
+                        defer temporal.workflow.CarrierDriver.release(move driver)
+                        if driver.await_initialize() {
+                            let view_state = driver.share_state()
+                            let outcome = provide {
+                                temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                                temporal.workflow.View.Live(move view_state),
+                            } {
+                                temporal.workflow.Outcome.completed("outbound-payload-triggering-store-failure")
+                            }
+                            driver.finish(move outcome)
+                        } else {
+                            temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+                        }
+                    }
+                }
+                defer std.tasks.Task.join_ok(move carrier)
+
+                let comp = engine.activate_with_storage(
+                    make_init_activation("run-store-fail", []),
+                )
+                assert_failed_with_external_storage_cause(comp, "run-store-fail", "simulated-disk-full")?
+            }
+            store.set_fail_store(.None)
+        }
+    }
+}
+
+test "Engine.replay_with_storage resolves inbound references without calling store() and preserves ExternalStorageFailure" {
+    let store = MemoryExternalStore.new()
+    defer MemoryExternalStore.release(move store)
+    let context = storage_test_workflow_context()
+
+    // Tight wire limit (512 bytes) + external storage threshold (16 bytes): replay produces
+    // an inline pre-offload CompleteWorkflowExecution > 512 bytes and must neither fail
+    // PayloadSizeLimits nor call ExternalStorageDriver.store().
+    let storage_converter = DataConverter.default()
+        .with_limits(PayloadSizeLimits.default().with_warn_bytes(0).with_error_bytes(512))
+        .with_external_storage(
+            ExternalStorageConfig.default()
+                .with_payload_size_threshold(16)
+                .with_max_external_payload_size(8_192)
+                .with_encode_references(true),
+        )
+
+    let input_ref = provide { DataServices } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            storage_converter.to_payload_with_storage(
+                context,
+                "large-input-for-replay-with-storage-inbound-resolution",
+            )?
+        }
+    }
+    let stores_before = store.store_calls()
+
+    // 1. Successful replay performs 0 store() calls even if store failure is injected!
+    store.set_fail_store(.Some("store-must-not-be-called-on-replay"))
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig { data_converter: storage_converter },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            scope {
+                let carrier = fork {
+                    if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+                        let (state, wake_rx, turn_tx, driver) = session.split()
+                        defer temporal.workflow.CarrierDriver.release(move driver)
+                        if driver.await_initialize() {
+                            let view_state = driver.share_state()
+                            let arg_res = try {
+                                Data.from_payload_values<str>(driver.initial_arguments())?
+                            }
+                            let outcome = provide {
+                                temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                                temporal.workflow.View.Live(move view_state),
+                            } {
+                                match move arg_res {
+                                    .Ok(arg) => {
+                                        let big_out = std.text.with_capacity(640)
+                                        for _ in 0..12 {
+                                            big_out.push(arg)
+                                        }
+                                        temporal.workflow.Outcome.completed(big_out)
+                                    },
+                                    .Err(err) => temporal.workflow.Outcome.PayloadFailed { error: move err },
+                                }
+                            }
+                            driver.finish(move outcome)
+                        } else {
+                            temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+                        }
+                    }
+                }
+                defer std.tasks.Task.join_ok(move carrier)
+
+                let replay_act = temporal.activation.WorkflowActivation {
+                    is_replaying: true,
+                    ..make_init_activation("run-replay-ok", [input_ref.clone()])
+                }
+                let comp = engine.replay_with_storage(replay_act)
+                assert comp is .Successful { .. }
+            }
+        }
+    }
+    store.set_fail_store(.None)
+    assert store.store_calls() == stores_before
+
+    // 2. Retrieve failure during replay still routes to ExternalStorageFailure (38).
+    store.set_fail_retrieve(.Some("replay-retrieve-outage"))
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig { data_converter: storage_converter },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            let replay_act = temporal.activation.WorkflowActivation {
+                is_replaying: true,
+                ..make_init_activation("run-replay-fail", [input_ref.clone()])
+            }
+            let comp = engine.replay_with_storage(replay_act)
+            assert_failed_with_external_storage_cause(comp, "run-replay-fail", "replay-retrieve-outage")?
+        }
+    }
+    store.set_fail_retrieve(.None)
+}
+
+test "store_completion_external_payloads leaves search_attributes untouched" {
+    let context = storage_test_workflow_context()
+    let converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default().with_payload_size_threshold(0),
+    )
+
+    let sa_map: Map<str, Payload> = Map.new()
+    sa_map.insert("CustomKeywordField", Payload.json_raw("\"do-not-offload-search-attr\""))
+    let memo_map: Map<str, Payload> = Map.new()
+    memo_map.insert("note", Payload.json_raw("\"please-offload-memo\""))
+
+    let cmds: Vec<temporal.activation.WorkflowCommand> = [
+        .UpsertWorkflowSearchAttributes { search_attributes: sa_map.clone() },
+        .ModifyWorkflowProperties { upserted_memo: move memo_map },
+    ]
+
+    provide { DataServices } {
+        provide { ExternalStorageDriver.Memory } {
+            let out = temporal.workflow.store_completion_external_payloads(
+                converter,
+                context,
+                move cmds,
+            )?
+            assert out.len() == 2
+            if out[0] is .UpsertWorkflowSearchAttributes { search_attributes } {
+                assert search_attributes == sa_map
+            } else {
+                assert false
+            }
+            if out[1] is .ModifyWorkflowProperties { upserted_memo } {
+                let .Some(memo_payload) = upserted_memo.get_cloned("note") else {
+                    assert false
+                    return
+                }
+                assert is_plain_external_storage_reference(memo_payload)
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+priv fn repeated_tag(prefix: str, repeats: u64) -> str {
+    let out = std.text.with_capacity(prefix.len() * repeats)
+    for _ in 0..repeats {
+        out.push(prefix)
+    }
+    out
+}
+
+priv fn build_nested_task_failure() -> Failure {
+    let reset_text = repeated_tag("reset-heartbeat-detail-for-fail-task-offload|", 12)
+    let canceled_text = repeated_tag("canceled-detail-for-fail-task-offload|", 12)
+    let timeout_text = repeated_tag("timeout-heartbeat-detail-for-fail-task-offload|", 12)
+    let app_text = repeated_tag("application-detail-for-fail-task-offload|", 12)
+    let attr_text = repeated_tag("encoded-attributes-for-fail-task-offload|", 12)
+
+    let leaf_reset = Failure {
+        message: "reset leaf",
+        info: .ResetWorkflow {
+            last_heartbeat_details: [Payload.from_json(reset_text)],
+        },
+    }
+    let mid_canceled = Failure {
+        message: "canceled mid",
+        cause: .Some(Box.new(move leaf_reset)),
+        info: .Canceled {
+            details: [Payload.from_json(canceled_text)],
+        },
+    }
+    let mid_timeout = Failure {
+        message: "timeout mid",
+        cause: .Some(Box.new(move mid_canceled)),
+        info: .Timeout {
+            timeout_type: .Heartbeat,
+            last_heartbeat_details: [Payload.from_json(timeout_text)],
+        },
+    }
+    Failure {
+        message: "transient task bug",
+        encoded_attributes: .Some(Payload.from_json(attr_text)),
+        cause: .Some(Box.new(move mid_timeout)),
+        info: .Application {
+            error_type: "TransientTaskBug",
+            non_retryable: false,
+            details: [Payload.from_json(app_text)],
+            next_retry_delay_ms: .None,
+            category: .Unspecified,
+        },
+    }
+}
+
+priv fn drive_single_turn_outcome(
+    handoff: std.sync.Channel<temporal.workflow.CarrierSession>,
+    move outcome: temporal.workflow.Outcome,
+) {
+    if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+        let (state, wake_rx, turn_tx, driver) = session.split()
+        defer temporal.workflow.CarrierDriver.release(move driver)
+        if driver.await_initialize() {
+            let view_state = driver.share_state()
+            let final_outcome = provide {
+                temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                temporal.workflow.View.Live(move view_state),
+            } {
+                move outcome
+            }
+            driver.finish(move final_outcome)
+        } else {
+            temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+        }
+    }
+}
+
+test "Engine.activate_with_storage offloads FailTask completion payloads, routes store errors to ExternalStorageFailure, and enforces post-offload PayloadSizeLimits" {
+    let store = MemoryExternalStore.new()
+    defer MemoryExternalStore.release(move store)
+    let context = storage_test_workflow_context()
+
+    let task_fail_policy = temporal.workflow.FailureRoutingPolicy {
+        task_failure_error_types: ["TransientTaskBug"],
+    }
+
+    // 1. Happy path + warn_bytes: pre-offload failure exceeds error_bytes (2_200), offloads
+    // encoded_attributes + Application/Timeout/Canceled/ResetWorkflow details into compact
+    // references under error_bytes, and emits std.Log.warn above warn_bytes (64).
+    let offload_converter = DataConverter.default()
+        .with_limits(PayloadSizeLimits.default().with_warn_bytes(64).with_error_bytes(2_200))
+        .with_external_storage(
+            ExternalStorageConfig.default()
+                .with_payload_size_threshold(32)
+                .with_encode_references(true),
+        )
+
+    let rich_failure = build_nested_task_failure()
+    // Sanity check: pre-offload failure wire size exceeds error_bytes (2_200)!
+    assert temporal.proto.encoded_failure_size(rich_failure) > 2_200
+
+    let logs = Shared.new_mutex<Vec<str>>([])
+    let logs_reader = logs.share()
+    defer release_log_entries(move logs_reader)
+
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide {
+            WrappingTestCodec,
+            ExternalStorageDriver.WithMemoryStore(store),
+            CaptureLog(move logs),
+        } {
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig {
+                    data_converter: offload_converter,
+                    failure_routing_policy: task_fail_policy.clone(),
+                },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            scope {
+                let carrier = fork {
+                    drive_single_turn_outcome(
+                        handoff,
+                        temporal.workflow.Outcome.Failed { failure: rich_failure.clone() },
+                    )
+                }
+                defer std.tasks.Task.join_ok(move carrier)
+
+                let comp = engine.activate_with_storage(
+                    make_init_activation("run-fail-task-offload", []),
+                )
+                match move comp {
+                    .Failed { run_id, failure, force_cause } => {
+                        assert run_id == "run-fail-task-offload"
+                        assert force_cause == .Unspecified
+                        let .Some(attrs) = failure.encoded_attributes else {
+                            assert false
+                            return
+                        }
+                        assert is_marked_external_storage_reference(attrs)
+                        assert offload_converter.from_payload_with_storage<str>(context, move attrs)?
+                            == repeated_tag("encoded-attributes-for-fail-task-offload|", 12)
+
+                        let .Application { details: app_details, .. } = failure.info else {
+                            assert false
+                            return
+                        }
+                        assert app_details.len() == 1
+                        assert is_marked_external_storage_reference(app_details[0])
+                        assert offload_converter.from_payload_with_storage<str>(
+                            context,
+                            app_details[0].clone(),
+                        )? == repeated_tag("application-detail-for-fail-task-offload|", 12)
+
+                        let .Some(cause1) = failure.cause else {
+                            assert false
+                            return
+                        }
+                        let .Timeout { last_heartbeat_details: hb_details, .. } = cause1.view().info else {
+                            assert false
+                            return
+                        }
+                        assert hb_details.len() == 1
+                        assert is_marked_external_storage_reference(hb_details[0])
+                        assert offload_converter.from_payload_with_storage<str>(
+                            context,
+                            hb_details[0].clone(),
+                        )? == repeated_tag("timeout-heartbeat-detail-for-fail-task-offload|", 12)
+
+                        let .Some(cause2) = cause1.view().cause else {
+                            assert false
+                            return
+                        }
+                        let .Canceled { details: cancel_details } = cause2.view().info else {
+                            assert false
+                            return
+                        }
+                        assert cancel_details.len() == 1
+                        assert is_marked_external_storage_reference(cancel_details[0])
+                        assert offload_converter.from_payload_with_storage<str>(
+                            context,
+                            cancel_details[0].clone(),
+                        )? == repeated_tag("canceled-detail-for-fail-task-offload|", 12)
+
+                        let .Some(cause3) = cause2.view().cause else {
+                            assert false
+                            return
+                        }
+                        let .ResetWorkflow { last_heartbeat_details: reset_details } = cause3.view().info else {
+                            assert false
+                            return
+                        }
+                        assert reset_details.len() == 1
+                        assert is_marked_external_storage_reference(reset_details[0])
+                        assert offload_converter.from_payload_with_storage<str>(
+                            context,
+                            reset_details[0].clone(),
+                        )? == repeated_tag("reset-heartbeat-detail-for-fail-task-offload|", 12)
+                    },
+                    .Successful { .. } => assert false,
+                }
+            }
+        }
+    }
+
+    let captured_warnings = Shared.with_mutex(logs_reader) { list => list.clone() }
+    assert captured_warnings.len() == 1
+    assert captured_warnings[0].contains("warn|Temporal payload wire size")
+    assert captured_warnings[0].contains("warn_bytes=64")
+    assert captured_warnings[0].contains("context=workflow")
+
+    // 2. Store failure during FailTask failure offloading -> ExternalStorageFailure (38).
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide { WrappingTestCodec, ExternalStorageDriver.WithMemoryStore(store) } {
+            store.set_fail_store(.Some("fail-task-store-outage"))
+
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig {
+                    data_converter: offload_converter,
+                    failure_routing_policy: task_fail_policy.clone(),
+                },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            scope {
+                let carrier = fork {
+                    drive_single_turn_outcome(
+                        handoff,
+                        temporal.workflow.Outcome.Failed { failure: rich_failure.clone() },
+                    )
+                }
+                defer std.tasks.Task.join_ok(move carrier)
+
+                let comp = engine.activate_with_storage(
+                    make_init_activation("run-fail-task-store-err", []),
+                )
+                assert_failed_with_external_storage_cause(
+                    comp,
+                    "run-fail-task-store-err",
+                    "fail-task-store-outage",
+                )?
+            }
+            store.set_fail_store(.None)
+        }
+    }
+
+    // 3. Post-offload PayloadSizeLimits.error_bytes exceeded on FailTask -> Codec task failure!
+    let strict_limit_converter = DataConverter.default()
+        .with_limits(PayloadSizeLimits.default().with_warn_bytes(0).with_error_bytes(80))
+        .with_external_storage(
+            ExternalStorageConfig.default()
+                .with_payload_size_threshold(32)
+                .with_encode_references(false),
+        )
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide { ExternalStorageDriver.WithMemoryStore(store) } {
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig {
+                    data_converter: strict_limit_converter,
+                    failure_routing_policy: task_fail_policy,
+                },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            scope {
+                let carrier = fork {
+                    drive_single_turn_outcome(
+                        handoff,
+                        temporal.workflow.Outcome.Failed { failure: rich_failure.clone() },
+                    )
+                }
+                defer std.tasks.Task.join_ok(move carrier)
+
+                let comp = engine.activate_with_storage(
+                    make_init_activation("run-fail-task-limit-err", []),
+                )
+                match comp {
+                    .Failed { run_id, failure, force_cause } => {
+                        assert run_id == "run-fail-task-limit-err"
+                        assert force_cause == .Unspecified
+                        assert failure.message.contains("SizeLimitExceeded")
+                    },
+                    .Successful { .. } => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "Engine.activate_with_storage emits std.Log.warn on outbound command payloads crossing warn_bytes" {
+    let store = MemoryExternalStore.new()
+    defer MemoryExternalStore.release(move store)
+
+    // warn_bytes = 24, payload_size_threshold = 96:
+    // - ScheduleActivity argument (~50 bytes) stays inline (< 96) and exceeds warn_bytes (24) -> warns with context=activity!
+    // - CompleteWorkflowExecution result (> 120 bytes) offloads into a plain reference (~115 bytes > 24) -> warns with context=workflow!
+    let warn_converter = DataConverter.default()
+        .with_limits(PayloadSizeLimits.default().with_warn_bytes(24).with_error_bytes(4_096))
+        .with_external_storage(
+            ExternalStorageConfig.default().with_payload_size_threshold(96),
+        )
+
+    let logs = Shared.new_mutex<Vec<str>>([])
+    let logs_reader = logs.share()
+    defer release_log_entries(move logs_reader)
+
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide {
+            ExternalStorageDriver.WithMemoryStore(store),
+            CaptureLog(move logs),
+        } {
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig { data_converter: warn_converter },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            scope {
+                let carrier = fork {
+                    if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+                        let (state, wake_rx, turn_tx, driver) = session.split()
+                        defer temporal.workflow.CarrierDriver.release(move driver)
+                        if driver.await_initialize() {
+                            let view_state = driver.share_state()
+                            let outcome = provide {
+                                temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                                temporal.workflow.View.Live(move view_state),
+                            } {
+                                let _: Option<temporal.workflow.ActivityHandle<str>> = try {
+                                    temporal.workflow.start_activity(
+                                        ActivityRef<str, str> { name: "WarnInlineAct" },
+                                        "inline-arg-crossing-warn-bytes",
+                                        temporal.workflow.ActivityOptions {
+                                            start_to_close_timeout: std.time.seconds(5),
+                                            task_queue: "warn-tq",
+                                        },
+                                    )?
+                                }
+                                temporal.workflow.Outcome.completed(
+                                    "offloaded-workflow-result-payload-well-above-ninety-six-bytes-threshold-whose-reference-also-crosses-warn-bytes",
+                                )
+                            }
+                            driver.finish(move outcome)
+                        } else {
+                            temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+                        }
+                    }
+                }
+                defer std.tasks.Task.join_ok(move carrier)
+
+                let comp = engine.activate_with_storage(
+                    make_init_activation("run-cmd-warn", []),
+                )
+                let .Successful { commands, .. } = move comp else {
+                    assert false
+                    return
+                }
+                assert commands.len() == 2
+                if commands[0] is .ScheduleActivity { arguments, .. } {
+                    assert arguments.len() == 1
+                    assert !is_external_storage_reference(arguments[0])
+                } else {
+                    assert false
+                }
+                if commands[1] is .CompleteWorkflowExecution { result } {
+                    assert is_plain_external_storage_reference(result)
+                } else {
+                    assert false
+                }
+            }
+        }
+    }
+
+    let entries = Shared.with_mutex(logs_reader) { list => list.clone() }
+    assert entries.len() == 2
+    assert entries[0].contains("warn|Temporal payload wire size")
+    assert entries[0].contains("warn_bytes=24")
+    assert entries[0].contains("context=activity")
+    assert entries[0].contains("activity_type=WarnInlineAct")
+    assert entries[0].contains("task_queue=warn-tq")
+    assert entries[1].contains("warn|Temporal payload wire size")
+    assert entries[1].contains("warn_bytes=24")
+    assert entries[1].contains("context=workflow")
+    assert entries[1].contains("workflow_type=StorageTestWorkflow")
+}
+
+test "Engine batches payload map external storage calls and skips retrieve when activation has no references" {
+    let store = MemoryExternalStore.new()
+    defer MemoryExternalStore.release(move store)
+    let context = storage_test_workflow_context()
+    let storage_converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default().with_payload_size_threshold(16),
+    )
+
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide { ExternalStorageDriver.WithMemoryStore(store) } {
+            let inline_converter = storage_converter.without_external_storage()
+            let memo_in: Map<str, Payload> = Map.new()
+            memo_in.insert("alpha", inline_converter.to_payload(context, "alpha-payload-exceeding-sixteen-bytes")?)
+            memo_in.insert("beta", inline_converter.to_payload(context, "beta-payload-exceeding-sixteen-bytes")?)
+            memo_in.insert("gamma", inline_converter.to_payload(context, "gamma-payload-exceeding-sixteen-bytes")?)
+
+            let offloaded_cmds = temporal.workflow.store_completion_external_payloads(
+                storage_converter,
+                context,
+                [.ModifyWorkflowProperties { upserted_memo: memo_in.clone() }],
+                "storage-q",
+            )?
+            // All 3 map entries offloaded in a single batched ExternalStorageDriver.store call.
+            assert store.store_calls() == 1
+            let .ModifyWorkflowProperties { upserted_memo: offloaded_memo } = offloaded_cmds[0].clone() else {
+                assert false
+                return
+            }
+            assert offloaded_memo.keys() == ["alpha", "beta", "gamma"]
+
+            let act_with_memo = temporal.activation.WorkflowActivation {
+                run_id: "run-batch-map",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "StorageTestWorkflow",
+                        workflow_id: "wf-ext-1",
+                        arguments: [],
+                        randomness_seed: 7,
+                        headers: Map.new(),
+                        namespace_name: "default",
+                        task_queue: "storage-q",
+                        memo: move offloaded_memo,
+                    },
+                ],
+            }
+            let resolved_act = temporal.workflow.retrieve_activation_external_payloads(
+                storage_converter,
+                context,
+                move act_with_memo,
+            )?
+            // All 3 map entries retrieved in a single batched ExternalStorageDriver.retrieve call.
+            assert store.retrieve_calls() == 1
+            if resolved_act.jobs[0] is .InitializeWorkflow { memo, .. } {
+                assert memo == memo_in
+            } else {
+                assert false
+            }
+
+            // Fast path: inbound activation with zero external references never invokes retrieve().
+            store.set_fail_retrieve(.Some("must-not-be-called-for-inline-activation"))
+            let inline_arg = inline_converter.to_payload(context, "tiny")?
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig { data_converter: storage_converter },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            scope {
+                let carrier = fork {
+                    if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+                        let (state, wake_rx, turn_tx, driver) = session.split()
+                        defer temporal.workflow.CarrierDriver.release(move driver)
+                        if driver.await_initialize() {
+                            let view_state = driver.share_state()
+                            let outcome = provide {
+                                temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                                temporal.workflow.View.Live(move view_state),
+                            } {
+                                temporal.workflow.Outcome.completed("ok")
+                            }
+                            driver.finish(move outcome)
+                        } else {
+                            temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+                        }
+                    }
+                }
+                defer std.tasks.Task.join_ok(move carrier)
+
+                let comp = engine.activate_with_storage(
+                    make_init_activation("run-inline-fast", [move inline_arg]),
+                )
+                assert comp is .Successful { .. }
+                assert store.retrieve_calls() == 1
+            }
+        }
+    }
+}

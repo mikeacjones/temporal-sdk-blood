@@ -1,0 +1,913 @@
+/// Comprehensive unit, integration, boundary, and negative-path tests for
+/// `PayloadSizeLimits`, `SizeCheckReport`, `DataConverter`, and `std.Log.warn` integration.
+namespace temporal
+
+@derive(Data, Eq, Show)
+priv struct PaymentRequest {
+    pub account_id: str
+    pub cents: i64
+    pub note: str
+}
+
+@derive(Eq, Show)
+priv struct InvoiceProto {
+    pub invoice_id: i64
+    pub customer: str
+    pub attachment: Vec<u8>
+}
+
+priv fn read_json_str_field(parsed: std.json.Value, key: str) -> str fails { PayloadError } {
+    let .Some(value) = parsed.get_view(key) else {
+        return ""
+    }
+    let .Some(text) = value.as_str() else {
+        fail PayloadError.InvalidJson { detail: "${key} must be a JSON string" }
+    }
+    move text
+}
+
+impl ProtoMessage for InvoiceProto {
+    fn message_type(_value: InvoiceProto) -> str {
+        "temporal.test.v1.InvoiceProto"
+    }
+
+    fn encode_proto(value: InvoiceProto) -> Vec<u8> {
+        let writer = temporal.proto.ProtoWriter.new()
+        if value.invoice_id != 0 {
+            writer.write_tag(1, .Varint)
+            writer.write_i64(value.invoice_id)
+        }
+        if !value.customer.is_empty() {
+            writer.write_string_field(2, value.customer)
+        }
+        if !value.attachment.is_empty() {
+            writer.write_bytes_field(3, value.attachment.view_of())
+        }
+        writer.finish()
+    }
+
+    fn decode_proto(bytes: [u8]) -> InvoiceProto fails { PayloadError } {
+        let reader = temporal.proto.ProtoReader.new(bytes)
+        let invoice_id: i64 = 0
+        let customer: str = ""
+        let attachment: Vec<u8> = []
+        while !reader.is_eof() {
+            let (field_number, wire_type) = reader.read_tag()?
+            match field_number {
+                1 => {
+                    if wire_type != .Varint {
+                        fail PayloadError.InvalidProtobuf { detail: "field 1 must be varint" }
+                    }
+                    invoice_id = reader.read_i64()?
+                }
+                2 => {
+                    if wire_type != .LengthDelimited {
+                        fail PayloadError.InvalidProtobuf { detail: "field 2 must be length-delimited" }
+                    }
+                    customer = reader.read_string()?
+                }
+                3 => {
+                    if wire_type != .LengthDelimited {
+                        fail PayloadError.InvalidProtobuf { detail: "field 3 must be length-delimited" }
+                    }
+                    attachment = reader.read_bytes()?
+                }
+                _ => reader.skip_field(wire_type)?,
+            }
+        }
+        InvoiceProto { invoice_id, customer: move customer, attachment: move attachment }
+    }
+
+    fn encode_proto_json(value: InvoiceProto) -> str {
+        let id_str = temporal.proto.encode_proto_i64_json(value.invoice_id)
+        let att_b64 = temporal.proto.encode_proto_bytes_json(value.attachment.view_of())
+        let id_json = std.json.encode(id_str)
+        let customer_json = std.json.encode(value.customer)
+        let att_json = std.json.encode(att_b64)
+        "{\"invoice_id\":${id_json},\"customer\":${customer_json},\"attachment\":${att_json}}"
+    }
+
+    fn decode_proto_json(json: str) -> InvoiceProto fails { PayloadError } {
+        let parsed = try { std.json.Value.parse(json)? } catch {
+            bad => fail PayloadError.InvalidJson { detail: bad.format() },
+        }
+        let invoice_id: i64 = match parsed.get_view("invoice_id") {
+            .Some(v) => temporal.proto.decode_proto_i64_json(v)?,
+            .None => 0,
+        }
+        let customer = read_json_str_field(parsed, "customer")?
+        let attachment = temporal.proto.decode_proto_bytes_json(
+            read_json_str_field(parsed, "attachment")?,
+        )?
+        InvoiceProto { invoice_id, customer: move customer, attachment: move attachment }
+    }
+}
+
+priv fn test_key_ring() -> temporal.codec.example.AesGcmKeyRing fails { PayloadError } {
+    let key_v1: [u8; 32] = [
+        0x10u8, 0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8,
+        0x98u8, 0xA9u8, 0xBAu8, 0xCBu8, 0xDCu8, 0xEDu8, 0xFEu8, 0x0Fu8,
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+    ]
+    temporal.codec.example.AesGcmKeyRing.from_key("key-v1", key_v1)?
+}
+
+priv fn sample_workflow_context() -> SerializationContext {
+    .Workflow {
+        namespace_name: "prod",
+        workflow_id: "order-wf-42",
+        workflow_type: "OrderWorkflow",
+    }
+}
+
+priv fn sample_activity_context() -> SerializationContext {
+    .Activity {
+        namespace_name: "prod",
+        workflow_id: "order-wf-42",
+        workflow_type: "OrderWorkflow",
+        activity_id: "act-7",
+        activity_type: "ChargeCard",
+        task_queue: "payments",
+        is_local: true,
+    }
+}
+
+priv fn context_marker(context: SerializationContext) -> str {
+    match context {
+        .Unspecified => "unspecified",
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            "wf:${namespace_name}:${workflow_id}:${workflow_type}"
+        }
+        .Activity {
+            namespace_name,
+            workflow_id,
+            workflow_type,
+            activity_id,
+            activity_type,
+            task_queue,
+            is_local,
+        } => {
+            "act:${namespace_name}:${workflow_id}:${workflow_type}:${activity_id}:${activity_type}:${task_queue}:${is_local}"
+        }
+        .Nexus { endpoint, service, operation, is_input } => {
+            "nexus:${endpoint}:${service}:${operation}:${is_input}"
+        }
+    }
+}
+
+priv fn bytes_contain_ascii(haystack: [u8], needle: str) -> bool {
+    let needle_bytes: [u8] = needle
+    if needle_bytes.len() == 0 {
+        return true
+    }
+    if haystack.len() < needle_bytes.len() {
+        return false
+    }
+    let limit = haystack.len() - needle_bytes.len() + 1
+    for i in 0..limit {
+        let matched: bool = true
+        for j in 0..needle_bytes.len() {
+            if haystack[i + j] != needle_bytes[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn release_log_entries(move entries: Shared<Mutex<Vec<str>>>) {
+    Shared.release_mutex(move entries)
+}
+
+/// Capturing `std.Log` test layer recording formatted event lines into a shared `Mutex<Vec<str>>`.
+priv layer CaptureLog(move entries: Shared<Mutex<Vec<str>>>): std.Log {
+    defer release_log_entries(move entries)
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool {
+        true
+    }
+
+    fn emit(
+        level: std.log.Level,
+        _target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        let out: str = "${level.as_str()}|${msg}"
+        for field in fields {
+            out.push("|")
+            match field {
+                .Str(k, v) => out.push("${k}=${v}"),
+                .Int(k, v) => out.push("${k}=${v}"),
+                .Uint(k, v) => out.push("${k}=${v}"),
+                .Float(k, v) => out.push("${k}=${v}"),
+                .Bool(k, v) => out.push("${k}=${v}"),
+            }
+        }
+        Shared.with_mutex(entries) { mut list =>
+            list.push(move out)
+        }
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(
+        move open: std.log.SpanOpen,
+        _status: std.log.SpanStatus,
+        _fields: [std.log.Field],
+    ) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// Failing `PayloadConverter` used to prove raw `Payload` pass-through
+/// and invalid `ActivityOptions` validation never invoke `PayloadConverter`.
+priv layer FailingPayloadConverter: PayloadConverter {
+    fn to_payload(_context: SerializationContext, move _value: PayloadValue) -> Payload fails { PayloadError } {
+        fail PayloadError.CodecError {
+            codec: "FailingPayloadConverter",
+            detail: "PayloadConverter.to_payload must not be called",
+        }
+    }
+
+    fn from_payload(_context: SerializationContext, _payload: Payload) -> PayloadValue fails { PayloadError } {
+        fail PayloadError.CodecError {
+            codec: "FailingPayloadConverter",
+            detail: "PayloadConverter.from_payload must not be called",
+        }
+    }
+}
+
+/// Custom wrapping `PayloadConverter` supporting `"application/x-custom-kv"` while
+/// stamping `x-ctx` metadata to verify `SerializationContext` propagation and delegating
+/// all standard encodings to the inner `PayloadConverter`.
+priv const CUSTOM_KV_ENCODING: str = "application/x-custom-kv"
+
+priv layer CustomKvPayloadConverter: PayloadConverter needs { PayloadConverter } {
+    fn to_payload(context: SerializationContext, move value: PayloadValue) -> Payload fails { PayloadError } {
+        match move value {
+            .Custom { encoding, metadata, data } if encoding == CUSTOM_KV_ENCODING => {
+                let meta = move metadata
+                meta.insert("encoding", std.bytes.of_str(CUSTOM_KV_ENCODING))
+                meta.insert("x-ctx", std.bytes.of_str(context_marker(context)))
+                Payload { metadata: move meta, data: move data }
+            }
+            other => PayloadConverter.to_payload(context, move other)?,
+        }
+    }
+
+    fn from_payload(context: SerializationContext, payload: Payload) -> PayloadValue fails { PayloadError } {
+        if (payload.encoding()? ?? "") == CUSTOM_KV_ENCODING {
+            let expected = std.bytes.of_str(context_marker(context))
+            let .Some(recorded) = payload.metadata.get_view("x-ctx") else {
+                fail PayloadError.MissingMetadata { key: "x-ctx" }
+            }
+            if !std.bytes.eq(recorded.view_of(), expected.view_of()) {
+                fail PayloadError.CodecError {
+                    codec: "CustomKvPayloadConverter",
+                    detail: "serialization context mismatch",
+                }
+            }
+            let out_meta: Map<str, Vec<u8>> = Map.new()
+            payload.metadata.for_each { key, val =>
+                if key != "encoding" && key != "x-ctx" {
+                    out_meta.insert(key.clone(), val.clone())
+                }
+            }
+            return .Custom {
+                encoding: CUSTOM_KV_ENCODING,
+                metadata: move out_meta,
+                data: payload.data.clone(),
+            }
+        }
+        PayloadConverter.from_payload(context, payload)?
+    }
+}
+
+/// Misbehaving `PayloadCodec` returning an unexpected number of payloads to test
+/// single-payload cardinality checks in `DataConverter.to_payload`/`from_payload`.
+priv layer DuplicatingCodec: PayloadCodec {
+    fn encode(_context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        let out: Vec<Payload> = []
+        for payload in move payloads {
+            out.push(payload.clone())
+            out.push(move payload)
+        }
+        move out
+    }
+
+    fn decode(_context: SerializationContext, move _payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        []
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pure PayloadSizeLimits & SizeCheckReport tests
+// -----------------------------------------------------------------------------
+
+test "PayloadSizeLimits defaults, builders, and exact boundaries" {
+    assert DEFAULT_PAYLOAD_WARN_BYTES == 524_288
+    assert DEFAULT_PAYLOAD_ERROR_BYTES == 2_097_152
+
+    let defaults = PayloadSizeLimits.default()
+    assert defaults.warn_bytes == 524_288
+    assert defaults.error_bytes == 2_097_152
+
+    let unlimited = PayloadSizeLimits.unlimited()
+    assert unlimited.warn_bytes == 0
+    assert unlimited.error_bytes == 0
+
+    let limits = PayloadSizeLimits.default()
+        .with_warn_bytes(100)
+        .with_error_bytes(200)
+    assert limits.warn_bytes == 100
+    assert limits.error_bytes == 200
+
+    let context = sample_workflow_context()
+
+    // Below warn: no warning, no error.
+    let below = check_wire_bytes_size(limits, context, 99, 1)?
+    assert !below.has_warning()
+    assert below.actual_bytes == 99
+    assert below.warn_bytes == 100
+    assert below.error_bytes == 200
+    assert below.warning == .None
+
+    // Exact warn boundary: allowed without warning.
+    let at_warn = check_wire_bytes_size(limits, context, 100, 1)?
+    assert !at_warn.has_warning()
+    assert at_warn.actual_bytes == 100
+
+    // Warn + 1: warning reported.
+    let over_warn = check_wire_bytes_size(limits, context, 101, 3)?
+    assert over_warn.has_warning()
+    assert over_warn.warning == .Some(SizeWarning {
+        actual_bytes: 101,
+        warn_bytes: 100,
+        error_bytes: 200,
+        payload_count: 3,
+        context: context.clone(),
+    })
+
+    // Exact error boundary: allowed (with warning since 200 > 100).
+    let at_error = check_wire_bytes_size(limits, context, 200, 2)?
+    assert at_error.has_warning()
+    assert at_error.actual_bytes == 200
+
+    // Error + 1: fails with SizeLimitExceeded.
+    let exceeded = try {
+        let _ = check_wire_bytes_size(limits, context, 201, 2)?
+        false
+    } catch {
+        PayloadError.SizeLimitExceeded { actual, limit } => actual == 201 && limit == 200,
+        _ => ?,
+    }
+    assert exceeded
+}
+
+test "PayloadSizeLimits disabled thresholds and error-below-warn precedence" {
+    let context = sample_activity_context()
+
+    // Unlimited allows huge wire sizes without warning or error.
+    let huge = check_wire_bytes_size(PayloadSizeLimits.unlimited(), context, 100_000_000, 5)?
+    assert !huge.has_warning()
+    assert huge.actual_bytes == 100_000_000
+
+    // Warn disabled (0), error active.
+    let warn_disabled = PayloadSizeLimits.default().with_warn_bytes(0).with_error_bytes(50)
+    let ok_exact = check_wire_bytes_size(warn_disabled, context, 50, 1)?
+    assert !ok_exact.has_warning()
+    let err_over = try {
+        let _ = check_wire_bytes_size(warn_disabled, context, 51, 1)?
+        false
+    } catch {
+        PayloadError.SizeLimitExceeded { actual, limit } => actual == 51 && limit == 50,
+        _ => ?,
+    }
+    assert err_over
+
+    // Error disabled (0), warn active.
+    let error_disabled = PayloadSizeLimits.default().with_warn_bytes(50).with_error_bytes(0)
+    let warned_huge = check_wire_bytes_size(error_disabled, context, 10_000_000, 1)?
+    assert warned_huge.has_warning()
+
+    // Even when error_bytes < warn_bytes, exceeding error_bytes must fail rather than warn.
+    let inverted = PayloadSizeLimits.default().with_warn_bytes(200).with_error_bytes(100)
+    let failed_first = try {
+        let _ = check_wire_bytes_size(inverted, context, 150, 1)?
+        false
+    } catch {
+        PayloadError.SizeLimitExceeded { actual, limit } => actual == 150 && limit == 100,
+        _ => ?,
+    }
+    assert failed_first
+}
+
+test "check_payload_wire_size, check_payloads_wire_size, and check_failure_wire_size match exact Protobuf3 wire lengths" {
+    let p1 = Payload.json_raw("{\"hello\":\"world\"}")
+    let p2 = Payload.binary([1u8, 2u8, 3u8, 4u8, 5u8])
+    let p1_wire = temporal.proto.encode_payload(p1)
+    let list_wire = temporal.proto.encode_payloads([p1.clone(), p2.clone()])
+    let failure = Failure.application("boom", "AppErr")
+        .with_stack_trace("at main:1")
+        .with_details([p1.clone()])
+    let failure_wire = temporal.proto.encode_failure(failure)
+
+    let single_limits = PayloadSizeLimits.default()
+        .with_warn_bytes(p1_wire.len())
+        .with_error_bytes(p1_wire.len())
+    let single_report = check_payload_wire_size(single_limits, .Unspecified, p1)?
+    assert single_report.actual_bytes == p1_wire.len()
+    assert !single_report.has_warning()
+
+    let list_limits = PayloadSizeLimits.default()
+        .with_warn_bytes(list_wire.len() - 1)
+        .with_error_bytes(list_wire.len())
+    let list_report = check_payloads_wire_size(list_limits, .Unspecified, [p1.clone(), p2.clone()])?
+    assert list_report.actual_bytes == list_wire.len()
+    assert list_report.has_warning()
+
+    let fail_limits = PayloadSizeLimits.default()
+        .with_warn_bytes(failure_wire.len() - 1)
+        .with_error_bytes(failure_wire.len())
+    let fail_report = check_failure_wire_size(fail_limits, .Unspecified, failure)?
+    assert fail_report.actual_bytes == failure_wire.len()
+    assert fail_report.has_warning()
+
+    // One byte tighter on error_bytes rejects the exact wire message.
+    let too_tight = PayloadSizeLimits.default()
+        .with_warn_bytes(0)
+        .with_error_bytes(p1_wire.len() - 1)
+    let rejected = try {
+        let _ = check_payload_wire_size(too_tight, .Unspecified, p1)?
+        false
+    } catch {
+        PayloadError.SizeLimitExceeded { actual, limit } => {
+            actual == p1_wire.len() && limit == p1_wire.len() - 1
+        }
+        _ => ?,
+    }
+    assert rejected
+}
+
+// -----------------------------------------------------------------------------
+// Post-codec compression rescue and encryption expansion tests
+// -----------------------------------------------------------------------------
+
+test "post-codec compression rescues initially oversized payload under error_bytes" {
+    let raw_bytes: Vec<u8> = Vec.filled(4_096, 'A')
+    let raw_payload = Payload.binary(raw_bytes.clone())
+    let pre_codec_wire_len = temporal.proto.encoded_payload_size(raw_payload)
+    assert pre_codec_wire_len > 4_096
+
+    let converter = DataConverter.default().with_limits(
+        PayloadSizeLimits.default().with_warn_bytes(256).with_error_bytes(512),
+    )
+
+    // Without compression, Identity codec fails with SizeLimitExceeded.
+    provide { PayloadConverter.Default, PayloadCodec.Identity, ExternalStorageDriver.None, std.Log.Null } {
+        let rejected = try {
+            let _ = converter.to_payload(.Unspecified, PayloadValue.bytes(raw_bytes.clone()))?
+            false
+        } catch {
+            PayloadError.SizeLimitExceeded { actual, limit } => {
+                actual == pre_codec_wire_len && limit == 512
+            }
+            _ => ?,
+        }
+        assert rejected
+    }
+
+    // With Zlib compression, post-codec wire size drops far below 512 bytes and succeeds.
+    provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let encoded = converter.to_payload(.Unspecified, PayloadValue.bytes(raw_bytes.clone()))?
+        assert encoded.encoding()? == .Some("binary/zlib")
+        assert encoded.encoded_size() < 256
+        let decoded = converter.from_payload<PayloadValue>(.Unspecified, move encoded)?
+        assert decoded == PayloadValue.bytes(raw_bytes.clone())
+    }
+
+    // With Gzip compression, post-codec wire size also drops below 512 bytes and succeeds.
+    provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Gzip(CompressionConfig.default()),
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let encoded = converter.to_payload(.Unspecified, PayloadValue.bytes(raw_bytes.clone()))?
+        assert encoded.encoding()? == .Some("binary/gzip")
+        assert encoded.encoded_size() < 256
+        let decoded = converter.from_payload<PayloadValue>(.Unspecified, move encoded)?
+        assert decoded == PayloadValue.bytes(raw_bytes.clone())
+    }
+}
+
+test "post-codec encryption overhead trips warn_bytes and error_bytes accurately" {
+    let ring = test_key_ring()?
+    let plain_value = PayloadValue.bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+    let plain_payload = Payload.binary([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+    let plain_wire_len = plain_payload.encoded_size()
+
+    // Measure exact post-encryption wire size first under unlimited limits.
+    let encrypted_wire_len: u64 = 0
+    provide {
+        PayloadConverter.Default,
+        temporal.NonceSource.Counter([1u8, 2u8, 3u8, 4u8]),
+        PayloadCodec.Identity,
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let unlimited = DataConverter.default().with_limits(PayloadSizeLimits.unlimited())
+        let encoded = unlimited.to_payload(.Unspecified, plain_value.clone())?
+        encrypted_wire_len = encoded.encoded_size()
+    }
+    assert encrypted_wire_len > plain_wire_len
+
+    // Set error_bytes strictly between plain_wire_len and encrypted_wire_len:
+    // Identity passes without warning, while ExampleAesGcm fails with SizeLimitExceeded.
+    let mid_limit = plain_wire_len + 1
+    assert mid_limit < encrypted_wire_len
+    let tight = DataConverter.default().with_limits(
+        PayloadSizeLimits.default().with_warn_bytes(plain_wire_len).with_error_bytes(mid_limit),
+    )
+
+    provide { PayloadConverter.Default, PayloadCodec.Identity, ExternalStorageDriver.None, std.Log.Null } {
+        let ok = tight.to_payload(.Unspecified, plain_value.clone())?
+        assert ok.encoded_size() == plain_wire_len
+    }
+
+    let logs = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move logs)
+
+    provide {
+        PayloadConverter.Default,
+        temporal.NonceSource.Counter([1u8, 2u8, 3u8, 4u8]),
+        PayloadCodec.Identity,
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+        ExternalStorageDriver.None,
+        CaptureLog(move logs.share()),
+    } {
+        let exceeded = try {
+            let _ = tight.to_payload(.Unspecified, plain_value.clone())?
+            false
+        } catch {
+            PayloadError.SizeLimitExceeded { actual, limit } => {
+                actual == encrypted_wire_len && limit == mid_limit
+            }
+            _ => ?,
+        }
+        assert exceeded
+
+        // Hard error must NOT emit a warning log.
+        let count_after_error = Shared.with_mutex(logs) { list => list.len() }
+        assert count_after_error == 0
+
+        // Now raise error_bytes to exact encrypted_wire_len while keeping warn_bytes at plain_wire_len:
+        // encryption overhead crosses warn_bytes and emits std.Log.warn.
+        let warn_only = DataConverter.default().with_limits(
+            PayloadSizeLimits.default()
+                .with_warn_bytes(plain_wire_len)
+                .with_error_bytes(encrypted_wire_len),
+        )
+        let encoded = warn_only.to_payload(sample_workflow_context(), plain_value.clone())?
+        assert encoded.encoded_size() == encrypted_wire_len
+    }
+
+    let captured = Shared.with_mutex(logs) { list => list.clone() }
+    assert captured.len() == 1
+    assert captured[0].starts_with("warn|")
+    assert captured[0].contains("actual_bytes=${encrypted_wire_len}")
+    assert captured[0].contains("warn_bytes=${plain_wire_len}")
+    assert captured[0].contains("workflow_id=order-wf-42")
+}
+
+// -----------------------------------------------------------------------------
+// std.Log.warn capture tests across payloads, raw payloads, and failures
+// -----------------------------------------------------------------------------
+
+test "DataConverter emits std.Log.warn above warn_bytes and stays silent at or below warn_bytes" {
+    let logs = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move logs)
+
+    let payload = Payload.binary([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8])
+    let wire_len = payload.encoded_size()
+    let list_wire_len = temporal.proto.encoded_payloads_size([payload.clone(), payload.clone()])
+
+    provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ExternalStorageDriver.None,
+        CaptureLog(move logs.share()),
+    } {
+        // Exact boundary: silent.
+        let at_limit = DataConverter.default().with_limits(
+            PayloadSizeLimits.default().with_warn_bytes(wire_len).with_error_bytes(wire_len + 100),
+        )
+        let _ = at_limit.to_payload(sample_workflow_context(), PayloadValue.bytes(payload.data.clone()))?
+        let _ = at_limit.to_payload(.Unspecified, payload.clone())?
+        assert Shared.with_mutex(logs) { list => list.len() } == 0
+
+        // 1 byte above warn_bytes on to_payload (Workflow context).
+        let warn_single = DataConverter.default().with_limits(
+            PayloadSizeLimits.default().with_warn_bytes(wire_len - 1).with_error_bytes(wire_len + 100),
+        )
+        let _ = warn_single.to_payload(sample_workflow_context(), PayloadValue.bytes(payload.data.clone()))?
+
+        // 1 byte above warn_bytes on raw Payload to_payload (Unspecified context).
+        let _ = warn_single.to_payload(.Unspecified, payload.clone())?
+
+        // 1 byte above warn_bytes on to_payloads (Activity context).
+        let warn_list = DataConverter.default().with_limits(
+            PayloadSizeLimits.default().with_warn_bytes(list_wire_len - 1).with_error_bytes(list_wire_len + 100),
+        )
+        let _ = warn_list.to_payloads(
+            sample_activity_context(),
+            Arguments.from_values([
+                PayloadValue.bytes(payload.data.clone()),
+                PayloadValue.bytes(payload.data.clone()),
+            ]),
+        )?
+
+        // 1 byte above warn_bytes on encode_failure.
+        let failure = Failure.application("downstream timeout", "DownstreamTimeout")
+            .with_details([payload.clone()])
+        let failure_wire_len = temporal.proto.encoded_failure_size(failure)
+        let warn_failure = DataConverter.default().with_limits(
+            PayloadSizeLimits.default()
+                .with_warn_bytes(failure_wire_len - 1)
+                .with_error_bytes(failure_wire_len + 100),
+        )
+        let _ = warn_failure.encode_failure(sample_workflow_context(), failure)?
+    }
+
+    let entries = Shared.with_mutex(logs) { list => list.clone() }
+    assert entries.len() == 4
+    assert entries[0].starts_with("warn|")
+    assert entries[0].contains("context=workflow")
+    assert entries[0].contains("namespace=prod")
+    assert entries[0].contains("workflow_type=OrderWorkflow")
+    assert entries[0].contains("payload_count=1")
+
+    assert entries[1].starts_with("warn|")
+    assert entries[1].contains("context=unspecified")
+
+    assert entries[2].starts_with("warn|")
+    assert entries[2].contains("context=activity")
+    assert entries[2].contains("activity_id=act-7")
+    assert entries[2].contains("activity_type=ChargeCard")
+    assert entries[2].contains("task_queue=payments")
+    assert entries[2].contains("is_local=true")
+    assert entries[2].contains("payload_count=2")
+
+    assert entries[3].starts_with("warn|")
+    assert entries[3].contains("context=workflow")
+}
+
+// -----------------------------------------------------------------------------
+// Raw Payload pass-through, typed JSON/Proto Data, and codec cardinality
+// -----------------------------------------------------------------------------
+
+test "DataConverter raw Payload bypasses PayloadConverter while applying codec and limits" {
+    let logs = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move logs)
+
+    let meta: Map<str, Vec<u8>> = Map.new()
+    meta.insert("encoding", std.bytes.of_str("application/x-opaque-raw"))
+    meta.insert("x-version", std.bytes.of_str("v2"))
+    let raw = Payload { metadata: move meta, data: [9u8, 8u8, 7u8, 6u8, 5u8] }
+
+    let ring = test_key_ring()?
+
+    provide {
+        FailingPayloadConverter,
+        temporal.NonceSource.Counter([9u8, 9u8, 9u8, 9u8]),
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring),
+        ExternalStorageDriver.None,
+        CaptureLog(move logs.share()),
+    } {
+        // Measure exact post-codec size using unlimited limits.
+        let unlimited = DataConverter.default().with_limits(PayloadSizeLimits.unlimited())
+        let encoded_sample = unlimited.to_payload(.Unspecified, raw.clone())?
+        assert encoded_sample.encoding()? == .Some("binary/encrypted")
+        let encoded_size = encoded_sample.encoded_size()
+        let round_tripped = unlimited.from_payload<Payload>(.Unspecified, move encoded_sample)?
+        assert round_tripped == raw
+
+        // Warning limit triggers std.Log.warn on raw Payload to_payload.
+        let warn_dc = DataConverter.default().with_limits(
+            PayloadSizeLimits.default().with_warn_bytes(encoded_size - 1).with_error_bytes(encoded_size),
+        )
+        let encoded_warn = warn_dc.to_payload(.Unspecified, raw.clone())?
+        assert warn_dc.from_payload<Payload>(.Unspecified, move encoded_warn)? == raw
+
+        // Error limit rejects oversized post-codec raw payload.
+        let tight_dc = DataConverter.default().with_limits(
+            PayloadSizeLimits.default().with_warn_bytes(0).with_error_bytes(encoded_size - 1),
+        )
+        let rejected = try {
+            let _ = tight_dc.to_payload(.Unspecified, raw.clone())?
+            false
+        } catch {
+            PayloadError.SizeLimitExceeded { actual, limit } => {
+                actual == encoded_size && limit == encoded_size - 1
+            }
+            _ => ?,
+        }
+        assert rejected
+    }
+
+    assert Shared.with_mutex(logs) { list => list.len() } == 1
+}
+
+test "DataConverter JSON, Protobuf binary/JSON, wire helpers, and malformed codec cardinality" {
+    let ring = test_key_ring()?
+    let context = sample_workflow_context()
+    let payment = PaymentRequest { account_id: "acct-99", cents: 4_500, note: "priority" }
+    let invoice = InvoiceProto {
+        invoice_id: 777_001,
+        customer: "Ada Lovelace",
+        attachment: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8],
+    }
+
+    provide {
+        PayloadConverter.Default,
+        temporal.NonceSource.Counter([3u8, 1u8, 4u8, 1u8]),
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring),
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let converter = DataConverter.default()
+
+        let json_payload = converter.to_payload(context, payment)?
+        assert json_payload.encoding()? == .Some("binary/encrypted")
+        assert converter.from_payload<PaymentRequest>(context, move json_payload)? == payment
+
+        let proto_bin = converter.to_payload(context, Proto.new(invoice.clone()))?
+        assert proto_bin.encoding()? == .Some("binary/encrypted")
+        assert Proto.into_inner(converter.from_payload<Proto<InvoiceProto>>(context, move proto_bin)?) == invoice
+
+        let proto_json = converter.to_payload(context, ProtoJson.new(invoice.clone()))?
+        assert proto_json.encoding()? == .Some("binary/encrypted")
+        assert ProtoJson.into_inner(converter.from_payload<ProtoJson<InvoiceProto>>(context, move proto_json)?) == invoice
+    }
+
+    // Buggy codec violating 1:1 cardinality fails cleanly with CodecError.
+    provide { PayloadConverter.Default, DuplicatingCodec, ExternalStorageDriver.None, std.Log.Null } {
+        let converter = DataConverter.default()
+        let encode_err = try {
+            let _ = converter.to_payload(.Unspecified, Payload.null())?
+            false
+        } catch {
+            PayloadError.CodecError { .. } => true,
+            _ => ?,
+        }
+        assert encode_err
+
+        let decode_err = try {
+            let _ = converter.from_payload<Payload>(.Unspecified, Payload.null())?
+            false
+        } catch {
+            PayloadError.CodecError { .. } => true,
+            _ => ?,
+        }
+        assert decode_err
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Full-stack end-to-end integration test
+// -----------------------------------------------------------------------------
+
+test "full-stack DataConverter with custom converter, Zlib+ExampleAesGcm, WithEncodedAttributes, limits, and CaptureLog" {
+    let logs = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move logs)
+
+    let ring = test_key_ring()?
+    let context = sample_workflow_context()
+
+    let custom_meta: Map<str, Vec<u8>> = Map.new()
+    custom_meta.insert("x-tenant", std.bytes.of_str("acme"))
+    let values: Vec<PayloadValue> = [
+        PayloadValue.null(),
+        PayloadValue.bytes([0u8, 1u8, 255u8]),
+        Data.to_payload_value(PaymentRequest {
+            account_id: "acct-secret",
+            cents: 12_345,
+            note: "secret-ssn-123-45-6789",
+        }),
+        PayloadValue.from_proto(
+            InvoiceProto {
+                invoice_id: 9001,
+                customer: "secret-customer",
+                attachment: [42u8, 43u8],
+            },
+            .Binary,
+        ),
+        PayloadValue.from_proto(
+            InvoiceProto {
+                invoice_id: 9002,
+                customer: "secret-json-proto",
+                attachment: [7u8],
+            },
+            .Json,
+        ),
+        PayloadValue.custom(
+            CUSTOM_KV_ENCODING,
+            move custom_meta,
+            std.bytes.of_str("custom-secret-value"),
+        ),
+    ]
+
+    let root_failure = Failure.non_retryable("secret-db-password-expired", "DbAuthError")
+        .with_source("BloodSDK")
+        .with_stack_trace("internal-stack-frame:db.blood:42")
+        .with_details([Payload.json_raw("{\"secret\":\"token-xyz\"}")])
+        .with_category(.Benign)
+        .with_next_retry_delay_ms(2_500)
+    let outer_failure = Failure.activity("secret-activity-wrapper", "ChargeCard", "act-99")
+        .with_source("BloodSDK")
+        .with_stack_trace("internal-stack-frame:worker.blood:108")
+        .with_cause(move root_failure)
+
+    provide {
+        PayloadConverter.Default,
+        CustomKvPayloadConverter,
+        temporal.NonceSource.Counter([7u8, 7u8, 7u8, 7u8]),
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring),
+        FailureConverter.WithEncodedAttributes,
+        ExternalStorageDriver.None,
+        CaptureLog(move logs.share()),
+    } {
+        // Trigger warnings for both payloads and failures while allowing them under error_bytes.
+        let converter = DataConverter.default().with_limits(
+            PayloadSizeLimits.default().with_warn_bytes(32).with_error_bytes(65_536),
+        )
+
+        let arguments = Arguments.from_values(values.clone())
+        let wire_payloads = converter.to_wire_payloads(context, arguments)?
+        assert !bytes_contain_ascii(wire_payloads.view_of(), "secret-ssn-123-45-6789")
+        assert !bytes_contain_ascii(wire_payloads.view_of(), "secret-customer")
+        assert !bytes_contain_ascii(wire_payloads.view_of(), "custom-secret-value")
+
+        let decoded_arguments = converter.from_wire_payloads<Arguments>(context, wire_payloads.view_of())?
+        assert Arguments.into_values(move decoded_arguments) == values
+
+        let wire_failure = converter.encode_wire_failure(context, outer_failure)?
+        assert !bytes_contain_ascii(wire_failure.view_of(), "secret-db-password-expired")
+        assert !bytes_contain_ascii(wire_failure.view_of(), "internal-stack-frame")
+        assert !bytes_contain_ascii(wire_failure.view_of(), "token-xyz")
+        assert bytes_contain_ascii(wire_failure.view_of(), ENCODED_FAILURE_MESSAGE)
+
+        let decoded_failure = converter.decode_wire_failure(context, wire_failure.view_of())?
+        assert decoded_failure == outer_failure
+
+        // Failure exceeding error_bytes after WithEncodedAttributes + encryption fails cleanly.
+        let tight_failure = DataConverter.default().with_limits(
+            PayloadSizeLimits.default().with_warn_bytes(0).with_error_bytes(wire_failure.len() - 1),
+        )
+        let failure_rejected = try {
+            let _ = tight_failure.encode_wire_failure(context, outer_failure)?
+            false
+        } catch {
+            PayloadError.SizeLimitExceeded { actual, limit } => {
+                actual == wire_failure.len() && limit == wire_failure.len() - 1
+            }
+            _ => ?,
+        }
+        assert failure_rejected
+    }
+
+    let entries = Shared.with_mutex(logs) { list => list.clone() }
+    assert entries.len() == 2
+    assert entries[0].contains("payload_count=6")
+    assert entries[1].contains("payload_count=1")
+}

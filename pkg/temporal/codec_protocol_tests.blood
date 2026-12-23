@@ -1,0 +1,513 @@
+/// Pure-Blood (`caps: []`) unit tests for `codec_protocol.blood`:
+/// Proto3-JSON `{ "payloads": [...] }`, `CodecServerHandler` (`/encode`, `/decode`,
+/// CORS `OPTIONS`, `X-Namespace` -> `SerializationContext`, Bearer `Authorization`,
+/// 400/401/404/405), and `PayloadCodec.Remote` <-> `RemoteCodecTransport.Loopback`.
+namespace temporal
+
+priv layer NamespaceTagCodec: PayloadCodec {
+    fn encode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let ns = match context {
+            .Workflow { namespace_name, .. } => namespace_name.clone(),
+            .Activity { namespace_name, .. } => namespace_name.clone(),
+            .Nexus { .. } | .Unspecified => "none",
+        }
+        let out: Vec<Payload> = []
+        for p in payloads {
+            let next = p.clone()
+            next.metadata.insert("x-seen-ns", std.bytes.of_str(ns))
+            out.push(move next)
+        }
+        move out
+    }
+
+    fn decode(
+        _context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let out: Vec<Payload> = []
+        for p in payloads {
+            let next = p.clone()
+            let _ = next.metadata.remove("x-seen-ns")
+            out.push(move next)
+        }
+        move out
+    }
+}
+
+test "Proto3-JSON payloads round-trip binary metadata and raw data losslessly" {
+    let p1 = Payload.from_json("hello-codec")
+    let raw_meta: Map<str, Vec<u8>> = Map.new()
+    raw_meta.insert("encoding", std.bytes.of_str("binary/plain"))
+    raw_meta.insert("custom", [0x00u8, 0xFFu8, 0x42u8])
+    let p2 = Payload { metadata: move raw_meta, data: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8] }
+
+    let encoded = encode_payloads_proto_json([p1.clone(), p2.clone()])
+    assert encoded.contains("\"payloads\"")
+    let decoded = decode_payloads_proto_json(encoded)?
+    assert decoded == [p1, p2]
+
+    let bad = try {
+        let _ = decode_payloads_proto_json("{not valid json")?
+        false
+    } catch {
+        PayloadError.InvalidJson { .. } => true,
+        _ => ?,
+    }
+    assert bad
+}
+
+test "CodecServerHandler enforces CORS OPTIONS, auth, X-Namespace, and HTTP error status codes" {
+    let cfg = CodecServerConfig {
+        allowed_origins: ["http://localhost:8233"],
+        auth_token: .Some("secret-token"),
+        namespace_header: "X-Namespace",
+    }
+    let handler = CodecServerHandler.new(cfg)
+
+    provide { NamespaceTagCodec } {
+        // 1. CORS preflight OPTIONS.
+        let opt_headers: Map<str, str> = Map.new()
+        opt_headers.insert("Origin", "http://localhost:8233")
+        let opt_resp = handler.handle_request(CodecHttpRequest {
+            method: "OPTIONS",
+            path: "/encode",
+            headers: move opt_headers,
+        })
+        assert opt_resp.status == 204u16
+        assert opt_resp.headers.lookup("Access-Control-Allow-Origin") == .Some("http://localhost:8233")
+
+        // 2. Unauthorized POST without Bearer token -> 401.
+        let unauth_resp = handler.handle_request(CodecHttpRequest {
+            method: "POST",
+            path: "/encode",
+            body: std.bytes.of_str(encode_payloads_proto_json([Payload.from_json("x")])),
+        })
+        assert unauth_resp.status == 401u16
+
+        // 3. Unknown route -> 404; GET /encode -> 405; malformed body -> 400.
+        assert handler.handle_request(CodecHttpRequest { method: "POST", path: "/unknown" }).status == 404u16
+        assert handler.handle_request(CodecHttpRequest { method: "GET", path: "/encode" }).status == 405u16
+        let bad_headers: Map<str, str> = Map.new()
+        bad_headers.insert("Authorization", "Bearer secret-token")
+        assert handler.handle_request(CodecHttpRequest {
+            method: "POST",
+            path: "/encode",
+            headers: move bad_headers,
+            body: std.bytes.of_str("{"),
+        }).status == 400u16
+
+        // 4. Valid POST /encode forwards X-Namespace -> SerializationContext!
+        let ok_headers: Map<str, str> = Map.new()
+        ok_headers.insert("Authorization", "Bearer secret-token")
+        ok_headers.insert("X-Namespace", "prod-ns")
+        ok_headers.insert("Origin", "http://localhost:8233")
+        let enc_resp = handler.handle_request(CodecHttpRequest {
+            method: "POST",
+            path: "/encode",
+            headers: move ok_headers,
+            body: std.bytes.of_str(encode_payloads_proto_json([Payload.from_json("value")])),
+        })
+        assert enc_resp.status == 200u16
+        assert enc_resp.headers.lookup("Access-Control-Allow-Origin") == .Some("http://localhost:8233")
+        let enc_text = try { std.text.from_utf8(enc_resp.body)? } catch {
+            _ => {
+                assert false
+                ""
+            },
+        }
+        let enc_payloads = decode_payloads_proto_json(enc_text)?
+        assert enc_payloads.len() == 1
+        assert enc_payloads[0].metadata.lookup("x-seen-ns") == .Some(std.bytes.of_str("prod-ns"))
+    }
+}
+
+test "PayloadCodec.Remote round-trips through RemoteCodecTransport.Loopback and PayloadCodec.Zlib" {
+    let server_cfg = CodecServerConfig {
+        allowed_origins: ["*"],
+        auth_token: .Some("tok-42"),
+    }
+    let ctx = SerializationContext.Workflow {
+        namespace_name: "billing",
+        workflow_id: "wf-1",
+        workflow_type: "OrderWf",
+    }
+    let original = Payload.from_json("compress-me-compress-me-compress-me-compress-me")
+
+    provide { PayloadCodec.Identity } {
+        provide { PayloadCodec.Zlib(CompressionConfig {}) } {
+            provide { RemoteCodecTransport.Loopback(server_cfg.clone()) } {
+                provide {
+                    PayloadCodec.Remote(RemoteCodecConfig {
+                        endpoint: "http://127.0.0.1:9999",
+                        auth: "tok-42",
+                    }),
+                } {
+                    let encoded = PayloadCodec.encode(ctx, [original.clone()])?
+                    assert encoded.len() == 1
+                    assert encoded[0].encoding()? == .Some("binary/zlib")
+
+                    let decoded = PayloadCodec.decode(ctx, move encoded)?
+                    assert decoded == [original.clone()]
+                }
+            }
+        }
+    }
+
+    // Wrong auth token fails cleanly with PayloadError.CodecError.
+    provide { PayloadCodec.Identity } {
+        provide { PayloadCodec.Zlib(CompressionConfig {}) } {
+            provide { RemoteCodecTransport.Loopback(server_cfg) } {
+                provide {
+                    PayloadCodec.Remote(RemoteCodecConfig {
+                        endpoint: "http://127.0.0.1:9999",
+                        auth: "wrong-token",
+                    }),
+                } {
+                    let rejected = try {
+                        let _ = PayloadCodec.encode(ctx, [original])?
+                        false
+                    } catch {
+                        PayloadError.CodecError { detail, .. } => detail.contains("401"),
+                        _ => ?,
+                    }
+                    assert rejected
+                }
+            }
+        }
+    }
+}
+
+priv struct RecordedCodecCall {
+    pub endpoint: str
+    pub path: str
+    pub headers: Map<str, str>
+}
+
+priv layer RecordingLoopbackTransport(
+    config: CodecServerConfig,
+    recorded: Shared<Mutex<Vec<RecordedCodecCall>>>,
+): RemoteCodecTransport needs { PayloadCodec } {
+    fn post_json(
+        endpoint: str,
+        path: str,
+        headers: Map<str, str>,
+        body: Vec<u8>,
+    ) -> CodecHttpResponse fails { PayloadError } {
+        Shared.with_mutex(recorded) { mut log =>
+            log.push(RecordedCodecCall {
+                endpoint: endpoint.clone(),
+                path: path.clone(),
+                headers: headers.clone(),
+            })
+        }
+        let handler = CodecServerHandler.new(config)
+        handler.handle_request(CodecHttpRequest {
+            method: "POST",
+            path: path.clone(),
+            headers: headers.clone(),
+            body: body.clone(),
+        })
+    }
+}
+
+priv fn count_header_ci(headers: Map<str, str>, name: str) -> u64 {
+    let target = ascii_lower(name)
+    let count: u64 = 0
+    for key in headers.keys_view() {
+        if ascii_lower(key) == target {
+            count += 1
+        }
+    }
+    count
+}
+
+test "codec_protocol env profile TOML and env precedence with loopback remote codec and Nexus X-Namespace omission" {
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert(
+        "/temporal.toml",
+        std.bytes.of_str(
+            """
+            [profile.prod]
+            address = "prod.temporal.local:7233"
+            namespace = "prod-ns"
+
+            [profile.prod.codec]
+            endpoint = "http://127.0.0.1:9001/toml"
+            auth = "toml-token"
+
+            [profile.plain]
+            address = "localhost:7233"
+            """,
+        ),
+    )
+
+    // 1. TOML-only resolution preserves endpoint, bare-token auth, and namespace.
+    let empty_env: Map<str, str> = Map.new()
+    provide { EnvConfigHost.Memory(empty_env, files.clone()), SecretResolver.None } {
+        let toml_options = LoadClientConfigProfileOptions {
+            config_file_profile: .Some("prod"),
+            config_source: .Some(.Path { value: "/temporal.toml" }),
+            disable_env: true,
+        }
+        let profile = load_client_config_profile(toml_options)?
+        let .Some(from_profile) = profile.to_remote_codec_config()? else {
+            assert false
+        }
+        assert from_profile.endpoint == "http://127.0.0.1:9001/toml"
+        assert from_profile.auth == "toml-token"
+        assert from_profile.namespace_name == "prod-ns"
+
+        // Profile without [codec] resolves to .None and delegates to ambient PayloadCodec.
+        let plain_options = LoadClientConfigProfileOptions {
+            config_file_profile: .Some("plain"),
+            config_source: .Some(.Path { value: "/temporal.toml" }),
+            disable_env: true,
+        }
+        let plain_profile = load_client_config_profile(plain_options)?
+        assert plain_profile.to_remote_codec_config()? is .None
+
+        let recorded_none = Shared.new_mutex<Vec<RecordedCodecCall>>([])
+        defer Shared.release_mutex(move recorded_none)
+        let sample = Payload.from_json("passthrough")
+        provide { PayloadCodec.Identity } {
+            provide { RecordingLoopbackTransport(CodecServerConfig {}, recorded_none) } {
+                provide { PayloadCodec.OptionalRemote(.None) } {
+                    let out = PayloadCodec.encode(.Unspecified, [sample.clone()])?
+                    assert out == [sample]
+                }
+            }
+        }
+        Shared.with_mutex(recorded_none) { log =>
+            assert log.is_empty()
+        }
+    }
+
+    // 2. TEMPORAL_CODEC_ENDPOINT and TEMPORAL_CODEC_AUTH (with Bearer prefix) override TOML,
+    //    deliver Authorization + X-Namespace exactly once for Workflow/Activity/Unspecified,
+    //    and omit X-Namespace for Nexus contexts even when namespace_name is configured.
+    let override_env: Map<str, str> = Map.new()
+    override_env.insert("TEMPORAL_CODEC_ENDPOINT", "http://127.0.0.1:9002/env")
+    override_env.insert("TEMPORAL_CODEC_AUTH", "Bearer env-secret")
+
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    provide { EnvConfigHost.Memory(override_env, files), SecretResolver.None, Core.Memory(control) } {
+        let env_options = LoadClientConfigProfileOptions {
+            config_file_profile: .Some("prod"),
+            config_source: .Some(.Path { value: "/temporal.toml" }),
+        }
+        let profile = load_client_config_profile(env_options)?
+        let client_config = profile.to_client_config()?
+        let codec_opt = profile.to_remote_codec_config()?
+        let client = Client.init(move client_config)?
+        assert client.namespace_name() == "prod-ns"
+        Client.close(move client)?
+
+        let .Some(remote_config) = codec_opt else { assert false }
+        assert remote_config.endpoint == "http://127.0.0.1:9002/env"
+        assert remote_config.auth == "Bearer env-secret"
+        assert remote_config.namespace_name == "prod-ns"
+
+        let server_config = CodecServerConfig {
+            allowed_origins: [],
+            auth_token: .Some("env-secret"),
+        }
+        let recorded = Shared.new_mutex<Vec<RecordedCodecCall>>([])
+        defer Shared.release_mutex(move recorded)
+        let original = Payload.from_json("env-codec-roundtrip-payload-data")
+
+        provide { NamespaceTagCodec } {
+            provide { RecordingLoopbackTransport(server_config, recorded) } {
+                provide { PayloadCodec.OptionalRemote(.Some(remote_config.clone())) } {
+                    // Unspecified context falls back to profile namespace ("prod-ns").
+                    let encoded = PayloadCodec.encode(.Unspecified, [original.clone()])?
+                    assert encoded.len() == 1
+                    assert encoded[0].metadata.lookup("x-seen-ns") == .Some(std.bytes.of_str("prod-ns"))
+                    let decoded = PayloadCodec.decode(.Unspecified, move encoded)?
+                    assert decoded == [original.clone()]
+
+                    // Explicit workflow SerializationContext overrides fallback namespace cleanly.
+                    let workflow_context = SerializationContext.Workflow {
+                        namespace_name: "wf-override-ns",
+                        workflow_id: "wf-1",
+                        workflow_type: "OrderWf",
+                    }
+                    let encoded_wf = PayloadCodec.encode(workflow_context, [original.clone()])?
+                    assert encoded_wf[0].metadata.lookup("x-seen-ns") == .Some(std.bytes.of_str("wf-override-ns"))
+                    let decoded_wf = PayloadCodec.decode(workflow_context, move encoded_wf)?
+                    assert decoded_wf == [original.clone()]
+
+                    // Explicit activity SerializationContext emits its namespace once.
+                    let activity_context = SerializationContext.Activity {
+                        namespace_name: "act-override-ns",
+                        workflow_id: "wf-1",
+                        workflow_type: "OrderWf",
+                        activity_id: "act-1",
+                        activity_type: "Charge",
+                        task_queue: "billing-q",
+                        is_local: false,
+                    }
+                    let encoded_act = PayloadCodec.encode(activity_context, [original.clone()])?
+                    assert encoded_act[0].metadata.lookup("x-seen-ns") == .Some(std.bytes.of_str("act-override-ns"))
+                    let decoded_act = PayloadCodec.decode(activity_context, move encoded_act)?
+                    assert decoded_act == [original.clone()]
+
+                    // Nexus context MUST omit X-Namespace even though remote_config.namespace_name is set!
+                    let nexus_context = SerializationContext.Nexus {
+                        endpoint: "payments-ep",
+                        service: "Payments",
+                        operation: "Charge",
+                        is_input: true,
+                    }
+                    let encoded_nexus = PayloadCodec.encode(nexus_context, [original.clone()])?
+                    assert encoded_nexus[0].metadata.lookup("x-seen-ns") == .Some(std.bytes.of_str("none"))
+                    let decoded_nexus = PayloadCodec.decode(nexus_context, move encoded_nexus)?
+                    assert decoded_nexus == [original]
+                }
+            }
+        }
+
+        Shared.with_mutex(recorded) { log =>
+            assert log.len() == 8
+            for i in 0..log.len() {
+                assert log[i].endpoint == "http://127.0.0.1:9002/env"
+                assert count_header_ci(log[i].headers, "Authorization") == 1
+                assert log[i].headers.lookup("Authorization") == .Some("Bearer env-secret")
+            }
+            // Unspecified -> profile namespace
+            assert log[0].path == "/encode"
+            assert count_header_ci(log[0].headers, "X-Namespace") == 1
+            assert log[0].headers.lookup("X-Namespace") == .Some("prod-ns")
+            assert log[1].path == "/decode"
+            assert count_header_ci(log[1].headers, "X-Namespace") == 1
+            assert log[1].headers.lookup("X-Namespace") == .Some("prod-ns")
+            // Workflow -> workflow context namespace
+            assert log[2].path == "/encode"
+            assert count_header_ci(log[2].headers, "X-Namespace") == 1
+            assert log[2].headers.lookup("X-Namespace") == .Some("wf-override-ns")
+            assert log[3].path == "/decode"
+            assert count_header_ci(log[3].headers, "X-Namespace") == 1
+            assert log[3].headers.lookup("X-Namespace") == .Some("wf-override-ns")
+            // Activity -> activity context namespace
+            assert log[4].path == "/encode"
+            assert count_header_ci(log[4].headers, "X-Namespace") == 1
+            assert log[4].headers.lookup("X-Namespace") == .Some("act-override-ns")
+            assert log[5].path == "/decode"
+            assert count_header_ci(log[5].headers, "X-Namespace") == 1
+            assert log[5].headers.lookup("X-Namespace") == .Some("act-override-ns")
+            // Nexus -> X-Namespace strictly omitted
+            assert log[6].path == "/encode"
+            assert count_header_ci(log[6].headers, "X-Namespace") == 0
+            assert log[7].path == "/decode"
+            assert count_header_ci(log[7].headers, "X-Namespace") == 0
+        }
+    }
+}
+
+test "codec_protocol validates generic RemoteCodecConfig integrity and accepts transport-agnostic URLs" {
+    // Generic validation accepts http://, https://, and bracketed IPv6 for custom transports.
+    let valid_endpoints: Vec<str> = [
+        "http://127.0.0.1:8080",
+        "http://localhost:8080/codec",
+        "https://codec.example.com:8443/v1",
+        "HTTPS://codec.example.com",
+        "http://[::1]:8080/codec",
+    ]
+    for good_endpoint in valid_endpoints {
+        let profile = EnvClientConfigProfile.empty()
+        profile.codec = .Some(EnvClientConfigCodec {
+            endpoint: .Some(good_endpoint.clone()),
+            auth: .Some("tok-1"),
+        })
+        let .Some(resolved) = profile.to_remote_codec_config()? else {
+            assert false
+        }
+        assert resolved.endpoint == good_endpoint
+        assert resolved.namespace_name == "default"
+    }
+
+    let invalid_endpoints: Vec<str> = [
+        "",
+        "   ",
+        "ftp://127.0.0.1:8080",
+        "grpc://127.0.0.1:8080",
+        "not-a-url",
+        "http://",
+        "https://",
+        "http://:8080",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1:abc",
+        "http://[::1]:",
+        "http://[::1]:0",
+        "http://[::1",
+        "http://user:pass@127.0.0.1:8080",
+        "http://127.0.0.1:8080/codec?foo=bar",
+        "http://127.0.0.1:8080/codec#frag",
+        "http://127.0.0.1:8080\r\nX-Injected: 1",
+    ]
+
+    for bad_endpoint in invalid_endpoints {
+        let profile = EnvClientConfigProfile.empty()
+        profile.codec = .Some(EnvClientConfigCodec {
+            endpoint: .Some(bad_endpoint.clone()),
+            auth: .None,
+        })
+        let rejected = try {
+            let _ = profile.to_remote_codec_config()?
+            false
+        } catch {
+            EnvConfigError.InvalidConfig { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+
+    // Auth configured without an endpoint is rejected.
+    let auth_without_endpoint = EnvClientConfigProfile.empty()
+    auth_without_endpoint.codec = .Some(EnvClientConfigCodec {
+        endpoint: .None,
+        auth: .Some("orphan-secret"),
+    })
+    let rejected_orphan = try {
+        let _ = auth_without_endpoint.to_remote_codec_config()?
+        false
+    } catch {
+        EnvConfigError.InvalidConfig { detail } => detail.contains("without a codec endpoint"),
+        _ => ?,
+    }
+    assert rejected_orphan
+
+    // Header injection via CR/LF in auth or namespace_name is rejected.
+    let bad_auth = RemoteCodecConfig {
+        endpoint: "http://127.0.0.1:8080",
+        auth: "tok\r\nX-Evil: 1",
+        namespace_name: "default",
+    }
+    let rejected_auth = try {
+        RemoteCodecConfig.validate(bad_auth)?
+        false
+    } catch {
+        EnvConfigError.InvalidConfig { detail } => detail.contains("CR or LF"),
+        _ => ?,
+    }
+    assert rejected_auth
+
+    let bad_ns = RemoteCodecConfig {
+        endpoint: "http://127.0.0.1:8080",
+        auth: "",
+        namespace_name: "default\nX-Evil: 1",
+    }
+    let rejected_ns = try {
+        RemoteCodecConfig.validate(bad_ns)?
+        false
+    } catch {
+        EnvConfigError.InvalidConfig { detail } => detail.contains("CR or LF"),
+        _ => ?,
+    }
+    assert rejected_ns
+}

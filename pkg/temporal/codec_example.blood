@@ -1,0 +1,241 @@
+/// UNAUDITED REFERENCE/EXAMPLE ONLY — NOT FOR PRODUCTION.
+///
+/// This module demonstrates how to build a Temporal `PayloadCodec` encryption wrapping
+/// layer using Blood's `std.crypto` AES-256-GCM primitives and the canonical
+/// `temporal.NonceSource` service while keeping `pkg/temporal` pure Blood (`caps: []`,
+/// zero `std.sys.Random`).
+///
+/// WARNING: Blood's `std.crypto` is explicitly pre-alpha and unaudited. Do NOT use
+/// `PayloadCodec.ExampleAesGcm` or `temporal.NonceSource.Counter` to protect sensitive
+/// production data. Per ADR-0002, this example is isolated under `temporal.codec.example`
+/// so production applications can instead integrate an audited KMS, HSM, or remote Temporal
+/// codec server.
+namespace temporal.codec.example
+
+priv const ENCODING_ENCRYPTED: str = "binary/encrypted"
+priv const METADATA_KEY_ID: str = "encryption-key-id"
+priv const NONCE_LEN: u64 = 12
+priv const TAG_LEN: u64 = 16
+priv const MIN_CIPHERTEXT_LEN: u64 = 28
+
+/// Key ring holding an active AES-256 encryption key ID and all keys accepted for decryption.
+///
+/// Always constructed through validated constructors so `active_key_id` is non-empty and
+/// guaranteed to exist in the ring's key table.
+pub struct AesGcmKeyRing {
+    priv active_key_id: str
+    priv keys: Map<str, [u8; 32]>
+}
+
+/// Create a new `AesGcmKeyRing` with a single active 256-bit key.
+///
+/// Fails with `PayloadError.CodecError` if `key_id` is empty.
+pub fn AesGcmKeyRing.from_key(
+    key_id: str,
+    key: [u8; 32],
+) -> AesGcmKeyRing fails { temporal.PayloadError } {
+    AesGcmKeyRing { active_key_id: "", keys: Map.new() }.with_active_key(key_id, key)?
+}
+
+/// Add an additional decryption key to the ring while preserving the current `active_key_id`.
+///
+/// Enables seamless key rotation: construct a ring with the new active key via `from_key`,
+/// then add previous keys via `with_key` so older payloads still decode cleanly.
+pub fn AesGcmKeyRing.with_key(
+    move ring: AesGcmKeyRing,
+    key_id: str,
+    key: [u8; 32],
+) -> AesGcmKeyRing fails { temporal.PayloadError } {
+    if key_id.is_empty() {
+        fail temporal.PayloadError.CodecError {
+            codec: ENCODING_ENCRYPTED,
+            detail: "encryption key id must not be empty",
+        }
+    }
+    ring.keys.insert(key_id.clone(), key)
+    move ring
+}
+
+/// Insert `key` under `key_id` and promote `key_id` to be the active encryption key while
+/// retaining all previously registered keys for decryption.
+pub fn AesGcmKeyRing.with_active_key(
+    move ring: AesGcmKeyRing,
+    key_id: str,
+    key: [u8; 32],
+) -> AesGcmKeyRing fails { temporal.PayloadError } {
+    let updated = ring.with_key(key_id, key)?
+    AesGcmKeyRing {
+        active_key_id: key_id.clone(),
+        keys: move updated.keys,
+    }
+}
+
+/// Return the active encryption key identifier.
+pub fn AesGcmKeyRing.active_key_id(ring: AesGcmKeyRing) -> str {
+    ring.active_key_id.clone()
+}
+
+/// Return whether `key_id` is registered in this key ring.
+pub fn AesGcmKeyRing.contains_key(ring: AesGcmKeyRing, key_id: str) -> bool {
+    ring.keys.contains(key_id)
+}
+
+/// Return the number of keys registered in this key ring.
+pub fn AesGcmKeyRing.len(ring: AesGcmKeyRing) -> u64 {
+    ring.keys.len()
+}
+
+priv fn encrypt_payloads(
+    key_ring: AesGcmKeyRing,
+    context: temporal.SerializationContext,
+    move payloads: Vec<temporal.Payload>,
+) -> Vec<temporal.Payload> needs { temporal.NonceSource } fails { temporal.PayloadError } {
+    let .Some(active_key) = key_ring.keys.lookup(key_ring.active_key_id) else {
+        fail temporal.PayloadError.CodecError {
+            codec: ENCODING_ENCRYPTED,
+            detail: "active encryption key is missing from key ring",
+        }
+    }
+    let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+    for payload in move payloads {
+        let raw = temporal.proto.encode_payload(payload)
+        let nonce = temporal.NonceSource.next_nonce(context)?
+        let wire = std.bytes.Bytes.with_capacity(NONCE_LEN + raw.len() + TAG_LEN)
+        wire.push_bytes(nonce)
+        try {
+            std.crypto.aes_gcm_seal(
+                active_key,
+                nonce,
+                key_ring.active_key_id,
+                raw.view_of(),
+                mut wire,
+            )?
+        } catch {
+            err => fail temporal.PayloadError.CodecError {
+                codec: ENCODING_ENCRYPTED,
+                detail: "AES-GCM seal failed: ${std.text.show(err)}",
+            },
+        }
+        let metadata: Map<str, Vec<u8>> = Map.new()
+        metadata.insert("encoding", std.bytes.of_str(ENCODING_ENCRYPTED))
+        metadata.insert(METADATA_KEY_ID.clone(), std.bytes.of_str(key_ring.active_key_id))
+        out.push(temporal.Payload {
+            metadata: move metadata,
+            data: std.bytes.Bytes.into_vec(move wire),
+        })
+    }
+    move out
+}
+
+priv fn decrypt_payloads(
+    key_ring: AesGcmKeyRing,
+    move payloads: Vec<temporal.Payload>,
+) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+    let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+    for payload in move payloads {
+        let is_encrypted = match payload.metadata.get_view("encoding") {
+            .Some(raw) => std.bytes.eq(raw.view_of(), ENCODING_ENCRYPTED),
+            .None => false,
+        }
+        if !is_encrypted {
+            out.push(move payload)
+            continue
+        }
+        let .Some(key_id_bytes) = payload.metadata.get_view(METADATA_KEY_ID) else {
+            fail temporal.PayloadError.MissingMetadata { key: METADATA_KEY_ID }
+        }
+        let key_id = try { std.text.from_utf8_slice(key_id_bytes.view_of())? } catch {
+            std.Malformed { .. } => fail temporal.PayloadError.CodecError {
+                codec: ENCODING_ENCRYPTED,
+                detail: "encryption-key-id metadata is not valid UTF-8",
+            },
+        }
+        let .Some(key) = key_ring.keys.lookup(key_id) else {
+            fail temporal.PayloadError.CodecError {
+                codec: ENCODING_ENCRYPTED,
+                detail: "unknown encryption-key-id: ${key_id}",
+            }
+        }
+        let wire = payload.data.view_of()
+        if wire.len() < MIN_CIPHERTEXT_LEN {
+            fail temporal.PayloadError.CodecError {
+                codec: ENCODING_ENCRYPTED,
+                detail: "encrypted payload data is truncated",
+            }
+        }
+        let nonce = wire[0..NONCE_LEN]
+        let sealed = wire[NONCE_LEN..wire.len()]
+        let plaintext = std.bytes.Bytes.with_capacity(sealed.len() - TAG_LEN)
+        try {
+            std.crypto.aes_gcm_open(key, nonce, key_id, sealed, mut plaintext)?
+        } catch {
+            err => fail temporal.PayloadError.CodecError {
+                codec: ENCODING_ENCRYPTED,
+                detail: "AES-GCM open failed: ${std.text.show(err)}",
+            },
+        }
+        let decoded = try { temporal.proto.decode_payload(plaintext.view_of())? } catch {
+            err => fail temporal.PayloadError.CodecError {
+                codec: ENCODING_ENCRYPTED,
+                detail: "decrypted payload is not valid protobuf: ${std.text.show(err)}",
+            },
+        }
+        out.push(move decoded)
+    }
+    move out
+}
+
+/// UNAUDITED EXAMPLE ONLY — NOT FOR PRODUCTION.
+///
+/// Wrapping `temporal.PayloadCodec` layer encrypting serialized payloads with AES-256-GCM
+/// (`binary/encrypted`, wire layout `nonce[12] || ciphertext || tag[16]`, AAD = `encryption-key-id`).
+///
+/// Obeys ADR-0002 wrapping-layer order: `encode` delegates to the inner `PayloadCodec` first,
+/// then encrypts; `decode` decrypts matching payloads first, then delegates to the inner
+/// `PayloadCodec`.
+pub layer PayloadCodec.ExampleAesGcm(
+    key_ring: AesGcmKeyRing,
+): temporal.PayloadCodec needs { temporal.PayloadCodec, temporal.NonceSource } {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let inner = temporal.PayloadCodec.encode(context, move payloads)?
+        encrypt_payloads(key_ring, context, move inner)?
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let decoded = decrypt_payloads(key_ring, move payloads)?
+        temporal.PayloadCodec.decode(context, move decoded)?
+    }
+}
+
+/// UNAUDITED EXAMPLE ONLY — NOT FOR PRODUCTION.
+///
+/// Decode-only wrapping `temporal.PayloadCodec` layer for AES-256-GCM that binds
+/// [[temporal.NonceSource.Disabled]] internally so callers can decrypt without supplying
+/// a nonce generator. Any `encode` attempt fails cleanly with `PayloadError.CodecError`.
+pub layer PayloadCodec.ExampleAesGcmDecodeOnly(
+    key_ring: AesGcmKeyRing,
+): temporal.PayloadCodec needs { temporal.PayloadCodec } {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let inner = temporal.PayloadCodec.encode(context, move payloads)?
+        provide { temporal.NonceSource.Disabled } {
+            encrypt_payloads(key_ring, context, move inner)?
+        }
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let decoded = decrypt_payloads(key_ring, move payloads)?
+        temporal.PayloadCodec.decode(context, move decoded)?
+    }
+}

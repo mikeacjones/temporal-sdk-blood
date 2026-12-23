@@ -1,0 +1,997 @@
+/// Unit, negative-path, composition, and shrinking property tests for `PayloadCodec.Zlib`,
+/// `PayloadCodec.Gzip`, and `temporal.codec.example.PayloadCodec.ExampleAesGcm`.
+namespace temporal
+
+priv fn test_key(seed: u8) -> [u8; 32] {
+    [
+        seed, seed ^ 1u8, seed ^ 2u8, seed ^ 3u8,
+        seed ^ 4u8, seed ^ 5u8, seed ^ 6u8, seed ^ 7u8,
+        seed ^ 8u8, seed ^ 9u8, seed ^ 10u8, seed ^ 11u8,
+        seed ^ 12u8, seed ^ 13u8, seed ^ 14u8, seed ^ 15u8,
+        seed ^ 16u8, seed ^ 17u8, seed ^ 18u8, seed ^ 19u8,
+        seed ^ 20u8, seed ^ 21u8, seed ^ 22u8, seed ^ 23u8,
+        seed ^ 24u8, seed ^ 25u8, seed ^ 26u8, seed ^ 27u8,
+        seed ^ 28u8, seed ^ 29u8, seed ^ 30u8, seed ^ 31u8,
+    ]
+}
+
+priv fn make_rich_payload() -> Payload {
+    let metadata: Map<str, Vec<u8>> = Map.new()
+    metadata.insert("encoding", std.bytes.of_str("json/plain"))
+    metadata.insert("custom-meta", [0u8, 1u8, 255u8, 42u8])
+    metadata.insert("trace-id", std.bytes.of_str("trace-abc-123"))
+    Payload {
+        metadata: move metadata,
+        data: std.bytes.of_str("{\"order_id\":\"ord-99\",\"items\":[\"alpha\",\"beta\",\"gamma\"]}"),
+    }
+}
+
+priv fn make_raw_tagged_payload(encoding: str, move data: Vec<u8>) -> Payload {
+    let metadata: Map<str, Vec<u8>> = Map.new()
+    metadata.insert("encoding", std.bytes.of_str(encoding))
+    Payload { metadata: move metadata, data: move data }
+}
+
+priv fn assert_codec_error(result: Result<Vec<Payload>, PayloadError>, expected_codec: str) {
+    match result {
+        .Err(PayloadError.CodecError { codec, .. }) => assert codec == expected_codec,
+        .Err(_) => assert false,
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn assert_size_limit_error(result: Result<Vec<Payload>, PayloadError>, expected_limit: u64) {
+    match result {
+        .Err(PayloadError.SizeLimitExceeded { actual, limit }) => {
+            assert limit == expected_limit
+            assert actual > limit
+        }
+        .Err(_) => assert false,
+        .Ok(_) => assert false,
+    }
+}
+
+priv struct SpyLogState {
+    events: Vec<str>
+    encode_contexts: Vec<SerializationContext>
+    decode_contexts: Vec<SerializationContext>
+    nonce_contexts: Vec<SerializationContext>
+    nonce_counter: u64
+}
+
+priv linear struct SpyLog {
+    priv state: Shared<Mutex<SpyLogState>>
+}
+
+priv fn SpyLog.new() -> SpyLog {
+    SpyLog {
+        state: Shared.new_mutex(SpyLogState {
+            events: [],
+            encode_contexts: [],
+            decode_contexts: [],
+            nonce_contexts: [],
+            nonce_counter: 0,
+        }),
+    }
+}
+
+priv fn SpyLog.release(move log: SpyLog) {
+    let SpyLog { state } = move log
+    Shared.release_mutex(move state)
+}
+
+priv fn SpyLog.record_encode(log: view SpyLog, context: SerializationContext) {
+    Shared.with_mutex(log.state) { mut state =>
+        state.events.push("base.encode")
+        state.encode_contexts.push(context.clone())
+    }
+}
+
+priv fn SpyLog.record_decode(log: view SpyLog, context: SerializationContext) {
+    Shared.with_mutex(log.state) { mut state =>
+        state.events.push("base.decode")
+        state.decode_contexts.push(context.clone())
+    }
+}
+
+priv fn SpyLog.next_nonce(log: view SpyLog, context: SerializationContext) -> [u8; 12] {
+    let n: u64 = Shared.with_mutex(log.state) { mut state =>
+        state.events.push("nonce.next")
+        state.nonce_contexts.push(context.clone())
+        let current = state.nonce_counter
+        state.nonce_counter += 1
+        current
+    }
+    [
+        0xAAu8,
+        0xBBu8,
+        0xCCu8,
+        0xDDu8,
+        ((n >> 56) & 0xFFu64).to_u8(),
+        ((n >> 48) & 0xFFu64).to_u8(),
+        ((n >> 40) & 0xFFu64).to_u8(),
+        ((n >> 32) & 0xFFu64).to_u8(),
+        ((n >> 24) & 0xFFu64).to_u8(),
+        ((n >> 16) & 0xFFu64).to_u8(),
+        ((n >> 8) & 0xFFu64).to_u8(),
+        (n & 0xFFu64).to_u8(),
+    ]
+}
+
+priv fn SpyLog.events(log: view SpyLog) -> Vec<str> {
+    Shared.with_mutex(log.state) { mut state => state.events.clone() }
+}
+
+priv fn SpyLog.encode_contexts(log: view SpyLog) -> Vec<SerializationContext> {
+    Shared.with_mutex(log.state) { mut state => state.encode_contexts.clone() }
+}
+
+priv fn SpyLog.decode_contexts(log: view SpyLog) -> Vec<SerializationContext> {
+    Shared.with_mutex(log.state) { mut state => state.decode_contexts.clone() }
+}
+
+priv fn SpyLog.nonce_contexts(log: view SpyLog) -> Vec<SerializationContext> {
+    Shared.with_mutex(log.state) { mut state => state.nonce_contexts.clone() }
+}
+
+priv layer SpyBaseCodec(log: view SpyLog): PayloadCodec {
+    fn encode(context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        log.record_encode(context)
+        move payloads
+    }
+
+    fn decode(context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        log.record_decode(context)
+        move payloads
+    }
+}
+
+priv layer SpyNonceSource(log: view SpyLog): temporal.NonceSource {
+    fn next_nonce(context: SerializationContext) -> [u8; 12] fails { PayloadError } {
+        log.next_nonce(context)
+    }
+}
+
+// ============================================================================
+// Zlib codec tests
+// ============================================================================
+
+test "zlib codec round-trips arbitrary payloads including metadata" {
+    let inputs: Vec<Payload> = [
+        Payload { metadata: Map.new(), data: [] },
+        Payload.null(),
+        Payload.binary([0u8, 1u8, 2u8, 255u8]),
+        make_rich_payload(),
+        Payload.binary(Vec.filled(4_096, 0x41u8)),
+    ]
+
+    provide { PayloadCodec.Identity, PayloadCodec.Zlib(CompressionConfig.default()) } {
+        let encoded = PayloadCodec.encode(.Unspecified, inputs.clone())?
+        assert encoded.len() == inputs.len()
+        for item in encoded {
+            assert item.encoding()? == .Some("binary/zlib")
+            assert item.metadata.len() == 1
+        }
+        // Highly repetitive 4 KiB payload should compress substantially.
+        assert encoded[4].data_len() < 128
+
+        let decoded = PayloadCodec.decode(.Unspecified, move encoded)?
+        assert decoded == inputs
+    }
+}
+
+test "zlib codec min_bytes threshold skips small payloads and preserves round-trip" {
+    let small = Payload.json_raw("1")
+    let small_size = small.encoded_size()
+    let large = Payload.binary(Vec.filled(512, 0x5Au8))
+    let large_size = large.encoded_size()
+    assert small_size < large_size
+
+    // Also include a tiny payload whose own encoding tag collides with binary/zlib.
+    let colliding = make_raw_tagged_payload("binary/zlib", [1u8, 2u8])
+    assert colliding.encoded_size() < large_size
+
+    let config = CompressionConfig.default().with_min_bytes(small_size + 1)
+    let inputs: Vec<Payload> = [small.clone(), large.clone(), colliding.clone()]
+
+    provide { PayloadCodec.Identity, PayloadCodec.Zlib(config) } {
+        let encoded = PayloadCodec.encode(.Unspecified, inputs.clone())?
+        assert encoded[0] == small
+        assert encoded[0].encoding()? == .Some("json/plain")
+        assert encoded[1].encoding()? == .Some("binary/zlib")
+        // Colliding tag must still be wrapped so decode restores it verbatim.
+        assert encoded[2].encoding()? == .Some("binary/zlib")
+        assert encoded[2].data != colliding.data
+
+        let decoded = PayloadCodec.decode(.Unspecified, move encoded)?
+        assert decoded == inputs
+    }
+
+    // Exact boundary: encoded_size == min_bytes MUST be compressed.
+    let exact_config = CompressionConfig.default().with_min_bytes(small_size)
+    provide { PayloadCodec.Identity, PayloadCodec.Zlib(exact_config) } {
+        let encoded = PayloadCodec.encode(.Unspecified, [small.clone()])?
+        assert encoded[0].encoding()? == .Some("binary/zlib")
+        let decoded = PayloadCodec.decode(.Unspecified, move encoded)?
+        assert decoded == [small]
+    }
+}
+
+test "zlib codec decode passes non-matching encodings through unchanged" {
+    let non_utf8_meta: Map<str, Vec<u8>> = Map.new()
+    non_utf8_meta.insert("encoding", [0xFFu8, 0xFEu8])
+    let inputs: Vec<Payload> = [
+        Payload.null(),
+        Payload.json_raw("{\"ok\":true}"),
+        make_raw_tagged_payload("binary/gzip", [1u8, 2u8, 3u8]),
+        Payload { metadata: Map.new(), data: [9u8, 8u8] },
+        Payload { metadata: move non_utf8_meta, data: [7u8] },
+    ]
+
+    provide { PayloadCodec.Identity, PayloadCodec.Zlib(CompressionConfig.default()) } {
+        let decoded = PayloadCodec.decode(.Unspecified, inputs.clone())?
+        assert decoded == inputs
+    }
+}
+
+test "zlib codec rejects decompression bombs exceeding max_decompressed_bytes" {
+    let bomb = Payload.binary(Vec.filled(32_768, 0u8))
+    let exact_raw_size = bomb.encoded_size()
+
+    let compressed = provide { PayloadCodec.Identity, PayloadCodec.Zlib(CompressionConfig.default()) } {
+        PayloadCodec.encode(.Unspecified, [bomb.clone()])?
+    }
+    assert compressed[0].data_len() < 256
+
+    // One byte under the exact serialized size must fail with SizeLimitExceeded.
+    let tight_limit = exact_raw_size - 1
+    let tight_config = CompressionConfig.default().with_max_decompressed_bytes(tight_limit)
+    let failed = provide { PayloadCodec.Identity, PayloadCodec.Zlib(tight_config) } {
+        try PayloadCodec.decode(.Unspecified, compressed.clone())
+    }
+    assert_size_limit_error(failed, tight_limit)
+
+    // Exact serialized size cap must succeed.
+    let exact_config = CompressionConfig.default().with_max_decompressed_bytes(exact_raw_size)
+    provide { PayloadCodec.Identity, PayloadCodec.Zlib(exact_config) } {
+        let decoded = PayloadCodec.decode(.Unspecified, move compressed)?
+        assert decoded == [bomb]
+    }
+}
+
+test "zlib codec rejects corrupted, truncated, and invalid-protobuf streams" {
+    let valid_encoded = provide { PayloadCodec.Identity, PayloadCodec.Zlib(CompressionConfig.default()) } {
+        PayloadCodec.encode(.Unspecified, [make_rich_payload()])?
+    }
+    let valid_bytes = valid_encoded[0].data.clone()
+
+    // Truncated stream (missing checksum trailer and half body).
+    let truncated_bytes = valid_bytes.slice(0, valid_bytes.len() / 2)
+    // Flipped bit in checksum trailer.
+    let bad_checksum_bytes = valid_bytes.clone()
+    let last_idx = bad_checksum_bytes.len() - 1
+    bad_checksum_bytes[last_idx] = bad_checksum_bytes[last_idx] ^ 0xFFu8
+    // Valid zlib wrapping invalid protobuf bytes (field number 0 is illegal).
+    let invalid_proto_zlib = std.compress.deflate.deflate_zlib([0x00u8, 0x01u8])
+    // Gzip bytes falsely claiming binary/zlib.
+    let gzip_bytes = std.compress.gzip.compress([1u8, 2u8, 3u8])
+
+    let bad_cases: Vec<Payload> = [
+        make_raw_tagged_payload("binary/zlib", []),
+        make_raw_tagged_payload("binary/zlib", [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]),
+        make_raw_tagged_payload("binary/zlib", move truncated_bytes),
+        make_raw_tagged_payload("binary/zlib", move bad_checksum_bytes),
+        make_raw_tagged_payload("binary/zlib", move invalid_proto_zlib),
+        make_raw_tagged_payload("binary/zlib", move gzip_bytes),
+    ]
+
+    provide { PayloadCodec.Identity, PayloadCodec.Zlib(CompressionConfig.default()) } {
+        for bad in move bad_cases {
+            let outcome = try PayloadCodec.decode(.Unspecified, [move bad])
+            assert_codec_error(outcome, "binary/zlib")
+        }
+    }
+}
+
+// ============================================================================
+// Gzip codec tests
+// ============================================================================
+
+test "gzip codec round-trips arbitrary payloads including metadata" {
+    let inputs: Vec<Payload> = [
+        Payload { metadata: Map.new(), data: [] },
+        Payload.null(),
+        Payload.binary([10u8, 20u8, 30u8]),
+        make_rich_payload(),
+        Payload.binary(Vec.filled(4_096, 0x42u8)),
+    ]
+
+    provide { PayloadCodec.Identity, PayloadCodec.Gzip(CompressionConfig.default()) } {
+        let encoded = PayloadCodec.encode(.Unspecified, inputs.clone())?
+        assert encoded.len() == inputs.len()
+        for item in encoded {
+            assert item.encoding()? == .Some("binary/gzip")
+            assert item.metadata.len() == 1
+        }
+        assert encoded[4].data_len() < 128
+
+        let decoded = PayloadCodec.decode(.Unspecified, move encoded)?
+        assert decoded == inputs
+    }
+}
+
+test "gzip codec min_bytes threshold and non-matching passthrough" {
+    let small = Payload.json_raw("7")
+    let small_size = small.encoded_size()
+    let large = Payload.binary(Vec.filled(512, 0x33u8))
+    let config = CompressionConfig.default().with_min_bytes(small_size + 1)
+
+    provide { PayloadCodec.Identity, PayloadCodec.Gzip(config) } {
+        let encoded = PayloadCodec.encode(.Unspecified, [small.clone(), large.clone()])?
+        assert encoded[0] == small
+        assert encoded[1].encoding()? == .Some("binary/gzip")
+        let decoded = PayloadCodec.decode(.Unspecified, move encoded)?
+        assert decoded == [small.clone(), large.clone()]
+
+        // Non-matching payload passes through unchanged on decode.
+        let zlib_payload = make_raw_tagged_payload("binary/zlib", [1u8, 2u8])
+        let passthrough = PayloadCodec.decode(.Unspecified, [zlib_payload.clone()])?
+        assert passthrough == [zlib_payload]
+    }
+}
+
+test "gzip codec rejects decompression bombs exceeding max_decompressed_bytes" {
+    let bomb = Payload.binary(Vec.filled(32_768, 0u8))
+    let exact_raw_size = bomb.encoded_size()
+
+    let compressed = provide { PayloadCodec.Identity, PayloadCodec.Gzip(CompressionConfig.default()) } {
+        PayloadCodec.encode(.Unspecified, [bomb.clone()])?
+    }
+    assert compressed[0].data_len() < 256
+
+    let tight_limit = exact_raw_size - 1
+    let tight_config = CompressionConfig.default().with_max_decompressed_bytes(tight_limit)
+    let failed = provide { PayloadCodec.Identity, PayloadCodec.Gzip(tight_config) } {
+        try PayloadCodec.decode(.Unspecified, compressed.clone())
+    }
+    assert_size_limit_error(failed, tight_limit)
+
+    let exact_config = CompressionConfig.default().with_max_decompressed_bytes(exact_raw_size)
+    provide { PayloadCodec.Identity, PayloadCodec.Gzip(exact_config) } {
+        let decoded = PayloadCodec.decode(.Unspecified, move compressed)?
+        assert decoded == [bomb]
+    }
+}
+
+test "gzip codec rejects corrupted, truncated, and invalid-protobuf streams" {
+    let valid_encoded = provide { PayloadCodec.Identity, PayloadCodec.Gzip(CompressionConfig.default()) } {
+        PayloadCodec.encode(.Unspecified, [make_rich_payload()])?
+    }
+    let valid_bytes = valid_encoded[0].data.clone()
+
+    let truncated_bytes = valid_bytes.slice(0, valid_bytes.len() / 2)
+    let bad_crc_bytes = valid_bytes.clone()
+    let crc_idx = bad_crc_bytes.len() - 6
+    bad_crc_bytes[crc_idx] = bad_crc_bytes[crc_idx] ^ 0x01u8
+    let invalid_proto_gzip = std.compress.gzip.compress([0x08u8, 0x80u8])
+    let zlib_bytes = std.compress.deflate.deflate_zlib([1u8, 2u8, 3u8])
+
+    let bad_cases: Vec<Payload> = [
+        make_raw_tagged_payload("binary/gzip", []),
+        make_raw_tagged_payload("binary/gzip", [0x00u8, 0x01u8, 0x02u8]),
+        make_raw_tagged_payload("binary/gzip", move truncated_bytes),
+        make_raw_tagged_payload("binary/gzip", move bad_crc_bytes),
+        make_raw_tagged_payload("binary/gzip", move invalid_proto_gzip),
+        make_raw_tagged_payload("binary/gzip", move zlib_bytes),
+    ]
+
+    provide { PayloadCodec.Identity, PayloadCodec.Gzip(CompressionConfig.default()) } {
+        for bad in move bad_cases {
+            let outcome = try PayloadCodec.decode(.Unspecified, [move bad])
+            assert_codec_error(outcome, "binary/gzip")
+        }
+    }
+}
+
+// ============================================================================
+// Example AES-256-GCM codec, NonceSource, and AesGcmKeyRing tests
+// ============================================================================
+
+test "nonce source counter produces unique sequential nonces and rejects exhaustion" {
+    let prefix: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+
+    provide { temporal.NonceSource.Counter(prefix) } {
+        let n0 = temporal.NonceSource.next_nonce(.Unspecified)?
+        let n1 = temporal.NonceSource.next_nonce(.Unspecified)?
+        let n2 = temporal.NonceSource.next_nonce(.Unspecified)?
+        assert n0 == [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert n1 == [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+        assert n2 == [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8]
+    }
+
+    // Exhaustion at std.u64.MAX: first call emits MAX, subsequent calls fail without wrapping.
+    provide { temporal.NonceSource.CounterFrom(prefix, std.u64.MAX) } {
+        let last = temporal.NonceSource.next_nonce(.Unspecified)?
+        assert last == [
+            0x11u8, 0x22u8, 0x33u8, 0x44u8,
+            0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+            0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        ]
+        let first_err = try temporal.NonceSource.next_nonce(.Unspecified)
+        assert first_err is .Err(PayloadError.CodecError { codec: "binary/encrypted", .. })
+        let second_err = try temporal.NonceSource.next_nonce(.Unspecified)
+        assert second_err is .Err(PayloadError.CodecError { codec: "binary/encrypted", .. })
+    }
+}
+
+test "aes-gcm key ring validation and key rotation round-trip" {
+    let key_v1 = test_key(0x11u8)
+    let key_v2 = test_key(0x22u8)
+
+    // Empty key IDs are rejected by all constructors.
+    assert (try temporal.codec.example.AesGcmKeyRing.from_key("", key_v1))
+        is .Err(PayloadError.CodecError { codec: "binary/encrypted", .. })
+
+    let ring_v1 = temporal.codec.example.AesGcmKeyRing.from_key("key-v1", key_v1)?
+    assert ring_v1.active_key_id() == "key-v1"
+    assert ring_v1.contains_key("key-v1")
+    assert ring_v1.len() == 1
+    assert (try ring_v1.clone().with_key("", key_v2))
+        is .Err(PayloadError.CodecError { codec: "binary/encrypted", .. })
+    assert (try ring_v1.clone().with_active_key("", key_v2))
+        is .Err(PayloadError.CodecError { codec: "binary/encrypted", .. })
+
+    let payload_1 = make_rich_payload()
+    let payload_2 = Payload.json_raw("{\"rotated\":true}")
+
+    // Encrypt payload_1 under key-v1.
+    let encrypted_v1 = provide {
+        PayloadCodec.Identity,
+        temporal.NonceSource.Counter([1u8, 0u8, 0u8, 0u8]),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring_v1.clone()),
+    } {
+        PayloadCodec.encode(.Unspecified, [payload_1.clone(), payload_1.clone()])?
+    }
+    assert encrypted_v1.len() == 2
+    assert encrypted_v1[0].encoding()? == .Some("binary/encrypted")
+    assert encrypted_v1[0].metadata.get_view("encryption-key-id") == .Some(std.bytes.of_str("key-v1"))
+    // Identical plaintexts get distinct nonces and therefore distinct ciphertexts.
+    assert encrypted_v1[0].data != encrypted_v1[1].data
+    assert encrypted_v1[0].data_len() == 12 + payload_1.encoded_size() + 16
+
+    // Rotate active key to key-v2 while keeping key-v1 for decryption (via from_key + with_key).
+    let ring_v2 = temporal.codec.example.AesGcmKeyRing.from_key("key-v2", key_v2)?
+        .with_key("key-v1", key_v1)?
+    assert ring_v2.active_key_id() == "key-v2"
+    assert ring_v2.contains_key("key-v1")
+    assert ring_v2.contains_key("key-v2")
+    assert ring_v2.len() == 2
+
+    let encrypted_v2 = provide {
+        PayloadCodec.Identity,
+        temporal.NonceSource.Counter([2u8, 0u8, 0u8, 0u8]),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring_v2.clone()),
+    } {
+        PayloadCodec.encode(.Unspecified, [payload_2.clone()])?
+    }
+    assert encrypted_v2[0].metadata.get_view("encryption-key-id") == .Some(std.bytes.of_str("key-v2"))
+
+    // Decode both key-v1 and key-v2 payloads together using ring_v2.
+    provide {
+        PayloadCodec.Identity,
+        temporal.NonceSource.Counter([3u8, 0u8, 0u8, 0u8]),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring_v2),
+    } {
+        let decoded = PayloadCodec.decode(
+            .Unspecified,
+            [encrypted_v1[0].clone(), encrypted_v2[0].clone()],
+        )?
+        assert decoded == [payload_1.clone(), payload_2.clone()]
+    }
+
+    // Also verify with_active_key rotation path.
+    let ring_rotated = ring_v1.clone().with_active_key("key-v2", key_v2)?
+    assert ring_rotated.active_key_id() == "key-v2"
+    provide {
+        PayloadCodec.Identity,
+        temporal.NonceSource.Counter([4u8, 0u8, 0u8, 0u8]),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring_rotated),
+    } {
+        let decoded = PayloadCodec.decode(
+            .Unspecified,
+            [encrypted_v1[0].clone(), encrypted_v2[0].clone()],
+        )?
+        assert decoded == [payload_1, payload_2]
+    }
+
+    // Ring without key-v2 must reject payload encrypted under key-v2.
+    provide {
+        PayloadCodec.Identity,
+        temporal.NonceSource.Counter([5u8, 0u8, 0u8, 0u8]),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring_v1),
+    } {
+        let outcome = try PayloadCodec.decode(.Unspecified, [encrypted_v2[0].clone()])
+        assert_codec_error(outcome, "binary/encrypted")
+    }
+}
+
+test "example aes-gcm rejects tampering, truncation, missing/unknown key IDs, and passes non-matching through" {
+    let key_a = test_key(0x55u8)
+    let ring = temporal.codec.example.AesGcmKeyRing.from_key("key-a", key_a)?
+        .with_key("key-same-material", key_a)?
+
+    let original = make_rich_payload()
+    let encrypted = provide {
+        PayloadCodec.Identity,
+        temporal.NonceSource.Counter([9u8, 8u8, 7u8, 6u8]),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        PayloadCodec.encode(.Unspecified, [original.clone()])?
+    }
+    let valid_payload = encrypted[0].clone()
+    assert valid_payload.data_len() > 28
+
+    // 1. Tampered nonce byte.
+    let bad_nonce = valid_payload.clone()
+    bad_nonce.data[0] = bad_nonce.data[0] ^ 0x01u8
+
+    // 2. Tampered ciphertext byte.
+    let bad_ciphertext = valid_payload.clone()
+    bad_ciphertext.data[12] = bad_ciphertext.data[12] ^ 0x80u8
+
+    // 3. Tampered authentication tag byte.
+    let bad_tag = valid_payload.clone()
+    let tag_last = bad_tag.data.len() - 1
+    bad_tag.data[tag_last] = bad_tag.data[tag_last] ^ 0x01u8
+
+    // 4. Truncated payloads (< 28 bytes).
+    let truncated_empty = valid_payload.clone()
+    truncated_empty.data = []
+    let truncated_27 = valid_payload.clone()
+    truncated_27.data = valid_payload.data.slice(0, 27)
+
+    // 5. Swapped encryption-key-id metadata (even with identical key bytes, AAD catches it!).
+    let swapped_aad = valid_payload.clone()
+    swapped_aad.metadata.insert("encryption-key-id", std.bytes.of_str("key-same-material"))
+
+    // 6. Unknown encryption-key-id metadata.
+    let unknown_key = valid_payload.clone()
+    unknown_key.metadata.insert("encryption-key-id", std.bytes.of_str("key-unknown"))
+
+    // 7. Empty encryption-key-id metadata.
+    let empty_key = valid_payload.clone()
+    empty_key.metadata.insert("encryption-key-id", [])
+
+    // 8. Non-UTF-8 encryption-key-id metadata.
+    let invalid_utf8_key = valid_payload.clone()
+    invalid_utf8_key.metadata.insert("encryption-key-id", [0xFFu8, 0xFEu8])
+
+    // 9. Missing encryption-key-id metadata.
+    let missing_key = make_raw_tagged_payload("binary/encrypted", valid_payload.data.clone())
+
+    // 10. Valid AES-GCM ciphertext whose decrypted plaintext is invalid protobuf.
+    let bad_proto_wire = std.bytes.Bytes.new()
+    let nonce: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    bad_proto_wire.push_bytes(nonce)
+    std.crypto.aes_gcm_seal(key_a, nonce, "key-a", [0x00u8, 0x01u8], mut bad_proto_wire)?
+    let bad_proto_meta: Map<str, Vec<u8>> = Map.new()
+    bad_proto_meta.insert("encoding", std.bytes.of_str("binary/encrypted"))
+    bad_proto_meta.insert("encryption-key-id", std.bytes.of_str("key-a"))
+    let bad_proto_payload = Payload {
+        metadata: move bad_proto_meta,
+        data: std.bytes.Bytes.into_vec(move bad_proto_wire),
+    }
+
+    provide {
+        PayloadCodec.Identity,
+        temporal.NonceSource.Counter([0u8, 0u8, 0u8, 1u8]),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring),
+    } {
+        let codec_error_cases: Vec<Payload> = [
+            move bad_nonce,
+            move bad_ciphertext,
+            move bad_tag,
+            move truncated_empty,
+            move truncated_27,
+            move swapped_aad,
+            move unknown_key,
+            move empty_key,
+            move invalid_utf8_key,
+            move bad_proto_payload,
+        ]
+        for bad in move codec_error_cases {
+            let outcome = try PayloadCodec.decode(.Unspecified, [move bad])
+            assert_codec_error(outcome, "binary/encrypted")
+        }
+
+        let missing_outcome = try PayloadCodec.decode(.Unspecified, [move missing_key])
+        assert missing_outcome is .Err(PayloadError.MissingMetadata { key: "encryption-key-id" })
+
+        // Non-matching payloads pass through unchanged.
+        let plain = Payload.json_raw("{\"plain\":1}")
+        let decoded_plain = PayloadCodec.decode(.Unspecified, [plain.clone()])?
+        assert decoded_plain == [plain]
+    }
+}
+
+// ============================================================================
+// Multi-layer ADR-0002 composition & SerializationContext threading tests
+// ============================================================================
+
+test "stacked zlib and example aes-gcm obeys ADR-0002 order and threads SerializationContext" {
+    let key = test_key(0x77u8)
+    let ring = temporal.codec.example.AesGcmKeyRing.from_key("stack-key-1", key)?
+    let prefix: [u8; 4] = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8]
+    let inputs: Vec<Payload> = [make_rich_payload(), Payload.binary(Vec.filled(1_024, 0x61u8))]
+
+    let workflow_context = SerializationContext.Workflow {
+        namespace_name: "prod",
+        workflow_id: "wf-codec-1",
+        workflow_type: "order_workflow",
+    }
+    let activity_context = SerializationContext.Activity {
+        namespace_name: "prod",
+        workflow_id: "wf-codec-1",
+        workflow_type: "order_workflow",
+        activity_id: "act-1",
+        activity_type: "charge_card",
+        task_queue: "payments",
+        is_local: true,
+    }
+
+    // 1. Canonical stack: Identity -> Zlib -> ExampleAesGcm.
+    let wire = provide {
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        PayloadCodec.encode(workflow_context, inputs.clone())?
+    }
+    assert wire.len() == 2
+    assert wire[0].encoding()? == .Some("binary/encrypted")
+    assert wire[0].metadata.get_view("encryption-key-id") == .Some(std.bytes.of_str("stack-key-1"))
+    assert wire[1].encoding()? == .Some("binary/encrypted")
+
+    // 2. Decrypting ONLY the outer layer reveals inner binary/zlib payloads.
+    let after_decrypt = provide {
+        PayloadCodec.Identity,
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        PayloadCodec.decode(workflow_context, wire.clone())?
+    }
+    assert after_decrypt.len() == 2
+    assert after_decrypt[0].encoding()? == .Some("binary/zlib")
+    assert after_decrypt[1].encoding()? == .Some("binary/zlib")
+
+    // 3. Decompressing the intermediate binary/zlib payloads restores the exact original payloads.
+    let after_decompress = provide {
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+    } {
+        PayloadCodec.decode(workflow_context, move after_decrypt)?
+    }
+    assert after_decompress == inputs
+
+    // 4. Decoding directly through the full stack restores the exact original payloads.
+    let full_decoded = provide {
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        PayloadCodec.decode(workflow_context, move wire)?
+    }
+    assert full_decoded == inputs
+
+    // 5. Verify SerializationContext threading and ADR-0002 call ordering with spy layers.
+    let spy = SpyLog.new()
+    defer SpyLog.release(move spy)
+
+    provide {
+        SpyBaseCodec(spy),
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        SpyNonceSource(spy),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring),
+    } {
+        let encoded_wf = PayloadCodec.encode(workflow_context, [inputs[0].clone()])?
+        let decoded_wf = PayloadCodec.decode(workflow_context, move encoded_wf)?
+        assert decoded_wf == [inputs[0].clone()]
+
+        let encoded_act = PayloadCodec.encode(activity_context, [inputs[1].clone()])?
+        let decoded_act = PayloadCodec.decode(activity_context, move encoded_act)?
+        assert decoded_act == [inputs[1].clone()]
+    }
+
+    assert spy.encode_contexts() == [workflow_context.clone(), activity_context.clone()]
+    assert spy.decode_contexts() == [workflow_context.clone(), activity_context.clone()]
+    assert spy.nonce_contexts() == [workflow_context, activity_context]
+    // On encode, inner base codec runs BEFORE outer ExampleAesGcm requests a nonce.
+    assert spy.events() == [
+        "base.encode",
+        "nonce.next",
+        "base.decode",
+        "base.encode",
+        "nonce.next",
+        "base.decode",
+    ]
+}
+
+test "stacked codecs handle empty batches, mixed legacy payloads, encrypted bombs, and gzip+aes-gcm" {
+    let key = test_key(0x99u8)
+    let ring = temporal.codec.example.AesGcmKeyRing.from_key("k1", key)?
+    let prefix: [u8; 4] = [0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8]
+
+    // Empty batch round-trips cleanly through every layer.
+    provide {
+        PayloadCodec.Identity,
+        PayloadCodec.Gzip(CompressionConfig.default()),
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        let encoded_empty = PayloadCodec.encode(.Unspecified, [])?
+        assert encoded_empty.is_empty()
+        let decoded_empty = PayloadCodec.decode(.Unspecified, move encoded_empty)?
+        assert decoded_empty.is_empty()
+    }
+
+    // Mixed migration batch: unencrypted plain, zlib-only, and encrypted(zlib(payload)).
+    let plain = Payload.json_raw("{\"legacy\":\"plain\"}")
+    let zlib_src = Payload.json_raw("{\"legacy\":\"zlib\"}")
+    let full_src = make_rich_payload()
+
+    let zlib_only = provide { PayloadCodec.Identity, PayloadCodec.Zlib(CompressionConfig.default()) } {
+        PayloadCodec.encode(.Unspecified, [zlib_src.clone()])?
+    }
+    let encrypted_zlib = provide {
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        PayloadCodec.encode(.Unspecified, [full_src.clone()])?
+    }
+
+    provide {
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        let decoded = PayloadCodec.decode(
+            .Unspecified,
+            [plain.clone(), zlib_only[0].clone(), encrypted_zlib[0].clone()],
+        )?
+        assert decoded == [plain, zlib_src, full_src.clone()]
+    }
+
+    // Gzip + ExampleAesGcm outer/inner ordering check.
+    let gzip_encrypted = provide {
+        PayloadCodec.Identity,
+        PayloadCodec.Gzip(CompressionConfig.default()),
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        PayloadCodec.encode(.Unspecified, [full_src.clone()])?
+    }
+    assert gzip_encrypted[0].encoding()? == .Some("binary/encrypted")
+    let after_decrypt_gzip = provide {
+        PayloadCodec.Identity,
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        PayloadCodec.decode(.Unspecified, gzip_encrypted.clone())?
+    }
+    assert after_decrypt_gzip[0].encoding()? == .Some("binary/gzip")
+    let restored_gzip = provide {
+        PayloadCodec.Identity,
+        PayloadCodec.Gzip(CompressionConfig.default()),
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        PayloadCodec.decode(.Unspecified, move gzip_encrypted)?
+    }
+    assert restored_gzip == [full_src]
+
+    // Encrypted decompression bomb is rejected by inner Zlib after outer decrypt succeeds.
+    let bomb = Payload.binary(Vec.filled(16_384, 0u8))
+    let encrypted_bomb = provide {
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        PayloadCodec.encode(.Unspecified, [move bomb])?
+    }
+    let bomb_outcome = provide {
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default().with_max_decompressed_bytes(256)),
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring.clone()),
+    } {
+        try PayloadCodec.decode(.Unspecified, move encrypted_bomb)
+    }
+    assert_size_limit_error(bomb_outcome, 256)
+
+    // Tampered outer payload fails BEFORE invoking inner codec.
+    let spy = SpyLog.new()
+    defer SpyLog.release(move spy)
+    let tampered = encrypted_zlib[0].clone()
+    tampered.data[tampered.data.len() - 1] = tampered.data[tampered.data.len() - 1] ^ 0xFFu8
+    let tampered_outcome = provide {
+        SpyBaseCodec(spy),
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        SpyNonceSource(spy),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring),
+    } {
+        try PayloadCodec.decode(.Unspecified, [move tampered])
+    }
+    assert_codec_error(tampered_outcome, "binary/encrypted")
+    assert spy.events().is_empty()
+}
+
+// ============================================================================
+// Shrinking property / fuzz tests (@tag("property"))
+// ============================================================================
+
+priv fn draw_codec_bytes(mut random: std.Tape, max_len: u64) -> Vec<u8> {
+    let len = random.pick(max_len + 1)
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(random.pick(256).to_u8())
+    }
+    move out
+}
+
+priv fn draw_codec_metadata_key(mut random: std.Tape) -> str {
+    match random.pick(5) {
+        0 => "encoding",
+        1 => "messageType",
+        2 => "encryption-key-id",
+        _ => {
+            let len = random.pick(10)
+            let bytes = std.bytes.Bytes.with_capacity(len)
+            for _ in 0..len {
+                bytes.push_byte('a' + random.pick(26).to_u8())
+            }
+            std.bytes.Bytes.into_str(move bytes) ?? ""
+        }
+    }
+}
+
+priv fn draw_codec_payload(mut random: std.Tape) -> Payload {
+    let entry_count = random.pick(5)
+    let metadata: Map<str, Vec<u8>> = Map.new()
+    for _ in 0..entry_count {
+        let key = draw_codec_metadata_key(mut random)
+        let value = draw_codec_bytes(mut random, 24)
+        metadata.insert(move key, move value)
+    }
+    let data = draw_codec_bytes(mut random, 128)
+    Payload { metadata: move metadata, data: move data }
+}
+
+priv fn draw_codec_payloads(mut random: std.Tape) -> Vec<Payload> {
+    let count = random.pick(5)
+    let out: Vec<Payload> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(draw_codec_payload(mut random))
+    }
+    move out
+}
+
+priv fn draw_codec_context(mut random: std.Tape) -> SerializationContext {
+    match random.pick(3) {
+        0 => .Unspecified,
+        1 => .Workflow {
+            namespace_name: "ns",
+            workflow_id: "wf-${random.pick(100)}",
+            workflow_type: "wf-type",
+        },
+        _ => .Activity {
+            namespace_name: "ns",
+            workflow_id: "wf-${random.pick(100)}",
+            workflow_type: "wf-type",
+            activity_id: "act-${random.pick(100)}",
+            activity_type: "act-type",
+            task_queue: "tq",
+            is_local: random.pick(2) == 1,
+        },
+    }
+}
+
+@tag("property")
+test "property: zlib codec round-trips arbitrary payloads and min_bytes thresholds" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let payloads = draw_codec_payloads(mut random)
+    let min_bytes = random.pick(64)
+    let context = draw_codec_context(mut random)
+    let config = CompressionConfig.default().with_min_bytes(min_bytes)
+
+    provide { PayloadCodec.Identity, PayloadCodec.Zlib(config) } {
+        let encoded = PayloadCodec.encode(context, payloads.clone())?
+        assert encoded.len() == payloads.len()
+        let decoded = PayloadCodec.decode(context, move encoded)?
+        assert decoded == payloads
+    }
+}
+
+@tag("property")
+test "property: gzip codec round-trips arbitrary payloads and min_bytes thresholds" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let payloads = draw_codec_payloads(mut random)
+    let min_bytes = random.pick(64)
+    let context = draw_codec_context(mut random)
+    let config = CompressionConfig.default().with_min_bytes(min_bytes)
+
+    provide { PayloadCodec.Identity, PayloadCodec.Gzip(config) } {
+        let encoded = PayloadCodec.encode(context, payloads.clone())?
+        assert encoded.len() == payloads.len()
+        let decoded = PayloadCodec.decode(context, move encoded)?
+        assert decoded == payloads
+    }
+}
+
+@tag("property")
+test "property: stacked zlib and example aes-gcm round-trips arbitrary payloads" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let payloads = draw_codec_payloads(mut random)
+    let min_bytes = random.pick(64)
+    let context = draw_codec_context(mut random)
+    let key_seed = random.pick(256).to_u8()
+    let prefix: [u8; 4] = [
+        random.pick(256).to_u8(),
+        random.pick(256).to_u8(),
+        random.pick(256).to_u8(),
+        random.pick(256).to_u8(),
+    ]
+    let ring = temporal.codec.example.AesGcmKeyRing.from_key("fuzz-key", test_key(key_seed))?
+    let config = CompressionConfig.default().with_min_bytes(min_bytes)
+
+    provide {
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(config),
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring),
+    } {
+        let encoded = PayloadCodec.encode(context, payloads.clone())?
+        assert encoded.len() == payloads.len()
+        for item in encoded {
+            assert item.encoding()? == .Some("binary/encrypted")
+        }
+        let decoded = PayloadCodec.decode(context, move encoded)?
+        assert decoded == payloads
+    }
+}
+
+@tag("property")
+test "property: any single-bit flip in example aes-gcm wire bytes is rejected" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let payload = draw_codec_payload(mut random)
+    let ring = temporal.codec.example.AesGcmKeyRing.from_key("tamper-key", test_key(0x3Cu8))?
+    let prefix: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+
+    provide {
+        PayloadCodec.Identity,
+        temporal.NonceSource.Counter(prefix),
+        temporal.codec.example.PayloadCodec.ExampleAesGcm(ring),
+    } {
+        let encoded = PayloadCodec.encode(.Unspecified, [move payload])?
+        let tampered = encoded[0].clone()
+        let byte_idx = random.pick(tampered.data.len())
+        let bit_mask: u8 = 1u8 << random.pick(8).to_u8()
+        tampered.data[byte_idx] = tampered.data[byte_idx] ^ bit_mask
+
+        let outcome = try PayloadCodec.decode(.Unspecified, [move tampered])
+        assert_codec_error(outcome, "binary/encrypted")
+    }
+}
