@@ -1,0 +1,156 @@
+/// Runtime lexical event-group stack, staged command marker snapshots, handler
+/// isolation, and Engine-thread `EventGroupMarker` payload encoding.
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal.workflow
+
+/// One active lexical event-group frame pushed by `Workflow.push_event_group`.
+priv struct EventGroupFrame {
+    pub scope_id: u32
+    pub group: EventGroup
+}
+
+/// Per-run event-group stack state held inside [[RunState]].
+///
+/// `saved_stacks` isolates signal and update handlers from the main workflow's
+/// parked event-group stack and restores the outer stack when each handler finishes.
+priv struct EventGroupRuntimeState {
+    pub next_scope_id: u32
+    pub stack: Vec<EventGroupFrame>
+    pub saved_stacks: Vec<Vec<EventGroupFrame>>
+}
+
+/// Construct an empty [[EventGroupRuntimeState]].
+priv fn new_event_group_runtime_state() -> EventGroupRuntimeState {
+    EventGroupRuntimeState {
+        next_scope_id: 1,
+        stack: [],
+        saved_stacks: [],
+    }
+}
+
+/// Staged unencoded command paired with its active [[EventGroup]] snapshot at staging time.
+priv struct StagedPendingCommand {
+    pub command: PendingCommand
+    pub event_groups: Vec<EventGroup>
+}
+
+/// Compute the ordered deduplicated active event groups from `stack`.
+///
+/// Preserves first-occurrence order while letting an inner frame with the same
+/// `id` override the outer frame's `label` until the inner frame is popped.
+priv fn snapshot_active_event_groups(stack: Vec<EventGroupFrame>) -> Vec<EventGroup> {
+    let result: Vec<EventGroup> = []
+    for frame in stack {
+        let replaced = for i in 0..result.len() {
+            if result[i].id == frame.group.id {
+                result[i] = frame.group.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            result.push(frame.group.clone())
+        }
+    }
+    move result
+}
+
+/// Stage a `PendingCommand` together with the current active event-group snapshot.
+priv fn state_push_pending_command(mut state: RunState, move command: PendingCommand) {
+    let groups = snapshot_active_event_groups(state.event_groups.stack)
+    state.pending_commands.push(StagedPendingCommand {
+        command: move command,
+        event_groups: move groups,
+    })
+}
+
+/// Push an explicit lexical event group onto `state.event_groups`, returning its `scope_id`.
+///
+/// Fails before emitting any command if `group.id` is empty, the workflow is evicted,
+/// or called inside a read-only callback.
+priv fn state_push_event_group(
+    mut state: RunState,
+    group: EventGroup,
+) -> u32 fails { temporal.Failure } {
+    if state.evicted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if state_check_read_only(mut state, "with_event_group") {
+        fail TaskFailure.read_only_violation(
+            "cannot open event group inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    if group.id.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "event group id must not be empty",
+            "InvalidEventGroup",
+        )
+    }
+    let scope_id = state.event_groups.next_scope_id
+    state.event_groups.next_scope_id += 1
+    state.event_groups.stack.push(EventGroupFrame {
+        scope_id,
+        group: group.clone(),
+    })
+    scope_id
+}
+
+/// Pop lexical event group `scope_id` from `state.event_groups`, restoring any
+/// shadowed outer group with the same `id`.
+priv fn state_pop_event_group(mut state: RunState, scope_id: u32) {
+    if scope_id == 0 {
+        return
+    }
+    let remaining: Vec<EventGroupFrame> = []
+    let current = std.mem.replace(mut state.event_groups.stack, [])
+    for frame in move current {
+        if frame.scope_id != scope_id {
+            remaining.push(move frame)
+        }
+    }
+    state.event_groups.stack = move remaining
+}
+
+/// Isolate the active event-group stack when entering a signal or update handler.
+priv fn state_enter_handler_event_group_isolation(mut state: RunState) {
+    let saved = std.mem.replace(mut state.event_groups.stack, [])
+    state.event_groups.saved_stacks.push(move saved)
+}
+
+/// Restore the outer event-group stack when exiting a signal or update handler.
+priv fn state_exit_handler_event_group_isolation(mut state: RunState) {
+    let restored = state.event_groups.saved_stacks.try_pop() ?? []
+    state.event_groups.stack = move restored
+}
+
+/// Encode a slice of staged [[EventGroup]] descriptors into wire
+/// `temporal.activation.EventGroupMarker` values using `DataConverter`
+/// (`PayloadConverter` + `PayloadCodec`, outside workflow code).
+priv fn encode_event_group_markers(
+    converter: temporal.DataConverter,
+    context: temporal.SerializationContext,
+    groups: Vec<EventGroup>,
+) -> Vec<temporal.activation.EventGroupMarker>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+    fails { temporal.PayloadError }
+{
+    let markers: Vec<temporal.activation.EventGroupMarker> = Vec.with_capacity(groups.len())
+    for group in groups {
+        let encoded_label: Option<temporal.Payload> = match group.label {
+            .Some(text) => .Some(converter.to_payload<str>(context, text)?),
+            .None => .None,
+        }
+        markers.push(.Label {
+            id: group.id.clone(),
+            label: move encoded_label,
+        })
+    }
+    move markers
+}

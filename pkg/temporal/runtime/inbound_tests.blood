@@ -1,0 +1,520 @@
+/// Hermetic tests for `temporal.WorkflowInbound` wiring in `Engine.activate`:
+/// header injection, signal/query/update dispatch queue preservation, query/update
+/// rejection keeping the workflow open, and replay-quiet inbound tracing.
+namespace temporal.workflow
+
+priv fn p3_1_make_init_activation(
+    run_id: str,
+    workflow_type: str,
+    workflow_id: str,
+    headers: Map<str, temporal.Payload>,
+    is_replaying: bool = false,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: 1_700_000_000_000u64,
+        is_replaying,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: workflow_type.clone(),
+                workflow_id: workflow_id.clone(),
+                arguments: Vec.new<temporal.Payload>(),
+                randomness_seed: 42u64,
+                headers: headers.clone(),
+                identity: "test-client",
+                continued_from_execution_run_id: .None,
+                continued_failure: .None,
+                last_completion_result: .None,
+                first_execution_run_id: "first-1",
+                attempt: 1,
+                workflow_execution_timeout_ms: .None,
+                workflow_run_timeout_ms: .None,
+                workflow_task_timeout_ms: .None,
+                namespace_name: "default",
+                task_queue: "p3-1-tq",
+                memo: Map.new(),
+                search_attributes: Map.new(),
+                priority: temporal.workflow.Priority {},
+            },
+        ],
+    }
+}
+
+priv layer HeaderInjectingInbound: temporal.WorkflowInbound needs { temporal.WorkflowInbound } {
+    fn on_execute(
+        move input: temporal.WorkflowExecuteInterceptInput,
+    ) -> temporal.WorkflowExecuteInterceptInput fails { temporal.Failure } {
+        let next = temporal.WorkflowInbound.on_execute(move input)?
+        let headers = next.headers.clone()
+        headers.insert("x-inbound-exec", temporal.Payload.from_json("injected-exec"))
+        temporal.WorkflowExecuteInterceptInput {
+            workflow_type: move next.workflow_type,
+            workflow_id: move next.workflow_id,
+            run_id: move next.run_id,
+            headers: move headers,
+            is_replaying: next.is_replaying,
+        }
+    }
+
+    fn on_signal(
+        move input: temporal.WorkflowSignalInterceptInput,
+    ) -> temporal.WorkflowSignalInterceptInput fails { temporal.Failure } {
+        let next = temporal.WorkflowInbound.on_signal(move input)?
+        let headers = next.headers.clone()
+        headers.insert("x-inbound-sig", temporal.Payload.from_json("injected-sig"))
+        temporal.WorkflowSignalInterceptInput {
+            signal_name: "rewritten_${next.signal_name}",
+            headers: move headers,
+            is_replaying: next.is_replaying,
+        }
+    }
+
+    fn on_query(
+        move input: temporal.WorkflowQueryInterceptInput,
+    ) -> temporal.WorkflowQueryInterceptInput fails { temporal.Failure } {
+        let next = temporal.WorkflowInbound.on_query(move input)?
+        let headers = next.headers.clone()
+        headers.insert("x-inbound-qry", temporal.Payload.from_json("injected-qry"))
+        temporal.WorkflowQueryInterceptInput {
+            query_type: "rewritten_${next.query_type}",
+            headers: move headers,
+            is_replaying: next.is_replaying,
+        }
+    }
+
+    fn on_update(
+        move input: temporal.WorkflowUpdateInterceptInput,
+    ) -> temporal.WorkflowUpdateInterceptInput fails { temporal.Failure } {
+        let next = temporal.WorkflowInbound.on_update(move input)?
+        let headers = next.headers.clone()
+        headers.insert("x-inbound-upd", temporal.Payload.from_json("injected-upd"))
+        temporal.WorkflowUpdateInterceptInput {
+            update_name: "rewritten_${next.update_name}",
+            update_id: move next.update_id,
+            headers: move headers,
+            is_replaying: next.is_replaying,
+        }
+    }
+}
+
+priv layer RejectQueryAndUpdateInbound: temporal.WorkflowInbound needs { temporal.WorkflowInbound } {
+    fn on_execute(
+        move input: temporal.WorkflowExecuteInterceptInput,
+    ) -> temporal.WorkflowExecuteInterceptInput fails { temporal.Failure } {
+        temporal.WorkflowInbound.on_execute(move input)?
+    }
+
+    fn on_signal(
+        move input: temporal.WorkflowSignalInterceptInput,
+    ) -> temporal.WorkflowSignalInterceptInput fails { temporal.Failure } {
+        temporal.WorkflowInbound.on_signal(move input)?
+    }
+
+    fn on_query(
+        move _input: temporal.WorkflowQueryInterceptInput,
+    ) -> temporal.WorkflowQueryInterceptInput fails { temporal.Failure } {
+        fail temporal.Failure.non_retryable("query denied by inbound", "QueryDenied")
+    }
+
+    fn on_update(
+        move _input: temporal.WorkflowUpdateInterceptInput,
+    ) -> temporal.WorkflowUpdateInterceptInput fails { temporal.Failure } {
+        fail temporal.Failure.non_retryable("update denied by inbound", "UpdateDenied")
+    }
+}
+
+test "p3_1 inbound execute changes workflow headers" {
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        HeaderInjectingInbound,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide {
+                            Workflow.Live(move state, move wake_rx, move turn_tx),
+                            View.Live(move view_state),
+                        } {
+                            let hdrs = info().headers
+                            let found = match hdrs.get_cloned("x-inbound-exec") {
+                                .Some(payload) => payload == temporal.Payload.from_json("injected-exec"),
+                                .None => false,
+                            }
+                            Outcome.Completed {
+                                result: temporal.Data.to_payload_value<bool>(found),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        Shared.release_mutex(move state)
+                        std.sync.Channel.release(move wake_rx)
+                        std.sync.Sink.release(move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let completion = engine.activate(p3_1_make_init_activation(
+                "run-inb-1",
+                "InboundHeaderWorkflow",
+                "wf-inb-1",
+                Map.new(),
+            ))
+            match completion {
+                .Successful { commands, .. } => {
+                    assert commands.len() == 1
+                    match commands[0] {
+                        .CompleteWorkflowExecution { result } => {
+                            assert result == temporal.Payload.from_json(true)
+                        }
+                        _ => assert false,
+                    }
+                }
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "p3_1 inbound signal query update dispatch" {
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        HeaderInjectingInbound,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let observed_ok = Shared.new_mutex(false)
+        defer Shared.release_mutex(move observed_ok)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let inspect_state = driver.share_state()
+                        let view_state = driver.share_state()
+                        let outcome = provide {
+                            Workflow.Live(move state, move wake_rx, move turn_tx),
+                            View.Live(move view_state),
+                        } {
+                            let sig = pop_pending_signal(inspect_state)
+                            let qry = pop_pending_query(inspect_state)
+                            let upd = pop_pending_update(inspect_state)
+                            let all_ok = match (move sig, move qry, move upd) {
+                                (.Some(s), .Some(q), .Some(u)) => {
+                                    respond_query_ok(
+                                        inspect_state,
+                                        q.query_id.clone(),
+                                        temporal.Data.to_payload_value<str>(q.query_type.clone()),
+                                    )
+                                    accept_update(inspect_state, u.protocol_instance_id.clone())
+                                    complete_update(
+                                        inspect_state,
+                                        u.protocol_instance_id.clone(),
+                                        temporal.Data.to_payload_value<str>(u.name.clone()),
+                                    )
+                                    s.name == "rewritten_approve"
+                                        && s.headers.contains("x-inbound-sig")
+                                        && q.query_type == "rewritten_status"
+                                        && q.headers.contains("x-inbound-qry")
+                                        && u.name == "rewritten_bump"
+                                        && u.headers.contains("x-inbound-upd")
+                                }
+                                _ => false,
+                            }
+                            Shared.with_mutex(observed_ok) { mut flag =>
+                                flag = all_ok
+                            }
+                            Outcome.Completed {
+                                result: temporal.Data.to_payload_value<bool>(all_ok),
+                            }
+                        }
+                        Shared.release_mutex(move inspect_state)
+                        driver.finish(move outcome)
+                    } else {
+                        Shared.release_mutex(move state)
+                        std.sync.Channel.release(move wake_rx)
+                        std.sync.Sink.release(move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let act = temporal.activation.WorkflowActivation {
+                run_id: "run-disp-1",
+                timestamp_ms: 1_700_000_000_000u64,
+                is_replaying: false,
+                jobs: [
+                    p3_1_make_init_activation("run-disp-1", "DispWorkflow", "wf-disp-1", Map.new()).jobs[0].clone(),
+                    .SignalWorkflow {
+                        signal_name: "approve",
+                        input: [],
+                        identity: "caller",
+                        headers: Map.new(),
+                    },
+                    .QueryWorkflow {
+                        query_id: "q-disp-1",
+                        query_type: "status",
+                        arguments: [],
+                        headers: Map.new(),
+                    },
+                    .DoUpdate {
+                        id: "u-disp-1",
+                        protocol_instance_id: "proto-disp-1",
+                        name: "bump",
+                        input: [],
+                        headers: Map.new(),
+                        run_validator: true,
+                    },
+                ],
+            }
+            let completion = engine.activate(act)
+            assert completion is .Successful { .. }
+        }
+
+        assert Shared.with_mutex(observed_ok) { mut v => v }
+    }
+}
+
+test "p3_1 inbound query and update rejection" {
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        RejectQueryAndUpdateInbound,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide {
+                            Workflow.Live(move state, move wake_rx, move turn_tx),
+                            View.Live(move view_state),
+                        } {
+                            let res = try {
+                                sleep(std.time.seconds(5))?
+                                "completed-after-rejections"
+                            }
+                            match move res {
+                                .Ok(val) => Outcome.Completed {
+                                    result: temporal.Data.to_payload_value<str>(val),
+                                },
+                                .Err(err) => Outcome.Failed { failure: move err },
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        Shared.release_mutex(move state)
+                        std.sync.Channel.release(move wake_rx)
+                        std.sync.Sink.release(move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            // Turn 1: Initialize -> parks on timer (seq 1).
+            let c1 = engine.activate(p3_1_make_init_activation(
+                "run-rej-1",
+                "RejectableWorkflow",
+                "wf-rej-1",
+                Map.new(),
+            ))
+            assert c1 is .Successful { .. }
+            assert !engine.is_finished()
+
+            // Turn 2: QueryWorkflow + DoUpdate both rejected by WorkflowInbound -> workflow stays open!
+            let c2 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-rej-1",
+                timestamp_ms: 1_700_000_001_000u64,
+                is_replaying: false,
+                jobs: [
+                    .QueryWorkflow {
+                        query_id: "q-rej-1",
+                        query_type: "status",
+                        arguments: [],
+                        headers: Map.new(),
+                    },
+                    .DoUpdate {
+                        id: "u-rej-1",
+                        protocol_instance_id: "proto-rej-1",
+                        name: "mutate",
+                        input: [],
+                        headers: Map.new(),
+                        run_validator: true,
+                    },
+                ],
+            })
+            assert !engine.is_finished()
+            match c2 {
+                .Successful { commands, .. } => {
+                    let saw_query_err = false
+                    let saw_update_rej = false
+                    for cmd in commands {
+                        match cmd {
+                            .RespondToQuery { query_id, result: .Failed { failure } } => {
+                                if query_id == "q-rej-1" && failure.message == "query denied by inbound" {
+                                    saw_query_err = true
+                                }
+                            }
+                            .UpdateResponse { protocol_instance_id, response: .Rejected { failure } } => {
+                                if protocol_instance_id == "proto-rej-1"
+                                    && failure.message == "update denied by inbound"
+                                {
+                                    saw_update_rej = true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert saw_query_err
+                    assert saw_update_rej
+                }
+                _ => assert false,
+            }
+
+            // Turn 3: FireTimer -> workflow completes normally!
+            let c3 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-rej-1",
+                timestamp_ms: 1_700_000_006_000u64,
+                is_replaying: false,
+                jobs: [.FireTimer { seq: 1u32 }],
+            })
+            assert c3 is .Successful { .. }
+            assert engine.is_finished()
+        }
+    }
+}
+
+test "p3_1 replay is tracing quiet" {
+    let tracer = temporal.tracing.MemoryTracer.new()
+    defer temporal.tracing.MemoryTracer.release(move tracer)
+
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        temporal.tracing.Tracer.Memory(tracer),
+        temporal.tracing.TracingWorkflowInboundLayer,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide {
+                            Workflow.Live(move state, move wake_rx, move turn_tx),
+                            View.Live(move view_state),
+                        } {
+                            let res = try {
+                                sleep(std.time.seconds(10))?
+                                "done"
+                            }
+                            match move res {
+                                .Ok(val) => Outcome.Completed {
+                                    result: temporal.Data.to_payload_value<str>(val),
+                                },
+                                .Err(err) => Outcome.Failed { failure: move err },
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        Shared.release_mutex(move state)
+                        std.sync.Channel.release(move wake_rx)
+                        std.sync.Sink.release(move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            // 1. Historical replay turns (`is_replaying: true`) must emit ZERO spans.
+            let _ = engine.activate(p3_1_make_init_activation(
+                "run-rep-1",
+                "ReplayQuietWorkflow",
+                "wf-rep-1",
+                Map.new(),
+                true,
+            ))
+            let _ = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-rep-1",
+                timestamp_ms: 1_700_000_001_000u64,
+                is_replaying: true,
+                jobs: [
+                    .SignalWorkflow {
+                        signal_name: "hist_sig",
+                        input: [],
+                        identity: "caller",
+                        headers: Map.new(),
+                    },
+                ],
+            })
+            assert tracer.spans().is_empty()
+
+            // 2. Live signal (`is_replaying: false`) emits 1 span.
+            let _ = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-rep-1",
+                timestamp_ms: 1_700_000_002_000u64,
+                is_replaying: false,
+                jobs: [
+                    .SignalWorkflow {
+                        signal_name: "live_sig",
+                        input: [],
+                        identity: "caller",
+                        headers: Map.new(),
+                    },
+                ],
+            })
+            assert tracer.spans().len() == 1
+            assert tracer.spans()[0].name == "HandleSignal:live_sig"
+
+            // 3. Live query arriving on a simulator-style activation with `is_replaying: true`
+            //    still emits its HandleQuery span.
+            let _ = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-rep-1",
+                timestamp_ms: 1_700_000_003_000u64,
+                is_replaying: true,
+                jobs: [
+                    .QueryWorkflow {
+                        query_id: "q-live-1",
+                        query_type: "status",
+                        arguments: [],
+                        headers: Map.new(),
+                    },
+                ],
+            })
+            assert tracer.spans().len() == 2
+            assert tracer.spans()[1].name == "HandleQuery:status"
+
+            // Finish workflow cleanly.
+            let _ = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-rep-1",
+                timestamp_ms: 1_700_000_011_000u64,
+                is_replaying: false,
+                jobs: [.FireTimer { seq: 1u32 }],
+            })
+        }
+    }
+}

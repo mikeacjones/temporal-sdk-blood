@@ -1,0 +1,950 @@
+/// Internal per-run workflow runtime state, command staging, durable handle
+/// resolution tables, local-activity backoff state machine, cancellation scope
+/// tree, and signal buffers.
+///
+/// Pure Blood (`caps: []`, zero FFI). Shared between the activation-loop
+/// [[Engine]] thread and the parked workflow carrier thread behind a
+/// `Shared<Mutex<RunState>>`.
+namespace temporal.workflow
+
+/// Unencoded command staged by the parked workflow carrier for encoding and
+/// emission on the [[Engine]] thread (keeping `PayloadCodec` and
+/// `PayloadSizeLimits` strictly outside workflow code per ADR-0005).
+priv enum PendingCommand {
+    StartTimer {
+        seq: u32,
+        start_to_fire_timeout_ms: u64,
+        summary: str = "",
+        details: str = "",
+    },
+    CancelTimer { seq: u32 },
+    ScheduleActivity {
+        seq: u32,
+        activity_id: str,
+        activity_type: str,
+        options: ActivityOptions,
+        input: Vec<temporal.PayloadValue>,
+    },
+    RequestCancelActivity { seq: u32 },
+    ScheduleLocalActivity {
+        seq: u32,
+        activity_id: str,
+        activity_type: str,
+        attempt: u32,
+        original_schedule_time_ms: Option<u64>,
+        options: LocalActivityOptions,
+        input: Vec<temporal.PayloadValue>,
+    },
+    RequestCancelLocalActivity { seq: u32 },
+    SetPatchMarker { patch_id: str, deprecated: bool },
+    ModifyWorkflowProperties { updates: Vec<temporal.MemoUpdate> },
+    UpsertWorkflowSearchAttributes { updates: Vec<temporal.SearchAttributeUpdate> },
+    StartChildWorkflow {
+        seq: u32,
+        workflow_id: str,
+        spec: ChildWorkflowStartSpec,
+    },
+    CancelChildWorkflow { child_workflow_seq: u32, reason: str },
+    SignalExternalWorkflow {
+        seq: u32,
+        workflow_id: str,
+        run_id: str,
+        child_workflow_id: str,
+        signal_name: str,
+        input: Vec<temporal.PayloadValue>,
+        headers: Map<str, temporal.Payload>,
+    },
+    CancelExternalWorkflow {
+        seq: u32,
+        workflow_id: str,
+        run_id: str,
+        reason: str,
+    },
+    RespondToQuery {
+        query_id: str,
+        outcome: Result<temporal.PayloadValue, temporal.Failure>,
+    },
+    UpdateResponse {
+        protocol_instance_id: str,
+        outcome: PendingUpdateOutcome,
+    },
+    ScheduleNexusOperation {
+        seq: u32,
+        spec: NexusOperationStartSpec,
+    },
+    ScheduleSystemSignalWithStart {
+        seq: u32,
+        spec: SignalWithStartSpec,
+    },
+    RequestCancelNexusOperation { seq: u32 },
+}
+
+/// Unencoded `UpdateResponse` payload staged by handlers for encoding on the Engine thread.
+priv enum PendingUpdateOutcome {
+    Accepted,
+    Rejected { failure: temporal.Failure },
+    Completed { result: temporal.PayloadValue },
+}
+
+/// Pending local-activity backoff instruction received from `ResolveActivity`.
+@derive(Copy, Eq, Show)
+priv struct LocalActivityBackoff {
+    pub attempt: u32
+    pub backoff_duration_ms: u64
+    pub original_schedule_time_ms: u64
+}
+
+/// Root-handle tracking record for a local activity across backoff timer retries.
+///
+/// Every `LocalActivityHandle<T>` carries `root_seq`. When `sdk-core` replies
+/// with `ActivityResolution.Backoff`, polling (`handle.result()`, `join2`, `select2`,
+/// or scheduler progress before parking in `wait_condition`) advances
+/// `pending_backoff -> backoff_timer_seq -> next attempt`, while `handle.is_ready()`
+/// stays purely observational and `handle.cancel()` cancels whichever timer or
+/// attempt seq is currently active.
+priv struct LocalActivityTracker {
+    pub root_seq: u32
+    pub current_seq: u32
+    pub owner_scope_id: u32
+    pub backoff_timer_seq: Option<u32>
+    pub pending_backoff: Option<LocalActivityBackoff>
+    pub activity_type: str
+    pub input: Vec<temporal.PayloadValue>
+    pub options: LocalActivityOptions
+    pub resolved: Option<Result<temporal.PayloadValue, temporal.Failure>>
+}
+
+/// Node in the per-run lexical cancellation scope tree.
+priv struct CancelScopeEntry {
+    pub id: u32
+    pub parent: Option<u32>
+    pub detached: bool
+    pub canceled: bool
+    pub owned_timers: Vec<u32>
+    pub owned_activities: Vec<u32>
+    pub owned_local_activities: Vec<u32>
+    pub owned_child_workflows: Vec<u32>
+    pub owned_nexus_operations: Vec<u32>
+}
+
+/// Wake signal delivered from [[Engine.activate]] to the parked carrier thread.
+@derive(Copy, Eq, Show)
+pub enum CarrierWake {
+    Initialize,
+    Advance,
+    Evict,
+}
+
+/// Outcome produced by a workflow body on the parked carrier thread.
+@derive(Eq, Show)
+pub enum Outcome {
+    Completed { result: temporal.PayloadValue },
+    Failed { failure: temporal.Failure },
+    PayloadFailed { error: temporal.PayloadError },
+    TaskFailed { failure: TaskFailure },
+    Evicted,
+}
+
+/// Turn reply sent from the parked carrier thread back to [[Engine.activate]].
+@derive(Eq, Show)
+pub enum CarrierTurn {
+    Suspended,
+    Finished { outcome: Outcome },
+}
+
+/// Configuration for a workflow [[Engine]] instance.
+@derive(Eq, Show)
+pub struct EngineConfig {
+    pub data_converter: temporal.DataConverter = temporal.DataConverter.default()
+    pub failure_routing_policy: FailureRoutingPolicy = FailureRoutingPolicy.default()
+    pub max_cached_workflows: u64 = 128
+}
+
+/// Construct an `EngineConfig` with default `DataConverter`, default
+/// `FailureRoutingPolicy`, and default `max_cached_workflows`.
+pub fn EngineConfig.default() -> EngineConfig {
+    EngineConfig {}
+}
+
+/// Mutable per-run workflow execution state shared between the Engine activation
+/// loop and the single parked carrier thread.
+pub struct RunState {
+    pub info: Info
+    pub now: std.time.Timestamp
+    pub random: DeterministicRandom
+    pub patches: PatchLedger
+    pub ledger: temporal.activation.ActivationLedger
+    pub failure_routing_policy: FailureRoutingPolicy
+    pub data_converter: temporal.DataConverter
+    priv pending_commands: Vec<StagedPendingCommand>
+    priv timer_outcomes: Map<u32, Result<(), temporal.Failure>>
+    priv activity_outcomes: Map<u32, Result<temporal.PayloadValue, temporal.Failure>>
+    priv local_activities: Map<u32, LocalActivityTracker>
+    priv local_attempt_to_root: Map<u32, u32>
+    priv cancel_scopes: Map<u32, CancelScopeEntry>
+    priv active_scope_stack: Vec<u32>
+    priv next_scope_id: u32
+    pub workflow_canceled: bool
+    pub cancel_reason: Option<str>
+    pub evicted: bool
+    priv task_aborted: bool
+    priv pending_task_failure: Option<TaskFailure>
+    pub completed: bool
+    pub initialized: bool
+    priv initial_arguments: Vec<temporal.PayloadValue>
+    priv workflow_locals: Map<str, temporal.PayloadValue>
+    priv signal_queues: Map<str, std.VecDeque<Vec<temporal.PayloadValue>>>
+    priv active_handler_count: u32
+    priv children: ChildRuntimeState
+    priv nexus: NexusRuntimeState
+    priv handlers: HandlerRuntimeState
+    priv pending_logs: Vec<WorkflowLogEntry>
+    priv pending_continue_as_new: Option<ContinueAsNewSpec>
+    priv pending_continue_as_new_groups: Vec<EventGroup>
+    priv event_groups: EventGroupRuntimeState
+    pub current_details: str
+}
+
+/// Construct an empty `RunState` initialized with root cancellation scope `0`.
+pub fn RunState.new(config: EngineConfig) -> RunState {
+    let scopes: Map<u32, CancelScopeEntry> = Map.new()
+    scopes.insert(
+        0u32,
+        CancelScopeEntry {
+            id: 0u32,
+            parent: .None,
+            detached: false,
+            canceled: false,
+            owned_timers: [],
+            owned_activities: [],
+            owned_local_activities: [],
+            owned_child_workflows: [],
+            owned_nexus_operations: [],
+        },
+    )
+    RunState {
+        info: Info {
+            workflow_id: "",
+            run_id: "",
+            workflow_type: "",
+            task_queue: "",
+        },
+        now: temporal.timestamp_from_ms(0),
+        random: DeterministicRandom.new(0),
+        patches: PatchLedger.new(),
+        ledger: temporal.activation.ActivationLedger.new(),
+        failure_routing_policy: config.failure_routing_policy.clone(),
+        data_converter: config.data_converter,
+        pending_commands: [],
+        timer_outcomes: Map.new(),
+        activity_outcomes: Map.new(),
+        local_activities: Map.new(),
+        local_attempt_to_root: Map.new(),
+        cancel_scopes: move scopes,
+        active_scope_stack: [0u32],
+        next_scope_id: 1u32,
+        workflow_canceled: false,
+        cancel_reason: .None,
+        evicted: false,
+        task_aborted: false,
+        pending_task_failure: .None,
+        completed: false,
+        initialized: false,
+        initial_arguments: [],
+        workflow_locals: Map.new(),
+        signal_queues: Map.new(),
+        active_handler_count: 0u32,
+        children: new_child_runtime_state(),
+        nexus: new_nexus_runtime_state(),
+        handlers: new_handler_runtime_state(),
+        pending_logs: [],
+        pending_continue_as_new: .None,
+        pending_continue_as_new_groups: [],
+        event_groups: new_event_group_runtime_state(),
+        current_details: "",
+    }
+}
+
+/// Return the currently active lexical cancellation scope ID (defaults to root `0`).
+priv fn state_active_scope_id(state: RunState) -> u32 {
+    let len = state.active_scope_stack.len()
+    if len == 0 {
+        0u32
+    } else {
+        state.active_scope_stack[len - 1]
+    }
+}
+
+/// Return whether cancellation scope `scope_id` has been canceled.
+priv fn state_is_scope_canceled(state: RunState, scope_id: u32) -> bool {
+    state.cancel_scopes.get_view(scope_id).map { move entry => entry.canceled } ?? false
+}
+
+/// Return whether the currently active lexical scope is canceled.
+priv fn state_is_active_scope_canceled(state: RunState) -> bool {
+    state_is_scope_canceled(state, state_active_scope_id(state))
+}
+
+/// Build a canonical cancellation `temporal.Failure` preserving any server reason.
+priv fn state_cancel_failure(state: RunState, default_message: str) -> temporal.Failure {
+    match state.cancel_reason {
+        .Some(reason) if !reason.is_empty() => temporal.Failure.canceled(reason),
+        _ => temporal.Failure.canceled(default_message),
+    }
+}
+
+/// Build the `SerializationContext.Workflow` for the active workflow run.
+priv fn state_workflow_context(state: RunState) -> temporal.SerializationContext {
+    .Workflow {
+        namespace_name: state.info.namespace_name.clone(),
+        workflow_id: state.info.workflow_id.clone(),
+        workflow_type: state.info.workflow_type.clone(),
+    }
+}
+
+/// Record a staged command in `state.ledger` immediately so same-turn
+/// cancellation sees the live ledger entry and `command_log` preserves staging order.
+priv fn state_record_ledger(mut state: RunState, command: temporal.activation.WorkflowCommand) {
+    try {
+        state.ledger.record_command(command)?
+    } catch {
+        err => {
+            let _ = std.text.show(err)
+        },
+    }
+}
+
+/// Push a new child cancellation scope onto the lexical stack.
+priv fn state_push_cancel_scope(mut state: RunState, detached: bool) -> u32 {
+    let parent_id = state_active_scope_id(state)
+    let id = state.next_scope_id
+    state.next_scope_id += 1
+    let inherited_cancel = if detached {
+        false
+    } else {
+        state_is_scope_canceled(state, parent_id)
+    }
+    state.cancel_scopes.insert(
+        id,
+        CancelScopeEntry {
+            id,
+            parent: .Some(parent_id),
+            detached,
+            canceled: inherited_cancel,
+            owned_timers: [],
+            owned_activities: [],
+            owned_local_activities: [],
+            owned_child_workflows: [],
+            owned_nexus_operations: [],
+        },
+    )
+    state.active_scope_stack.push(id)
+    id
+}
+
+/// Pop `scope_id` from the active lexical cancellation scope stack.
+priv fn state_pop_cancel_scope(mut state: RunState, scope_id: u32) {
+    let len = state.active_scope_stack.len()
+    if len <= 1 {
+        return
+    }
+    if state.active_scope_stack[len - 1] == scope_id {
+        let _ = state.active_scope_stack.try_pop()
+        return
+    }
+    let idx: u64 = len
+    while idx > 1 {
+        idx -= 1
+        if state.active_scope_stack[idx] == scope_id {
+            try {
+                let _ = state.active_scope_stack.remove(idx)?
+            } catch {
+                std.NotFound => return,
+            }
+            return
+        }
+    }
+}
+
+/// Request local cancellation of timer `seq`, queuing `CancelTimer` and resolving
+/// the timer locally as `Canceled` if it was still `Pending`.
+priv fn state_cancel_timer(mut state: RunState, seq: u32) {
+    if state.evicted
+        || state.task_aborted
+        || state.pending_task_failure.is_some()
+        || seq == 0
+        || state_check_read_only(mut state, "cancel_timer")
+    {
+        return
+    }
+    if state.timer_outcomes.contains(seq) {
+        return
+    }
+    if state.ledger.apply_cancel_timer(seq) {
+        state_record_ledger(mut state, temporal.activation.WorkflowCommand.CancelTimer { seq })
+        state_push_pending_command(mut state, PendingCommand.CancelTimer { seq })
+        state.timer_outcomes.insert(seq, .Err(state_cancel_failure(state, "timer canceled")))
+    }
+}
+
+/// Request local cancellation of regular activity `seq`, honoring its
+/// `ActivityCancellationType` (`TryCancel`, `WaitCancellationCompleted`, `Abandon`).
+priv fn state_cancel_activity(mut state: RunState, seq: u32) {
+    if state.evicted
+        || state.task_aborted
+        || state.pending_task_failure.is_some()
+        || seq == 0
+        || state_check_read_only(mut state, "cancel_activity")
+    {
+        return
+    }
+    if state.activity_outcomes.contains(seq) {
+        return
+    }
+    let decision = state.ledger.apply_cancel_activity(seq)
+    if decision.emit_cancel_command {
+        state_record_ledger(
+            mut state,
+            temporal.activation.WorkflowCommand.RequestCancelActivity { seq },
+        )
+        state_push_pending_command(mut state, PendingCommand.RequestCancelActivity { seq })
+    }
+    if decision.resolve_locally {
+        state.activity_outcomes.insert(
+            seq,
+            .Err(state_cancel_failure(state, "activity canceled (abandoned)")),
+        )
+    }
+}
+
+/// Request local cancellation of local activity `root_seq`, canceling either the
+/// currently active backoff timer, pending backoff transition, or active attempt seq.
+priv fn state_cancel_local_activity(mut state: RunState, root_seq: u32) {
+    if state.evicted
+        || state.task_aborted
+        || state.pending_task_failure.is_some()
+        || root_seq == 0
+        || state_check_read_only(mut state, "cancel_local_activity")
+    {
+        return
+    }
+    let cancel_msg = state_cancel_failure(state, "local activity canceled")
+    let timer_to_cancel: Option<u32> = .None
+    let attempt_to_cancel: Option<u32> = .None
+    let resolved_during_backoff = false
+
+    let found = state.local_activities.modify(root_seq) { mut tracker =>
+        if tracker.resolved is .Some(_) {
+            return
+        }
+        if tracker.backoff_timer_seq is .Some(t_seq) {
+            timer_to_cancel = .Some(t_seq)
+            tracker.backoff_timer_seq = .None
+            tracker.pending_backoff = .None
+            tracker.resolved = .Some(.Err(cancel_msg.clone()))
+            resolved_during_backoff = true
+        } else if tracker.pending_backoff is .Some(_) {
+            tracker.pending_backoff = .None
+            tracker.resolved = .Some(.Err(cancel_msg.clone()))
+            resolved_during_backoff = true
+        } else {
+            attempt_to_cancel = .Some(tracker.current_seq)
+        }
+    }
+    if !found {
+        return
+    }
+    if timer_to_cancel is .Some(t_seq) {
+        state_cancel_timer(mut state, t_seq)
+    }
+    if resolved_during_backoff {
+        return
+    }
+    if attempt_to_cancel is .Some(attempt_seq) {
+        let decision = state.ledger.apply_cancel_activity(attempt_seq)
+        if decision.emit_cancel_command {
+            state_record_ledger(
+                mut state,
+                temporal.activation.WorkflowCommand.RequestCancelLocalActivity { seq: attempt_seq },
+            )
+            state_push_pending_command(mut state, PendingCommand.RequestCancelLocalActivity { seq: attempt_seq })
+        }
+        if decision.resolve_locally {
+            let abandoned = state_cancel_failure(state, "local activity canceled (abandoned)")
+            let _ = state.local_activities.modify(root_seq) { mut tracker =>
+                if tracker.resolved is .None {
+                    tracker.resolved = .Some(.Err(abandoned.clone()))
+                }
+            }
+        }
+    }
+}
+
+/// Cancel `scope_id`, recursively cancel all non-detached descendant scopes,
+/// and cancel every pending timer, activity, and local activity owned by those scopes.
+priv fn state_cancel_scope(mut state: RunState, scope_id: u32) {
+    if state.evicted || state_check_read_only(mut state, "cancel_scope") {
+        return
+    }
+    let queue: std.VecDeque<u32> = std.VecDeque.new()
+    queue.push_back(scope_id)
+
+    while queue.pop_front() is .Some(target_id) {
+        let already_canceled = false
+        let timers_to_cancel: Vec<u32> = []
+        let activities_to_cancel: Vec<u32> = []
+        let locals_to_cancel: Vec<u32> = []
+        let children_to_cancel: Vec<u32> = []
+        let nexus_to_cancel: Vec<u32> = []
+
+        let found = state.cancel_scopes.modify(target_id) { mut entry =>
+            already_canceled = entry.canceled
+            entry.canceled = true
+            if !already_canceled {
+                for t in entry.owned_timers {
+                    timers_to_cancel.push(t)
+                }
+                for a in entry.owned_activities {
+                    activities_to_cancel.push(a)
+                }
+                for la in entry.owned_local_activities {
+                    locals_to_cancel.push(la)
+                }
+                for cw in entry.owned_child_workflows {
+                    children_to_cancel.push(cw)
+                }
+                for nx in entry.owned_nexus_operations {
+                    nexus_to_cancel.push(nx)
+                }
+            }
+        }
+        if !found || already_canceled {
+            continue
+        }
+
+        for t in timers_to_cancel {
+            state_cancel_timer(mut state, t)
+        }
+        for a in activities_to_cancel {
+            state_cancel_activity(mut state, a)
+        }
+        for la in locals_to_cancel {
+            state_cancel_local_activity(mut state, la)
+        }
+        let reason = state.cancel_reason.clone() ?? ""
+        for cw in children_to_cancel {
+            state_cancel_child_workflow(mut state, cw, reason)
+        }
+        for nx in nexus_to_cancel {
+            state_cancel_nexus_operation(mut state, nx)
+        }
+
+        let child_ids: Vec<u32> = []
+        for candidate_id in state.cancel_scopes.keys() {
+            if state.cancel_scopes.get_view(candidate_id) is .Some(child) {
+                if !child.detached && child.parent == .Some(target_id) && !child.canceled {
+                    child_ids.push(child.id)
+                }
+            }
+        }
+        for cid in child_ids {
+            queue.push_back(cid)
+        }
+    }
+}
+
+/// Schedule a durable timer in `owner_scope_id` (or active scope) with optional
+/// UI `UserMetadata` summary/details and return its handle.
+priv fn state_start_timer_in_scope_with_options(
+    mut state: RunState,
+    duration: std.time.Duration,
+    owner_scope_id: u32,
+    options: TimerOptions,
+) -> TimerHandle {
+    if state.evicted
+        || state.task_aborted
+        || state.pending_task_failure.is_some()
+        || state_check_read_only(mut state, "start_timer")
+    {
+        return TimerHandle { seq: 0 }
+    }
+    let seq = state.ledger.next_timer_seq()
+    if state_is_scope_canceled(state, owner_scope_id) {
+        state.timer_outcomes.insert(seq, .Err(state_cancel_failure(state, "timer canceled")))
+        return TimerHandle { seq }
+    }
+    let timeout_ms = temporal.duration_to_ms_ceil(duration)
+    state_record_ledger(
+        mut state,
+        temporal.activation.WorkflowCommand.StartTimer {
+            seq,
+            start_to_fire_timeout_ms: timeout_ms,
+        },
+    )
+    state_push_pending_command(mut state, PendingCommand.StartTimer {
+        seq,
+        start_to_fire_timeout_ms: timeout_ms,
+        summary: options.summary.clone(),
+        details: options.details.clone(),
+    })
+    let _ = state.cancel_scopes.modify(owner_scope_id) { mut entry =>
+        entry.owned_timers.push(seq)
+    }
+    TimerHandle { seq }
+}
+
+/// Schedule a durable timer in `owner_scope_id` (or active scope) and return its handle.
+priv fn state_start_timer_in_scope(
+    mut state: RunState,
+    duration: std.time.Duration,
+    owner_scope_id: u32,
+) -> TimerHandle {
+    state_start_timer_in_scope_with_options(mut state, duration, owner_scope_id, TimerOptions {})
+}
+
+/// Schedule a durable timer in the active scope and return its `TimerHandle`.
+priv fn state_start_timer(mut state: RunState, duration: std.time.Duration) -> TimerHandle {
+    let scope_id = state_active_scope_id(state)
+    state_start_timer_in_scope(mut state, duration, scope_id)
+}
+
+/// Schedule a durable timer in the active scope with `TimerOptions` and return its `TimerHandle`.
+priv fn state_start_timer_with_options(
+    mut state: RunState,
+    duration: std.time.Duration,
+    options: TimerOptions,
+) -> TimerHandle {
+    let scope_id = state_active_scope_id(state)
+    state_start_timer_in_scope_with_options(mut state, duration, scope_id, options)
+}
+
+/// Update per-run Markdown UI `current_details` replay-safely (rejected in read-only callbacks).
+priv fn state_set_current_details(mut state: RunState, details: str) {
+    if state.evicted
+        || state.task_aborted
+        || state.pending_task_failure.is_some()
+        || state_check_read_only(mut state, "set_current_details")
+    {
+        return
+    }
+    state.current_details = details.clone()
+}
+
+/// Poll timer `seq` without blocking.
+priv fn state_poll_timer(state: RunState, seq: u32) -> Poll<Result<(), temporal.Failure>> {
+    if state.evicted || state.task_aborted {
+        return .Ready(.Err(temporal.Failure.terminated("workflow evicted from cache")))
+    }
+    match state.timer_outcomes.get_cloned(seq) {
+        .Some(outcome) => .Ready(move outcome),
+        .None => .Pending,
+    }
+}
+
+/// Schedule a regular activity in the active scope and return its sequence number.
+priv fn state_start_activity(
+    mut state: RunState,
+    activity_type: str,
+    move input: Vec<temporal.PayloadValue>,
+    options: ActivityOptions,
+) -> u32 fails { temporal.Failure } {
+    if state.evicted || state.task_aborted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if state.pending_task_failure is .Some(tf) {
+        fail tf.to_failure()
+    }
+    if state_check_read_only(mut state, "start_activity") {
+        fail TaskFailure.read_only_violation(
+            "cannot schedule activity inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    if state_is_active_scope_canceled(state) {
+        fail state_cancel_failure(state, "activity canceled before scheduling")
+    }
+    let seq = state.ledger.next_activity_seq()
+    let activity_id = if options.activity_id.is_empty() {
+        "${seq}"
+    } else {
+        options.activity_id.clone()
+    }
+    state_record_ledger(
+        mut state,
+        temporal.activation.WorkflowCommand.ScheduleActivity {
+            seq,
+            activity_id: activity_id.clone(),
+            activity_type: activity_type.clone(),
+            task_queue: "",
+            arguments: [],
+            headers: Map.new(),
+            schedule_to_close_timeout_ms: 0,
+            schedule_to_start_timeout_ms: 0,
+            start_to_close_timeout_ms: 0,
+            heartbeat_timeout_ms: 0,
+            retry_policy: .None,
+            do_not_eagerly_execute: options.do_not_eagerly_execute,
+            cancellation_type: options.cancellation_type,
+        },
+    )
+    state_push_pending_command(mut state, PendingCommand.ScheduleActivity {
+        seq,
+        activity_id: move activity_id,
+        activity_type: activity_type.clone(),
+        options: options.clone(),
+        input: move input,
+    })
+    let scope_id = state_active_scope_id(state)
+    let _ = state.cancel_scopes.modify(scope_id) { mut entry =>
+        entry.owned_activities.push(seq)
+    }
+    seq
+}
+
+/// Stage a `ScheduleLocalActivity` attempt in `ledger` + `pending_commands` and
+/// return its allocated attempt sequence number.
+priv fn stage_local_activity_attempt(
+    mut state: RunState,
+    activity_type: str,
+    move input: Vec<temporal.PayloadValue>,
+    options: LocalActivityOptions,
+    attempt: u32,
+    original_schedule_time_ms: Option<u64>,
+) -> u32 {
+    let seq = state.ledger.next_activity_seq()
+    let activity_id = if options.activity_id.is_empty() {
+        "${seq}"
+    } else {
+        options.activity_id.clone()
+    }
+    state_record_ledger(
+        mut state,
+        temporal.activation.WorkflowCommand.ScheduleLocalActivity {
+            seq,
+            activity_id: activity_id.clone(),
+            activity_type: activity_type.clone(),
+            cancellation_type: options.cancellation_type,
+        },
+    )
+    state_push_pending_command(mut state, PendingCommand.ScheduleLocalActivity {
+        seq,
+        activity_id: move activity_id,
+        activity_type: activity_type.clone(),
+        attempt,
+        original_schedule_time_ms,
+        options: options.clone(),
+        input: move input,
+    })
+    seq
+}
+
+/// Schedule a local activity in the active scope and return its root handle sequence.
+priv fn state_start_local_activity(
+    mut state: RunState,
+    activity_type: str,
+    move input: Vec<temporal.PayloadValue>,
+    options: LocalActivityOptions,
+) -> u32 fails { temporal.Failure } {
+    if state.evicted || state.task_aborted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if state.pending_task_failure is .Some(tf) {
+        fail tf.to_failure()
+    }
+    if state_check_read_only(mut state, "start_local_activity") {
+        fail TaskFailure.read_only_violation(
+            "cannot schedule local activity inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    if state_is_active_scope_canceled(state) {
+        fail state_cancel_failure(state, "local activity canceled before scheduling")
+    }
+    let scope_id = state_active_scope_id(state)
+    let root_seq = stage_local_activity_attempt(
+        mut state,
+        activity_type,
+        input.clone(),
+        options,
+        options.attempt,
+        .None,
+    )
+    state.local_attempt_to_root.insert(root_seq, root_seq)
+    state.local_activities.insert(
+        root_seq,
+        LocalActivityTracker {
+            root_seq,
+            current_seq: root_seq,
+            owner_scope_id: scope_id,
+            backoff_timer_seq: .None,
+            pending_backoff: .None,
+            activity_type: activity_type.clone(),
+            input: move input,
+            options: options.clone(),
+            resolved: .None,
+        },
+    )
+    let _ = state.cancel_scopes.modify(scope_id) { mut entry =>
+        entry.owned_local_activities.push(root_seq)
+    }
+    root_seq
+}
+
+/// Poll regular activity `seq` without blocking.
+priv fn state_poll_activity(
+    state: RunState,
+    seq: u32,
+) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> {
+    if state.evicted {
+        return .Ready(.Err(temporal.Failure.terminated("workflow evicted from cache")))
+    }
+    match state.activity_outcomes.get_cloned(seq) {
+        .Some(outcome) => .Ready(move outcome),
+        .None => .Pending,
+    }
+}
+
+/// Purely observational readiness check for local activity `root_seq`.
+///
+/// Allocates no sequence number, schedules no backoff timer, and mutates no tracker.
+priv fn state_local_activity_is_ready(
+    state: RunState,
+    root_seq: u32,
+) -> bool {
+    if state.evicted {
+        return true
+    }
+    match state.local_activities.get_view(root_seq) {
+        .Some(tracker) => tracker.resolved.is_some(),
+        .None => state.activity_outcomes.contains(root_seq),
+    }
+}
+
+/// Deterministically advance eligible pending local-activity backoffs in stable
+/// `root_seq` order before parking the carrier for the next activation.
+priv fn state_advance_pending_local_backoffs(mut state: RunState) {
+    if state.evicted
+        || state.task_aborted
+        || state.handlers.in_read_only_callback
+        || state.handlers.state_borrow_depth > 0
+    {
+        return
+    }
+    let pending_roots: Vec<u32> = []
+    for root_seq in state.local_activities.keys() {
+        if state.local_activities.get_view(root_seq) is .Some(tracker) {
+            if tracker.resolved.is_none()
+                && (tracker.backoff_timer_seq.is_some() || tracker.pending_backoff.is_some())
+            {
+                pending_roots.push(root_seq)
+            }
+        }
+    }
+    pending_roots.sort()
+    for root_seq in pending_roots {
+        let _ = state_poll_local_activity(mut state, root_seq)
+    }
+}
+
+/// Poll local activity `root_seq`, deterministically advancing any `Backoff` ->
+/// backoff timer -> rescheduled local activity attempt even when driven by `join2`/`select2`.
+priv fn state_poll_local_activity(
+    mut state: RunState,
+    root_seq: u32,
+) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> {
+    if state.evicted {
+        return .Ready(.Err(temporal.Failure.terminated("workflow evicted from cache")))
+    }
+    let resolved_now: Option<Result<temporal.PayloadValue, temporal.Failure>> = .None
+    let timer_seq_opt: Option<u32> = .None
+    let backoff_opt: Option<LocalActivityBackoff> = .None
+    let owner_scope: u32 = 0
+
+    let found = state.local_activities.modify(root_seq) { mut tracker =>
+        resolved_now = tracker.resolved.clone()
+        timer_seq_opt = tracker.backoff_timer_seq
+        backoff_opt = tracker.pending_backoff
+        owner_scope = tracker.owner_scope_id
+    }
+    if !found {
+        return state_poll_activity(state, root_seq)
+    }
+    if move resolved_now is .Some(outcome) {
+        return .Ready(move outcome)
+    }
+
+    // Active backoff timer? Check if it has fired or been canceled.
+    if timer_seq_opt is .Some(timer_seq) {
+        match state_poll_timer(state, timer_seq) {
+            .Pending => return .Pending,
+            .Ready(.Err(cancel_err)) => {
+                let _ = state.local_activities.modify(root_seq) { mut tracker =>
+                    tracker.backoff_timer_seq = .None
+                    tracker.pending_backoff = .None
+                    tracker.resolved = .Some(.Err(cancel_err.clone()))
+                }
+                return .Ready(.Err(move cancel_err))
+            },
+            .Ready(.Ok(())) => {
+                if state_is_scope_canceled(state, owner_scope) {
+                    let cancel_err = state_cancel_failure(state, "local activity canceled")
+                    let _ = state.local_activities.modify(root_seq) { mut tracker =>
+                        tracker.backoff_timer_seq = .None
+                        tracker.pending_backoff = .None
+                        tracker.resolved = .Some(.Err(cancel_err.clone()))
+                    }
+                    return .Ready(.Err(move cancel_err))
+                }
+                if backoff_opt is .Some(info) {
+                    let spec_type = ""
+                    let spec_input: Vec<temporal.PayloadValue> = []
+                    let spec_options = LocalActivityOptions {}
+                    let _ = state.local_activities.modify(root_seq) { mut tracker =>
+                        spec_type = tracker.activity_type.clone()
+                        spec_input = tracker.input.clone()
+                        spec_options = tracker.options.clone()
+                    }
+                    let next_seq = stage_local_activity_attempt(
+                        mut state,
+                        spec_type,
+                        move spec_input,
+                        spec_options,
+                        info.attempt,
+                        .Some(info.original_schedule_time_ms),
+                    )
+                    state.local_attempt_to_root.insert(next_seq, root_seq)
+                    let _ = state.local_activities.modify(root_seq) { mut tracker =>
+                        tracker.backoff_timer_seq = .None
+                        tracker.pending_backoff = .None
+                        tracker.current_seq = next_seq
+                    }
+                }
+                return .Pending
+            },
+        }
+    }
+
+    // Fresh Backoff received? Start the durable backoff timer now.
+    if backoff_opt is .Some(info) {
+        let timer = state_start_timer_in_scope(
+            mut state,
+            temporal.duration_from_ms(info.backoff_duration_ms),
+            owner_scope,
+        )
+        match state_poll_timer(state, timer.seq) {
+            .Ready(.Err(cancel_err)) => {
+                let _ = state.local_activities.modify(root_seq) { mut tracker =>
+                    tracker.pending_backoff = .None
+                    tracker.resolved = .Some(.Err(cancel_err.clone()))
+                }
+                return .Ready(.Err(move cancel_err))
+            },
+            _ => {
+                let _ = state.local_activities.modify(root_seq) { mut tracker =>
+                    tracker.backoff_timer_seq = .Some(timer.seq)
+                }
+                return .Pending
+            },
+        }
+    }
+
+    .Pending
+}

@@ -1,0 +1,295 @@
+/// System Nexus runtime staging, envelope encoding, response decoding, and external
+/// storage nested-payload transformation for workflow-originated `signal_with_start`.
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal.workflow
+
+priv const SYSTEM_NEXUS_ENDPOINT: str = "__temporal_system"
+priv const SYSTEM_NEXUS_WORKFLOW_SERVICE: str = "temporal.api.workflowservice.v1.WorkflowService"
+priv const SYSTEM_NEXUS_SIGNAL_WITH_START_OP: str = "SignalWithStartWorkflowExecution"
+priv const SYSTEM_NEXUS_SWS_REQ_TYPE: str =
+    "temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest"
+priv const SYSTEM_NEXUS_SWS_RESP_TYPE: str =
+    "temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse"
+priv const SYSTEM_NEXUS_PAYLOAD_META_KEY: str = "__temporal_system_payload"
+
+/// Return whether `endpoint`/`service`/`operation` identifies a System Nexus
+/// `SignalWithStartWorkflowExecution` command.
+priv fn is_system_signal_with_start_command(
+    endpoint: str,
+    service: str,
+    operation: str,
+) -> bool {
+    endpoint == SYSTEM_NEXUS_ENDPOINT
+        && service == SYSTEM_NEXUS_WORKFLOW_SERVICE
+        && operation == SYSTEM_NEXUS_SIGNAL_WITH_START_OP
+}
+
+/// Stage a System Nexus `SignalWithStartWorkflowExecution` operation using the
+/// existing Nexus sequencing, ledger, and cancellation-scope tracking.
+priv fn state_start_system_signal_with_start(
+    mut state: RunState,
+    spec: SignalWithStartSpec,
+) -> u32 fails { temporal.Failure } {
+    if state.evicted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if state_check_read_only(mut state, "signal_with_start") {
+        fail TaskFailure.read_only_violation(
+            "cannot call signal_with_start inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    if state_is_active_scope_canceled(state) {
+        fail state_cancel_failure(state, "signal_with_start canceled before starting")
+    }
+    let seq = state.ledger.next_nexus_seq()
+    let scope_id = state_active_scope_id(state)
+    state_record_ledger(
+        mut state,
+        temporal.activation.WorkflowCommand.ScheduleNexusOperation {
+            seq,
+            endpoint: SYSTEM_NEXUS_ENDPOINT,
+            service: SYSTEM_NEXUS_WORKFLOW_SERVICE,
+            operation: SYSTEM_NEXUS_SIGNAL_WITH_START_OP,
+            input: temporal.Payload.null(),
+            schedule_to_close_timeout_ms: 0,
+            nexus_header: Map.new(),
+            cancellation_type: .WaitCancellationCompleted,
+        },
+    )
+    state_push_pending_command(mut state, PendingCommand.ScheduleSystemSignalWithStart {
+        seq,
+        spec: spec.clone(),
+    })
+    state.nexus.operations.insert(
+        seq,
+        NexusOperationTracker {
+            seq,
+            owner_scope_id: scope_id,
+            cancellation_type: .WaitCancellationCompleted,
+            cancel_sent: false,
+            start_resolved: .None,
+            result_resolved: .None,
+        },
+    )
+    let _ = state.cancel_scopes.modify(scope_id) { mut entry =>
+        entry.owned_nexus_operations.push(seq)
+    }
+    seq
+}
+
+/// Wrap raw `SignalWithStartWorkflowExecutionRequest` protobuf bytes in the System
+/// Nexus `Payload` envelope (`binary/protobuf`, `messageType`, `__temporal_system_payload="true"`).
+priv fn wrap_system_signal_with_start_payload(move encoded_request: Vec<u8>) -> temporal.Payload {
+    let payload = temporal.Payload.proto_binary(SYSTEM_NEXUS_SWS_REQ_TYPE, move encoded_request)
+    payload.metadata.insert(SYSTEM_NEXUS_PAYLOAD_META_KEY.clone(), std.bytes.of_str("true"))
+    move payload
+}
+
+/// Encode a `SignalWithStartSpec` into a `WorkflowCommand.ScheduleNexusOperation`
+/// targeting `__temporal_system`, applying `DataConverter` (`PayloadConverter` +
+/// `PayloadCodec`) to nested application payloads using the target workflow's
+/// `SerializationContext.Workflow` while keeping the outer protobuf envelope readable
+/// by Temporal Server.
+priv fn encode_system_signal_with_start_command(
+    seq: u32,
+    workflow_info: Info,
+    converter: temporal.DataConverter,
+    move spec: SignalWithStartSpec,
+) -> temporal.activation.WorkflowCommand
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+    fails { temporal.PayloadError }
+{
+    let effective_task_queue = if spec.task_queue.is_empty() {
+        workflow_info.task_queue.clone()
+    } else {
+        spec.task_queue.clone()
+    }
+    let effective_reuse_policy = if spec.id_reuse_policy == .Unspecified {
+        temporal.WorkflowIdReusePolicy.AllowDuplicate
+    } else {
+        spec.id_reuse_policy
+    }
+    let effective_conflict_policy = if spec.id_conflict_policy == .Unspecified {
+        temporal.WorkflowIdConflictPolicy.UseExisting
+    } else {
+        spec.id_conflict_policy
+    }
+    let target_context = temporal.SerializationContext.Workflow {
+        namespace_name: workflow_info.namespace_name.clone(),
+        workflow_id: spec.workflow_id.clone(),
+        workflow_type: spec.workflow_type.clone(),
+    }
+
+    let encoded_input = converter.to_payloads(
+        target_context,
+        temporal.Arguments.from_values(move spec.input),
+    )?
+    let encoded_signal_input = converter.to_payloads(
+        target_context,
+        temporal.Arguments.from_values(move spec.signal_input),
+    )?
+
+    let encoded_memo: Map<str, temporal.Payload> = Map.new()
+    let memo_entries = spec.memo.into_entries()
+    for (key, value) in move memo_entries {
+        let wire = converter.to_payload(target_context, value)?
+        encoded_memo.insert(move key, move wire)
+    }
+
+    let encoded_search_attributes: Map<str, temporal.Payload> = Map.new()
+    let sa_entries = spec.search_attributes.into_entries()
+    for (key, payload) in move sa_entries {
+        let _ = temporal.check_payload_wire_size(converter.limits, target_context, payload)?
+        encoded_search_attributes.insert(move key, move payload)
+    }
+
+    let user_metadata = encode_user_metadata(
+        converter,
+        target_context,
+        spec.static_summary,
+        spec.static_details,
+    )?
+
+    let proto_req = temporal.proto.SignalWithStartWorkflowExecutionRequest {
+        namespace_name: workflow_info.namespace_name.clone(),
+        workflow_id: move spec.workflow_id,
+        workflow_type: move spec.workflow_type,
+        task_queue: .Some(temporal.TaskQueue { name: move effective_task_queue }),
+        input: move encoded_input,
+        workflow_execution_timeout_ms: spec.execution_timeout.map { move d =>
+            temporal.duration_to_ms_ceil(d)
+        },
+        workflow_run_timeout_ms: spec.run_timeout.map { move d =>
+            temporal.duration_to_ms_ceil(d)
+        },
+        workflow_task_timeout_ms: spec.task_timeout.map { move d =>
+            temporal.duration_to_ms_ceil(d)
+        },
+        identity: "",
+        request_id: "",
+        workflow_id_reuse_policy: effective_reuse_policy,
+        signal_name: move spec.signal_name,
+        signal_input: move encoded_signal_input,
+        retry_policy: move spec.retry_policy,
+        cron_schedule: move spec.cron_schedule,
+        memo: move encoded_memo,
+        search_attributes: move encoded_search_attributes,
+        header: move spec.headers,
+        workflow_start_delay_ms: spec.start_delay.map { move d =>
+            temporal.duration_to_ms_ceil(d)
+        },
+        workflow_id_conflict_policy: effective_conflict_policy,
+        user_metadata: move user_metadata,
+        versioning_override: move spec.versioning_override,
+        priority: move spec.priority,
+    }
+    let encoded_bytes = temporal.proto.encode_signal_with_start_workflow_execution_request(proto_req)
+    let envelope = wrap_system_signal_with_start_payload(move encoded_bytes)
+    let envelope_report = temporal.check_payload_wire_size(
+        converter.limits,
+        target_context,
+        envelope,
+    )?
+    temporal.emit_size_warning(envelope_report)
+
+    temporal.activation.WorkflowCommand.ScheduleNexusOperation {
+        seq,
+        endpoint: SYSTEM_NEXUS_ENDPOINT,
+        service: SYSTEM_NEXUS_WORKFLOW_SERVICE,
+        operation: SYSTEM_NEXUS_SIGNAL_WITH_START_OP,
+        input: move envelope,
+        schedule_to_close_timeout_ms: 0,
+        nexus_header: Map.new(),
+        cancellation_type: .WaitCancellationCompleted,
+    }
+}
+
+/// Decode a System Nexus `SignalWithStartWorkflowExecutionResponse` payload into
+/// its non-empty `run_id`.
+priv fn decode_system_signal_with_start_response(
+    payload: temporal.Payload,
+) -> str fails { temporal.PayloadError } {
+    let encoding = payload.encoding()? ?? ""
+    if encoding != "binary/protobuf" {
+        fail temporal.PayloadError.UnsupportedEncoding {
+            encoding: "expected 'binary/protobuf' for System Nexus SignalWithStart response, got '${encoding}'",
+        }
+    }
+    if payload.message_type()? is .Some(msg_type)
+        && !msg_type.is_empty()
+        && msg_type != SYSTEM_NEXUS_SWS_RESP_TYPE
+    {
+        fail temporal.PayloadError.MessageTypeMismatch {
+            expected: SYSTEM_NEXUS_SWS_RESP_TYPE.clone(),
+            actual: move msg_type,
+        }
+    }
+    let response = temporal.proto.decode_signal_with_start_workflow_execution_response(
+        payload.data.view_of(),
+    )?
+    if response.run_id.is_empty() {
+        fail temporal.PayloadError.InvalidProtobuf {
+            detail: "System Nexus SignalWithStartWorkflowExecutionResponse missing run_id",
+        }
+    }
+    move response.run_id
+}
+
+/// Offload nested application payloads (`input`, `signal_input`, `memo`) inside a
+/// System Nexus `SignalWithStartWorkflowExecution` envelope while keeping the outer
+/// protobuf payload readable by Temporal Server and leaving `search_attributes` untouched.
+priv fn store_system_signal_with_start_nested_payloads(
+    converter: temporal.DataConverter,
+    move payload: temporal.Payload,
+) -> temporal.Payload
+    needs { temporal.PayloadCodec, temporal.ExternalStorageDriver }
+    fails { temporal.ExternalStorageError }
+{
+    let request = try {
+        temporal.proto.decode_signal_with_start_workflow_execution_request(payload.data.view_of())?
+    } catch {
+        err => fail temporal.ExternalStorageError.StoreFailed {
+            driver: temporal.ExternalStorageDriver.driver_name(),
+            detail: "failed to decode System Nexus SignalWithStart envelope for external storage: ${std.text.show(err)}",
+        },
+    }
+    let target_context = temporal.SerializationContext.Workflow {
+        namespace_name: request.namespace_name.clone(),
+        workflow_id: request.workflow_id.clone(),
+        workflow_type: request.workflow_type.clone(),
+    }
+    let stored_input = converter.store_external_payloads(target_context, move request.input)?
+    let stored_signal_input = converter.store_external_payloads(
+        target_context,
+        move request.signal_input,
+    )?
+    let stored_memo = store_payload_map_external(converter, target_context, move request.memo)?
+    let updated = temporal.proto.SignalWithStartWorkflowExecutionRequest {
+        input: move stored_input,
+        signal_input: move stored_signal_input,
+        memo: move stored_memo,
+        ..request
+    }
+    let reencoded = temporal.proto.encode_signal_with_start_workflow_execution_request(updated)
+    wrap_system_signal_with_start_payload(move reencoded)
+}
+
+/// Extract the `run_id` string from the resolved `PayloadValue` of a System Nexus
+/// `SignalWithStart` operation.
+priv fn extract_system_signal_with_start_run_id(
+    value: temporal.PayloadValue,
+) -> str fails { temporal.PayloadError } {
+    let run_id = temporal.Data.from_payload_value<str>(value)?
+    if run_id.is_empty() {
+        fail temporal.PayloadError.InvalidProtobuf {
+            detail: "empty run_id from System Nexus SignalWithStart resolution",
+        }
+    }
+    move run_id
+}

@@ -1,0 +1,477 @@
+/// Unified `@derive(temporal.Workflow)` tests covering standalone functions,
+/// compatibility `@derive(temporal.WorkflowFn)`, stateful services, function
+/// workflow attributes (`description`, `versioning_behavior`), positional/zero
+/// arguments, stateful handlers with zero-derive DTOs, concrete state retention,
+/// and structural conversion error task routing.
+namespace temporal
+
+// ============================================================================
+// Plain Zero-Derive Workflow DTOs
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct UwfOrderInput {
+    pub order_id: str
+    pub quantity: u64
+}
+
+@derive(Eq, Show)
+pub struct UwfOrderOutput {
+    pub summary: str
+    pub total: u64
+}
+
+@derive(Eq, Show)
+pub struct UwfSignalNote {
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct UwfQueryResp {
+    pub count: u64
+    pub last_note: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct UwfUpdateReq {
+    pub delta: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct UwfUpdateResp {
+    pub new_count: u64
+}
+
+// ============================================================================
+// Unified `@derive(temporal.Workflow)` on standalone functions
+// ============================================================================
+
+/// Process an order via unified function derive
+@derive(Workflow)
+pub fn uwf_pinned_fn(input: UwfOrderInput) -> UwfOrderOutput {
+    UwfOrderOutput {
+        summary: "order:${input.order_id}",
+        total: input.quantity * 10,
+    }
+}
+
+/// Auto-upgrade standalone workflow function
+@derive(Workflow)
+pub fn uwf_auto_upgrade_fn(name: str) -> str {
+    "auto:${name}"
+}
+
+@derive(WorkflowFn)
+pub fn uwf_legacy_fn(name: str) -> str {
+    "legacy:${name}"
+}
+
+@derive(Workflow)
+pub fn uwf_zero_arg_fn() -> str {
+    "zero-arg-ok"
+}
+
+@derive(Workflow)
+pub fn uwf_positional_fn(a: str, b: u64) -> str {
+    "${a}:${b}"
+}
+
+// ============================================================================
+// Unified `@derive(temporal.Workflow)` on stateful service with plain DTOs
+// ============================================================================
+
+pub struct UwfConcreteState {
+    pub count: u64
+    pub last_note: str
+}
+
+@derive(Workflow)
+@temporal.Workflow(
+    description: "Stateful counter workflow using zero-derive handler DTOs",
+    versioning_behavior: .Pinned,
+)
+pub service UwfCounter {
+    @temporal.Init
+    fn init(input: UwfOrderInput) -> UwfConcreteState
+
+    fn run(state: temporal.workflow.State<UwfConcreteState>, input: UwfOrderInput) -> UwfOrderOutput
+        fails { Failure }
+
+    @temporal.Signal
+    fn add_note(mut state: UwfConcreteState, note: UwfSignalNote)
+
+    @temporal.Query
+    fn inspect(state: UwfConcreteState) -> UwfQueryResp
+
+    fn validate_bump(state: UwfConcreteState, req: UwfUpdateReq)
+        fails { Failure }
+
+    @temporal.Update(validator: "validate_bump")
+    fn bump(mut state: UwfConcreteState, req: UwfUpdateReq) -> UwfUpdateResp
+        fails { Failure }
+}
+
+pub layer UwfCounter.Impl: UwfCounter needs { temporal.workflow.Workflow, temporal.workflow.View } {
+    fn init(input: UwfOrderInput) -> UwfConcreteState {
+        UwfConcreteState { count: input.quantity, last_note: "init:${input.order_id}" }
+    }
+
+    fn run(state: temporal.workflow.State<UwfConcreteState>, input: UwfOrderInput) -> UwfOrderOutput
+        fails { Failure }
+    {
+        let (count, note) = state.read { s => (s.count, s.last_note.clone()) }
+        UwfOrderOutput { summary: "${input.order_id}:${note}", total: count }
+    }
+
+    fn add_note(mut state: UwfConcreteState, note: UwfSignalNote) {
+        state.last_note = note.text.clone()
+    }
+
+    fn inspect(state: UwfConcreteState) -> UwfQueryResp {
+        UwfQueryResp { count: state.count, last_note: state.last_note.clone() }
+    }
+
+    fn validate_bump(_state: UwfConcreteState, req: UwfUpdateReq)
+        fails { Failure }
+    {
+        if req.delta == 0 {
+            fail Failure.non_retryable("delta must be positive", "InvalidDelta")
+        }
+    }
+
+    fn bump(mut state: UwfConcreteState, req: UwfUpdateReq) -> UwfUpdateResp
+        fails { Failure }
+    {
+        state.count += req.delta
+        UwfUpdateResp { new_count: state.count }
+    }
+}
+
+priv fn uwf_serve_counter(move session: temporal.workflow.CarrierSession) {
+    let (state, wake_rx, turn_tx, driver) = temporal.workflow.CarrierSession.split(move session)
+    let view_state = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_state),
+        UwfCounter.Impl,
+    } {
+        UwfCounter.serve(move driver)
+    }
+}
+
+priv fn uwf_run_single_activation(
+    wf_type: str,
+    runner: fn(move temporal.workflow.CarrierSession),
+    move jobs: Vec<temporal.activation.ActivationJob>,
+) -> temporal.activation.WorkflowActivationCompletion
+    needs {
+        PayloadConverter,
+        PayloadCodec,
+        FailureConverter,
+        ExternalStorageDriver,
+        WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+{
+    let (engine, handoff) = temporal.workflow.Engine.new()
+    defer temporal.workflow.Engine.close(move engine)
+    defer temporal.workflow.release_carrier_handoff(move handoff)
+
+    let completion = temporal.activation.WorkflowActivationCompletion.Failed {
+        run_id: "uninit",
+        failure: Failure.application("uninitialized", "Test"),
+    }
+    scope {
+        let carrier = fork {
+            match try { temporal.workflow.take_carrier(handoff)? } {
+                .Ok(session) => runner(move session),
+                .Err(_) => {},
+            }
+        }
+        completion = engine.activate(temporal.activation.WorkflowActivation {
+            run_id: "run-${wf_type}",
+            timestamp_ms: 1000,
+            is_replaying: false,
+            history_length: 1,
+            jobs: move jobs,
+        })
+        let _ = carrier.join()
+    }
+    move completion
+}
+
+// ============================================================================
+// Tests (Section 4.8)
+// ============================================================================
+
+test "P2_4 Workflow derives standalone function" {
+    provide { DataServices, std.tasks.PoolTasks } {
+        assert uwf_pinned_fn_workflow.name == "uwf_pinned_fn"
+        assert uwf_pinned_fnWorkflow.name == "uwf_pinned_fn"
+        let reg = WorkflowRegistry.new().register(uwf_pinned_fn.registration())
+        assert reg.has_workflow("uwf_pinned_fn")
+
+        let input_payload = DataConverter.to_payload(
+            DataConverter.default(),
+            .Unspecified,
+            PayloadValue.json_raw("{\"order_id\":\"ord-9\",\"quantity\":4}"),
+        )?
+        let completion = uwf_run_single_activation("uwf_pinned_fn", uwf_pinned_fn.serve, [
+            .InitializeWorkflow {
+                workflow_type: "uwf_pinned_fn",
+                workflow_id: "wf-1",
+                arguments: [move input_payload],
+                randomness_seed: 1,
+                headers: Map.new(),
+            },
+        ])
+        let .Successful { commands, .. } = move completion else {
+            assert false
+            return
+        }
+        let cmd0 = commands[0].clone()
+        let .CompleteWorkflowExecution { result } = move cmd0 else {
+            assert false
+            return
+        }
+        let pv = DataConverter.from_payload(DataConverter.default(), .Unspecified, result)?
+        let json_str = payload_value_to_json<std.json.Value>(pv)?
+        let rdr = DataObjectReader.from_json_value(json_str)?
+        assert rdr.get_required<str>("summary")? == "order:ord-9"
+        assert rdr.get_required<u64>("total")? == 40
+    }
+}
+
+test "P2_4 WorkflowFn remains compatible" {
+    provide { DataServices, std.tasks.PoolTasks } {
+        let reg = WorkflowRegistry.new().register(uwf_legacy_fn.registration())
+        assert reg.has_workflow("uwf_legacy_fn")
+        let arg = DataConverter.to_payload(DataConverter.default(), .Unspecified, PayloadValue.from_json("world"))?
+        let completion = uwf_run_single_activation("uwf_legacy_fn", uwf_legacy_fn.serve, [
+            .InitializeWorkflow {
+                workflow_type: "uwf_legacy_fn",
+                workflow_id: "wf-legacy",
+                arguments: [move arg],
+                randomness_seed: 2,
+                headers: Map.new(),
+            },
+        ])
+        let .Successful { commands, .. } = move completion else {
+            assert false
+            return
+        }
+        let cmd0 = commands[0].clone()
+        let .CompleteWorkflowExecution { result } = move cmd0 else {
+            assert false
+            return
+        }
+        let pv = DataConverter.from_payload(DataConverter.default(), .Unspecified, result)?
+        assert Data.from_payload_value<str>(pv)? == "legacy:world"
+    }
+}
+
+test "P2_4 Workflow derives stateful service" {
+    assert UwfCounterWorkflow.name == "UwfCounter"
+    assert UwfCounter_workflow.name == "UwfCounter"
+    assert UwfCounterWorkflow.description == "Stateful counter workflow using zero-derive handler DTOs"
+    assert UwfCounterWorkflow.versioning_behavior == .Pinned
+    assert UwfCounterWorkflow.add_note.name == "add_note"
+    assert UwfCounterWorkflow.inspect.name == "inspect"
+    assert UwfCounterWorkflow.bump.name == "bump"
+    let reg = WorkflowRegistry.new().register(UwfCounter.registration(uwf_serve_counter))
+    assert reg.has_workflow("UwfCounter")
+    assert reg.versioning_behavior("UwfCounter") == .Pinned
+}
+
+test "P2_4 function workflow description reaches metadata" {
+    assert uwf_pinned_fnWorkflow.description == "Process an order via unified function derive"
+}
+
+test "P2_4 function workflow preserves pinned behavior" {
+    let pinned = uwf_pinned_fn_workflow.with_versioning_behavior(.Pinned)
+    assert pinned.versioning_behavior == .Pinned
+    let reg = WorkflowRegistry.new().register(WorkflowRegistration.new(pinned, uwf_pinned_fn.serve))
+    assert reg.versioning_behavior("uwf_pinned_fn") == .Pinned
+}
+
+test "P2_4 function workflow preserves auto upgrade behavior" {
+    let auto_up = uwf_auto_upgrade_fn_workflow.with_versioning_behavior(.AutoUpgrade)
+    assert auto_up.versioning_behavior == .AutoUpgrade
+    let reg = WorkflowRegistry.new().register(WorkflowRegistration.new(auto_up, uwf_auto_upgrade_fn.serve))
+    assert reg.versioning_behavior("uwf_auto_upgrade_fn") == .AutoUpgrade
+}
+
+test "P2_4 positional and zero argument workflows remain compatible" {
+    provide { DataServices, std.tasks.PoolTasks } {
+        let c0 = uwf_run_single_activation("uwf_zero_arg_fn", uwf_zero_arg_fn.serve, [
+            .InitializeWorkflow {
+                workflow_type: "uwf_zero_arg_fn",
+                workflow_id: "wf-z0",
+                arguments: [],
+                randomness_seed: 3,
+                headers: Map.new(),
+            },
+        ])
+        let .Successful { commands: cmds0, .. } = move c0 else {
+            assert false
+            return
+        }
+        let cmd0 = cmds0[0].clone()
+        let .CompleteWorkflowExecution { result: res0 } = move cmd0 else {
+            assert false
+            return
+        }
+        assert Data.from_payload_value<str>(DataConverter.from_payload(DataConverter.default(), .Unspecified, res0)?)? == "zero-arg-ok"
+
+        let a0 = DataConverter.to_payload(DataConverter.default(), .Unspecified, PayloadValue.from_json("pos"))?
+        let a1 = DataConverter.to_payload(DataConverter.default(), .Unspecified, PayloadValue.from_json(7u64))?
+        let c2 = uwf_run_single_activation("uwf_positional_fn", uwf_positional_fn.serve, [
+            .InitializeWorkflow {
+                workflow_type: "uwf_positional_fn",
+                workflow_id: "wf-p2",
+                arguments: [move a0, move a1],
+                randomness_seed: 4,
+                headers: Map.new(),
+            },
+        ])
+        let .Successful { commands: cmds2, .. } = move c2 else {
+            assert false
+            return
+        }
+        let cmd2 = cmds2[0].clone()
+        let .CompleteWorkflowExecution { result: res2 } = move cmd2 else {
+            assert false
+            return
+        }
+        assert Data.from_payload_value<str>(DataConverter.from_payload(DataConverter.default(), .Unspecified, res2)?)? == "pos:7"
+    }
+}
+
+test "P2_4 stateful handlers use structural DTOs" {
+    provide { DataServices, std.tasks.PoolTasks } {
+        let init_arg = DataConverter.to_payload(
+            DataConverter.default(),
+            .Unspecified,
+            PayloadValue.json_raw("{\"order_id\":\"s-1\",\"quantity\":5}"),
+        )?
+        let sig_arg = DataConverter.to_payload(
+            DataConverter.default(),
+            .Unspecified,
+            PayloadValue.json_raw("{\"text\":\"approved\"}"),
+        )?
+        let upd_arg = DataConverter.to_payload(
+            DataConverter.default(),
+            .Unspecified,
+            PayloadValue.json_raw("{\"delta\":3}"),
+        )?
+        let completion = uwf_run_single_activation("UwfCounter", uwf_serve_counter, [
+            .InitializeWorkflow {
+                workflow_type: "UwfCounter",
+                workflow_id: "wf-stateful-1",
+                arguments: [move init_arg],
+                randomness_seed: 5,
+                headers: Map.new(),
+            },
+            .SignalWorkflow {
+                signal_name: "add_note",
+                input: [move sig_arg],
+                identity: "tester",
+                headers: Map.new(),
+            },
+            .DoUpdate {
+                id: "upd-1",
+                protocol_instance_id: "proto-1",
+                name: "bump",
+                input: [move upd_arg],
+                headers: Map.new(),
+                run_validator: true,
+            },
+            .QueryWorkflow {
+                query_id: "q-1",
+                query_type: "inspect",
+                arguments: [],
+                headers: Map.new(),
+            },
+        ])
+        let .Successful { commands, .. } = move completion else {
+            assert false
+            return
+        }
+        let saw_complete = false
+        let saw_query = false
+        for cmd in commands {
+            if cmd is .CompleteWorkflowExecution { result } {
+                let pv = DataConverter.from_payload(DataConverter.default(), .Unspecified, result.clone())?
+                let rdr = DataObjectReader.from_payload(pv)?
+                assert rdr.get_required<str>("summary")? == "s-1:approved"
+                assert rdr.get_required<u64>("total")? == 8
+                saw_complete = true
+            }
+            if cmd is .RespondToQuery { query_id, result: .Succeeded { response } } {
+                if query_id == "q-1" {
+                    let pv = DataConverter.from_payload(DataConverter.default(), .Unspecified, response.clone())?
+                    let rdr = DataObjectReader.from_payload(pv)?
+                    assert rdr.get_required<u64>("count")? == 8
+                    assert rdr.get_required<str>("last_note")? == "approved"
+                    saw_query = true
+                }
+            }
+        }
+        assert saw_complete
+        assert saw_query
+    }
+}
+
+test "P2_4 service initialization retains concrete state" {
+    provide { DataServices, std.tasks.PoolTasks } {
+        let init_arg = DataConverter.to_payload(
+            DataConverter.default(),
+            .Unspecified,
+            PayloadValue.json_raw("{\"order_id\":\"init-check\",\"quantity\":11}"),
+        )?
+        let completion = uwf_run_single_activation("UwfCounter", uwf_serve_counter, [
+            .InitializeWorkflow {
+                workflow_type: "UwfCounter",
+                workflow_id: "wf-init-state",
+                arguments: [move init_arg],
+                randomness_seed: 6,
+                headers: Map.new(),
+            },
+        ])
+        let .Successful { commands, .. } = move completion else {
+            assert false
+            return
+        }
+        let cmd0 = commands[0].clone()
+        let .CompleteWorkflowExecution { result } = move cmd0 else {
+            assert false
+            return
+        }
+        let rdr = DataObjectReader.from_payload(DataConverter.from_payload(DataConverter.default(), .Unspecified, result)?)?
+        assert rdr.get_required<str>("summary")? == "init-check:init:init-check"
+        assert rdr.get_required<u64>("total")? == 11
+    }
+}
+
+test "P2_4 structural conversion errors preserve task routing" {
+    provide { DataServices, std.tasks.PoolTasks } {
+        // Malformed workflow start input (missing required field `quantity`) must fail
+        // only the Workflow Task (ActivationCompletion.Failed), NOT fail the Workflow Execution.
+        let bad_arg = DataConverter.to_payload(
+            DataConverter.default(),
+            .Unspecified,
+            PayloadValue.json_raw("{\"order_id\":\"broken\"}"),
+        )?
+        let completion = uwf_run_single_activation("uwf_pinned_fn", uwf_pinned_fn.serve, [
+            .InitializeWorkflow {
+                workflow_type: "uwf_pinned_fn",
+                workflow_id: "wf-bad-input",
+                arguments: [move bad_arg],
+                randomness_seed: 7,
+                headers: Map.new(),
+            },
+        ])
+        assert completion is .Failed { .. }
+    }
+}

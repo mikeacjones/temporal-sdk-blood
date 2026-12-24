@@ -1,0 +1,779 @@
+/// Multi-activation tests for workflow concurrency combinators (`join2`, `join_all`,
+/// biased top-to-bottom `select2` / `select_any`, `wait_condition`,
+/// `wait_condition_timeout`) and deterministic synchronization primitives (`Lock`,
+/// `Semaphore`, `Queue<T>`, `SignalChannel<T>`) running on the ADR-0003 parked-carrier
+/// `Engine`.
+namespace temporal.workflow
+
+priv fn conc_init_activation(
+    run_id: str,
+    workflow_type: str,
+    timestamp_ms: u64 = 1_000,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying: false,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: workflow_type.clone(),
+                workflow_id: "wf-${run_id}",
+                arguments: [],
+                randomness_seed: 77,
+                headers: Map.new(),
+                task_queue: "concurrency-tests",
+            },
+        ],
+    }
+}
+
+priv fn conc_activation(
+    run_id: str,
+    timestamp_ms: u64,
+    move jobs: Vec<temporal.activation.ActivationJob>,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying: false,
+        jobs: move jobs,
+    }
+}
+
+priv fn conc_commands(
+    completion: temporal.activation.WorkflowActivationCompletion,
+) -> Vec<temporal.activation.WorkflowCommand> {
+    match completion {
+        .Successful { commands, .. } => commands.clone(),
+        .Failed { failure, .. } => {
+            assert false
+            let _ = failure
+            []
+        },
+    }
+}
+
+priv fn conc_completed_str(commands: Vec<temporal.activation.WorkflowCommand>) -> str {
+    for cmd in commands {
+        if cmd is .CompleteWorkflowExecution { result } {
+            let decoded = try result.to_json<str>()
+            if decoded is .Ok(text) {
+                return move text
+            }
+        }
+    }
+    assert false
+    ""
+}
+
+priv fn conc_act_opts() -> ActivityOptions {
+    ActivityOptions { start_to_close_timeout: std.time.seconds(30) }
+}
+
+priv fn conc_local_opts() -> LocalActivityOptions {
+    LocalActivityOptions { start_to_close_timeout: std.time.seconds(10) }
+}
+
+priv fn conc_fail_parts(
+    move message: str,
+    move source: str,
+    move stack_trace: str,
+    move encoded_attributes: Option<temporal.Payload>,
+    move cause: Option<Box<temporal.Failure>>,
+    move info: temporal.FailureInfo,
+) -> Outcome {
+    Outcome.Failed {
+        failure: temporal.Failure {
+            message: move message,
+            source: move source,
+            stack_trace: move stack_trace,
+            encoded_attributes: move encoded_attributes,
+            cause: move cause,
+            info: move info,
+        },
+    }
+}
+
+test "join2 fans out activity and timer and resolves out of order" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let act: ActivityHandle<str> = start_activity("charge", "ord-1", conc_act_opts())?
+                                let timer = start_timer(std.time.seconds(5))
+                                let (receipt, _) = join2(act, timer)?
+                                Outcome.completed("${receipt}:ok")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    conc_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = conc_commands(engine.activate(conc_init_activation("join2-run", "join2_wf")))
+            assert c1.len() == 2
+            assert c1[0] is .ScheduleActivity { seq: 1, .. }
+            assert c1[1] is .StartTimer { seq: 1, .. }
+            assert !engine.is_finished()
+
+            // Timer fires first while activity is still pending -> stays parked.
+            let c2 = conc_commands(engine.activate(conc_activation("join2-run", 6_000, [.FireTimer { seq: 1 }])))
+            assert c2.is_empty()
+            assert !engine.is_finished()
+
+            // Activity resolves second -> join2 completes with both values.
+            let c3 = conc_commands(engine.activate(conc_activation(
+                "join2-run",
+                7_000,
+                [.ResolveActivity { seq: 1, result: .Completed { result: temporal.Payload.from_json("tx-9") } }],
+            )))
+            assert engine.is_finished()
+            assert conc_completed_str(c3) == "tx-9:ok"
+        }
+    }
+}
+
+test "join_all preserves input index order across out-of-order resolutions" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let empty_timers: Vec<TimerHandle> = []
+                                assert join_all(empty_timers)?.is_empty()
+
+                                let a1: ActivityHandle<str> = start_activity("step", "1", conc_act_opts())?
+                                let a2: ActivityHandle<str> = start_activity("step", "2", conc_act_opts())?
+                                let a3: ActivityHandle<str> = start_activity("step", "3", conc_act_opts())?
+                                let values = join_all([a1, a2, a3])?
+                                Outcome.completed(std.text.join(values, ","))
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    conc_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = conc_commands(engine.activate(conc_init_activation("join-all-run", "join_all_wf")))
+            assert c1.len() == 3
+
+            // Resolve 3, then 1, then 2 -> output must still be "one,two,three".
+            let c2 = conc_commands(engine.activate(conc_activation(
+                "join-all-run",
+                2_000,
+                [.ResolveActivity { seq: 3, result: .Completed { result: temporal.Payload.from_json("three") } }],
+            )))
+            assert c2.is_empty()
+
+            let c3 = conc_commands(engine.activate(conc_activation(
+                "join-all-run",
+                3_000,
+                [.ResolveActivity { seq: 1, result: .Completed { result: temporal.Payload.from_json("one") } }],
+            )))
+            assert c3.is_empty()
+
+            let c4 = conc_commands(engine.activate(conc_activation(
+                "join-all-run",
+                4_000,
+                [.ResolveActivity { seq: 2, result: .Completed { result: temporal.Payload.from_json("two") } }],
+            )))
+            assert engine.is_finished()
+            assert conc_completed_str(c4) == "one,two,three"
+        }
+    }
+}
+
+test "join_all fails fast when any handle resolves with failure" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let a1: ActivityHandle<str> = start_activity("step", "1", conc_act_opts())?
+                                let a2: ActivityHandle<str> = start_activity("step", "2", conc_act_opts())?
+                                let _ = join_all([a1, a2])?
+                                Outcome.completed("unreachable")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    conc_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let _ = conc_commands(engine.activate(conc_init_activation("join-fail-run", "join_fail_wf")))
+            let c2 = conc_commands(engine.activate(conc_activation(
+                "join-fail-run",
+                2_000,
+                [.ResolveActivity {
+                    seq: 2,
+                    result: .Failed { failure: temporal.Failure.non_retryable("boom", "StepFailed") },
+                }],
+            )))
+            assert engine.is_finished()
+            assert c2.len() == 1
+            assert c2[0] is .FailWorkflowExecution { .. }
+        }
+    }
+}
+
+test "select2 is strictly biased top-to-bottom when both branches resolve together" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                // Race 1: both resolve in same activation (second listed first in jobs) -> First wins!
+                                let a1: ActivityHandle<str> = start_activity("primary", "p", conc_act_opts())?
+                                let a2: ActivityHandle<str> = start_activity("backup", "b", conc_act_opts())?
+                                let r1 = match select2(a1, a2)? {
+                                    .First(v) => "first:${v}",
+                                    .Second(v) => "second:${v}",
+                                }
+
+                                // Race 2: only second branch (timer) resolves -> Second wins and first is canceled!
+                                let local_act: LocalActivityHandle<str> = start_local_activity("fast", "x", conc_local_opts())?
+                                assert !local_act.is_ready()
+                                let deadline = start_timer(std.time.seconds(10))
+                                let r2 = match select2(local_act, deadline)? {
+                                    .First(v) => "local:${v}",
+                                    .Second(()) => {
+                                        assert deadline.is_ready()
+                                        local_act.cancel()
+                                        "timed_out"
+                                    },
+                                }
+                                Outcome.completed("${r1}|${r2}")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    conc_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = conc_commands(engine.activate(conc_init_activation("select2-run", "select2_wf")))
+            assert c1.len() == 2
+
+            // Deliver seq 2 BEFORE seq 1 in the same activation -> branch 0 (seq 1) must still win!
+            let c2 = conc_commands(engine.activate(conc_activation(
+                "select2-run",
+                2_000,
+                [
+                    .ResolveActivity { seq: 2, result: .Completed { result: temporal.Payload.from_json("backup-val") } },
+                    .ResolveActivity { seq: 1, result: .Completed { result: temporal.Payload.from_json("primary-val") } },
+                ],
+            )))
+            assert c2.len() == 2
+            assert c2[0] is .ScheduleLocalActivity { seq: 3, .. }
+            assert c2[1] is .StartTimer { seq: 1, .. }
+
+            // Only timer fires -> Second branch wins and cancels local activity seq 3.
+            let c3 = conc_commands(engine.activate(conc_activation("select2-run", 12_000, [.FireTimer { seq: 1 }])))
+            assert engine.is_finished()
+            assert c3[0] is .RequestCancelLocalActivity { seq: 3 }
+            assert conc_completed_str(c3) == "first:primary-val|timed_out"
+        }
+    }
+}
+
+test "select_any picks lowest ready index deterministically and rejects empty slice" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let empty: Vec<TimerHandle> = []
+                                let rejected = try {
+                                    let _ = select_any(empty)?
+                                    false
+                                } catch {
+                                    temporal.Failure { info: .Application { error_type, .. }, .. } =>
+                                        error_type == "InvalidSelectArguments",
+                                    _ => ?,
+                                }
+                                assert rejected
+
+                                let t0 = start_timer(std.time.seconds(30))
+                                let t1 = start_timer(std.time.seconds(10))
+                                let t2 = start_timer(std.time.seconds(20))
+                                let winner = select_any([t0, t1, t2])?
+                                t0.cancel()
+                                Outcome.completed("winner=${winner.index}")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    conc_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = conc_commands(engine.activate(conc_init_activation("select-any-run", "select_any_wf")))
+            assert c1.len() == 3
+
+            // Fire timer 3 BEFORE timer 2 in the same activation -> index 1 (timer 2) must win!
+            let c2 = conc_commands(engine.activate(conc_activation(
+                "select-any-run",
+                21_000,
+                [.FireTimer { seq: 3 }, .FireTimer { seq: 2 }],
+            )))
+            assert engine.is_finished()
+            assert c2[0] is .CancelTimer { seq: 1 }
+            assert conc_completed_str(c2) == "winner=1"
+        }
+    }
+}
+
+test "wait_condition and wait_condition_timeout cover satisfied, expired, and edge cases" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                // Already-true condition emits zero timers.
+                                assert wait_condition_timeout(std.time.seconds(5)) { => true }?
+                                // Zero timeout on false predicate returns false immediately without timer.
+                                assert !wait_condition_timeout(temporal.ZERO_DURATION) { => false }?
+                                // Negative timeout fails InvalidTimeout.
+                                let bad_timeout = try {
+                                    let _ = wait_condition_timeout(std.time.millis(-1)) { => false }?
+                                    false
+                                } catch {
+                                    temporal.Failure { info: .Application { error_type, .. }, .. } =>
+                                        error_type == "InvalidTimeout",
+                                    _ => ?,
+                                }
+                                assert bad_timeout
+
+                                let go_ch: SignalChannel<str> = SignalChannel.new("go")
+                                // 1) wait_condition waits until signal arrives.
+                                wait_condition { => !go_ch.is_empty() }?
+                                let first = go_ch.try_receive()? ?? ""
+
+                                // 2) wait_condition_timeout satisfied before timer -> cancels timer.
+                                let got_second = wait_condition_timeout(std.time.seconds(20)) { =>
+                                    !go_ch.is_empty()
+                                }?
+                                assert got_second
+                                let second = go_ch.try_receive()? ?? ""
+
+                                // 3) wait_condition_timeout expires when no signal arrives -> false.
+                                let got_third = wait_condition_timeout(std.time.seconds(10)) { =>
+                                    !go_ch.is_empty()
+                                }?
+                                assert !got_third
+
+                                Outcome.completed("${first}:${second}:expired")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    conc_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            // Activation 1: parked inside wait_condition (zero timers emitted!).
+            let c1 = conc_commands(engine.activate(conc_init_activation("cond-run", "cond_wf")))
+            assert c1.is_empty()
+
+            // Activation 2: deliver first signal -> advances to wait_condition_timeout (timer seq 1).
+            let c2 = conc_commands(engine.activate(conc_activation(
+                "cond-run",
+                2_000,
+                [.SignalWorkflow { signal_name: "go", input: [temporal.Payload.from_json("s1")] }],
+            )))
+            assert c2.len() == 1
+            assert c2[0] is .StartTimer { seq: 1, .. }
+
+            // Activation 3: deliver second signal before timer 1 fires -> cancels timer 1, starts timer 2.
+            let c3 = conc_commands(engine.activate(conc_activation(
+                "cond-run",
+                3_000,
+                [.SignalWorkflow { signal_name: "go", input: [temporal.Payload.from_json("s2")] }],
+            )))
+            assert c3.len() == 2
+            assert c3[0] is .CancelTimer { seq: 1 }
+            assert c3[1] is .StartTimer { seq: 2, .. }
+
+            // Activation 4: fire timer 2 -> third wait_condition_timeout returns false -> completes.
+            let c4 = conc_commands(engine.activate(conc_activation("cond-run", 13_000, [.FireTimer { seq: 2 }])))
+            assert engine.is_finished()
+            assert c4.len() == 1
+            assert conc_completed_str(c4) == "s1:s2:expired"
+        }
+    }
+}
+
+test "Lock, Semaphore, and Queue coordinate deterministically across activations" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                // Lock: try_lock, with_lock defer release on error, lock_timeout contention.
+                                let lock = Lock.new()
+                                assert !lock.is_locked()
+                                assert lock.try_lock()
+                                assert lock.is_locked()
+                                assert !lock.try_lock()
+                                // Contended lock_timeout parks on timer seq 1 and cleans up waiter ticket.
+                                assert !lock.lock_timeout(std.time.seconds(5))?
+                                lock.unlock()
+                                assert !lock.is_locked()
+
+                                let guarded = lock.with_lock { => "inside" }?
+                                assert guarded == "inside"
+                                assert !lock.is_locked()
+
+                                let err_caught = try {
+                                    let _: () = lock.with_lock { =>
+                                        fail temporal.Failure.non_retryable("inner", "InnerErr")
+                                    }?
+                                    false
+                                } catch {
+                                    temporal.Failure { info: .Application { error_type, .. }, .. } =>
+                                        error_type == "InnerErr",
+                                    _ => ?,
+                                }
+                                assert err_caught
+                                assert !lock.is_locked()
+
+                                // Semaphore: permits accounting, acquire_timeout on 0 permits, with_permit.
+                                let sem = Semaphore.new(2)
+                                assert sem.available_permits() == 2
+                                sem.acquire()?
+                                assert sem.available_permits() == 1
+                                assert sem.try_acquire()
+                                assert sem.available_permits() == 0
+                                assert !sem.try_acquire()
+                                assert !sem.acquire_timeout(std.time.seconds(5))?
+                                sem.release()
+                                assert sem.available_permits() == 1
+                                let perm_val = sem.with_permit { => 99u64 }?
+                                assert perm_val == 99
+                                assert sem.available_permits() == 1
+
+                                // Queue: FIFO order across interleaved pushes/pops and pop_timeout on empty.
+                                let q: Queue<str> = Queue.new()
+                                assert q.is_empty()
+                                assert q.len() == 0
+                                assert q.try_pop().is_none()
+                                q.push("a")
+                                q.push("b")
+                                assert q.len() == 2
+                                assert q.pop()? == "a"
+                                q.push("c")
+                                assert q.try_pop() == .Some("b")
+                                assert q.pop()? == "c"
+                                assert q.is_empty()
+                                assert q.pop_timeout(std.time.seconds(5))?.is_none()
+
+                                Outcome.completed("sync-ok")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    conc_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            // Timer 1: Lock.lock_timeout
+            let c1 = conc_commands(engine.activate(conc_init_activation("sync-run", "sync_wf")))
+            assert c1.len() == 1
+            assert c1[0] is .StartTimer { seq: 1, .. }
+
+            // Timer 2: Semaphore.acquire_timeout
+            let c2 = conc_commands(engine.activate(conc_activation("sync-run", 6_000, [.FireTimer { seq: 1 }])))
+            assert c2.len() == 1
+            assert c2[0] is .StartTimer { seq: 2, .. }
+
+            // Timer 3: Queue.pop_timeout
+            let c3 = conc_commands(engine.activate(conc_activation("sync-run", 12_000, [.FireTimer { seq: 2 }])))
+            assert c3.len() == 1
+            assert c3[0] is .StartTimer { seq: 3, .. }
+
+            let c4 = conc_commands(engine.activate(conc_activation("sync-run", 18_000, [.FireTimer { seq: 3 }])))
+            assert engine.is_finished()
+            assert conc_completed_str(c4) == "sync-ok"
+        }
+    }
+}
+
+test "SignalChannel supports receive, try_receive, receive_timeout, and select2" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let approve_ref: temporal.SignalRef<str> = temporal.SignalRef.new("approve")
+                                let ch = signal_channel(approve_ref)
+                                assert ch.name() == "approve"
+                                assert ch.is_empty()
+                                assert ch.len() == 0
+                                assert ch.try_receive()?.is_none()
+
+                                // 1) Blocking receive wakes when two signals arrive in FIFO order.
+                                let first = ch.receive()?
+                                assert ch.len() == 1
+                                let second = ch.try_receive()? ?? ""
+                                assert ch.is_empty()
+
+                                // 2) receive_timeout receives signal before timeout -> cancels timer.
+                                let third = ch.receive_timeout(std.time.seconds(15))? ?? "none"
+
+                                // 3) receive_timeout returns None on timer expiry.
+                                let fourth = ch.receive_timeout(std.time.seconds(5))?
+                                assert fourth.is_none()
+
+                                // 4) select2 races SignalChannel against a deadline timer.
+                                let deadline = start_timer(std.time.seconds(30))
+                                let raced = match select2(ch, deadline)? {
+                                    .First(v) => {
+                                        deadline.cancel()
+                                        "sig:${v}"
+                                    },
+                                    .Second(()) => "timer",
+                                }
+
+                                Outcome.completed("${first},${second},${third},${raced}")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    conc_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = conc_commands(engine.activate(conc_init_activation("sig-run", "sig_wf")))
+            assert c1.is_empty()
+
+            // Deliver two signals -> consumes both, then starts timer 1 for receive_timeout.
+            let c2 = conc_commands(engine.activate(conc_activation(
+                "sig-run",
+                2_000,
+                [
+                    .SignalWorkflow { signal_name: "approve", input: [temporal.Payload.from_json("a1")] },
+                    .SignalWorkflow { signal_name: "approve", input: [temporal.Payload.from_json("a2")] },
+                ],
+            )))
+            assert c2.len() == 1
+            assert c2[0] is .StartTimer { seq: 1, .. }
+
+            // Deliver third signal before timer 1 -> cancels timer 1, starts timer 2.
+            let c3 = conc_commands(engine.activate(conc_activation(
+                "sig-run",
+                3_000,
+                [.SignalWorkflow { signal_name: "approve", input: [temporal.Payload.from_json("a3")] }],
+            )))
+            assert c3.len() == 2
+            assert c3[0] is .CancelTimer { seq: 1 }
+            assert c3[1] is .StartTimer { seq: 2, .. }
+
+            // Fire timer 2 -> fourth receive_timeout returns None, starts timer 3 for select2.
+            let c4 = conc_commands(engine.activate(conc_activation("sig-run", 9_000, [.FireTimer { seq: 2 }])))
+            assert c4.len() == 1
+            assert c4[0] is .StartTimer { seq: 3, .. }
+
+            // Deliver signal "a4" -> select2 picks SignalChannel and cancels timer 3!
+            let c5 = conc_commands(engine.activate(conc_activation(
+                "sig-run",
+                10_000,
+                [.SignalWorkflow { signal_name: "approve", input: [temporal.Payload.from_json("a4")] }],
+            )))
+            assert engine.is_finished()
+            assert c5[0] is .CancelTimer { seq: 3 }
+            assert conc_completed_str(c5) == "a1,a2,a3,sig:a4"
+        }
+    }
+}
+
+test "LocalActivityHandle backoff resolves cleanly in join2 and cancels backoff timer in select2" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let l1: LocalActivityHandle<str> = start_local_activity("flaky", "1", conc_local_opts())?
+                                let t1 = start_timer(std.time.seconds(2))
+                                let (res1, _) = join2(l1, t1)?
+
+                                let l2: LocalActivityHandle<str> = start_local_activity("flaky", "2", conc_local_opts())?
+                                let deadline = start_timer(std.time.seconds(1))
+                                let res2 = match select2(l2, deadline)? {
+                                    .First(v) => "local:${v}",
+                                    .Second(()) => {
+                                        l2.cancel()
+                                        "backoff-canceled"
+                                    },
+                                }
+                                Outcome.completed("${res1}|${res2}")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    conc_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = conc_commands(engine.activate(conc_init_activation("la-backoff", "la_backoff_wf")))
+            assert c1.len() == 2
+            assert c1[0] is .ScheduleLocalActivity { seq: 1, .. }
+            assert c1[1] is .StartTimer { seq: 1, .. }
+
+            let c2 = conc_commands(engine.activate(conc_activation(
+                "la-backoff",
+                2_000,
+                [.ResolveActivity {
+                    seq: 1,
+                    result: .Backoff { attempt: 2, backoff_duration_ms: 5_000, original_schedule_time_ms: 1_000 },
+                }],
+            )))
+            assert c2.len() == 1
+            assert c2[0] is .StartTimer { seq: 2, start_to_fire_timeout_ms: 5_000 }
+
+            let c3 = conc_commands(engine.activate(conc_activation(
+                "la-backoff",
+                7_000,
+                [.FireTimer { seq: 1 }, .FireTimer { seq: 2 }],
+            )))
+            assert c3.len() == 1
+            assert c3[0] is .ScheduleLocalActivity { seq: 2, attempt: 2, .. }
+
+            let c4 = conc_commands(engine.activate(conc_activation(
+                "la-backoff",
+                8_000,
+                [.ResolveActivity { seq: 2, result: .Completed { result: temporal.Payload.from_json("retried-ok") } }],
+            )))
+            assert c4.len() == 2
+            assert c4[0] is .ScheduleLocalActivity { seq: 3, .. }
+            assert c4[1] is .StartTimer { seq: 3, .. }
+
+            let c5 = conc_commands(engine.activate(conc_activation(
+                "la-backoff",
+                8_500,
+                [.ResolveActivity {
+                    seq: 3,
+                    result: .Backoff { attempt: 2, backoff_duration_ms: 30_000, original_schedule_time_ms: 8_000 },
+                }],
+            )))
+            assert c5.len() == 1
+            assert c5[0] is .StartTimer { seq: 4, start_to_fire_timeout_ms: 30_000 }
+
+            let c6 = conc_commands(engine.activate(conc_activation("la-backoff", 9_000, [.FireTimer { seq: 3 }])))
+            assert engine.is_finished()
+            assert c6[0] is .CancelTimer { seq: 4 }
+            assert conc_completed_str(c6) == "retried-ok|backoff-canceled"
+        }
+    }
+}

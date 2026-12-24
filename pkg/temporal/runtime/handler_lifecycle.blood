@@ -1,0 +1,362 @@
+/// Zero-closure and closure-based workflow carrier lifecycle drivers for
+/// `@derive(temporal.Workflow)`, `@derive(temporal.WorkflowFn)`, and direct tests.
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal.workflow
+
+/// Execution outcome returned by generated `@derive(temporal.Workflow)` /
+/// `@derive(temporal.WorkflowFn)` dispatchers into runtime lifecycle drivers.
+pub enum HandlerOutcome<T> {
+    Ok { value: T },
+    Failed { failure: temporal.Failure },
+    PayloadFailed { error: temporal.PayloadError },
+}
+
+/// Drive a standalone workflow function inside a `CarrierDriver` after
+/// `Workflow.Live` and `View.Live` are provided.
+@inline
+pub fn serve_driver_fn<R: temporal.Data>(
+    move driver: CarrierDriver,
+    run_fn: (Vec<temporal.PayloadValue>) -> HandlerOutcome<R>,
+) {
+    defer CarrierDriver.release(move driver)
+    if !driver.await_initialize() {
+        return
+    }
+    let args = driver.initial_arguments()
+    finish_driver_outcome(driver, run_fn(args))
+}
+
+/// Phase 1 of a `@derive(temporal.Workflow)` carrier (closure helper for direct tests).
+@inline
+pub fn start_workflow_context<S: Portable + std.Storable>(
+    move driver: CarrierDriver,
+    init_fn: (Vec<temporal.PayloadValue>) -> HandlerOutcome<S>,
+) -> Option<RunContext<S>> {
+    let .Some(args) = prepare_workflow_start(driver) else {
+        CarrierDriver.release(move driver)
+        return .None
+    }
+    let outcome = init_fn(args.clone())
+    complete_workflow_start(move driver, move outcome, move args)
+}
+
+/// Drain all queued incoming read-only queries (closure helper for direct tests).
+@inline
+pub fn run_query_drain_loop(
+    run_state: Shared<Mutex<RunState>>,
+    dispatch_one: (IncomingQuery) -> Option<HandlerOutcome<temporal.PayloadValue>>,
+) {
+    while true {
+        let .Some(query) = pop_pending_query(run_state) else {
+            return
+        }
+        enter_read_only_callback(run_state)
+        let outcome = dispatch_one(query.clone())
+        finish_query_response(run_state, query.query_id, query.query_type, move outcome)
+    }
+}
+
+/// Finish a `CarrierDriver` from a [[HandlerOutcome]] (used by zero-closure
+/// `@derive(temporal.WorkflowFn)`).
+pub fn finish_driver_outcome<R: temporal.Data>(
+    driver: CarrierDriver,
+    move outcome: HandlerOutcome<R>,
+) {
+    match move outcome {
+        .Ok { value } => finish_driver_ok(driver, value),
+        .Failed { failure } => finish_driver_failure(driver, move failure),
+        .PayloadFailed { error } => finish_driver_payload_error(driver, move error),
+    }
+}
+
+/// Zero-closure Phase 1a for `@derive(temporal.Workflow)`: await `InitializeWorkflow`,
+/// enable stateful handler dispatch, enter read-only callback guard, and return initial
+/// arguments if initialized (or `.None` if evicted).
+pub fn prepare_workflow_start(
+    driver: CarrierDriver,
+) -> Option<Vec<temporal.PayloadValue>> {
+    if !driver.await_initialize() {
+        return .None
+    }
+    let run_state = driver.share_state()
+    defer release_run_state(move run_state)
+    enable_handler_dispatch(run_state)
+    enter_read_only_callback(run_state)
+    .Some(driver.initial_arguments())
+}
+
+/// Zero-closure Phase 1b for `@derive(temporal.Workflow)`: verify read-only guard on
+/// `init`, handle any `init` error, and wrap initial state into [[RunContext]].
+pub fn complete_workflow_start<S: Portable + std.Storable>(
+    move driver: CarrierDriver,
+    move init_outcome: HandlerOutcome<S>,
+    move args: Vec<temporal.PayloadValue>,
+) -> Option<RunContext<S>> {
+    let run_state = driver.share_state()
+    defer release_run_state(move run_state)
+    let violation = exit_read_only_callback(run_state)
+    if violation is .Some(msg) {
+        let tf = TaskFailure.read_only_violation(msg)
+        latch_task_failure(run_state, tf.clone())
+        finish_driver_task_failure(driver, move tf)
+        CarrierDriver.release(move driver)
+        return .None
+    }
+    match move init_outcome {
+        .Ok { value: initial } => {
+            let wf_state = State.new_bound(move initial, driver.share_state())
+            .Some(RunContext {
+                driver: move driver,
+                state: move wf_state,
+                arguments: move args,
+            })
+        },
+        .Failed { failure } => {
+            finish_driver_failure(driver, move failure)
+            CarrierDriver.release(move driver)
+            .None
+        },
+        .PayloadFailed { error } => {
+            finish_driver_payload_error(driver, move error)
+            CarrierDriver.release(move driver)
+            .None
+        },
+    }
+}
+
+/// Zero-closure Phase 2a for `@derive(temporal.Workflow)`: drain Turn-1 signals and
+/// updates before `run` executes, returning `false` if message draining failed.
+pub fn prepare_workflow_finish<S>(
+    ctx: RunContext<S>,
+) -> bool needs { MessageHandlers } {
+    let run_state = ctx.share_run_state()
+    defer release_run_state(move run_state)
+    try {
+        MessageHandlers.drain_messages()?
+        true
+    } catch {
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            if peek_pending_task_failure(run_state) is .Some(tf) {
+                finish_driver_task_failure(ctx.driver, move tf)
+            } else {
+                finish_driver_failure(
+                    ctx.driver,
+                    temporal.Failure {
+                        message: move message,
+                        source: move source,
+                        stack_trace: move stack_trace,
+                        encoded_attributes: move encoded_attributes,
+                        cause: move cause,
+                        info: move info,
+                    },
+                )
+            }
+            false
+        },
+        err => {
+            latch_task_failure(run_state, TaskFailure.codec_error(std.text.show(err)))
+            finish_driver_payload_error(ctx.driver, move err)
+            false
+        },
+    }
+}
+
+/// Zero-closure Phase 2b for `@derive(temporal.Workflow)`: drain final-turn queries,
+/// emit `[TMPRL1102]` unfinished-handler warnings, report final `Outcome`, and release `ctx`.
+pub fn complete_workflow_finish<S, R: temporal.Data>(
+    move ctx: RunContext<S>,
+    move run_outcome: HandlerOutcome<R>,
+) needs { MessageHandlers } {
+    let RunContext { driver, state, .. } = move ctx
+    defer State.release(move state)
+    defer CarrierDriver.release(move driver)
+    let run_state = driver.share_state()
+    defer release_run_state(move run_state)
+
+    if peek_pending_task_failure(run_state) is .Some(tf) {
+        finish_driver_task_failure(driver, move tf)
+        return
+    }
+
+    match move run_outcome {
+        .Ok { value: result } => {
+            try {
+                MessageHandlers.drain_messages()?
+            } catch {
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                    if peek_pending_task_failure(run_state) is .Some(tf) {
+                        finish_driver_task_failure(driver, move tf)
+                    } else {
+                        finish_driver_failure(
+                            driver,
+                            temporal.Failure {
+                                message: move message,
+                                source: move source,
+                                stack_trace: move stack_trace,
+                                encoded_attributes: move encoded_attributes,
+                                cause: move cause,
+                                info: move info,
+                            },
+                        )
+                    }
+                    return
+                },
+                merr => {
+                    latch_task_failure(run_state, TaskFailure.codec_error(std.text.show(merr)))
+                    finish_driver_payload_error(driver, move merr)
+                    return
+                },
+            }
+            if peek_pending_task_failure(run_state) is .Some(tf) {
+                finish_driver_task_failure(driver, move tf)
+                return
+            }
+            try {
+                MessageHandlers.drain_queries()?
+            } catch {
+                qerr => {
+                    latch_task_failure(run_state, TaskFailure.codec_error(std.text.show(qerr)))
+                    finish_driver_payload_error(driver, move qerr)
+                    return
+                },
+            }
+            warn_unfinished_handlers(run_state)
+            finish_driver_ok(driver, result)
+        },
+        .Failed { failure } => {
+            if !failure.is_continue_as_new() {
+                try {
+                    MessageHandlers.drain_queries()?
+                } catch {
+                    qerr => {
+                        latch_task_failure(run_state, TaskFailure.codec_error(std.text.show(qerr)))
+                        finish_driver_payload_error(driver, move qerr)
+                        return
+                    },
+                }
+            }
+            warn_unfinished_handlers(run_state)
+            finish_driver_failure(driver, move failure)
+        },
+        .PayloadFailed { error } => {
+            latch_task_failure(run_state, TaskFailure.codec_error(std.text.show(error)))
+            finish_driver_payload_error(driver, move error)
+        },
+    }
+}
+
+/// Zero-closure signal step finisher: requeues unhandled signals or propagates errors.
+pub fn finish_signal_step(
+    run_state: Shared<Mutex<RunState>>,
+    move signal: IncomingSignal,
+    move outcome: HandlerOutcome<bool>,
+) fails { temporal.Failure, temporal.PayloadError } {
+    match move outcome {
+        .Ok { value: handled } => {
+            if !handled {
+                requeue_unhandled_signal(run_state, move signal)
+            }
+        },
+        .Failed { failure } => fail move failure,
+        .PayloadFailed { error } => {
+            latch_task_failure(run_state, TaskFailure.codec_error(std.text.show(error)))
+            fail move error
+        },
+    }
+}
+
+/// Zero-closure query step finisher: checks read-only guard, responds to query, or
+/// answers built-in `"__stack_trace"` / `UnknownQueryType`.
+pub fn finish_query_response(
+    run_state: Shared<Mutex<RunState>>,
+    query_id: str,
+    query_type: str,
+    move outcome: Option<HandlerOutcome<temporal.PayloadValue>>,
+) {
+    let violation = exit_read_only_callback(run_state)
+    if violation is .Some(msg) {
+        respond_query_err(
+            run_state,
+            query_id,
+            TaskFailure.read_only_violation(msg).to_failure(),
+        )
+        return
+    }
+    match move outcome {
+        .Some(.Ok { value: val }) => respond_query_ok(run_state, query_id, move val),
+        .Some(.Failed { failure: err }) => respond_query_err(run_state, query_id, move err),
+        .Some(.PayloadFailed { error: err }) => respond_query_err(
+            run_state,
+            query_id,
+            TaskFailure.codec_error(std.text.show(err)).to_failure(),
+        ),
+        .None => {
+            if !try_respond_builtin_query(run_state, query_id, query_type) {
+                respond_query_err(
+                    run_state,
+                    query_id,
+                    temporal.Failure.non_retryable(
+                        "unknown query type: ${query_type}",
+                        "UnknownQueryType",
+                    ),
+                )
+            }
+        },
+    }
+}
+
+/// Zero-closure update validator finisher: checks read-only guard, rejects on `Failure`,
+/// propagates `PayloadError`, and returns `true` if validation passed (ready to accept).
+pub fn finish_update_validator(
+    run_state: Shared<Mutex<RunState>>,
+    protocol_instance_id: str,
+    move outcome: HandlerOutcome<()>,
+) -> bool fails { temporal.Failure, temporal.PayloadError } {
+    let violation = exit_read_only_callback(run_state)
+    if violation is .Some(msg) {
+        let tf = TaskFailure.read_only_violation(msg)
+        latch_task_failure(run_state, tf.clone())
+        fail tf.to_failure()
+    }
+    match move outcome {
+        .Ok { .. } => true,
+        .Failed { failure: err } => {
+            reject_update(run_state, protocol_instance_id, move err)
+            false
+        },
+        .PayloadFailed { error: err } => {
+            latch_task_failure(run_state, TaskFailure.codec_error(std.text.show(err)))
+            fail move err
+        },
+    }
+}
+
+/// Zero-closure update handler finisher: stages `Completed` / `Rejected` or propagates `PayloadError`.
+pub fn finish_update_handler(
+    run_state: Shared<Mutex<RunState>>,
+    protocol_instance_id: str,
+    move outcome: HandlerOutcome<temporal.PayloadValue>,
+) fails { temporal.PayloadError } {
+    match move outcome {
+        .Ok { value: val } => complete_update(run_state, protocol_instance_id, move val),
+        .Failed { failure: err } => reject_update(run_state, protocol_instance_id, move err),
+        .PayloadFailed { error: err } => {
+            latch_task_failure(run_state, TaskFailure.codec_error(std.text.show(err)))
+            fail move err
+        },
+    }
+}
+
+/// Reject an incoming update whose name matches no static or dynamic update handler.
+pub fn reject_unknown_update(
+    run_state: Shared<Mutex<RunState>>,
+    protocol_instance_id: str,
+    name: str,
+) {
+    reject_update(
+        run_state,
+        protocol_instance_id,
+        temporal.Failure.non_retryable("unknown update: ${name}", "UnknownUpdate"),
+    )
+}

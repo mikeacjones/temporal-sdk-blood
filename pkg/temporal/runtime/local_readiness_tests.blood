@@ -1,0 +1,458 @@
+/// Tests verifying that `LocalActivityHandle.is_ready()` is purely observational
+/// (never schedules backoff timers or mutates tracker state), while `wait_condition`,
+/// `result()`, `join2`, and `select2` deterministically advance local-activity backoffs.
+namespace temporal.workflow
+
+priv fn p3_4_start_local_probe() -> LocalActivityHandle<str>
+    needs { Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    start_local_activity<str, str, str>(
+        "ProbeLocal",
+        "req",
+        LocalActivityOptions { start_to_close_timeout: std.time.seconds(5) },
+    )?
+}
+
+test "p3_4 local readiness never schedules backoff" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (st, wrx, ttx, driver) = session.split()
+                    let vst = driver.share_state()
+                    provide { Workflow.Live(move st, move wrx, move ttx), View.Live(move vst) } {
+                        if driver.await_initialize() {
+                            let outcome = try {
+                                let handle = p3_4_start_local_probe()?
+                                // Park on an independent signal/timer trigger without polling backoff.
+                                let gate = start_timer(std.time.seconds(1))
+                                gate.wait()?
+                                // Repeated readiness inspections while Backoff is pending must emit ZERO commands.
+                                let r1 = handle.is_ready()
+                                let r2 = handle.is_ready()
+                                let r3 = handle.is_ready()
+                                Outcome.completed("${r1}:${r2}:${r3}")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    Outcome.Failed {
+                                        failure: temporal.Failure {
+                                            message: move message,
+                                            source: move source,
+                                            stack_trace: move stack_trace,
+                                            encoded_attributes: move encoded_attributes,
+                                            cause: move cause,
+                                            info: move info,
+                                        },
+                                    },
+                                err => Outcome.PayloadFailed { error: move err },
+                            }
+                            driver.finish(move outcome)
+                        }
+                        CarrierDriver.release(move driver)
+                    }
+                }
+            }
+            defer carrier.join_ok()
+            defer Engine.close(move engine)
+
+            // Turn 1: schedules local activity (seq 1) and gate timer (seq 1).
+            let c1 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-obs",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "ObsLocalWf",
+                        workflow_id: "wf-p3-4-obs",
+                        arguments: [],
+                        randomness_seed: 1,
+                        headers: Map.new(),
+                    },
+                ],
+            })
+            let .Successful { commands: cmds1, .. } = move c1 else {
+                assert false
+                return
+            }
+            assert cmds1.len() == 2
+            assert cmds1[0] is .ScheduleLocalActivity { seq: 1, .. }
+            assert cmds1[1] is .StartTimer { seq: 1, .. }
+
+            // Turn 2: deliver Backoff for local activity AND fire gate timer so workflow
+            // inspects handle.is_ready() three times and completes without parking.
+            let c2 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-obs",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [
+                    .ResolveActivity {
+                        seq: 1,
+                        result: .Backoff {
+                            attempt: 2,
+                            backoff_duration_ms: 5_000,
+                            original_schedule_time_ms: 1_000,
+                        },
+                    },
+                    .FireTimer { seq: 1 },
+                ],
+            })
+            let .Successful { commands: cmds2, .. } = move c2 else {
+                assert false
+                return
+            }
+            // Zero StartTimer commands emitted — only CompleteWorkflowExecution!
+            assert cmds2.len() == 1
+            let .CompleteWorkflowExecution { result } = cmds2[0].clone() else {
+                assert false
+                return
+            }
+            let out = temporal.DataConverter.default().from_payload<str>(.Unspecified, result)?
+            assert out == "false:false:false"
+        }
+    }
+}
+
+test "p3_4 local readiness wait condition progresses" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (st, wrx, ttx, driver) = session.split()
+                    let vst = driver.share_state()
+                    provide { Workflow.Live(move st, move wrx, move ttx), View.Live(move vst) } {
+                        if driver.await_initialize() {
+                            let outcome = try {
+                                let handle = p3_4_start_local_probe()?
+                                wait_condition { => handle.is_ready() }?
+                                let out = handle.result()?
+                                Outcome.completed(out)
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    Outcome.Failed {
+                                        failure: temporal.Failure {
+                                            message: move message,
+                                            source: move source,
+                                            stack_trace: move stack_trace,
+                                            encoded_attributes: move encoded_attributes,
+                                            cause: move cause,
+                                            info: move info,
+                                        },
+                                    },
+                                err => Outcome.PayloadFailed { error: move err },
+                            }
+                            driver.finish(move outcome)
+                        }
+                        CarrierDriver.release(move driver)
+                    }
+                }
+            }
+            defer carrier.join_ok()
+            defer Engine.close(move engine)
+
+            // Turn 1: initial local activity attempt (seq 1).
+            let c1 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-wc",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "WaitCondLocalWf",
+                        workflow_id: "wf-p3-4-wc",
+                        arguments: [],
+                        randomness_seed: 2,
+                        headers: Map.new(),
+                    },
+                ],
+            })
+            let .Successful { commands: cmds1, .. } = move c1 else {
+                assert false
+                return
+            }
+            assert cmds1.len() == 1
+            assert cmds1[0] is .ScheduleLocalActivity { seq: 1, attempt: 1, .. }
+
+            // Turn 2: Backoff arrives -> predicate returns false -> scheduler emits backoff timer ONCE.
+            let c2 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-wc",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [
+                    .ResolveActivity {
+                        seq: 1,
+                        result: .Backoff {
+                            attempt: 2,
+                            backoff_duration_ms: 3_000,
+                            original_schedule_time_ms: 1_000,
+                        },
+                    },
+                ],
+            })
+            let .Successful { commands: cmds2, .. } = move c2 else {
+                assert false
+                return
+            }
+            assert cmds2.len() == 1
+            let .StartTimer { seq: timer_seq, start_to_fire_timeout_ms: 3_000, .. } = cmds2[0].clone() else {
+                assert false
+                return
+            }
+
+            // Turn 3: unrelated empty activation while backoff timer is still pending emits ZERO commands.
+            let c3 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-wc",
+                timestamp_ms: 3_000,
+                is_replaying: false,
+                jobs: [],
+            })
+            let .Successful { commands: cmds3, .. } = move c3 else {
+                assert false
+                return
+            }
+            assert cmds3.is_empty()
+
+            // Turn 4: backoff timer fires -> scheduler emits attempt 2 ONCE.
+            let c4 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-wc",
+                timestamp_ms: 5_000,
+                is_replaying: false,
+                jobs: [.FireTimer { seq: timer_seq }],
+            })
+            let .Successful { commands: cmds4, .. } = move c4 else {
+                assert false
+                return
+            }
+            assert cmds4.len() == 1
+            let .ScheduleLocalActivity { seq: retry_seq, attempt: 2, .. } = cmds4[0].clone() else {
+                assert false
+                return
+            }
+
+            // Turn 5: attempt 2 completes -> wait_condition returns true -> workflow completes.
+            let c5 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-wc",
+                timestamp_ms: 6_000,
+                is_replaying: false,
+                jobs: [
+                    .ResolveActivity {
+                        seq: retry_seq,
+                        result: .Completed { result: temporal.Payload.from_json("retried-ok") },
+                    },
+                ],
+            })
+            let .Successful { commands: cmds5, .. } = move c5 else {
+                assert false
+                return
+            }
+            assert cmds5.len() == 1
+            let .CompleteWorkflowExecution { result } = cmds5[0].clone() else {
+                assert false
+                return
+            }
+            let out = temporal.DataConverter.default().from_payload<str>(.Unspecified, result)?
+            assert out == "retried-ok"
+        }
+    }
+}
+
+test "p3_4 local result join and select retain backoff" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (st, wrx, ttx, driver) = session.split()
+                    let vst = driver.share_state()
+                    provide { Workflow.Live(move st, move wrx, move ttx), View.Live(move vst) } {
+                        if driver.await_initialize() {
+                            let outcome = try {
+                                // 1. join2 with a local activity that backs off once + an immediate timer.
+                                let la1 = p3_4_start_local_probe()?
+                                let t1 = start_timer(std.time.seconds(1))
+                                let (r1, _) = join2<str, (), LocalActivityHandle<str>, TimerHandle>(la1, t1)?
+
+                                // 2. select2 with a local activity that backs off once vs a slower timer.
+                                let la2 = p3_4_start_local_probe()?
+                                let t2 = start_timer(std.time.seconds(60))
+                                let r2 = match select2<str, (), LocalActivityHandle<str>, TimerHandle>(la2, t2)? {
+                                    .First(v) => move v,
+                                    .Second(_) => "timer-won",
+                                }
+                                Outcome.completed("${r1}|${r2}")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    Outcome.Failed {
+                                        failure: temporal.Failure {
+                                            message: move message,
+                                            source: move source,
+                                            stack_trace: move stack_trace,
+                                            encoded_attributes: move encoded_attributes,
+                                            cause: move cause,
+                                            info: move info,
+                                        },
+                                    },
+                                err => Outcome.PayloadFailed { error: move err },
+                            }
+                            driver.finish(move outcome)
+                        }
+                        CarrierDriver.release(move driver)
+                    }
+                }
+            }
+            defer carrier.join_ok()
+            defer Engine.close(move engine)
+
+            // Turn 1: la1 (seq 1) + t1 (seq 1).
+            let c1 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-js",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "JoinSelectLocalWf",
+                        workflow_id: "wf-p3-4-js",
+                        arguments: [],
+                        randomness_seed: 3,
+                        headers: Map.new(),
+                    },
+                ],
+            })
+            assert c1 is .Successful { .. }
+
+            // Turn 2: la1 backs off, t1 fires -> emits backoff timer (seq 2).
+            let c2 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-js",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [
+                    .ResolveActivity {
+                        seq: 1,
+                        result: .Backoff {
+                            attempt: 2,
+                            backoff_duration_ms: 1_000,
+                            original_schedule_time_ms: 1_000,
+                        },
+                    },
+                    .FireTimer { seq: 1 },
+                ],
+            })
+            let .Successful { commands: cmds2, .. } = move c2 else {
+                assert false
+                return
+            }
+            let .StartTimer { seq: backoff1_seq, .. } = cmds2[0].clone() else {
+                assert false
+                return
+            }
+
+            // Turn 3: backoff1 fires -> schedules la1 attempt 2 (seq 2).
+            let c3 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-js",
+                timestamp_ms: 3_000,
+                is_replaying: false,
+                jobs: [.FireTimer { seq: backoff1_seq }],
+            })
+            let .Successful { commands: cmds3, .. } = move c3 else {
+                assert false
+                return
+            }
+            let .ScheduleLocalActivity { seq: la1_retry_seq, attempt: 2, .. } = cmds3[0].clone() else {
+                assert false
+                return
+            }
+
+            // Turn 4: la1 attempt 2 completes -> starts la2 (seq 3) and t2 (seq 3).
+            let c4 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-js",
+                timestamp_ms: 4_000,
+                is_replaying: false,
+                jobs: [
+                    .ResolveActivity {
+                        seq: la1_retry_seq,
+                        result: .Completed { result: temporal.Payload.from_json("join-ok") },
+                    },
+                ],
+            })
+            let .Successful { commands: cmds4, .. } = move c4 else {
+                assert false
+                return
+            }
+            let .ScheduleLocalActivity { seq: la2_seq, .. } = cmds4[0].clone() else {
+                assert false
+                return
+            }
+
+            // Turn 5: la2 backs off -> select2 emits backoff timer.
+            let c5 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-js",
+                timestamp_ms: 5_000,
+                is_replaying: false,
+                jobs: [
+                    .ResolveActivity {
+                        seq: la2_seq,
+                        result: .Backoff {
+                            attempt: 2,
+                            backoff_duration_ms: 1_000,
+                            original_schedule_time_ms: 4_000,
+                        },
+                    },
+                ],
+            })
+            let .Successful { commands: cmds5, .. } = move c5 else {
+                assert false
+                return
+            }
+            let .StartTimer { seq: backoff2_seq, .. } = cmds5[0].clone() else {
+                assert false
+                return
+            }
+
+            // Turn 6: backoff2 fires -> schedules la2 attempt 2.
+            let c6 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-js",
+                timestamp_ms: 6_000,
+                is_replaying: false,
+                jobs: [.FireTimer { seq: backoff2_seq }],
+            })
+            let .Successful { commands: cmds6, .. } = move c6 else {
+                assert false
+                return
+            }
+            let .ScheduleLocalActivity { seq: la2_retry_seq, attempt: 2, .. } = cmds6[0].clone() else {
+                assert false
+                return
+            }
+
+            // Turn 7: la2 attempt 2 completes -> select2 picks First and workflow completes.
+            let c7 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-p3-4-js",
+                timestamp_ms: 7_000,
+                is_replaying: false,
+                jobs: [
+                    .ResolveActivity {
+                        seq: la2_retry_seq,
+                        result: .Completed { result: temporal.Payload.from_json("select-ok") },
+                    },
+                ],
+            })
+            let .Successful { commands: cmds7, .. } = move c7 else {
+                assert false
+                return
+            }
+            let .CompleteWorkflowExecution { result } = cmds7[0].clone() else {
+                assert false
+                return
+            }
+            let out = temporal.DataConverter.default().from_payload<str>(.Unspecified, result)?
+            assert out == "join-ok|select-ok"
+        }
+    }
+}

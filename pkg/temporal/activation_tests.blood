@@ -1,0 +1,858 @@
+/// Unit tests and shared private helpers for `temporal.activation`.
+namespace temporal.activation
+
+priv fn sample_schedule_activity(
+    seq: u32,
+    cancellation_type: ActivityCancellationType,
+) -> WorkflowCommand {
+    WorkflowCommand.ScheduleActivity {
+        seq,
+        activity_id: "act-$seq",
+        activity_type: "charge_card",
+        task_queue: "payments",
+        arguments: [temporal.Payload.json_raw("42")],
+        headers: Map.new(),
+        schedule_to_close_timeout_ms: 30_000,
+        schedule_to_start_timeout_ms: 5_000,
+        start_to_close_timeout_ms: 10_000,
+        heartbeat_timeout_ms: 2_000,
+        retry_policy: .Some(temporal.RetryPolicy.default()),
+        do_not_eagerly_execute: false,
+        cancellation_type,
+    }
+}
+
+priv fn expect_command_after_terminal(
+    mut ledger: ActivationLedger,
+    command: WorkflowCommand,
+) -> bool fails { LedgerError } {
+    try {
+        ledger.record_command(command)?
+        false
+    } catch {
+        LedgerError.CommandAfterTerminal { .. } => true,
+        _ => ?,
+    }
+}
+
+priv fn expect_invalid_transition_record(
+    mut ledger: ActivationLedger,
+    command: WorkflowCommand,
+) -> bool fails { LedgerError } {
+    try {
+        ledger.record_command(command)?
+        false
+    } catch {
+        LedgerError.InvalidTransition { .. } => true,
+        _ => ?,
+    }
+}
+
+priv fn expect_invalid_transition_resolve(
+    mut ledger: ActivationLedger,
+    seq: u32,
+    resolution: ActivityResolution,
+) -> bool fails { LedgerError } {
+    try {
+        ledger.apply_resolve_activity(seq, resolution)?
+        false
+    } catch {
+        LedgerError.InvalidTransition { .. } => true,
+        _ => ?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unit tests
+// ---------------------------------------------------------------------------
+
+test "ir types construct with defaults and command kind mapping" {
+    let init_job = ActivationJob.InitializeWorkflow {
+        workflow_type: "order_workflow",
+        workflow_id: "wf-1",
+        arguments: [temporal.Payload.null()],
+        randomness_seed: 99,
+        headers: Map.new(),
+    }
+    let activation = WorkflowActivation {
+        run_id: "run-1",
+        timestamp_ms: 1_700_000_000_000,
+        is_replaying: false,
+        jobs: [
+            move init_job,
+            ActivationJob.FireTimer { seq: 1 },
+            ActivationJob.ResolveActivity {
+                seq: 1,
+                result: ActivityResolution.Completed { result: temporal.Payload.null() },
+            },
+            ActivationJob.ResolveActivity {
+                seq: 2,
+                result: ActivityResolution.Failed {
+                    failure: temporal.Failure.application("boom", "Boom"),
+                },
+            },
+            ActivationJob.ResolveActivity {
+                seq: 3,
+                result: ActivityResolution.Cancelled {
+                    failure: temporal.Failure.canceled("canceled"),
+                },
+            },
+            ActivationJob.ResolveActivity {
+                seq: 4,
+                result: ActivityResolution.Backoff {
+                    attempt: 2,
+                    backoff_duration_ms: 500,
+                    original_schedule_time_ms: 1_700_000_000_000,
+                },
+            },
+            ActivationJob.SignalWorkflow {
+                signal_name: "approve",
+                input: [],
+            },
+            ActivationJob.QueryWorkflow {
+                query_id: "q-1",
+                query_type: "status",
+                arguments: [],
+            },
+            ActivationJob.DoUpdate {
+                id: "u-1",
+                protocol_instance_id: "proto-1",
+                name: "set_amount",
+                input: [],
+            },
+            ActivationJob.CancelWorkflow {},
+            ActivationJob.UpdateRandomSeed { randomness_seed: 100 },
+            ActivationJob.NotifyHasPatch { patch_id: "v2" },
+            ActivationJob.RemoveFromCache {},
+            ActivationJob.RemoveFromCache { message: "full", reason: .CacheFull },
+        ],
+    }
+    assert activation.history_length == 0
+    assert activation.jobs.len() == 14
+
+    let commands: Vec<WorkflowCommand> = [
+        WorkflowCommand.StartTimer { seq: 1, start_to_fire_timeout_ms: 1_000 },
+        WorkflowCommand.CancelTimer { seq: 1 },
+        sample_schedule_activity(1, .TryCancel),
+        WorkflowCommand.RequestCancelActivity { seq: 1 },
+        WorkflowCommand.SetPatchMarker { patch_id: "v2", deprecated: false },
+        WorkflowCommand.RespondToQuery {
+            query_id: "q-1",
+            result: QueryResult.Succeeded { response: temporal.Payload.null() },
+        },
+        WorkflowCommand.RespondToQuery {
+            query_id: "q-2",
+            result: QueryResult.Failed { failure: temporal.Failure.application("bad query", "QueryErr") },
+        },
+        WorkflowCommand.UpdateResponse {
+            protocol_instance_id: "proto-1",
+            response: UpdateOutcome.Accepted,
+        },
+        WorkflowCommand.UpdateResponse {
+            protocol_instance_id: "proto-2",
+            response: UpdateOutcome.Rejected {
+                failure: temporal.Failure.application("denied", "UpdateDenied"),
+            },
+        },
+        WorkflowCommand.UpdateResponse {
+            protocol_instance_id: "proto-1",
+            response: UpdateOutcome.Completed { result: temporal.Payload.null() },
+        },
+        WorkflowCommand.CompleteWorkflowExecution { result: temporal.Payload.null() },
+        WorkflowCommand.FailWorkflowExecution {
+            failure: temporal.Failure.application("wf err", "WfErr"),
+        },
+        WorkflowCommand.CancelWorkflowExecution,
+    ]
+    assert commands[0].kind() == .StartTimer
+    assert commands[1].kind() == .CancelTimer
+    assert commands[2].kind() == .ScheduleActivity
+    assert commands[3].kind() == .RequestCancelActivity
+    assert commands[4].kind() == .SetPatchMarker
+    assert commands[5].kind() == .RespondToQuery
+    assert commands[6].kind() == .RespondToQuery
+    assert commands[7].kind() == .UpdateResponse
+    assert commands[8].kind() == .UpdateResponse
+    assert commands[9].kind() == .UpdateResponse
+    assert commands[10].kind() == .CompleteWorkflowExecution
+    assert commands[11].kind() == .FailWorkflowExecution
+    assert commands[12].kind() == .CancelWorkflowExecution
+
+    let ok_completion = WorkflowActivationCompletion.Successful {
+        run_id: "run-1",
+        commands: move commands,
+    }
+    let fail_completion = WorkflowActivationCompletion.Failed {
+        run_id: "run-1",
+        failure: temporal.Failure.application("task failed", "TaskErr"),
+    }
+    assert ok_completion != fail_completion
+}
+
+test "sequence allocators are monotonic, 1-based, and independent" {
+    let ledger = ActivationLedger.new()
+    assert ledger.status() == .Running
+    assert !ledger.is_terminal()
+    assert ledger.command_log_len() == 0
+    assert ledger.command_kind_at(0) == .None
+
+    assert ledger.next_timer_seq() == 1
+    assert ledger.next_activity_seq() == 1
+    assert ledger.next_timer_seq() == 2
+    assert ledger.next_timer_seq() == 3
+    assert ledger.next_activity_seq() == 2
+    assert ledger.next_activity_seq() == 3
+}
+
+test "timer lifecycle fire, idempotent cancel, and error boundaries" {
+    let ledger = ActivationLedger.new()
+
+    // Timer 1: Pending -> Fired, then cancel is idempotent no-op returning false.
+    let t1 = ledger.next_timer_seq()
+    assert ledger.timer_state(t1) == .None
+    ledger.record_command(WorkflowCommand.StartTimer { seq: t1, start_to_fire_timeout_ms: 500 })?
+    assert ledger.timer_state(t1) == .Some(.Pending)
+    ledger.apply_fire_timer(t1)?
+    assert ledger.timer_state(t1) == .Some(.Fired)
+    assert !ledger.apply_cancel_timer(t1)
+    assert ledger.timer_state(t1) == .Some(.Fired)
+
+    // Firing already fired timer fails InvalidTransition.
+    assert try {
+        ledger.apply_fire_timer(t1)?
+        false
+    } catch {
+        LedgerError.InvalidTransition { .. } => true,
+        _ => ?,
+    }
+    assert expect_invalid_transition_record(mut ledger, WorkflowCommand.CancelTimer { seq: t1 })?
+
+    // Timer 2: Pending -> apply_cancel_timer returns true once, then false; CancelTimer records once.
+    let t2 = ledger.next_timer_seq()
+    ledger.record_command(WorkflowCommand.StartTimer { seq: t2, start_to_fire_timeout_ms: 1_000 })?
+    assert ledger.apply_cancel_timer(t2)
+    assert ledger.timer_state(t2) == .Some(.Canceled)
+    assert !ledger.apply_cancel_timer(t2)
+    ledger.record_command(WorkflowCommand.CancelTimer { seq: t2 })?
+    assert expect_invalid_transition_record(mut ledger, WorkflowCommand.CancelTimer { seq: t2 })?
+
+    // Firing canceled timer fails InvalidTransition.
+    assert try {
+        ledger.apply_fire_timer(t2)?
+        false
+    } catch {
+        LedgerError.InvalidTransition { .. } => true,
+        _ => ?,
+    }
+
+    // Timer 3: direct record_command(CancelTimer) transitions Pending -> Canceled.
+    let t3 = ledger.next_timer_seq()
+    ledger.record_command(WorkflowCommand.StartTimer { seq: t3, start_to_fire_timeout_ms: 2_000 })?
+    ledger.record_command(WorkflowCommand.CancelTimer { seq: t3 })?
+    assert ledger.timer_state(t3) == .Some(.Canceled)
+    assert !ledger.apply_cancel_timer(t3)
+
+    // Unknown timer sequence.
+    assert !ledger.apply_cancel_timer(999)
+    assert try {
+        ledger.apply_fire_timer(999)?
+        false
+    } catch {
+        LedgerError.UnknownSequence { family, seq } => family == "timer" && seq == 999,
+        _ => ?,
+    }
+    assert try {
+        ledger.record_command(WorkflowCommand.CancelTimer { seq: 999 })?
+        false
+    } catch {
+        LedgerError.UnknownSequence { family, seq } => family == "timer" && seq == 999,
+        _ => ?,
+    }
+}
+
+test "activity lifecycle covers TryCancel, WaitCancellationCompleted, and Abandon" {
+    let ledger = ActivationLedger.new()
+    let noop = ActivityCancelDecision { emit_cancel_command: false, resolve_locally: false }
+
+    // Activity 1: TryCancel -> Backoff keeps Pending -> Cancel emits command -> Resolve Cancelled.
+    let a1 = ledger.next_activity_seq()
+    ledger.record_command(sample_schedule_activity(a1, .TryCancel))?
+    assert ledger.activity_state(a1) == .Some(.Pending)
+    ledger.apply_resolve_activity(
+        a1,
+        ActivityResolution.Backoff {
+            attempt: 1,
+            backoff_duration_ms: 100,
+            original_schedule_time_ms: 1_000,
+        },
+    )?
+    assert ledger.activity_state(a1) == .Some(.Pending)
+
+    let d1 = ledger.apply_cancel_activity(a1)
+    assert d1 == ActivityCancelDecision { emit_cancel_command: true, resolve_locally: false }
+    assert ledger.activity_state(a1) == .Some(.CancelRequested)
+    ledger.record_command(WorkflowCommand.RequestCancelActivity { seq: a1 })?
+    // Second cancel request is idempotent no-op on apply_cancel_activity and rejected as duplicate command.
+    assert ledger.apply_cancel_activity(a1) == noop
+    assert expect_invalid_transition_record(
+        mut ledger,
+        WorkflowCommand.RequestCancelActivity { seq: a1 },
+    )?
+    ledger.apply_resolve_activity(
+        a1,
+        ActivityResolution.Cancelled { failure: temporal.Failure.canceled("act canceled") },
+    )?
+    assert ledger.activity_state(a1) == .Some(.Canceled)
+    // Duplicate resolution on non-Abandon Canceled activity fails InvalidTransition.
+    assert expect_invalid_transition_resolve(
+        mut ledger,
+        a1,
+        ActivityResolution.Completed { result: temporal.Payload.null() },
+    )?
+
+    // Activity 2: WaitCancellationCompleted -> CancelRequested -> raced Completed resolution.
+    let a2 = ledger.next_activity_seq()
+    ledger.record_command(sample_schedule_activity(a2, .WaitCancellationCompleted))?
+    let d2 = ledger.apply_cancel_activity(a2)
+    assert d2 == ActivityCancelDecision { emit_cancel_command: true, resolve_locally: false }
+    assert ledger.activity_state(a2) == .Some(.CancelRequested)
+    ledger.record_command(WorkflowCommand.RequestCancelActivity { seq: a2 })?
+    ledger.apply_resolve_activity(
+        a2,
+        ActivityResolution.Completed { result: temporal.Payload.json_raw("ok") },
+    )?
+    assert ledger.activity_state(a2) == .Some(.Completed)
+    assert expect_invalid_transition_resolve(
+        mut ledger,
+        a2,
+        ActivityResolution.Completed { result: temporal.Payload.null() },
+    )?
+
+    // Activity 3: Abandon resolves locally to Canceled without emitting RequestCancelActivity,
+    // absorbs pre-resolution Backoff retries and at most one late terminal ResolveActivity
+    // while preserving Canceled, and rejects any subsequent resolution (including Backoff).
+    let terminal_resolutions: Vec<ActivityResolution> = [
+        ActivityResolution.Completed { result: temporal.Payload.null() },
+        ActivityResolution.Failed { failure: temporal.Failure.application("late", "Late") },
+        ActivityResolution.Cancelled { failure: temporal.Failure.canceled("late cancel") },
+    ]
+    let all_resolutions: Vec<ActivityResolution> = [
+        ActivityResolution.Completed { result: temporal.Payload.null() },
+        ActivityResolution.Failed { failure: temporal.Failure.application("dup", "Dup") },
+        ActivityResolution.Cancelled { failure: temporal.Failure.canceled("dup cancel") },
+        ActivityResolution.Backoff {
+            attempt: 3,
+            backoff_duration_ms: 100,
+            original_schedule_time_ms: 1_000,
+        },
+    ]
+    for i in 0..terminal_resolutions.len() {
+        let a3 = ledger.next_activity_seq()
+        ledger.record_command(sample_schedule_activity(a3, .Abandon))?
+        let d3 = ledger.apply_cancel_activity(a3)
+        assert d3 == ActivityCancelDecision { emit_cancel_command: false, resolve_locally: true }
+        assert ledger.activity_state(a3) == .Some(.Canceled)
+        assert ledger.apply_cancel_activity(a3) == noop
+        // Multiple pre-resolution Backoff retries are absorbed while preserving Canceled.
+        ledger.apply_resolve_activity(
+            a3,
+            ActivityResolution.Backoff {
+                attempt: 1,
+                backoff_duration_ms: 50,
+                original_schedule_time_ms: 1_000,
+            },
+        )?
+        ledger.apply_resolve_activity(
+            a3,
+            ActivityResolution.Backoff {
+                attempt: 2,
+                backoff_duration_ms: 100,
+                original_schedule_time_ms: 1_000,
+            },
+        )?
+        assert ledger.activity_state(a3) == .Some(.Canceled)
+        // Exactly one late terminal resolution is absorbed while preserving Canceled.
+        ledger.apply_resolve_activity(a3, terminal_resolutions[i])?
+        assert ledger.activity_state(a3) == .Some(.Canceled)
+        // Any subsequent resolution (terminal or Backoff) fails InvalidTransition.
+        for j in 0..all_resolutions.len() {
+            assert expect_invalid_transition_resolve(mut ledger, a3, all_resolutions[j])?
+            assert ledger.activity_state(a3) == .Some(.Canceled)
+        }
+        assert expect_invalid_transition_record(
+            mut ledger,
+            WorkflowCommand.RequestCancelActivity { seq: a3 },
+        )?
+    }
+
+    // Activity 4: Abandon rejects explicit RequestCancelActivity command, and once server-resolved
+    // (Completed or Cancelled without local abandon) rejects any duplicate ResolveActivity.
+    let a4 = ledger.next_activity_seq()
+    ledger.record_command(sample_schedule_activity(a4, .Abandon))?
+    assert expect_invalid_transition_record(
+        mut ledger,
+        WorkflowCommand.RequestCancelActivity { seq: a4 },
+    )?
+    ledger.apply_resolve_activity(
+        a4,
+        ActivityResolution.Completed { result: temporal.Payload.null() },
+    )?
+    assert ledger.activity_state(a4) == .Some(.Completed)
+    assert expect_invalid_transition_resolve(
+        mut ledger,
+        a4,
+        ActivityResolution.Completed { result: temporal.Payload.null() },
+    )?
+
+    let a4_server_canceled = ledger.next_activity_seq()
+    ledger.record_command(sample_schedule_activity(a4_server_canceled, .Abandon))?
+    ledger.apply_resolve_activity(
+        a4_server_canceled,
+        ActivityResolution.Cancelled { failure: temporal.Failure.canceled("server canceled") },
+    )?
+    assert ledger.activity_state(a4_server_canceled) == .Some(.Canceled)
+    assert ledger.apply_cancel_activity(a4_server_canceled) == noop
+    for j in 0..all_resolutions.len() {
+        assert expect_invalid_transition_resolve(mut ledger, a4_server_canceled, all_resolutions[j])?
+        assert ledger.activity_state(a4_server_canceled) == .Some(.Canceled)
+    }
+
+    // Activity 5: Failed terminal resolution rejects further cancellation or resolution.
+    let a5 = ledger.next_activity_seq()
+    ledger.record_command(sample_schedule_activity(a5, .TryCancel))?
+    ledger.apply_resolve_activity(
+        a5,
+        ActivityResolution.Failed { failure: temporal.Failure.application("err", "Err") },
+    )?
+    assert ledger.activity_state(a5) == .Some(.Failed)
+    assert ledger.apply_cancel_activity(a5) == noop
+    assert expect_invalid_transition_record(
+        mut ledger,
+        WorkflowCommand.RequestCancelActivity { seq: a5 },
+    )?
+    assert expect_invalid_transition_resolve(
+        mut ledger,
+        a5,
+        ActivityResolution.Failed { failure: temporal.Failure.application("err2", "Err2") },
+    )?
+
+    // Activity 6: Direct RequestCancelActivity from Pending + Backoff preserves CancelRequested.
+    let a6 = ledger.next_activity_seq()
+    ledger.record_command(sample_schedule_activity(a6, .TryCancel))?
+    ledger.record_command(WorkflowCommand.RequestCancelActivity { seq: a6 })?
+    assert ledger.activity_state(a6) == .Some(.CancelRequested)
+    assert ledger.apply_cancel_activity(a6) == noop
+    ledger.apply_resolve_activity(
+        a6,
+        ActivityResolution.Backoff {
+            attempt: 2,
+            backoff_duration_ms: 250,
+            original_schedule_time_ms: 2_000,
+        },
+    )?
+    assert ledger.activity_state(a6) == .Some(.CancelRequested)
+    ledger.apply_resolve_activity(
+        a6,
+        ActivityResolution.Cancelled { failure: temporal.Failure.canceled("done") },
+    )?
+    assert ledger.activity_state(a6) == .Some(.Canceled)
+    assert expect_invalid_transition_record(
+        mut ledger,
+        WorkflowCommand.RequestCancelActivity { seq: a6 },
+    )?
+
+    // Unknown activity sequence.
+    assert ledger.apply_cancel_activity(999) == noop
+    assert try {
+        ledger.apply_resolve_activity(
+            999,
+            ActivityResolution.Completed { result: temporal.Payload.null() },
+        )?
+        false
+    } catch {
+        LedgerError.UnknownSequence { family, seq } => family == "activity" && seq == 999,
+        _ => ?,
+    }
+    assert try {
+        ledger.record_command(WorkflowCommand.RequestCancelActivity { seq: 999 })?
+        false
+    } catch {
+        LedgerError.UnknownSequence { family, seq } => family == "activity" && seq == 999,
+        _ => ?,
+    }
+}
+
+test "update lifecycle validates transitions and guards terminal updates" {
+    let ledger = ActivationLedger.new()
+    assert ledger.update_state("u1") == .None
+
+    // Validator-enabled update: PendingValidation -> Accepted -> Completed.
+    ledger.apply_do_update("u1", true)?
+    assert ledger.update_state("u1") == .Some(.PendingValidation)
+
+    // Cannot complete before accepting.
+    assert expect_invalid_transition_record(
+        mut ledger,
+        WorkflowCommand.UpdateResponse {
+            protocol_instance_id: "u1",
+            response: UpdateOutcome.Completed { result: temporal.Payload.null() },
+        },
+    )?
+
+    ledger.record_command(WorkflowCommand.UpdateResponse {
+        protocol_instance_id: "u1",
+        response: UpdateOutcome.Accepted,
+    })?
+    assert ledger.update_state("u1") == .Some(.Accepted)
+
+    // Cannot accept twice.
+    assert expect_invalid_transition_record(
+        mut ledger,
+        WorkflowCommand.UpdateResponse {
+            protocol_instance_id: "u1",
+            response: UpdateOutcome.Accepted,
+        },
+    )?
+
+    ledger.record_command(WorkflowCommand.UpdateResponse {
+        protocol_instance_id: "u1",
+        response: UpdateOutcome.Completed { result: temporal.Payload.null() },
+    })?
+    assert ledger.update_state("u1") == .Some(.Completed)
+
+    // Terminal Completed update rejects further transitions.
+    assert expect_invalid_transition_record(
+        mut ledger,
+        WorkflowCommand.UpdateResponse {
+            protocol_instance_id: "u1",
+            response: UpdateOutcome.Rejected {
+                failure: temporal.Failure.application("late", "Late"),
+            },
+        },
+    )?
+
+    // Validator-enabled update rejected immediately.
+    ledger.apply_do_update("u2", true)?
+    ledger.record_command(WorkflowCommand.UpdateResponse {
+        protocol_instance_id: "u2",
+        response: UpdateOutcome.Rejected {
+            failure: temporal.Failure.application("invalid", "Validation"),
+        },
+    })?
+    assert ledger.update_state("u2") == .Some(.Rejected)
+    assert expect_invalid_transition_record(
+        mut ledger,
+        WorkflowCommand.UpdateResponse {
+            protocol_instance_id: "u2",
+            response: UpdateOutcome.Completed { result: temporal.Payload.null() },
+        },
+    )?
+
+    // Validator-skipped update on replay starts Accepted, rejects Completed before Accepted,
+    // permits one Accepted response, rejects duplicates, and keeps command log indices aligned.
+    let live_ledger = ActivationLedger.new()
+    live_ledger.apply_do_update("u-replay", true)?
+    let accept_cmd = WorkflowCommand.UpdateResponse {
+        protocol_instance_id: "u-replay",
+        response: UpdateOutcome.Accepted,
+    }
+    let complete_cmd = WorkflowCommand.UpdateResponse {
+        protocol_instance_id: "u-replay",
+        response: UpdateOutcome.Completed { result: temporal.Payload.json_raw("ok") },
+    }
+    let follow_timer = WorkflowCommand.StartTimer {
+        seq: live_ledger.next_timer_seq(),
+        start_to_fire_timeout_ms: 500,
+    }
+    live_ledger.record_command(accept_cmd)?
+    live_ledger.record_command(complete_cmd)?
+    live_ledger.record_command(follow_timer)?
+
+    let replay_ledger = ActivationLedger.new()
+    replay_ledger.apply_do_update("u-replay", false)?
+    assert replay_ledger.update_state("u-replay") == .Some(.Accepted)
+    assert expect_invalid_transition_record(mut replay_ledger, complete_cmd)?
+    assert replay_ledger.update_state("u-replay") == .Some(.Accepted)
+    replay_ledger.record_command(accept_cmd)?
+    assert replay_ledger.update_state("u-replay") == .Some(.Accepted)
+    assert expect_invalid_transition_record(mut replay_ledger, accept_cmd)?
+    replay_ledger.record_command(complete_cmd)?
+    assert replay_ledger.update_state("u-replay") == .Some(.Completed)
+    assert expect_invalid_transition_record(mut replay_ledger, accept_cmd)?
+    let replay_timer = WorkflowCommand.StartTimer {
+        seq: replay_ledger.next_timer_seq(),
+        start_to_fire_timeout_ms: 500,
+    }
+    replay_ledger.record_command(replay_timer)?
+
+    assert replay_ledger.command_log_len() == live_ledger.command_log_len()
+    live_ledger.verify_replay_command(0, accept_cmd)?
+    live_ledger.verify_replay_command(1, complete_cmd)?
+    live_ledger.verify_replay_command(2, replay_timer)?
+
+    // Validator-skipped update on replay rejects direct Rejected before Accepted, accepts once
+    // then rejects in handler, aligns command_log with live execution, and blocks duplicate Accepted.
+    let live_reject_ledger = ActivationLedger.new()
+    live_reject_ledger.apply_do_update("u5", true)?
+    let u5_accept = WorkflowCommand.UpdateResponse {
+        protocol_instance_id: "u5",
+        response: UpdateOutcome.Accepted,
+    }
+    let u5_reject = WorkflowCommand.UpdateResponse {
+        protocol_instance_id: "u5",
+        response: UpdateOutcome.Rejected {
+            failure: temporal.Failure.application("handler err", "HandlerErr"),
+        },
+    }
+    let u5_live_timer = WorkflowCommand.StartTimer {
+        seq: live_reject_ledger.next_timer_seq(),
+        start_to_fire_timeout_ms: 250,
+    }
+    live_reject_ledger.record_command(u5_accept)?
+    live_reject_ledger.record_command(u5_reject)?
+    live_reject_ledger.record_command(u5_live_timer)?
+
+    let replay_reject_ledger = ActivationLedger.new()
+    replay_reject_ledger.apply_do_update("u5", false)?
+    assert replay_reject_ledger.update_state("u5") == .Some(.Accepted)
+    assert expect_invalid_transition_record(mut replay_reject_ledger, u5_reject)?
+    assert replay_reject_ledger.update_state("u5") == .Some(.Accepted)
+    replay_reject_ledger.record_command(u5_accept)?
+    assert expect_invalid_transition_record(mut replay_reject_ledger, u5_accept)?
+    replay_reject_ledger.record_command(u5_reject)?
+    assert replay_reject_ledger.update_state("u5") == .Some(.Rejected)
+    let u5_replay_timer = WorkflowCommand.StartTimer {
+        seq: replay_reject_ledger.next_timer_seq(),
+        start_to_fire_timeout_ms: 250,
+    }
+    replay_reject_ledger.record_command(u5_replay_timer)?
+    assert replay_reject_ledger.command_log_len() == live_reject_ledger.command_log_len()
+    live_reject_ledger.verify_replay_command(0, u5_accept)?
+    live_reject_ledger.verify_replay_command(1, u5_reject)?
+    live_reject_ledger.verify_replay_command(2, u5_replay_timer)?
+
+    // Duplicate update id fails InvalidTransition.
+    assert try {
+        ledger.apply_do_update("u1", true)?
+        false
+    } catch {
+        LedgerError.InvalidTransition { .. } => true,
+        _ => ?,
+    }
+
+    // Unknown update id fails InvalidTransition.
+    assert expect_invalid_transition_record(
+        mut ledger,
+        WorkflowCommand.UpdateResponse {
+            protocol_instance_id: "missing",
+            response: UpdateOutcome.Accepted,
+        },
+    )?
+}
+
+test "duplicate StartTimer and ScheduleActivity sequences fail with DuplicateSequence" {
+    let ledger = ActivationLedger.new()
+    ledger.record_command(WorkflowCommand.StartTimer { seq: 1, start_to_fire_timeout_ms: 100 })?
+    ledger.record_command(sample_schedule_activity(1, .TryCancel))?
+    let before_len = ledger.command_log_len()
+
+    assert try {
+        ledger.record_command(WorkflowCommand.StartTimer { seq: 1, start_to_fire_timeout_ms: 200 })?
+        false
+    } catch {
+        LedgerError.DuplicateSequence { family, seq } => family == "timer" && seq == 1,
+        _ => ?,
+    }
+
+    assert try {
+        ledger.record_command(sample_schedule_activity(1, .Abandon))?
+        false
+    } catch {
+        LedgerError.DuplicateSequence { family, seq } => family == "activity" && seq == 1,
+        _ => ?,
+    }
+    assert ledger.command_log_len() == before_len
+}
+
+test "terminal workflow blocks non-query commands while allowing RespondToQuery until eviction" {
+    let terminal_commands: Vec<WorkflowCommand> = [
+        WorkflowCommand.CompleteWorkflowExecution { result: temporal.Payload.null() },
+        WorkflowCommand.FailWorkflowExecution {
+            failure: temporal.Failure.application("failed", "WfFail"),
+        },
+        WorkflowCommand.CancelWorkflowExecution,
+    ]
+    let expected_statuses: Vec<WorkflowStatus> = [.Completed, .Failed, .Canceled]
+
+    for i in 0..terminal_commands.len() {
+        let ledger = ActivationLedger.new()
+        ledger.apply_do_update("u-pending", true)?
+        ledger.record_command(WorkflowCommand.StartTimer { seq: 1, start_to_fire_timeout_ms: 100 })?
+        ledger.record_command(sample_schedule_activity(1, .TryCancel))?
+        ledger.record_command(terminal_commands[i])?
+
+        assert ledger.status() == expected_statuses[i]
+        assert ledger.is_terminal()
+
+        // RespondToQuery is accepted after Completed, Failed, or Canceled (cached-run queries).
+        ledger.record_command(WorkflowCommand.RespondToQuery {
+            query_id: "q-ok",
+            result: QueryResult.Succeeded { response: temporal.Payload.json_raw("1") },
+        })?
+        ledger.record_command(WorkflowCommand.RespondToQuery {
+            query_id: "q-err",
+            result: QueryResult.Failed { failure: temporal.Failure.application("q", "QErr") },
+        })?
+
+        // Non-query commands all fail with CommandAfterTerminal.
+        assert expect_command_after_terminal(
+            mut ledger,
+            WorkflowCommand.StartTimer { seq: 2, start_to_fire_timeout_ms: 100 },
+        )?
+        assert expect_command_after_terminal(mut ledger, WorkflowCommand.CancelTimer { seq: 1 })?
+        assert expect_command_after_terminal(mut ledger, sample_schedule_activity(2, .TryCancel))?
+        assert expect_command_after_terminal(
+            mut ledger,
+            WorkflowCommand.RequestCancelActivity { seq: 1 },
+        )?
+        assert expect_command_after_terminal(
+            mut ledger,
+            WorkflowCommand.SetPatchMarker { patch_id: "p1", deprecated: false },
+        )?
+        assert expect_command_after_terminal(
+            mut ledger,
+            WorkflowCommand.UpdateResponse {
+                protocol_instance_id: "u-pending",
+                response: UpdateOutcome.Accepted,
+            },
+        )?
+        assert expect_command_after_terminal(
+            mut ledger,
+            WorkflowCommand.CompleteWorkflowExecution { result: temporal.Payload.null() },
+        )?
+        assert expect_command_after_terminal(
+            mut ledger,
+            WorkflowCommand.FailWorkflowExecution {
+                failure: temporal.Failure.application("again", "Again"),
+            },
+        )?
+        assert expect_command_after_terminal(mut ledger, WorkflowCommand.CancelWorkflowExecution)?
+
+        // Activation job transitions and local cancel helpers guard against terminal workflows.
+        assert try {
+            ledger.apply_fire_timer(1)?
+            false
+        } catch {
+            LedgerError.InvalidTransition { .. } => true,
+            _ => ?,
+        }
+        assert try {
+            ledger.apply_resolve_activity(
+                1,
+                ActivityResolution.Completed { result: temporal.Payload.null() },
+            )?
+            false
+        } catch {
+            LedgerError.InvalidTransition { .. } => true,
+            _ => ?,
+        }
+        assert try {
+            ledger.apply_do_update("u-after-term", true)?
+            false
+        } catch {
+            LedgerError.InvalidTransition { .. } => true,
+            _ => ?,
+        }
+        assert !ledger.apply_cancel_timer(1)
+        assert ledger.apply_cancel_activity(1) == ActivityCancelDecision {
+            emit_cancel_command: false,
+            resolve_locally: false,
+        }
+
+        // Eviction blocks even RespondToQuery.
+        ledger.apply_remove_from_cache()
+        assert ledger.status() == .Evicted
+        assert ledger.is_terminal()
+        assert expect_command_after_terminal(
+            mut ledger,
+            WorkflowCommand.RespondToQuery {
+                query_id: "q-after-evict",
+                result: QueryResult.Succeeded { response: temporal.Payload.null() },
+            },
+        )?
+    }
+
+    // Direct eviction from Running also transitions to Evicted and blocks RespondToQuery.
+    let running_ledger = ActivationLedger.new()
+    running_ledger.apply_remove_from_cache()
+    assert running_ledger.status() == .Evicted
+    assert running_ledger.is_terminal()
+    assert expect_command_after_terminal(
+        mut running_ledger,
+        WorkflowCommand.RespondToQuery {
+            query_id: "q-evicted-running",
+            result: QueryResult.Succeeded { response: temporal.Payload.null() },
+        },
+    )?
+}
+
+test "verify_replay_command detects kind, sequence, and length non-determinism" {
+    let ledger = ActivationLedger.new()
+    let c0 = WorkflowCommand.SetPatchMarker { patch_id: "p-1", deprecated: false }
+    let c1 = WorkflowCommand.StartTimer { seq: 1, start_to_fire_timeout_ms: 1_000 }
+    let c2 = sample_schedule_activity(1, .TryCancel)
+    let c3 = WorkflowCommand.CancelTimer { seq: 1 }
+    let c4 = WorkflowCommand.CompleteWorkflowExecution { result: temporal.Payload.null() }
+
+    ledger.record_command(c0)?
+    ledger.record_command(c1)?
+    ledger.record_command(c2)?
+    ledger.record_command(c3)?
+    ledger.record_command(c4)?
+
+    assert ledger.command_log_len() == 5
+    assert ledger.command_kind_at(0) == .Some(.SetPatchMarker)
+    assert ledger.command_kind_at(1) == .Some(.StartTimer)
+    assert ledger.command_kind_at(2) == .Some(.ScheduleActivity)
+    assert ledger.command_kind_at(3) == .Some(.CancelTimer)
+    assert ledger.command_kind_at(4) == .Some(.CompleteWorkflowExecution)
+    assert ledger.command_kind_at(5) == .None
+
+    // Exact replay matches.
+    ledger.verify_replay_command(0, c0)?
+    ledger.verify_replay_command(1, c1)?
+    ledger.verify_replay_command(2, c2)?
+    ledger.verify_replay_command(3, c3)?
+    ledger.verify_replay_command(4, c4)?
+
+    // Kind mismatch at index 1.
+    assert try {
+        ledger.verify_replay_command(1, c2)?
+        false
+    } catch {
+        LedgerError.NonDeterminism { .. } => true,
+        _ => ?,
+    }
+
+    // Sequence mismatch at index 1.
+    assert try {
+        ledger.verify_replay_command(
+            1,
+            WorkflowCommand.StartTimer { seq: 2, start_to_fire_timeout_ms: 1_000 },
+        )?
+        false
+    } catch {
+        LedgerError.NonDeterminism { .. } => true,
+        _ => ?,
+    }
+
+    // Extra command past end of recorded log.
+    assert try {
+        ledger.verify_replay_command(5, c4)?
+        false
+    } catch {
+        LedgerError.NonDeterminism { .. } => true,
+        _ => ?,
+    }
+}
+

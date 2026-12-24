@@ -1,0 +1,977 @@
+/// Unit and Engine tests for `@derive(temporal.Workflow)` + `@temporal.Workflow(description: ...)`,
+/// handler descriptions, replay-safe `set_current_details`/`current_details`/`View.current_details`,
+/// read-only callback guards, built-in `"__temporal_workflow_metadata"` and `"__enhanced_stack_trace"`
+/// queries (non-shadowed under `@Query(dynamic: true)` and on stateless/`WorkflowFn`/finished runs),
+/// `UserMetadata` encoding via `DataConverter` + `PayloadCodec` + `PayloadSizeLimits`,
+/// `WorkflowCommand` field 100 wire round-trips, and client `StartWorkflowOptions` field 23 round-trips.
+namespace temporal.workflow
+
+// ============================================================================
+// Test Workflows
+// ============================================================================
+
+priv struct MetaState {
+    pub phase: str = "init"
+    pub notes: Vec<str> = []
+    pub approved: bool = false
+}
+
+@derive(temporal.Workflow)
+@temporal.Workflow(description: "Tracks approval lifecycle with UI metadata")
+pub service MetaOrder {
+    @temporal.Init
+    fn init(order_id: str) -> MetaState
+
+    fn run(state: State<MetaState>, order_id: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+
+    @temporal.Signal(description: "Approve the order and release hold")
+    fn approve(mut state: MetaState, reviewer: str)
+
+    @temporal.Signal(name: "add_note", description: "Attach an audit note")
+    fn note(mut state: MetaState, body: str)
+
+    @temporal.Signal(dynamic: true, description: "Fallback dynamic signal handler")
+    fn on_signal(mut state: MetaState, name: str, args: temporal.Arguments)
+
+    @temporal.Query(description: "Return phase and current UI details")
+    fn snapshot(state: MetaState) -> str
+
+    @temporal.Query(dynamic: true, description: "Fallback dynamic query handler")
+    fn on_query(state: MetaState, name: str, args: temporal.Arguments) -> temporal.PayloadValue
+        fails { temporal.Failure }
+
+    @temporal.Update(validator: "validate_step", description: "Advance phase after delay")
+    fn advance_phase(state: State<MetaState>, next_phase: str) -> str
+        fails { temporal.Failure }
+
+    fn validate_step(state: MetaState, next_phase: str) fails { temporal.Failure }
+
+    @temporal.Update(dynamic: true, description: "Fallback dynamic update handler")
+    fn on_update(mut state: MetaState, name: str, args: temporal.Arguments) -> temporal.PayloadValue
+        fails { temporal.Failure }
+}
+
+priv layer MetaOrderLive: MetaOrder needs { Workflow, View } {
+    fn init(order_id: str) -> MetaState {
+        MetaState { phase: "created:${order_id}", notes: [], approved: false }
+    }
+
+    fn run(state: State<MetaState>, order_id: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+    {
+        set_current_details("## Order ${order_id}\n- Status: **awaiting approval**")
+        assert current_details() == "## Order ${order_id}\n- Status: **awaiting approval**"
+        wait_condition { => state.read { s => s.approved } }?
+        set_current_details("## Order ${order_id}\n- Status: **completed**")
+        state.read { s => "${s.phase}:notes=${s.notes.len()}" }
+    }
+
+    fn approve(mut state: MetaState, reviewer: str) {
+        state.approved = true
+        state.notes.push("approved:${reviewer}")
+    }
+
+    fn note(mut state: MetaState, body: str) {
+        state.notes.push(body.clone())
+    }
+
+    fn on_signal(mut state: MetaState, name: str, _args: temporal.Arguments) {
+        state.notes.push("dyn:${name}")
+    }
+
+    fn snapshot(state: MetaState) -> str {
+        "${state.phase}|${View.current_details()}"
+    }
+
+    fn on_query(_state: MetaState, name: str, _args: temporal.Arguments) -> temporal.PayloadValue
+        fails { temporal.Failure }
+    {
+        temporal.Data.to_payload_value<str>("dyn-query:${name}")
+    }
+
+    fn validate_step(_state: MetaState, next_phase: str) fails { temporal.Failure } {
+        if next_phase.is_empty() {
+            fail temporal.Failure.non_retryable("phase cannot be empty", "InvalidPhase")
+        }
+    }
+
+    fn advance_phase(state: State<MetaState>, next_phase: str) -> str fails { temporal.Failure } {
+        sleep(temporal.duration_from_ms(250))?
+        state.write { mut s => s.phase = next_phase.clone() }
+        set_current_details("## Phase ${next_phase}")
+        next_phase.clone()
+    }
+
+    fn on_update(
+        mut state: MetaState,
+        name: str,
+        _args: temporal.Arguments,
+    ) -> temporal.PayloadValue fails { temporal.Failure } {
+        state.notes.push("dyn-upd:${name}")
+        temporal.Data.to_payload_value<str>("dyn-upd:${name}")
+    }
+}
+
+priv fn serve_meta_order(move session: CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { MetaOrderLive } { MetaOrder.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { MetaOrderLive, MetaOrder.Handlers(wf_st, run_ref) } {
+                    provide { Workflow.WithHandlers(move wh_ref), MetaOrderLive } {
+                        MetaOrder.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@derive(temporal.Workflow)
+pub service BadInitDetails {
+    @temporal.Init
+    fn init() -> u64
+    fn run(_state: State<u64>) -> u64
+}
+
+priv layer BadInitDetailsLive: BadInitDetails needs { Workflow, View } {
+    fn init() -> u64 {
+        set_current_details("illegal in init")
+        1u64
+    }
+    fn run(_state: State<u64>) -> u64 { 1u64 }
+}
+
+priv fn serve_bad_init_details(move session: CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { BadInitDetailsLive } { BadInitDetails.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { BadInitDetailsLive, BadInitDetails.Handlers(wf_st, run_ref) } {
+                    provide { Workflow.WithHandlers(move wh_ref), BadInitDetailsLive } {
+                        BadInitDetails.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@derive(temporal.Workflow)
+pub service BadReadOnlyDetails {
+    @temporal.Init
+    fn init() -> u64
+    fn run(_state: State<u64>) -> u64 fails { temporal.Failure }
+    @temporal.Query
+    fn bad_query(_state: u64) -> str
+    @temporal.Update(validator: "bad_validator")
+    fn guarded_update(_state: State<u64>) -> str
+    fn bad_validator(_state: u64)
+}
+
+priv layer BadReadOnlyDetailsLive: BadReadOnlyDetails needs { Workflow, View } {
+    fn init() -> u64 { 0u64 }
+    fn run(_state: State<u64>) -> u64 fails { temporal.Failure } {
+        set_current_details("initial-safe")
+        sleep(temporal.duration_from_ms(1_000))?
+        1u64
+    }
+    fn bad_query(_state: u64) -> str {
+        set_current_details("mutated-in-query")
+        "ok"
+    }
+    fn bad_validator(_state: u64) { set_current_details("mutated-in-validator") }
+    fn guarded_update(_state: State<u64>) -> str { "done" }
+}
+
+priv fn serve_bad_readonly_details(move session: CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { BadReadOnlyDetailsLive } { BadReadOnlyDetails.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { BadReadOnlyDetailsLive, BadReadOnlyDetails.Handlers(wf_st, run_ref) } {
+                    provide { Workflow.WithHandlers(move wh_ref), BadReadOnlyDetailsLive } {
+                        BadReadOnlyDetails.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@derive(temporal.WorkflowFn)
+pub fn metadata_stateless_fn(name: str) -> str needs { Workflow } fails { temporal.Failure } {
+    set_current_details("Greeting **${name}**")
+    sleep_with_options(
+        temporal.duration_from_ms(500),
+        TimerOptions { summary: "Wait before greeting", details: "Cooling off for ${name}" },
+    )?
+    "hi ${name}"
+}
+
+priv fn serve_user_metadata_session(move session: CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        View.Live(move view_st),
+    } {
+        defer CarrierDriver.release(move driver)
+        if !driver.await_initialize() {
+            return
+        }
+        let _t1 = start_timer_with_options(
+            temporal.duration_from_ms(1_000),
+            TimerOptions { summary: "Retry backoff", details: "Waiting 1s before retry" },
+        )
+        let _t2 = start_timer_with_options(temporal.duration_from_ms(2_000), TimerOptions {})
+        let _a1: Option<ActivityHandle<str>> = try start_activity<str, str, str>(
+            "ChargeCard",
+            "usd-50",
+            ActivityOptions {
+                start_to_close_timeout: temporal.duration_from_ms(5_000),
+                summary: "Charge customer",
+                details: "Card charge with idempotency key",
+            },
+        )
+        let _la1: Option<LocalActivityHandle<str>> = try start_local_activity<str, str, str>(
+            "ValidateOrder",
+            "ord-1",
+            LocalActivityOptions {
+                start_to_close_timeout: temporal.duration_from_ms(2_000),
+                summary: "Validate locally",
+            },
+        )
+        let _cw: Option<ChildWorkflowHandle<str>> = try start_child_workflow<str, str, str>(
+            "ShipmentChild",
+            "pkg-1",
+            ChildWorkflowOptions {
+                workflow_id: "ship-1",
+                summary: "Ship package",
+                details: "Priority courier",
+            },
+        )
+        driver.finish(Outcome.completed<str>("done"))
+    }
+}
+
+priv fn serve_oversized_meta_session(move session: CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        View.Live(move view_st),
+    } {
+        defer CarrierDriver.release(move driver)
+        if !driver.await_initialize() {
+            return
+        }
+        let _ = start_timer_with_options(
+            temporal.duration_from_ms(100),
+            TimerOptions { summary: "this summary string definitely exceeds sixteen wire bytes" },
+        )
+        let _ = try sleep(temporal.duration_from_ms(100))
+        driver.finish(Outcome.completed<()>(()))
+    }
+}
+
+priv fn encode_arg<T: temporal.Data>(value: T) -> temporal.Payload
+    needs { temporal.PayloadConverter, temporal.PayloadCodec, temporal.ExternalStorageDriver, std.Log }
+    fails { temporal.PayloadError }
+{
+    temporal.DataConverter.default().to_payload(.Unspecified, value)?
+}
+
+priv fn decode_resp<T: temporal.Data>(payload: temporal.Payload) -> T
+    needs { temporal.PayloadConverter, temporal.PayloadCodec, temporal.ExternalStorageDriver }
+    fails { temporal.PayloadError }
+{
+    temporal.DataConverter.default().from_payload<T>(.Unspecified, payload.clone())?
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "Metadata and EnhancedStackTrace proto3-JSON camelCase round-trip without std.Json" {
+    let meta = Metadata {
+        definition: Definition {
+            workflow_type: "Order",
+            query_definitions: [
+                InteractionDefinition { name: "", description: "Dynamic query" },
+                InteractionDefinition { name: "status", description: "Order status" },
+            ],
+            signal_definitions: [
+                InteractionDefinition { name: "approve", description: "Approve order" },
+            ],
+            update_definitions: [
+                InteractionDefinition { name: "add_item", description: "Add line item" },
+            ],
+        },
+        current_details: "## Active\nProcessing",
+    }
+    let meta_pv = temporal.Data.to_payload_value<Metadata>(meta)
+    let .Json { data: meta_bytes } = meta_pv.clone() else {
+        assert false
+        return
+    }
+    let meta_json = std.text.from_utf8_slice(meta_bytes.view_of())?
+    assert meta_json.contains("\"definition\"")
+    assert meta_json.contains("\"currentDetails\"")
+    assert meta_json.contains("\"queryDefinitions\"")
+    assert meta_json.contains("\"signalDefinitions\"")
+    assert meta_json.contains("\"updateDefinitions\"")
+    assert meta_json.contains("\"type\":\"Order\"")
+    assert temporal.Data.from_payload_value<Metadata>(meta_pv)? == meta
+
+    let trace = EnhancedStackTrace {
+        sdk: StackTraceSdkInfo { name: SDK_NAME, version: SDK_VERSION },
+        sources: Map.new(),
+        stacks: [
+            StackTrace {
+                locations: [
+                    StackTraceFileLocation {
+                        file_path: "workflow://Order",
+                        function_name: "Order [awaiting timer(seq=1)]",
+                        internal_code: false,
+                    },
+                ],
+            },
+        ],
+    }
+    let trace_pv = temporal.Data.to_payload_value<EnhancedStackTrace>(trace)
+    let .Json { data: trace_bytes } = trace_pv.clone() else {
+        assert false
+        return
+    }
+    let trace_json = std.text.from_utf8_slice(trace_bytes.view_of())?
+    assert trace_json.contains("\"sdk\"")
+    assert trace_json.contains("\"sources\"")
+    assert trace_json.contains("\"stacks\"")
+    assert trace_json.contains("\"locations\"")
+    assert trace_json.contains("\"filePath\":\"workflow://Order\"")
+    assert trace_json.contains("\"functionName\":\"Order [awaiting timer(seq=1)]\"")
+    assert trace_json.contains("\"internalCode\":false")
+    assert trace_json.contains("\"line\":-1")
+    assert trace_json.contains("\"column\":-1")
+    assert temporal.Data.from_payload_value<EnhancedStackTrace>(trace_pv)? == trace
+
+    // Default line/column to -1 when omitted in external proto3 JSON payloads.
+    let sparse_loc = temporal.PayloadValue.json_raw("{\"filePath\":\"a.blood\",\"functionName\":\"f\"}")
+    let decoded_loc = temporal.Data.from_payload_value<StackTraceFileLocation>(sparse_loc)?
+    assert decoded_loc.line == -1 && decoded_loc.column == -1 && !decoded_loc.internal_code
+
+    // Also decode json/protobuf encoded metadata cleanly.
+    let proto_json_pv = temporal.PayloadValue.Proto {
+        message_type: "temporal.api.sdk.v1.Metadata",
+        format: .Json,
+        data: meta_bytes,
+    }
+    assert temporal.Data.from_payload_value<Metadata>(proto_json_pv)? == meta
+}
+
+test "derived workflow exposes descriptions, sorted metadata, current_details replay safety, and non-shadowed built-in queries" {
+    assert MetaOrderWorkflow.name == "MetaOrder"
+    assert MetaOrderWorkflow.description == "Tracks approval lifecycle with UI metadata"
+
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    serve_meta_order(move session)
+                }
+            }
+            defer carrier.join_ok()
+            defer Engine.close(move engine)
+
+            // Turn 1 (replaying=true): set_current_details must NOT be suppressed during replay.
+            let c1 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-meta-1",
+                timestamp_ms: 1_000,
+                is_replaying: true,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "MetaOrder",
+                        workflow_id: "ord-42",
+                        arguments: [encode_arg<str>("ord-42")?],
+                        randomness_seed: 7,
+                        headers: Map.new(),
+                    },
+                    .QueryWorkflow { query_id: "q-meta", query_type: QUERY_WORKFLOW_METADATA, arguments: [] },
+                    .QueryWorkflow { query_id: "q-view", query_type: "snapshot", arguments: [] },
+                    .QueryWorkflow { query_id: "q-dyn", query_type: "custom_probe", arguments: [] },
+                ],
+            })
+            let .Successful { commands: cmds1, .. } = move c1 else {
+                assert false
+                return
+            }
+            assert cmds1.len() == 3
+
+            // __temporal_workflow_metadata is NOT shadowed by @Query(dynamic: true).
+            let .RespondToQuery { query_id: qid0, result: .Succeeded { response: r0 } } = cmds1[0].clone() else {
+                assert false
+                return
+            }
+            assert qid0 == "q-meta"
+            let meta = decode_resp<Metadata>(r0)?
+            assert meta.definition.workflow_type == "MetaOrder"
+            assert meta.current_details == "## Order ord-42\n- Status: **awaiting approval**"
+            assert meta.definition.signal_definitions == [
+                InteractionDefinition { name: "", description: "Fallback dynamic signal handler" },
+                InteractionDefinition { name: "add_note", description: "Attach an audit note" },
+                InteractionDefinition { name: "approve", description: "Approve the order and release hold" },
+            ]
+            assert meta.definition.update_definitions == [
+                InteractionDefinition { name: "", description: "Fallback dynamic update handler" },
+                InteractionDefinition { name: "advance_phase", description: "Advance phase after delay" },
+            ]
+            assert meta.definition.query_definitions.len() == 5
+            assert meta.definition.query_definitions[0] == InteractionDefinition {
+                name: "",
+                description: "Fallback dynamic query handler",
+            }
+            assert meta.definition.query_definitions[1].name == QUERY_ENHANCED_STACK_TRACE
+            assert meta.definition.query_definitions[2].name == QUERY_STACK_TRACE
+            assert meta.definition.query_definitions[3].name == QUERY_WORKFLOW_METADATA
+            assert meta.definition.query_definitions[4] == InteractionDefinition {
+                name: "snapshot",
+                description: "Return phase and current UI details",
+            }
+
+            // View.current_details() inside @Query observes replayed Markdown status.
+            let .RespondToQuery { result: .Succeeded { response: r1 }, .. } = cmds1[1].clone() else {
+                assert false
+                return
+            }
+            assert decode_resp<str>(r1)? == "created:ord-42|## Order ord-42\n- Status: **awaiting approval**"
+
+            // Dynamic query still handles unknown user queries.
+            let .RespondToQuery { result: .Succeeded { response: r2 }, .. } = cmds1[2].clone() else {
+                assert false
+                return
+            }
+            assert decode_resp<str>(r2)? == "dyn-query:custom_probe"
+
+            // Turn 2: Awaiting update handler + __enhanced_stack_trace while parked on timer.
+            let c2 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-meta-1",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [
+                    .DoUpdate {
+                        id: "u-1",
+                        protocol_instance_id: "proto-1",
+                        name: "advance_phase",
+                        input: [encode_arg<str>("shipping")?],
+                        run_validator: true,
+                    },
+                    .QueryWorkflow { query_id: "q-est", query_type: QUERY_ENHANCED_STACK_TRACE, arguments: [] },
+                ],
+            })
+            let .Successful { commands: cmds2, .. } = move c2 else {
+                assert false
+                return
+            }
+            let est_payload: Option<temporal.Payload> = .None
+            for cmd in cmds2 {
+                if cmd is .RespondToQuery { query_id, result: .Succeeded { response } } {
+                    if query_id == "q-est" {
+                        est_payload = .Some(response.clone())
+                    }
+                }
+            }
+            let .Some(est_raw) = move est_payload else {
+                assert false
+                return
+            }
+            let est = decode_resp<EnhancedStackTrace>(est_raw)?
+            assert est.sdk.name == "temporal-blood" && est.sdk.version == "0.1.0"
+            assert est.stacks.len() == 2
+            assert est.stacks[0].locations[0].function_name.contains("awaiting timer(seq=1)")
+            assert est.stacks[0].locations[0].line == -1 && est.stacks[0].locations[0].column == -1
+            assert est.stacks[0].locations[1].function_name == "pending_timer(seq=1)"
+            assert est.stacks[0].locations[1].internal_code
+            assert est.stacks[1].locations[0].function_name == "update:advance_phase"
+
+            // Turn 3: Fire timer -> awaiting update completes and updates current_details.
+            let c3 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-meta-1",
+                timestamp_ms: 2_500,
+                is_replaying: false,
+                jobs: [.FireTimer { seq: 1 }],
+            })
+            assert c3 is .Successful { .. } && !engine.is_finished()
+
+            // Turn 4: Deliver approve signal -> workflow completes.
+            let c4_done = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-meta-1",
+                timestamp_ms: 2_600,
+                is_replaying: false,
+                jobs: [
+                    .SignalWorkflow { signal_name: "approve", input: [encode_arg<str>("alice")?] },
+                ],
+            })
+            assert c4_done is .Successful { .. } && engine.is_finished()
+
+            // Turn 5: Built-in queries succeed on finished workflow!
+            let c4 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-meta-1",
+                timestamp_ms: 3_000,
+                is_replaying: false,
+                jobs: [
+                    .QueryWorkflow { query_id: "q-md", query_type: QUERY_WORKFLOW_METADATA, arguments: [] },
+                    .QueryWorkflow { query_id: "q-ed", query_type: QUERY_ENHANCED_STACK_TRACE, arguments: [] },
+                ],
+            })
+            let .Successful { commands: cmds4, .. } = move c4 else {
+                assert false
+                return
+            }
+            assert cmds4.len() == 2
+            if cmds4[0] is .RespondToQuery { result: .Succeeded { response: rm }, .. } {
+                let done_meta = decode_resp<Metadata>(rm)?
+                assert done_meta.current_details == "## Order ord-42\n- Status: **completed**"
+                assert done_meta.definition.signal_definitions.len() == 3
+            } else {
+                assert false
+            }
+            if cmds4[1] is .RespondToQuery { result: .Succeeded { response: re }, .. } {
+                let done_est = decode_resp<EnhancedStackTrace>(re)?
+                assert done_est.sdk.name == "temporal-blood"
+                assert done_est.stacks[0].locations[0].function_name.contains("[completed]")
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "set_current_details is rejected by read-only guard in @Init, @Query, and update validator" {
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        // 1. @Init calling set_current_details fails the workflow task.
+        let (e_init, ho_init) = Engine.new()
+        defer release_carrier_handoff(move ho_init)
+        scope {
+            let c = fork {
+                if try { take_carrier(ho_init)? } is .Ok(session) {
+                    serve_bad_init_details(move session)
+                }
+            }
+            let comp = e_init.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-bad-init",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "BadInitDetails",
+                        workflow_id: "bi-1",
+                        arguments: [],
+                        randomness_seed: 1,
+                        headers: Map.new(),
+                    },
+                ],
+            })
+            Engine.close(move e_init)
+            c.join_ok()
+            let .Failed { failure, .. } = move comp else {
+                assert false
+                return
+            }
+            assert failure.message.contains("set_current_details")
+        }
+
+        // 2. @Query and @Update validator calling set_current_details are rejected without mutating details.
+        let (e_ro, ho_ro) = Engine.new()
+        defer release_carrier_handoff(move ho_ro)
+        scope {
+            let c = fork {
+                if try { take_carrier(ho_ro)? } is .Ok(session) {
+                    serve_bad_readonly_details(move session)
+                }
+            }
+            defer c.join_ok()
+            defer Engine.close(move e_ro)
+
+            let c1 = e_ro.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-bad-ro",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "BadReadOnlyDetails",
+                        workflow_id: "bro-1",
+                        arguments: [],
+                        randomness_seed: 2,
+                        headers: Map.new(),
+                    },
+                    .QueryWorkflow { query_id: "q-bad", query_type: "bad_query", arguments: [] },
+                ],
+            })
+            let saw_ro_query_err = match move c1 {
+                .Successful { commands, .. } => for cmd in commands {
+                    if cmd is .RespondToQuery { query_id, result: .Failed { failure } } {
+                        if query_id == "q-bad" && failure.message.contains("set_current_details") {
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                },
+                .Failed { .. } => false,
+            }
+            assert saw_ro_query_err
+
+            let c2 = e_ro.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-bad-ro",
+                timestamp_ms: 1_100,
+                is_replaying: false,
+                jobs: [
+                    .QueryWorkflow { query_id: "q-mc", query_type: QUERY_WORKFLOW_METADATA, arguments: [] },
+                ],
+            })
+            if c2 is .Successful { commands, .. } && !commands.is_empty() {
+                if commands[0] is .RespondToQuery { result: .Succeeded { response }, .. } {
+                    assert decode_resp<Metadata>(response)?.current_details == "initial-safe"
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            let c3 = e_ro.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-bad-ro",
+                timestamp_ms: 1_200,
+                is_replaying: false,
+                jobs: [
+                    .DoUpdate {
+                        id: "u-bad",
+                        protocol_instance_id: "p-bad",
+                        name: "guarded_update",
+                        input: [],
+                        run_validator: true,
+                    },
+                ],
+            })
+            let validator_failed = match move c3 {
+                .Failed { failure, .. } => failure.message.contains("set_current_details"),
+                .Successful { commands, .. } => for cmd in commands {
+                    if cmd is .FailWorkflowExecution { failure } {
+                        if failure.message.contains("set_current_details") {
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                },
+            }
+            assert validator_failed
+        }
+    }
+}
+
+test "UserMetadata encodes through DataConverter + PayloadCodec + PayloadSizeLimits and round-trips field 100" {
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.PayloadCodec.Zlib(temporal.CompressionConfig {}),
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    serve_user_metadata_session(move session)
+                }
+            }
+            let c1 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-um-1",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "UserMetaWf",
+                        workflow_id: "um-1",
+                        arguments: [],
+                        randomness_seed: 9,
+                        headers: Map.new(),
+                    },
+                    .QueryWorkflow { query_id: "q-est", query_type: QUERY_ENHANCED_STACK_TRACE, arguments: [] },
+                ],
+            })
+            Engine.close(move engine)
+            carrier.join_ok()
+
+            let .Successful { commands, .. } = move c1 else {
+                assert false
+                return
+            }
+            assert commands.len() == 6
+
+            let .StartTimer { seq: 1, user_metadata: .Some(um_t1), .. } = commands[0].clone() else {
+                assert false
+                return
+            }
+            let .Some(t1_sum) = um_t1.summary else {
+                assert false
+                return
+            }
+            assert t1_sum.encoding()? == .Some("binary/zlib")
+            assert decode_resp<str>(t1_sum)? == "Retry backoff"
+            let .Some(t1_det) = um_t1.details else {
+                assert false
+                return
+            }
+            assert decode_resp<str>(t1_det)? == "Waiting 1s before retry"
+
+            // Empty TimerOptions omits user_metadata (.None).
+            assert commands[1] is .StartTimer { seq: 2, user_metadata: .None, .. }
+            // Activity, LocalActivity (summary-only), ChildWorkflow carry UserMetadata.
+            assert commands[2] is .ScheduleActivity {
+                user_metadata: .Some(UserMetadata { summary: .Some(_), details: .Some(_) }),
+                ..
+            }
+            assert commands[3] is .ScheduleLocalActivity {
+                user_metadata: .Some(UserMetadata { summary: .Some(_), details: .None }),
+                ..
+            }
+            assert commands[4] is .StartChildWorkflowExecution {
+                user_metadata: .Some(UserMetadata { summary: .Some(_), details: .Some(_) }),
+                ..
+            }
+
+            // __enhanced_stack_trace captures all 4 pending sequence kinds.
+            let .RespondToQuery { result: .Succeeded { response: est_wire }, .. } = commands[5].clone() else {
+                assert false
+                return
+            }
+            let est = decode_resp<EnhancedStackTrace>(est_wire)?
+            let frame_names: Vec<str> = []
+            for loc in est.stacks[0].locations {
+                frame_names.push(loc.function_name.clone())
+            }
+            let joined = std.text.join(frame_names, "|")
+            assert joined.contains("pending_timer(seq=1)")
+            assert joined.contains("pending_activity(seq=1)")
+            assert joined.contains("pending_local_activity(seq=2, type=ValidateOrder)")
+            assert joined.contains("pending_child_workflow(seq=1, workflow_id=ship-1)")
+
+            // Protobuf3 completion round-trip of all commands with and without field 100.
+            let comp_in = temporal.activation.WorkflowActivationCompletion.Successful {
+                run_id: "run-um-1",
+                commands: commands.clone(),
+            }
+            let wire = temporal.proto.encode_workflow_activation_completion(comp_in)
+            assert temporal.proto.decode_workflow_activation_completion(wire.view_of())? == comp_in
+
+            // Field 100 appearing BEFORE the variant field in wire bytes decodes cleanly.
+            let reordered_cmd = temporal.proto.ProtoWriter.new()
+            let um_bytes = temporal.proto.encode_user_metadata(um_t1)
+            reordered_cmd.write_message_field(100, um_bytes.view_of())
+            let timer_sub = temporal.proto.ProtoWriter.new()
+            timer_sub.write_tag(1, .Varint)
+            timer_sub.write_varint(7)
+            let timer_sub_bytes = timer_sub.finish()
+            reordered_cmd.write_message_field(1, timer_sub_bytes.view_of())
+            let cmd_bytes = reordered_cmd.finish()
+            let succ_w = temporal.proto.ProtoWriter.new()
+            succ_w.write_message_field(1, cmd_bytes.view_of())
+            let succ_bytes = succ_w.finish()
+            let outer_w = temporal.proto.ProtoWriter.new()
+            outer_w.write_string_field(1, "run-reordered")
+            outer_w.write_message_field(2, succ_bytes.view_of())
+            assert temporal.proto.decode_workflow_activation_completion(outer_w.finish().view_of())?
+                == .Successful {
+                    run_id: "run-reordered",
+                    commands: [.StartTimer { seq: 7, start_to_fire_timeout_ms: 0, user_metadata: .Some(um_t1) }],
+                }
+        }
+
+        // PayloadSizeLimits rejects oversized UserMetadata summary as a workflow task failure.
+        let tight_config = EngineConfig {
+            data_converter: temporal.DataConverter.default().with_limits(
+                temporal.PayloadSizeLimits { warn_bytes: 8, error_bytes: 16 },
+            ),
+        }
+        let (e_lim, ho_lim) = Engine.new(tight_config)
+        defer release_carrier_handoff(move ho_lim)
+        scope {
+            let c = fork {
+                if try { take_carrier(ho_lim)? } is .Ok(session) {
+                    serve_oversized_meta_session(move session)
+                }
+            }
+            let c_lim = e_lim.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-lim-1",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "LimitWf",
+                        workflow_id: "lim-1",
+                        arguments: [],
+                        randomness_seed: 3,
+                        headers: Map.new(),
+                    },
+                ],
+            })
+            Engine.close(move e_lim)
+            c.join_ok()
+            assert c_lim is .Failed { .. }
+        }
+    }
+}
+
+test "WorkflowFn supports __temporal_workflow_metadata, __enhanced_stack_trace, and sleep_with_options" {
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    metadata_stateless_fn.serve(move session)
+                }
+            }
+            defer carrier.join_ok()
+            defer Engine.close(move engine)
+
+            let c1 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-wfn-1",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "metadata_stateless_fn",
+                        workflow_id: "wfn-1",
+                        arguments: [encode_arg<str>("Ada")?],
+                        randomness_seed: 5,
+                        headers: Map.new(),
+                    },
+                    .QueryWorkflow { query_id: "q-meta", query_type: QUERY_WORKFLOW_METADATA, arguments: [] },
+                    .QueryWorkflow { query_id: "q-est", query_type: QUERY_ENHANCED_STACK_TRACE, arguments: [] },
+                ],
+            })
+
+            let .Successful { commands, .. } = move c1 else {
+                assert false
+                return
+            }
+            assert commands.len() == 3
+            assert commands[0] is .StartTimer { seq: 1, user_metadata: .Some(_), .. }
+            if commands[1] is .RespondToQuery { result: .Succeeded { response: rm }, .. } {
+                let meta = decode_resp<Metadata>(rm)?
+                assert meta.definition.workflow_type == "metadata_stateless_fn"
+                assert meta.current_details == "Greeting **Ada**"
+                assert meta.definition.query_definitions.len() == 3
+            } else {
+                assert false
+            }
+            if commands[2] is .RespondToQuery { result: .Succeeded { response: re }, .. } {
+                let est = decode_resp<EnhancedStackTrace>(re)?
+                assert est.sdk.name == "temporal-blood" && est.sdk.version == "0.1.0"
+                assert est.stacks[0].locations[0].function_name.contains("awaiting timer(seq=1)")
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "client StartWorkflowOptions static_summary/static_details wire round-trip on field 23" {
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let options = temporal.StartWorkflowOptions.new("wf-meta-1", "orders-tq")
+            .with_static_summary("Process order #1")
+            .with_static_details("Customer tier: **gold**")
+        assert options.static_summary == "Process order #1"
+        assert options.static_details == "Customer tier: **gold**"
+
+        let um = UserMetadata {
+            summary: .Some(encode_arg<str>(options.static_summary)?),
+            details: .Some(encode_arg<str>(options.static_details)?),
+        }
+        let start_req = temporal.proto.StartWorkflowExecutionRequest {
+            namespace_name: "default",
+            workflow_id: options.workflow_id.clone(),
+            workflow_type: "MetaOrder",
+            memo: Map.new(),
+            search_attributes: Map.new(),
+            header: Map.new(),
+            user_metadata: .Some(um.clone()),
+        }
+        let start_wire = temporal.proto.encode_start_workflow_execution_request(start_req)
+        assert temporal.proto.decode_start_workflow_execution_request(start_wire.view_of())? == start_req
+
+        let sws_req = temporal.proto.SignalWithStartWorkflowExecutionRequest {
+            namespace_name: "default",
+            workflow_id: options.workflow_id.clone(),
+            workflow_type: "MetaOrder",
+            signal_name: "approve",
+            memo: Map.new(),
+            search_attributes: Map.new(),
+            header: Map.new(),
+            user_metadata: .Some(um),
+        }
+        let sws_wire = temporal.proto.encode_signal_with_start_workflow_execution_request(sws_req)
+        assert temporal.proto.decode_signal_with_start_workflow_execution_request(sws_wire.view_of())? == sws_req
+    }
+}

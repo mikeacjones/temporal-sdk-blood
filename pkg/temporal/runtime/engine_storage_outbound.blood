@@ -1,0 +1,636 @@
+/// Outbound external storage completion finalization (`finalize_outbound_completion_with_storage`),
+/// command offloading (`store_completion_external_payloads`), command-specific
+/// `SerializationContext` derivation, and post-offload `PayloadSizeLimits` wire-size
+/// enforcement with `std.Log.warn` emission (`check_commands_wire_sizes`).
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal.workflow
+
+/// Derive the exact [[temporal.SerializationContext]] used by `flush_pending_commands`
+/// and `encode_continue_as_new_command` when encoding payloads on `command`.
+priv fn command_serialization_context(
+    workflow_context: temporal.SerializationContext,
+    workflow_task_queue: str,
+    command: temporal.activation.WorkflowCommand,
+) -> temporal.SerializationContext {
+    let (wf_ns, wf_id, wf_type, is_wf_context) = match workflow_context {
+        .Workflow { namespace_name, workflow_id, workflow_type } => (
+            namespace_name.clone(),
+            workflow_id.clone(),
+            workflow_type.clone(),
+            true,
+        ),
+        _ => ("", "", "", false),
+    }
+    match command {
+        .ScheduleActivity { activity_id, activity_type, task_queue, .. } => .Activity {
+            namespace_name: move wf_ns,
+            workflow_id: move wf_id,
+            workflow_type: move wf_type,
+            activity_id: activity_id.clone(),
+            activity_type: activity_type.clone(),
+            task_queue: if task_queue.is_empty() {
+                workflow_task_queue.clone()
+            } else {
+                task_queue.clone()
+            },
+            is_local: false,
+        },
+        .ScheduleLocalActivity { activity_id, activity_type, .. } => .Activity {
+            namespace_name: move wf_ns,
+            workflow_id: move wf_id,
+            workflow_type: move wf_type,
+            activity_id: activity_id.clone(),
+            activity_type: activity_type.clone(),
+            task_queue: workflow_task_queue.clone(),
+            is_local: true,
+        },
+        .StartChildWorkflowExecution { namespace_name, workflow_id, workflow_type, .. } => .Workflow {
+            namespace_name: if namespace_name.is_empty() {
+                move wf_ns
+            } else {
+                namespace_name.clone()
+            },
+            workflow_id: workflow_id.clone(),
+            workflow_type: workflow_type.clone(),
+        },
+        .ContinueAsNewWorkflowExecution { workflow_type, .. } => {
+            if !is_wf_context && workflow_type.is_empty() {
+                workflow_context.clone()
+            } else {
+                .Workflow {
+                    namespace_name: move wf_ns,
+                    workflow_id: move wf_id,
+                    workflow_type: if workflow_type.is_empty() {
+                        move wf_type
+                    } else {
+                        workflow_type.clone()
+                    },
+                }
+            }
+        },
+        .ScheduleNexusOperation { endpoint, service, operation, .. } => .Nexus {
+            endpoint: endpoint.clone(),
+            service: service.clone(),
+            operation: operation.clone(),
+            is_input: true,
+        },
+        _ => workflow_context.clone(),
+    }
+}
+
+/// Offload eligible payloads on outbound `WorkflowCommand`s via `converter.store_external_payloads`
+/// using each command's matching [[temporal.SerializationContext]] (never touching
+/// `search_attributes`).
+pub fn store_completion_external_payloads(
+    converter: temporal.DataConverter,
+    workflow_context: temporal.SerializationContext,
+    move commands: Vec<temporal.activation.WorkflowCommand>,
+    workflow_task_queue: str = "",
+) -> Vec<temporal.activation.WorkflowCommand>
+    needs { temporal.PayloadCodec, temporal.ExternalStorageDriver }
+    fails { temporal.ExternalStorageError }
+{
+    if converter.external_storage.is_none() {
+        return move commands
+    }
+    let out: Vec<temporal.activation.WorkflowCommand> = Vec.with_capacity(commands.len())
+    for command in move commands {
+        let cmd_context = command_serialization_context(
+            workflow_context,
+            workflow_task_queue,
+            command,
+        )
+        let next_cmd: temporal.activation.WorkflowCommand = match move command {
+            .ScheduleActivity {
+                seq,
+                activity_id,
+                activity_type,
+                task_queue,
+                arguments,
+                headers,
+                schedule_to_close_timeout_ms,
+                schedule_to_start_timeout_ms,
+                start_to_close_timeout_ms,
+                heartbeat_timeout_ms,
+                retry_policy,
+                do_not_eagerly_execute,
+                cancellation_type,
+                priority,
+                user_metadata,
+            } => {
+                let stored_args = converter.store_external_payloads(
+                    cmd_context,
+                    move arguments,
+                )?
+                .ScheduleActivity {
+                    seq,
+                    activity_id: move activity_id,
+                    activity_type: move activity_type,
+                    task_queue: move task_queue,
+                    arguments: move stored_args,
+                    headers: move headers,
+                    schedule_to_close_timeout_ms,
+                    schedule_to_start_timeout_ms,
+                    start_to_close_timeout_ms,
+                    heartbeat_timeout_ms,
+                    retry_policy: move retry_policy,
+                    do_not_eagerly_execute,
+                    cancellation_type,
+                    priority: move priority,
+                    user_metadata: move user_metadata,
+                }
+            },
+            .ScheduleLocalActivity {
+                seq,
+                activity_id,
+                activity_type,
+                attempt,
+                original_schedule_time_ms,
+                headers,
+                arguments,
+                schedule_to_close_timeout_ms,
+                schedule_to_start_timeout_ms,
+                start_to_close_timeout_ms,
+                retry_policy,
+                local_retry_threshold_ms,
+                cancellation_type,
+                record_arguments_in_marker,
+                user_metadata,
+            } => {
+                let stored_args = converter.store_external_payloads(
+                    cmd_context,
+                    move arguments,
+                )?
+                .ScheduleLocalActivity {
+                    seq,
+                    activity_id: move activity_id,
+                    activity_type: move activity_type,
+                    attempt,
+                    original_schedule_time_ms,
+                    headers: move headers,
+                    arguments: move stored_args,
+                    schedule_to_close_timeout_ms,
+                    schedule_to_start_timeout_ms,
+                    start_to_close_timeout_ms,
+                    retry_policy: move retry_policy,
+                    local_retry_threshold_ms,
+                    cancellation_type,
+                    record_arguments_in_marker,
+                    user_metadata: move user_metadata,
+                }
+            },
+            .ModifyWorkflowProperties { upserted_memo } => {
+                let stored_memo = store_payload_map_external(
+                    converter,
+                    cmd_context,
+                    move upserted_memo,
+                )?
+                .ModifyWorkflowProperties { upserted_memo: move stored_memo }
+            },
+            .RespondToQuery { query_id, result } => {
+                let next_res: temporal.activation.QueryResult = match move result {
+                    .Succeeded { response } => .Succeeded {
+                        response: store_single_external_payload(
+                            converter,
+                            cmd_context,
+                            move response,
+                        )?,
+                    },
+                    .Failed { failure } => .Failed {
+                        failure: temporal.store_failure_external_payloads(
+                            converter,
+                            cmd_context,
+                            failure,
+                        )?,
+                    },
+                }
+                .RespondToQuery { query_id: move query_id, result: move next_res }
+            },
+            .UpdateResponse { protocol_instance_id, response } => {
+                let next_resp: temporal.activation.UpdateOutcome = match move response {
+                    .Accepted => .Accepted,
+                    .Rejected { failure } => .Rejected {
+                        failure: temporal.store_failure_external_payloads(
+                            converter,
+                            cmd_context,
+                            failure,
+                        )?,
+                    },
+                    .Completed { result } => .Completed {
+                        result: store_single_external_payload(
+                            converter,
+                            cmd_context,
+                            move result,
+                        )?,
+                    },
+                }
+                .UpdateResponse {
+                    protocol_instance_id: move protocol_instance_id,
+                    response: move next_resp,
+                }
+            },
+            .CompleteWorkflowExecution { result } => {
+                let stored = store_single_external_payload(
+                    converter,
+                    cmd_context,
+                    move result,
+                )?
+                .CompleteWorkflowExecution { result: move stored }
+            },
+            .FailWorkflowExecution { failure } => {
+                let stored_failure = temporal.store_failure_external_payloads(
+                    converter,
+                    cmd_context,
+                    failure,
+                )?
+                .FailWorkflowExecution { failure: move stored_failure }
+            },
+            .ContinueAsNewWorkflowExecution {
+                workflow_type,
+                task_queue,
+                arguments,
+                workflow_run_timeout_ms,
+                workflow_task_timeout_ms,
+                memo,
+                headers,
+                search_attributes,
+                retry_policy,
+                initial_versioning_behavior,
+            } => {
+                let stored_args = converter.store_external_payloads(
+                    cmd_context,
+                    move arguments,
+                )?
+                let stored_memo = store_payload_map_external(
+                    converter,
+                    cmd_context,
+                    move memo,
+                )?
+                .ContinueAsNewWorkflowExecution {
+                    workflow_type: move workflow_type,
+                    task_queue: move task_queue,
+                    arguments: move stored_args,
+                    workflow_run_timeout_ms,
+                    workflow_task_timeout_ms,
+                    memo: move stored_memo,
+                    headers: move headers,
+                    search_attributes: move search_attributes,
+                    retry_policy: move retry_policy,
+                    initial_versioning_behavior,
+                }
+            },
+            .StartChildWorkflowExecution {
+                seq,
+                namespace_name,
+                workflow_id,
+                workflow_type,
+                task_queue,
+                input,
+                workflow_execution_timeout_ms,
+                workflow_run_timeout_ms,
+                workflow_task_timeout_ms,
+                parent_close_policy,
+                workflow_id_reuse_policy,
+                cancellation_type,
+                cron_schedule,
+                memo,
+                headers,
+                search_attributes,
+                retry_policy,
+                priority,
+                versioning_override,
+                user_metadata,
+            } => {
+                let stored_input = converter.store_external_payloads(
+                    cmd_context,
+                    move input,
+                )?
+                let stored_memo = store_payload_map_external(
+                    converter,
+                    cmd_context,
+                    move memo,
+                )?
+                .StartChildWorkflowExecution {
+                    seq,
+                    namespace_name: move namespace_name,
+                    workflow_id: move workflow_id,
+                    workflow_type: move workflow_type,
+                    task_queue: move task_queue,
+                    input: move stored_input,
+                    workflow_execution_timeout_ms,
+                    workflow_run_timeout_ms,
+                    workflow_task_timeout_ms,
+                    parent_close_policy,
+                    workflow_id_reuse_policy,
+                    cancellation_type,
+                    cron_schedule: move cron_schedule,
+                    memo: move stored_memo,
+                    headers: move headers,
+                    search_attributes: move search_attributes,
+                    retry_policy: move retry_policy,
+                    priority: move priority,
+                    versioning_override: move versioning_override,
+                    user_metadata: move user_metadata,
+                }
+            },
+            .SignalExternalWorkflowExecution {
+                seq,
+                namespace_name,
+                workflow_id,
+                run_id,
+                child_workflow_id,
+                signal_name,
+                args,
+                headers,
+            } => {
+                let stored_args = converter.store_external_payloads(
+                    cmd_context,
+                    move args,
+                )?
+                .SignalExternalWorkflowExecution {
+                    seq,
+                    namespace_name: move namespace_name,
+                    workflow_id: move workflow_id,
+                    run_id: move run_id,
+                    child_workflow_id: move child_workflow_id,
+                    signal_name: move signal_name,
+                    args: move stored_args,
+                    headers: move headers,
+                }
+            },
+            .ScheduleNexusOperation {
+                seq,
+                endpoint,
+                service,
+                operation,
+                input,
+                schedule_to_close_timeout_ms,
+                nexus_header,
+                cancellation_type,
+            } => {
+                let stored_input = if is_system_signal_with_start_command(
+                    endpoint,
+                    service,
+                    operation,
+                ) {
+                    store_system_signal_with_start_nested_payloads(converter, move input)?
+                } else {
+                    store_single_external_payload(
+                        converter,
+                        cmd_context,
+                        move input,
+                    )?
+                }
+                .ScheduleNexusOperation {
+                    seq,
+                    endpoint: move endpoint,
+                    service: move service,
+                    operation: move operation,
+                    input: move stored_input,
+                    schedule_to_close_timeout_ms,
+                    nexus_header: move nexus_header,
+                    cancellation_type,
+                }
+            },
+            other => move other,
+        }
+        out.push(move next_cmd)
+    }
+    move out
+}
+
+priv fn check_payload_map_wire_sizes(
+    limits: temporal.PayloadSizeLimits,
+    context: temporal.SerializationContext,
+    entries: Map<str, temporal.Payload>,
+) needs { std.Log } fails { temporal.PayloadError } {
+    for key in entries.keys() {
+        if entries.get_view(key) is .Some(payload) {
+            let report = temporal.check_payload_wire_size(limits, context, payload)?
+            temporal.emit_size_warning(report)
+        }
+    }
+}
+
+priv fn check_user_metadata_wire_sizes(
+    limits: temporal.PayloadSizeLimits,
+    context: temporal.SerializationContext,
+    user_metadata: Option<UserMetadata>,
+) needs { std.Log } fails { temporal.PayloadError } {
+    if user_metadata is .Some(meta) {
+        if meta.summary is .Some(summary) {
+            let report = temporal.check_payload_wire_size(limits, context, summary)?
+            temporal.emit_size_warning(report)
+        }
+        if meta.details is .Some(details) {
+            let report = temporal.check_payload_wire_size(limits, context, details)?
+            temporal.emit_size_warning(report)
+        }
+    }
+}
+
+/// Enforce post-offload `PayloadSizeLimits` and emit `std.Log.warn` across outbound workflow commands.
+priv fn check_commands_wire_sizes(
+    limits: temporal.PayloadSizeLimits,
+    workflow_context: temporal.SerializationContext,
+    commands: Vec<temporal.activation.WorkflowCommand>,
+    workflow_task_queue: str = "",
+) needs { std.Log } fails { temporal.PayloadError } {
+    for command in commands {
+        let cmd_context = command_serialization_context(
+            workflow_context,
+            workflow_task_queue,
+            command,
+        )
+        match command {
+            .StartTimer { user_metadata, .. } => {
+                check_user_metadata_wire_sizes(limits, workflow_context, user_metadata)?
+            },
+            .ScheduleActivity { arguments, user_metadata, .. } => {
+                let report = temporal.check_payloads_wire_size(limits, cmd_context, arguments)?
+                temporal.emit_size_warning(report)
+                check_user_metadata_wire_sizes(limits, workflow_context, user_metadata)?
+            },
+            .ScheduleLocalActivity { arguments, user_metadata, .. } => {
+                let report = temporal.check_payloads_wire_size(limits, cmd_context, arguments)?
+                temporal.emit_size_warning(report)
+                check_user_metadata_wire_sizes(limits, workflow_context, user_metadata)?
+            },
+            .ModifyWorkflowProperties { upserted_memo } => {
+                check_payload_map_wire_sizes(limits, cmd_context, upserted_memo)?
+            },
+            .UpsertWorkflowSearchAttributes { search_attributes } => {
+                check_payload_map_wire_sizes(limits, cmd_context, search_attributes)?
+            },
+            .RespondToQuery { result, .. } => match result {
+                .Succeeded { response } => {
+                    let report = temporal.check_payload_wire_size(limits, cmd_context, response)?
+                    temporal.emit_size_warning(report)
+                },
+                .Failed { failure } => {
+                    let report = temporal.check_failure_wire_size(limits, cmd_context, failure)?
+                    temporal.emit_size_warning(report)
+                },
+            },
+            .UpdateResponse { response, .. } => match response {
+                .Accepted => {},
+                .Rejected { failure } => {
+                    let report = temporal.check_failure_wire_size(limits, cmd_context, failure)?
+                    temporal.emit_size_warning(report)
+                },
+                .Completed { result } => {
+                    let report = temporal.check_payload_wire_size(limits, cmd_context, result)?
+                    temporal.emit_size_warning(report)
+                },
+            },
+            .CompleteWorkflowExecution { result } => {
+                let report = temporal.check_payload_wire_size(limits, cmd_context, result)?
+                temporal.emit_size_warning(report)
+            },
+            .FailWorkflowExecution { failure } => {
+                let report = temporal.check_failure_wire_size(limits, cmd_context, failure)?
+                temporal.emit_size_warning(report)
+            },
+            .ContinueAsNewWorkflowExecution { arguments, memo, search_attributes, .. } => {
+                let report = temporal.check_payloads_wire_size(limits, cmd_context, arguments)?
+                temporal.emit_size_warning(report)
+                check_payload_map_wire_sizes(limits, cmd_context, memo)?
+                check_payload_map_wire_sizes(limits, cmd_context, search_attributes)?
+            },
+            .StartChildWorkflowExecution { input, memo, search_attributes, user_metadata, .. } => {
+                let report = temporal.check_payloads_wire_size(limits, cmd_context, input)?
+                temporal.emit_size_warning(report)
+                check_payload_map_wire_sizes(limits, cmd_context, memo)?
+                check_payload_map_wire_sizes(limits, cmd_context, search_attributes)?
+                check_user_metadata_wire_sizes(limits, cmd_context, user_metadata)?
+            },
+            .SignalExternalWorkflowExecution { args, .. } => {
+                let report = temporal.check_payloads_wire_size(limits, cmd_context, args)?
+                temporal.emit_size_warning(report)
+            },
+            .ScheduleNexusOperation { input, .. } => {
+                let report = temporal.check_payload_wire_size(limits, cmd_context, input)?
+                temporal.emit_size_warning(report)
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn check_event_group_markers_wire_sizes(
+    limits: temporal.PayloadSizeLimits,
+    context: temporal.SerializationContext,
+    command_markers: Map<u64, Vec<temporal.activation.EventGroupMarker>>,
+) needs { std.Log } fails { temporal.PayloadError } {
+    for key in command_markers.keys() {
+        if command_markers.get_view(key) is .Some(markers) {
+            for marker in markers {
+                if marker is .Label { label: .Some(label_payload), .. } {
+                    let report = temporal.check_payload_wire_size(
+                        limits,
+                        context,
+                        label_payload,
+                    )?
+                    temporal.emit_size_warning(report)
+                }
+            }
+        }
+    }
+}
+
+/// Finalize an outbound `WorkflowActivationCompletion` when `DataConverter` external
+/// storage is configured: offloads eligible command or task-failure payloads and
+/// enforces post-offload `PayloadSizeLimits` (emitting `std.Log.warn` on warnings).
+priv fn finalize_outbound_completion_with_storage(
+    converter: temporal.DataConverter,
+    workflow_context: temporal.SerializationContext,
+    workflow_task_queue: str,
+    move completion: temporal.activation.WorkflowActivationCompletion,
+) -> temporal.activation.WorkflowActivationCompletion
+    needs { temporal.PayloadCodec, temporal.ExternalStorageDriver, std.Log }
+{
+    if converter.external_storage.is_none() {
+        return move completion
+    }
+    match move completion {
+        .Successful { run_id, commands, versioning_behavior, command_event_group_markers } => {
+            let offloaded = try {
+                store_completion_external_payloads(
+                    converter,
+                    workflow_context,
+                    move commands,
+                    workflow_task_queue,
+                )?
+            } catch {
+                err => return step_error_to_completion(
+                    move run_id,
+                    .ExternalStorage { detail: err.message() },
+                ),
+            }
+            try {
+                check_commands_wire_sizes(
+                    converter.limits,
+                    workflow_context,
+                    offloaded,
+                    workflow_task_queue,
+                )?
+                check_event_group_markers_wire_sizes(
+                    converter.limits,
+                    workflow_context,
+                    command_event_group_markers,
+                )?
+            } catch {
+                err => return step_error_to_completion(
+                    move run_id,
+                    .Codec { detail: std.text.show(err) },
+                ),
+            }
+            .Successful {
+                run_id: move run_id,
+                commands: move offloaded,
+                versioning_behavior,
+                command_event_group_markers: move command_event_group_markers,
+            }
+        },
+        .Failed { run_id, failure, force_cause } => {
+            if force_cause == .ExternalStorageFailure {
+                return .Failed {
+                    run_id: move run_id,
+                    failure: move failure,
+                    force_cause,
+                }
+            }
+            let offloaded_failure = try {
+                temporal.store_failure_external_payloads(
+                    converter,
+                    workflow_context,
+                    failure,
+                )?
+            } catch {
+                err => return step_error_to_completion(
+                    move run_id,
+                    .ExternalStorage { detail: err.message() },
+                ),
+            }
+            let report = try {
+                temporal.check_failure_wire_size(
+                    converter.limits,
+                    workflow_context,
+                    offloaded_failure,
+                )?
+            } catch {
+                err => return step_error_to_completion(
+                    move run_id,
+                    .Codec { detail: std.text.show(err) },
+                ),
+            }
+            temporal.emit_size_warning(report)
+            .Failed {
+                run_id: move run_id,
+                failure: move offloaded_failure,
+                force_cause,
+            }
+        },
+    }
+}

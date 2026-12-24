@@ -1,0 +1,956 @@
+/// Multi-activation parked-carrier runtime tests for `Engine`, `Workflow.Live`,
+/// `View.Live`, timers, activities, all 3 `ActivityCancellationType` modes, local
+/// activities (including backoff retries), determinism (`random_u64`, `uuid4`,
+/// `UpdateRandomSeed`, `patched`, `deprecate_patch`), extended `Info`, ADR-0005
+/// failure routing, `defer` preservation across suspensions, `RemoveFromCache`
+/// eviction with 0 commands emitted, memo/search-attribute upserts, and workflow locals.
+namespace temporal.workflow
+
+priv fn init_activation(
+    run_id: str,
+    timestamp_ms: u64 = 1_700_000_000_000,
+    seed: u64 = 12345,
+    is_replaying: bool = false,
+    extra_jobs: Vec<temporal.activation.ActivationJob> = [],
+) -> temporal.activation.WorkflowActivation {
+    let jobs: Vec<temporal.activation.ActivationJob> = [
+        .InitializeWorkflow {
+            workflow_type: "RuntimeTestWorkflow",
+            workflow_id: "wf-rt-1",
+            arguments: [temporal.Payload.from_json("hello")],
+            randomness_seed: seed,
+            headers: Map.new(),
+            namespace_name: "staging",
+            task_queue: "rt-queue",
+        },
+    ]
+    for job in extra_jobs { jobs.push(job.clone()) }
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying,
+        history_length: 3,
+        history_size_bytes: 256,
+        jobs: move jobs,
+    }
+}
+
+priv fn step_activation(
+    run_id: str,
+    timestamp_ms: u64,
+    jobs: Vec<temporal.activation.ActivationJob>,
+    is_replaying: bool = false,
+    history_length: u32 = 5,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying,
+        history_length,
+        history_size_bytes: 512,
+        jobs: jobs.clone(),
+    }
+}
+
+priv fn unwrap_commands(
+    completion: temporal.activation.WorkflowActivationCompletion,
+) -> Vec<temporal.activation.WorkflowCommand> {
+    match completion {
+        .Successful { commands, .. } => commands.clone(),
+        .Failed { .. } => { assert false; [] },
+    }
+}
+
+priv fn decode_first_arg_str(args: Vec<temporal.PayloadValue>) -> str fails { temporal.PayloadError } {
+    let .Some(first) = args.get_cloned(0) else {
+        return ""
+    }
+    temporal.Data.from_payload_value<str>(first)?
+}
+
+priv fn rebuild_failed_outcome(
+    move message: str,
+    move source: str,
+    move stack_trace: str,
+    move encoded_attributes: Option<temporal.Payload>,
+    move cause: Option<Box<temporal.Failure>>,
+    move info: temporal.FailureInfo,
+) -> Outcome {
+    Outcome.Failed {
+        failure: temporal.Failure {
+            message: move message,
+            source: move source,
+            stack_trace: move stack_trace,
+            encoded_attributes: move encoded_attributes,
+            cause: move cause,
+            info: move info,
+        },
+    }
+}
+
+
+
+test "parked carrier preserves defer across timer and activity suspensions" {
+    let defer_runs = Shared.new_mutex<u32>(0)
+    defer Shared.release_mutex(move defer_runs)
+    let seen_times = Shared.new_mutex<Vec<i64>>([])
+    defer Shared.release_mutex(move seen_times)
+
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                let d_ref = defer_runs.share()
+                defer Shared.release_mutex(move d_ref)
+                let t_ref = seen_times.share()
+                defer Shared.release_mutex(move t_ref)
+
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                defer {
+                                    Shared.with_mutex(d_ref) { mut count => count += 1 }
+                                }
+                                let t0 = temporal.timestamp_to_ms(now())
+                                Shared.with_mutex(t_ref) { mut list => list.push(t0) }
+                                sleep(std.time.seconds(10))?
+                                // Defer must NOT have fired across timer suspension.
+                                assert Shared.with_mutex(d_ref) { mut count => count } == 0
+
+                                let t1 = temporal.timestamp_to_ms(View.now())
+                                Shared.with_mutex(t_ref) { mut list => list.push(t1) }
+
+                                let res: str = execute_activity(
+                                    "greet",
+                                    "Blood",
+                                    ActivityOptions {
+                                        start_to_close_timeout: std.time.seconds(5),
+                                        activity_id: "greet-1",
+                                        do_not_eagerly_execute: true,
+                                        priority: Priority { priority_key: 2, fairness_key: "tenant-a", fairness_weight: 1.5 },
+                                    },
+                                )?
+                                // Defer must NOT have fired across activity suspension either.
+                                assert Shared.with_mutex(d_ref) { mut count => count } == 0
+                                Outcome.completed(res)
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    rebuild_failed_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let c1 = unwrap_commands(engine.activate(init_activation("run-1", 1_000)))
+            assert c1 == [temporal.activation.WorkflowCommand.StartTimer {
+                seq: 1,
+                start_to_fire_timeout_ms: 10_000,
+            }]
+            assert Shared.with_mutex(defer_runs) { mut count => count } == 0
+
+            let c2 = unwrap_commands(engine.activate(step_activation("run-1", 11_000, [.FireTimer { seq: 1 }])))
+            assert c2.len() == 1
+            match c2[0] {
+                .ScheduleActivity {
+                    seq,
+                    activity_id,
+                    activity_type,
+                    task_queue,
+                    do_not_eagerly_execute,
+                    priority,
+                    ..
+                } => {
+                    assert seq == 1
+                    assert activity_id == "greet-1"
+                    assert activity_type == "greet"
+                    assert task_queue == "rt-queue"
+                    assert do_not_eagerly_execute
+                    assert priority.priority_key == 2
+                    assert priority.fairness_key == "tenant-a"
+                    assert priority.fairness_weight == 1.5
+                },
+                _ => assert false,
+            }
+            assert Shared.with_mutex(defer_runs) { mut count => count } == 0
+
+            let c3 = unwrap_commands(engine.activate(step_activation(
+                "run-1",
+                12_000,
+                [.ResolveActivity {
+                    seq: 1,
+                    result: .Completed { result: temporal.Payload.from_json("Hello, Blood!") },
+                }],
+            )))
+            assert c3 == [temporal.activation.WorkflowCommand.CompleteWorkflowExecution {
+                result: temporal.Payload.from_json("Hello, Blood!"),
+            }]
+            assert engine.is_finished()
+        }
+    }
+
+    assert Shared.with_mutex(defer_runs) { mut count => count } == 1
+    assert Shared.with_mutex(seen_times) { mut list => list.clone() } == [1_000i64, 11_000i64]
+}
+
+test "TimerHandle wait, is_ready, and idempotent cancel" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            let h = start_timer(std.time.seconds(30))
+                            assert !h.is_ready()
+                            h.cancel()
+                            // Second cancel must be a harmless idempotent no-op.
+                            h.cancel()
+                            assert h.is_ready()
+                            let canceled_ok = try {
+                                h.wait()?
+                                false
+                            } catch {
+                                temporal.Failure { info: .Canceled { .. }, .. } => true,
+                                temporal.Failure { .. } => false,
+                            }
+                            assert canceled_ok
+                            Outcome.completed("done")
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let cmds = unwrap_commands(engine.activate(init_activation("run-t2")))
+            assert cmds == [
+                temporal.activation.WorkflowCommand.StartTimer {
+                    seq: 1,
+                    start_to_fire_timeout_ms: 30_000,
+                },
+                temporal.activation.WorkflowCommand.CancelTimer { seq: 1 },
+                temporal.activation.WorkflowCommand.CompleteWorkflowExecution {
+                    result: temporal.Payload.from_json("done"),
+                },
+            ]
+        }
+    }
+}
+
+// 2. Activities: TryCancel, WaitCancellationCompleted, and Abandon
+
+test "activity cancellation honors TryCancel, WaitCancellationCompleted, and Abandon" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let h_try: ActivityHandle<str> = start_activity(
+                                    "act_try",
+                                    "a",
+                                    ActivityOptions {
+                                        start_to_close_timeout: std.time.seconds(10),
+                                        cancellation_type: .TryCancel,
+                                    },
+                                )?
+                                let h_wait: ActivityHandle<str> = start_activity(
+                                    "act_wait",
+                                    "b",
+                                    ActivityOptions {
+                                        start_to_close_timeout: std.time.seconds(10),
+                                        cancellation_type: .WaitCancellationCompleted,
+                                    },
+                                )?
+                                let h_abandon: ActivityHandle<str> = start_activity(
+                                    "act_abandon",
+                                    "c",
+                                    ActivityOptions {
+                                        start_to_close_timeout: std.time.seconds(10),
+                                        cancellation_type: .Abandon,
+                                    },
+                                )?
+
+                                h_try.cancel()
+                                h_wait.cancel()
+                                h_abandon.cancel()
+
+                                // Abandon resolves locally immediately without waiting for server.
+                                assert h_abandon.is_ready()
+                                let abandoned = try { let _ = h_abandon.result()?; false } catch {
+                                    temporal.Failure { info: .Canceled { .. }, .. } => true,
+                                    _ => ?,
+                                }
+                                assert abandoned
+
+                                // TryCancel waits for ResolveActivity(Cancelled).
+                                let try_canceled = try { let _ = h_try.result()?; false } catch {
+                                    temporal.Failure { info: .Canceled { .. }, .. } => true,
+                                    _ => ?,
+                                }
+                                assert try_canceled
+
+                                // WaitCancellationCompleted waits for server final result (Completed).
+                                let wait_result = h_wait.result()?
+                                Outcome.completed(wait_result)
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    rebuild_failed_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            // Turn 1: 3 ScheduleActivity + ONLY 2 RequestCancelActivity (seq 1 & 2, NOT seq 3 Abandon).
+            let c1 = unwrap_commands(engine.activate(init_activation("run-act-cancel")))
+            assert c1.len() == 5
+            assert c1[0].kind() == .ScheduleActivity
+            assert c1[1].kind() == .ScheduleActivity
+            assert c1[2].kind() == .ScheduleActivity
+            assert c1[3] == temporal.activation.WorkflowCommand.RequestCancelActivity { seq: 1 }
+            assert c1[4] == temporal.activation.WorkflowCommand.RequestCancelActivity { seq: 2 }
+
+            // Turn 2: Resolve seq 1 (Cancelled), seq 2 (Completed), and late seq 3 (Completed -> absorbed!).
+            let c2 = unwrap_commands(engine.activate(step_activation(
+                "run-act-cancel",
+                2_000,
+                [
+                    .ResolveActivity { seq: 1, result: .Cancelled { failure: temporal.Failure.canceled("server canceled") } },
+                    .ResolveActivity { seq: 2, result: .Completed { result: temporal.Payload.from_json("finished-cleanly") } },
+                    .ResolveActivity { seq: 3, result: .Completed { result: temporal.Payload.from_json("late-ignored") } },
+                ],
+            )))
+            assert c2 == [temporal.activation.WorkflowCommand.CompleteWorkflowExecution {
+                result: temporal.Payload.from_json("finished-cleanly"),
+            }]
+        }
+    }
+}
+
+// 3. Local Activities (including Backoff retry timer -> re-schedule)
+
+test "local activity handles backoff timer and completes on retry attempt" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let out: str = execute_local_activity(
+                                    "fast_lookup",
+                                    "key-1",
+                                    LocalActivityOptions {
+                                        start_to_close_timeout: std.time.seconds(2),
+                                        local_retry_threshold: std.time.seconds(5),
+                                        activity_id: "la-1",
+                                    },
+                                )?
+                                Outcome.completed(out)
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    rebuild_failed_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let c1 = unwrap_commands(engine.activate(init_activation("run-la")))
+            assert c1.len() == 1
+            match c1[0] {
+                .ScheduleLocalActivity { seq, activity_id, activity_type, attempt, local_retry_threshold_ms, .. } => {
+                    assert seq == 1
+                    assert activity_id == "la-1"
+                    assert activity_type == "fast_lookup"
+                    assert attempt == 1
+                    assert local_retry_threshold_ms == 5_000
+                },
+                _ => assert false,
+            }
+
+            // Deliver Backoff resolution -> runtime emits backoff StartTimer(seq=1, 750ms).
+            let c2 = unwrap_commands(engine.activate(step_activation(
+                "run-la",
+                2_000,
+                [.ResolveActivity {
+                    seq: 1,
+                    result: .Backoff { attempt: 2, backoff_duration_ms: 750, original_schedule_time_ms: 1_000 },
+                }],
+            )))
+            assert c2 == [temporal.activation.WorkflowCommand.StartTimer {
+                seq: 1,
+                start_to_fire_timeout_ms: 750,
+            }]
+
+            // Fire backoff timer -> runtime re-schedules local activity with seq=2, attempt=2.
+            let c3 = unwrap_commands(engine.activate(step_activation("run-la", 2_750, [.FireTimer { seq: 1 }])))
+            assert c3.len() == 1
+            match c3[0] {
+                .ScheduleLocalActivity { seq, attempt, original_schedule_time_ms, .. } => {
+                    assert seq == 2
+                    assert attempt == 2
+                    assert original_schedule_time_ms == .Some(1_000u64)
+                },
+                _ => assert false,
+            }
+
+            let c4 = unwrap_commands(engine.activate(step_activation(
+                "run-la",
+                3_000,
+                [.ResolveActivity {
+                    seq: 2,
+                    result: .Completed { result: temporal.Payload.from_json("cached-value") },
+                }],
+            )))
+            assert c4 == [temporal.activation.WorkflowCommand.CompleteWorkflowExecution {
+                result: temporal.Payload.from_json("cached-value"),
+            }]
+        }
+    }
+}
+
+test "LocalActivityHandle advances backoff via poll_local_activity and cancels mid-backoff timer" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let h1: LocalActivityHandle<str> = start_local_activity(
+                                    "la_poll",
+                                    "k1",
+                                    LocalActivityOptions { start_to_close_timeout: std.time.seconds(2) },
+                                )?
+                                let h2: LocalActivityHandle<str> = start_local_activity(
+                                    "la_cancel",
+                                    "k2",
+                                    LocalActivityOptions { start_to_close_timeout: std.time.seconds(2) },
+                                )?
+                                // Drive both strictly via is_ready() + wait_for_activation_progress.
+                                // Because is_ready() is purely observational, canceling h2 when Backoff arrives
+                                // resolves h2 immediately without emitting a spurious StartTimer+CancelTimer pair.
+                                while !h1.is_ready() {
+                                    let _ = h2.is_ready()
+                                    if temporal.timestamp_to_ms(now()) == 2_000 {
+                                        h2.cancel()
+                                        assert h2.is_ready()
+                                    }
+                                    Workflow.wait_for_activation_progress()?
+                                }
+                                let h2_canceled = try { let _ = h2.result()?; false } catch {
+                                    temporal.Failure { info: .Canceled { .. }, .. } => true,
+                                    _ => ?,
+                                }
+                                assert h2_canceled
+                                Outcome.completed(h1.result()?)
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    rebuild_failed_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let c1 = unwrap_commands(engine.activate(init_activation("run-la-poll", 1_000)))
+            assert c1.len() == 2
+            assert c1[0].kind() == .ScheduleLocalActivity
+            assert c1[1].kind() == .ScheduleLocalActivity
+
+            // Turn 2: both get Backoff -> h2 is canceled before parking (no spurious timer),
+            // and wait_for_activation_progress advances h1's pending backoff into StartTimer(1).
+            let c2 = unwrap_commands(engine.activate(step_activation(
+                "run-la-poll",
+                2_000,
+                [
+                    .ResolveActivity { seq: 1, result: .Backoff { attempt: 2, backoff_duration_ms: 500, original_schedule_time_ms: 1_000 } },
+                    .ResolveActivity { seq: 2, result: .Backoff { attempt: 2, backoff_duration_ms: 800, original_schedule_time_ms: 1_000 } },
+                ],
+            )))
+            assert c2 == [
+                temporal.activation.WorkflowCommand.StartTimer { seq: 1, start_to_fire_timeout_ms: 500 },
+            ]
+
+            // Turn 3: fire timer 1 -> h1 reschedules as seq 3 (h2 stays canceled, no reschedule).
+            let c3 = unwrap_commands(engine.activate(step_activation("run-la-poll", 2_500, [.FireTimer { seq: 1 }])))
+            assert c3.len() == 1
+            match c3[0] {
+                .ScheduleLocalActivity { seq, attempt, .. } => {
+                    assert seq == 3
+                    assert attempt == 2
+                },
+                _ => assert false,
+            }
+
+            let c4 = unwrap_commands(engine.activate(step_activation(
+                "run-la-poll",
+                2_600,
+                [.ResolveActivity { seq: 3, result: .Completed { result: temporal.Payload.from_json("polled-ok") } }],
+            )))
+            assert c4 == [temporal.activation.WorkflowCommand.CompleteWorkflowExecution {
+                result: temporal.Payload.from_json("polled-ok"),
+            }]
+        }
+    }
+}
+
+// 4. Determinism: random_u64, uuid4, UpdateRandomSeed, patched, deprecate_patch
+
+test "determinism: random_u64, uuid4, UpdateRandomSeed, patched, and deprecate_patch" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let expected_rng = DeterministicRandom.new(777)
+                                assert random_u64() == expected_rng.next_u64()
+                                assert uuid4() == expected_rng.next_uuid4()
+
+                                // Replay turn 1 has NotifyHasPatch("v2"), not "v3".
+                                assert patched("v2")
+                                assert !patched("v3")
+                                deprecate_patch("v1")
+                                // Second deprecate_patch must not emit a duplicate marker.
+                                deprecate_patch("v1")
+
+                                sleep(std.time.seconds(1))?
+
+                                // Turn 2 reseeded PRNG to 9999 via UpdateRandomSeed.
+                                let reseeded = DeterministicRandom.new(9999)
+                                assert random_u64() == reseeded.next_u64()
+                                // Live turn 2: brand-new patch "v4" returns true and emits SetPatchMarker.
+                                assert patched("v4")
+                                // Previously memoized "v3" stays false even after replay ends!
+                                assert !patched("v3")
+
+                                Outcome.completed("deterministic")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    rebuild_failed_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let c1 = unwrap_commands(engine.activate(init_activation("run-det", 1_000, 777, true, [.NotifyHasPatch { patch_id: "v2" }])))
+            assert c1 == [
+                temporal.activation.WorkflowCommand.SetPatchMarker { patch_id: "v2", deprecated: false },
+                temporal.activation.WorkflowCommand.SetPatchMarker { patch_id: "v1", deprecated: true },
+                temporal.activation.WorkflowCommand.StartTimer { seq: 1, start_to_fire_timeout_ms: 1_000 },
+            ]
+
+            let c2 = unwrap_commands(engine.activate(step_activation("run-det", 2_000, [.UpdateRandomSeed { randomness_seed: 9999 }, .FireTimer { seq: 1 }], false, 8)))
+            assert c2 == [
+                temporal.activation.WorkflowCommand.SetPatchMarker { patch_id: "v4", deprecated: false },
+                temporal.activation.WorkflowCommand.CompleteWorkflowExecution {
+                    result: temporal.Payload.from_json("deterministic"),
+                },
+            ]
+        }
+    }
+}
+
+@derive(Eq, Show)
+priv struct RecordedCodecEncode {
+    context: temporal.SerializationContext
+    payload_json: str
+}
+
+priv layer ContextRecordingCodec(
+    recorded: Shared<Mutex<Vec<RecordedCodecEncode>>>,
+): temporal.PayloadCodec {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let text = try { std.text.from_utf8_slice(payload.data.view_of())? } catch {
+                std.Malformed { .. } => fail temporal.PayloadError.InvalidUtf8,
+            }
+            Shared.with_mutex(recorded) { mut entries =>
+                entries.push(RecordedCodecEncode {
+                    context: context.clone(),
+                    payload_json: move text,
+                })
+            }
+            let stamped = move payload
+            stamped.metadata.insert("x-serialization-context", std.bytes.of_str(std.text.show(context)))
+            out.push(move stamped)
+        }
+        move out
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let expected = std.bytes.of_str(std.text.show(context))
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            if payload.metadata.get_view("x-serialization-context") is .Some(actual) {
+                if !std.bytes.eq(actual.view_of(), expected.view_of()) {
+                    fail temporal.PayloadError.CodecError {
+                        codec: "ContextRecordingCodec",
+                        detail: "serialization context mismatch",
+                    }
+                }
+            }
+            let clean = move payload
+            let _ = clean.metadata.remove("x-serialization-context")
+            out.push(move clean)
+        }
+        move out
+    }
+}
+
+test "ScheduleActivity and ScheduleLocalActivity encode UserMetadata with Workflow context and arguments with Activity context" {
+    let recorded = Shared.new_mutex<Vec<RecordedCodecEncode>>([])
+    defer Shared.release_mutex(move recorded)
+
+    provide {
+        temporal.PayloadConverter.Default,
+        ContextRecordingCodec(recorded),
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let remote_handle: ActivityHandle<str> = start_activity(
+                                    "charge_card",
+                                    "remote-arg",
+                                    ActivityOptions {
+                                        start_to_close_timeout: std.time.seconds(10),
+                                        activity_id: "charge-1",
+                                        task_queue: "payments-tq",
+                                        summary: "Charge card",
+                                        details: "Remote payment capture",
+                                    },
+                                )?
+                                let local_handle: LocalActivityHandle<str> = start_local_activity(
+                                    "validate_cart",
+                                    "local-arg",
+                                    LocalActivityOptions {
+                                        start_to_close_timeout: std.time.seconds(5),
+                                        activity_id: "validate-1",
+                                        summary: "Validate cart",
+                                        details: "Local preflight check",
+                                    },
+                                )?
+                                let remote_out = remote_handle.result()?
+                                let local_out = local_handle.result()?
+                                Outcome.completed("${remote_out}:${local_out}")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    rebuild_failed_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+            defer Engine.close(move engine)
+
+            let expected_workflow_context = temporal.SerializationContext.Workflow {
+                namespace_name: "staging",
+                workflow_id: "wf-rt-1",
+                workflow_type: "RuntimeTestWorkflow",
+            }
+            let expected_remote_context = temporal.SerializationContext.Activity {
+                namespace_name: "staging",
+                workflow_id: "wf-rt-1",
+                workflow_type: "RuntimeTestWorkflow",
+                activity_id: "charge-1",
+                activity_type: "charge_card",
+                task_queue: "payments-tq",
+                is_local: false,
+            }
+            let expected_local_context = temporal.SerializationContext.Activity {
+                namespace_name: "staging",
+                workflow_id: "wf-rt-1",
+                workflow_type: "RuntimeTestWorkflow",
+                activity_id: "validate-1",
+                activity_type: "validate_cart",
+                task_queue: "rt-queue",
+                is_local: true,
+            }
+
+            let commands = unwrap_commands(engine.activate(init_activation("run-um-context", 1_000)))
+            assert commands.len() == 2
+
+            let calls = Shared.with_mutex(recorded) { mut entries => entries.clone() }
+            assert calls == [
+                RecordedCodecEncode { context: expected_remote_context.clone(), payload_json: "\"remote-arg\"" },
+                RecordedCodecEncode { context: expected_workflow_context.clone(), payload_json: "\"Charge card\"" },
+                RecordedCodecEncode { context: expected_workflow_context.clone(), payload_json: "\"Remote payment capture\"" },
+                RecordedCodecEncode { context: expected_local_context.clone(), payload_json: "\"local-arg\"" },
+                RecordedCodecEncode { context: expected_workflow_context.clone(), payload_json: "\"Validate cart\"" },
+                RecordedCodecEncode { context: expected_workflow_context.clone(), payload_json: "\"Local preflight check\"" },
+            ]
+
+            let converter = temporal.DataConverter.default()
+            match commands[0].clone() {
+                .ScheduleActivity { arguments, user_metadata: .Some(metadata), .. } => {
+                    assert arguments.len() == 1
+                    assert (try converter.from_payload<str>(expected_remote_context.clone(), arguments[0].clone())) == .Ok("remote-arg")
+                    assert (try converter.from_payload<str>(expected_workflow_context.clone(), arguments[0].clone())).is_err()
+                    let .Some(summary_payload) = metadata.summary else { assert false; return }
+                    let .Some(details_payload) = metadata.details else { assert false; return }
+                    assert (try converter.from_payload<str>(expected_workflow_context.clone(), summary_payload.clone())) == .Ok("Charge card")
+                    assert (try converter.from_payload<str>(expected_workflow_context.clone(), details_payload)) == .Ok("Remote payment capture")
+                    assert (try converter.from_payload<str>(expected_remote_context, summary_payload)).is_err()
+                },
+                _ => assert false,
+            }
+            match commands[1].clone() {
+                .ScheduleLocalActivity { arguments, user_metadata: .Some(metadata), .. } => {
+                    assert arguments.len() == 1
+                    assert (try converter.from_payload<str>(expected_local_context.clone(), arguments[0].clone())) == .Ok("local-arg")
+                    assert (try converter.from_payload<str>(expected_workflow_context.clone(), arguments[0].clone())).is_err()
+                    let .Some(summary_payload) = metadata.summary else { assert false; return }
+                    let .Some(details_payload) = metadata.details else { assert false; return }
+                    assert (try converter.from_payload<str>(expected_workflow_context.clone(), summary_payload.clone())) == .Ok("Validate cart")
+                    assert (try converter.from_payload<str>(expected_workflow_context, details_payload)) == .Ok("Local preflight check")
+                    assert (try converter.from_payload<str>(expected_local_context, summary_payload)).is_err()
+                },
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "deployment_version_for_current_task propagates on init, subsequent tasks, replay, and storage reconstruction" {
+    let ver_a = temporal.WorkerDeploymentVersion {
+        deployment_name: "orders-dep",
+        build_id: "v1",
+    }
+    let ver_b = temporal.WorkerDeploymentVersion {
+        deployment_name: "orders-dep",
+        build_id: "v2",
+    }
+    let observed = Shared.new_mutex<Vec<Option<temporal.WorkerDeploymentVersion>>>([])
+    defer Shared.release_mutex(move observed)
+
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.Memory,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let storage_converter = temporal.DataConverter.default().with_external_storage(
+            temporal.ExternalStorageConfig { payload_size_threshold: 1 },
+        )
+        let context = temporal.SerializationContext.Workflow {
+            namespace_name: "staging",
+            workflow_id: "wf-rt-1",
+            workflow_type: "RuntimeTestWorkflow",
+        }
+        let offloaded_args = storage_converter.store_external_payloads(
+            context,
+            [temporal.Payload.from_json("payload-via-storage")],
+        )?
+
+        let (engine, handoff) = Engine.new(EngineConfig { data_converter: storage_converter })
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                let obs_ref = observed.share()
+                defer Shared.release_mutex(move obs_ref)
+
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                // Task 1 (replaying historical task on ver_a, via external storage).
+                                let v1 = current_deployment_version()
+                                assert v1 == info().current_deployment_version
+                                assert v1 == View.info().current_deployment_version
+                                Shared.with_mutex(obs_ref) { mut list => list.push(move v1) }
+                                sleep(std.time.seconds(5))?
+
+                                // Task 2 (live task routed to ver_b).
+                                let v2 = current_deployment_version()
+                                assert v2 == info().current_deployment_version
+                                assert v2 == View.info().current_deployment_version
+                                Shared.with_mutex(obs_ref) { mut list => list.push(move v2) }
+                                sleep(std.time.seconds(5))?
+
+                                // Task 3 (unversioned worker clears current_deployment_version to .None).
+                                let v3 = current_deployment_version()
+                                assert v3 == info().current_deployment_version
+                                assert v3 == View.info().current_deployment_version
+                                Shared.with_mutex(obs_ref) { mut list => list.push(move v3) }
+                                Outcome.completed("ok")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    rebuild_failed_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            // Turn 1: InitializeWorkflow with external-storage argument + replaying ver_a.
+            let act1 = temporal.activation.WorkflowActivation {
+                run_id: "run-dep-engine",
+                timestamp_ms: 1_000,
+                is_replaying: true,
+                history_length: 3,
+                history_size_bytes: 256,
+                deployment_version_for_current_task: .Some(ver_a.clone()),
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "RuntimeTestWorkflow",
+                        workflow_id: "wf-rt-1",
+                        arguments: move offloaded_args,
+                        randomness_seed: 42,
+                        headers: Map.new(),
+                        namespace_name: "staging",
+                        task_queue: "rt-queue",
+                    },
+                ],
+            }
+            let c1 = unwrap_commands(engine.activate_with_storage(act1))
+            assert c1 == [temporal.activation.WorkflowCommand.StartTimer {
+                seq: 1,
+                start_to_fire_timeout_ms: 5_000,
+            }]
+
+            // Turn 2: FireTimer 1 on ver_b (live).
+            let act2 = temporal.activation.WorkflowActivation {
+                run_id: "run-dep-engine",
+                timestamp_ms: 6_000,
+                is_replaying: false,
+                history_length: 6,
+                history_size_bytes: 512,
+                deployment_version_for_current_task: .Some(ver_b.clone()),
+                jobs: [.FireTimer { seq: 1 }],
+            }
+            let c2 = unwrap_commands(engine.activate_with_storage(act2))
+            assert c2 == [temporal.activation.WorkflowCommand.StartTimer {
+                seq: 2,
+                start_to_fire_timeout_ms: 5_000,
+            }]
+
+            // Turn 3: FireTimer 2 on unversioned worker (.None).
+            let act3 = temporal.activation.WorkflowActivation {
+                run_id: "run-dep-engine",
+                timestamp_ms: 11_000,
+                is_replaying: false,
+                history_length: 9,
+                history_size_bytes: 768,
+                deployment_version_for_current_task: .None,
+                jobs: [.FireTimer { seq: 2 }],
+            }
+            let c3 = unwrap_commands(engine.activate_with_storage(act3))
+            assert c3.len() == 1
+            assert c3[0] is .CompleteWorkflowExecution { .. }
+            assert engine.is_finished()
+        }
+    }
+
+    assert Shared.with_mutex(observed) { mut list => list.clone() } == [
+        .Some(move ver_a),
+        .Some(move ver_b),
+        .None,
+    ]
+}

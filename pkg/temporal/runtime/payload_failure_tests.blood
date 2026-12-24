@@ -1,0 +1,805 @@
+/// Unit tests verifying ADR-0005 / Slice P2-3 workflow payload failure routing:
+/// public workflow APIs expose only `fails { temporal.Failure }`, while any
+/// `PayloadError` latches a fatal Workflow Task failure (`WorkflowActivationCompletion.Failed`)
+/// that cannot be masked by catching `temporal.Failure` and discards all commands.
+namespace temporal.workflow
+
+priv fn p23_init_activation(run_id: str, workflow_type: str = "P23Wf") -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: 1_000,
+        is_replaying: false,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: workflow_type.clone(),
+                workflow_id: "wf-p23",
+                arguments: [],
+                randomness_seed: 11,
+                headers: Map.new(),
+            },
+        ],
+    }
+}
+
+priv fn p23_step_activation(
+    run_id: str,
+    timestamp_ms: u64,
+    move jobs: Vec<temporal.activation.ActivationJob>,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying: false,
+        jobs: move jobs,
+    }
+}
+
+priv fn p23_act_opts() -> ActivityOptions {
+    ActivityOptions { start_to_close_timeout: std.time.seconds(10) }
+}
+
+priv fn p23_local_opts() -> LocalActivityOptions {
+    LocalActivityOptions { start_to_close_timeout: std.time.seconds(5) }
+}
+
+priv fn p23_fail_outcome(
+    move message: str,
+    move source: str,
+    move stack_trace: str,
+    move encoded_attributes: Option<temporal.Payload>,
+    move cause: Option<Box<temporal.Failure>>,
+    move info: temporal.FailureInfo,
+) -> Outcome {
+    Outcome.Failed {
+        failure: temporal.Failure {
+            message: move message,
+            source: move source,
+            stack_trace: move stack_trace,
+            encoded_attributes: move encoded_attributes,
+            cause: move cause,
+            info: move info,
+        },
+    }
+}
+
+priv fn p23_unwrap_commands(
+    completion: temporal.activation.WorkflowActivationCompletion,
+) -> Vec<temporal.activation.WorkflowCommand> {
+    match completion {
+        .Successful { commands, .. } => commands.clone(),
+        .Failed { .. } => {
+            assert false
+            []
+        },
+    }
+}
+
+priv fn p23_assert_task_failed(
+    completion: temporal.activation.WorkflowActivationCompletion,
+) -> str {
+    match completion {
+        .Failed { failure, .. } => failure.message.clone(),
+        .Successful { .. } => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv layer FailingPropagator: temporal.propagation.ContextPropagator {
+    fn inject(
+        move _headers: Map<str, temporal.Payload>,
+    ) -> Map<str, temporal.Payload> fails { temporal.PayloadError } {
+        fail temporal.PayloadError.CodecError {
+            codec: "test-propagator",
+            detail: "header-propagation-boom",
+        }
+    }
+
+    fn extract(
+        _headers: Map<str, temporal.Payload>,
+    ) -> Map<str, temporal.Payload> fails { temporal.PayloadError } {
+        Map.new()
+    }
+}
+
+test "P2_3 activity result decode fails workflow task" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let n: u64 = execute_activity("get_num", "k", p23_act_opts())?
+                                Outcome.completed(n)
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    p23_fail_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = p23_unwrap_commands(engine.activate(p23_init_activation("p23-act")))
+            assert c1.len() == 1
+            assert c1[0] is .ScheduleActivity { seq: 1, .. }
+
+            let msg = p23_assert_task_failed(engine.activate(p23_step_activation(
+                "p23-act",
+                2_000,
+                [.ResolveActivity {
+                    seq: 1,
+                    result: .Completed { result: temporal.Payload.from_json("not-a-u64") },
+                }],
+            )))
+            assert !msg.is_empty()
+        }
+    }
+}
+
+test "P2_3 swallowed activity decode failure remains fatal" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            let val = try {
+                                execute_activity<str, u64, str>("get_num", "k", p23_act_opts())?
+                            } catch {
+                                temporal.Failure { .. } => 99u64,
+                            }
+                            Outcome.completed(val)
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let _ = p23_unwrap_commands(engine.activate(p23_init_activation("p23-swallow")))
+            let msg = p23_assert_task_failed(engine.activate(p23_step_activation(
+                "p23-swallow",
+                2_000,
+                [.ResolveActivity {
+                    seq: 1,
+                    result: .Completed { result: temporal.Payload.from_json("wrong-type") },
+                }],
+            )))
+            assert !msg.is_empty()
+        }
+    }
+}
+
+test "P2_3 local activity decode failure remains fatal" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            let val = try {
+                                execute_local_activity<str, u64, str>("fast_num", "k", p23_local_opts())?
+                            } catch {
+                                temporal.Failure { .. } => 7u64,
+                            }
+                            Outcome.completed(val)
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = p23_unwrap_commands(engine.activate(p23_init_activation("p23-la")))
+            assert c1.len() == 1
+            assert c1[0] is .ScheduleLocalActivity { seq: 1, .. }
+
+            let msg = p23_assert_task_failed(engine.activate(p23_step_activation(
+                "p23-la",
+                2_000,
+                [.ResolveActivity {
+                    seq: 1,
+                    result: .Completed { result: temporal.Payload.from_json("bad-la-int") },
+                }],
+            )))
+            assert !msg.is_empty()
+        }
+    }
+}
+
+test "P2_3 child result conversion remains fatal" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            let val = try {
+                                execute_child_workflow<str, u64, str>("ChildWf", "arg")?
+                            } catch {
+                                temporal.Failure { .. } => 1u64,
+                            }
+                            Outcome.completed(val)
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = p23_unwrap_commands(engine.activate(p23_init_activation("p23-child")))
+            assert c1.len() == 1
+            assert c1[0] is .StartChildWorkflowExecution { seq: 1, .. }
+
+            let c2 = p23_unwrap_commands(engine.activate(p23_step_activation(
+                "p23-child",
+                2_000,
+                [.ResolveChildWorkflowExecutionStart {
+                    seq: 1,
+                    status: .Succeeded { run_id: "child-run-1" },
+                }],
+            )))
+            assert c2.is_empty()
+
+            let msg = p23_assert_task_failed(engine.activate(p23_step_activation(
+                "p23-child",
+                3_000,
+                [.ResolveChildWorkflowExecution {
+                    seq: 1,
+                    result: .Completed { result: temporal.Payload.from_json("not-u64") },
+                }],
+            )))
+            assert !msg.is_empty()
+        }
+    }
+}
+
+test "P2_3 signal decode failure remains fatal" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            let ch: SignalChannel<u64> = SignalChannel.new("count")
+                            let val = try {
+                                ch.receive()?
+                            } catch {
+                                temporal.Failure { .. } => 0u64,
+                            }
+                            Outcome.completed(val)
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = p23_unwrap_commands(engine.activate(p23_init_activation("p23-sig")))
+            assert c1.is_empty()
+
+            let msg = p23_assert_task_failed(engine.activate(p23_step_activation(
+                "p23-sig",
+                2_000,
+                [.SignalWorkflow {
+                    signal_name: "count",
+                    input: [temporal.Payload.from_json("bad-signal-int")],
+                }],
+            )))
+            assert !msg.is_empty()
+        }
+    }
+}
+
+test "P2_3 signal timeout decode failure remains fatal" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            let ch: SignalChannel<u64> = SignalChannel.new("count")
+                            let val = try {
+                                ch.receive_timeout(std.time.seconds(5))? ?? 0u64
+                            } catch {
+                                temporal.Failure { .. } => 0u64,
+                            }
+                            Outcome.completed(val)
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            // Deliver malformed signal alongside InitializeWorkflow so buffered signal
+            // takes precedence over starting a timeout timer.
+            let msg = p23_assert_task_failed(engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "p23-sig-timeout",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "P23SigTimeoutWf",
+                        workflow_id: "wf-p23-sig-timeout",
+                        arguments: [],
+                        randomness_seed: 12,
+                        headers: Map.new(),
+                    },
+                    .SignalWorkflow {
+                        signal_name: "count",
+                        input: [temporal.Payload.from_json("not-a-number")],
+                    },
+                ],
+            }))
+            assert !msg.is_empty()
+        }
+    }
+}
+
+test "P2_3 join2 decode failure remains fatal" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            let val = try {
+                                let a: ActivityHandle<u64> = start_activity("num", "1", p23_act_opts())?
+                                let t = start_timer(std.time.seconds(5))
+                                let (n, _) = join2(a, t)?
+                                n
+                            } catch {
+                                temporal.Failure { .. } => 0u64,
+                            }
+                            Outcome.completed(val)
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = p23_unwrap_commands(engine.activate(p23_init_activation("p23-join2")))
+            assert c1.len() == 2
+
+            let msg = p23_assert_task_failed(engine.activate(p23_step_activation(
+                "p23-join2",
+                2_000,
+                [
+                    .ResolveActivity {
+                        seq: 1,
+                        result: .Completed { result: temporal.Payload.from_json("bad-join") },
+                    },
+                    .FireTimer { seq: 1 },
+                ],
+            )))
+            assert !msg.is_empty()
+        }
+    }
+}
+
+test "P2_3 select2 does not hide malformed ready branch" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            let val = try {
+                                let a: ActivityHandle<u64> = start_activity("num", "1", p23_act_opts())?
+                                let t = start_timer(std.time.seconds(5))
+                                match select2(a, t)? {
+                                    .First(n) => "first:${n}",
+                                    .Second(()) => "second-timer",
+                                }
+                            } catch {
+                                temporal.Failure { .. } => "swallowed",
+                            }
+                            Outcome.completed(val)
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = p23_unwrap_commands(engine.activate(p23_init_activation("p23-select2")))
+            assert c1.len() == 2
+
+            // Both branches resolve together; first branch has malformed payload and
+            // must fail the task instead of falling through to the ready timer.
+            let msg = p23_assert_task_failed(engine.activate(p23_step_activation(
+                "p23-select2",
+                2_000,
+                [
+                    .ResolveActivity {
+                        seq: 1,
+                        result: .Completed { result: temporal.Payload.from_json("bad-select") },
+                    },
+                    .FireTimer { seq: 1 },
+                ],
+            )))
+            assert !msg.is_empty()
+        }
+    }
+}
+
+test "P2_3 memo conversion failure discards commands" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            let _ = start_timer(std.time.seconds(5))
+                            let bad_value = temporal.PayloadValue.custom(
+                                "application/x-unsupported-memo",
+                                Map.new(),
+                                [1u8, 2u8],
+                            )
+                            let caught = try {
+                                upsert_memo([temporal.memo_set("bad", bad_value)])?
+                                false
+                            } catch {
+                                temporal.Failure { .. } => true,
+                            }
+                            assert caught
+                            Outcome.completed("ignored")
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let completion = engine.activate(p23_init_activation("p23-memo"))
+            let msg = p23_assert_task_failed(completion)
+            assert msg.contains("application/x-unsupported-memo") || !msg.is_empty()
+        }
+    }
+}
+
+test "P2_3 header propagation error reaches live latch" {
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        temporal.HeaderCodec.Identity,
+        FailingPropagator,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide {
+                            Workflow.Live(move state, move wake_rx, move turn_tx),
+                            temporal.propagation.WorkflowOutboundPropagationLayer,
+                            View.Live(move view_state),
+                        } {
+                            let val = try {
+                                execute_activity<str, str, str>("work", "arg", p23_act_opts())?
+                            } catch {
+                                temporal.Failure { .. } => "swallowed",
+                            }
+                            Outcome.completed(val)
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let msg = p23_assert_task_failed(engine.activate(p23_init_activation("p23-prop")))
+            assert msg.contains("header-propagation-boom")
+        }
+    }
+}
+
+test "P2_3 first fatal conversion failure wins" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            let _ = Workflow.report_payload_error(
+                                temporal.PayloadError.CodecError {
+                                    codec: "test-codec",
+                                    detail: "first-codec-error",
+                                },
+                            )
+                            let _ = Workflow.report_payload_error(
+                                temporal.PayloadError.CodecError {
+                                    codec: "test-codec",
+                                    detail: "second-codec-error",
+                                },
+                            )
+                            Outcome.completed("ignored")
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let msg = p23_assert_task_failed(engine.activate(p23_init_activation("p23-first-wins")))
+            assert msg.contains("first-codec-error")
+            assert !msg.contains("second-codec-error")
+        }
+    }
+}
+
+test "P2_3 domain failure remains execution failure" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let _: str = execute_activity("charge", "card", p23_act_opts())?
+                                Outcome.completed("ok")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    p23_fail_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let _ = p23_unwrap_commands(engine.activate(p23_init_activation("p23-domain")))
+            let c2 = p23_unwrap_commands(engine.activate(p23_step_activation(
+                "p23-domain",
+                2_000,
+                [.ResolveActivity {
+                    seq: 1,
+                    result: .Failed {
+                        failure: temporal.Failure.non_retryable("card declined", "CardDeclined"),
+                    },
+                }],
+            )))
+            assert engine.is_finished()
+            assert c2.len() == 1
+            assert c2[0] is .FailWorkflowExecution { .. }
+        }
+    }
+}
+
+test "P2_3 cancellation remains cancellation" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                sleep(std.time.seconds(30))?
+                                Outcome.completed("ok")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    p23_fail_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = p23_unwrap_commands(engine.activate(p23_init_activation("p23-cancel")))
+            assert c1.len() == 1
+            assert c1[0] is .StartTimer { seq: 1, .. }
+
+            let c2 = p23_unwrap_commands(engine.activate(p23_step_activation(
+                "p23-cancel",
+                2_000,
+                [.CancelWorkflow { reason: "user canceled" }],
+            )))
+            assert engine.is_finished()
+            assert c2.len() == 2
+            assert c2[0] is .CancelTimer { seq: 1 }
+            assert c2[1] is .CancelWorkflowExecution
+        }
+    }
+}
+
+test "P2_3 continue as new remains control flow" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let res: str = continue_as_new("next-page")?
+                                Outcome.completed(res)
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    p23_fail_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = p23_unwrap_commands(engine.activate(p23_init_activation("p23-can", "PagedWf")))
+            assert engine.is_finished()
+            assert c1.len() == 1
+            assert c1[0] is .ContinueAsNewWorkflowExecution {
+                workflow_type: "PagedWf",
+                ..
+            }
+        }
+    }
+}
+
+test "P2_3 eviction after conversion failure releases carrier" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let carrier_exited = Shared.new_mutex<bool>(false)
+        defer Shared.release_mutex(move carrier_exited)
+
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                let exited_ref = carrier_exited.share()
+                defer Shared.release_mutex(move exited_ref)
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let _ = try {
+                                    execute_activity<str, u64, str>("bad", "1", p23_act_opts())?
+                                } catch {
+                                    temporal.Failure { .. } => 0u64,
+                                }
+                                // Attempt to park again after latched fatal conversion failure.
+                                sleep(std.time.seconds(10))?
+                                Outcome.completed("unreachable")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    p23_fail_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+                Shared.with_mutex(exited_ref) { mut done => done = true }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let _ = p23_unwrap_commands(engine.activate(p23_init_activation("p23-evict")))
+            let msg = p23_assert_task_failed(engine.activate(p23_step_activation(
+                "p23-evict",
+                2_000,
+                [.ResolveActivity {
+                    seq: 1,
+                    result: .Completed { result: temporal.Payload.from_json("bad-u64") },
+                }],
+            )))
+            assert !msg.is_empty()
+
+            let evict_cmds = p23_unwrap_commands(engine.activate(p23_step_activation(
+                "p23-evict",
+                3_000,
+                [.RemoveFromCache { message: "evict after task failure", reason: .Fatal }],
+            )))
+            assert evict_cmds.is_empty()
+        }
+
+        assert Shared.with_mutex(carrier_exited) { done => done }
+    }
+}

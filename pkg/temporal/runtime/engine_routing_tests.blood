@@ -1,0 +1,396 @@
+/// Runtime tests for extended `Info`, `View.Live`, typed `SearchAttributeKey` /
+/// `SearchAttributeUpdate` and `MemoUpdate` (including pre-codec `Info` invariant
+/// under `PayloadCodec.Zlib`), workflow locals, `clamp_max_cached_workflows`,
+/// ADR-0005 two-tier failure routing, and `RemoveFromCache` eviction.
+namespace temporal.workflow
+
+test "extended Info, View.Live, typed SearchAttributeUpdate, MemoUpdate, workflow locals, and carrier clamp" {
+    provide {
+        temporal.DataServices,
+        temporal.PayloadCodec.Zlib(temporal.CompressionConfig.default()),
+        std.tasks.PoolTasks,
+    } {
+        let limit = std.tasks.Tasks.carrier_limit()
+        let clamped = clamp_max_cached_workflows(100_000, limit)
+        assert clamped >= 1 && clamped <= limit
+        assert clamp_max_cached_workflows(1, limit) == 1
+        assert clamp_max_cached_workflows(10, 2) == 1
+
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let arg = decode_first_arg_str(driver.initial_arguments())?
+                                assert arg == "init-arg"
+
+                                let meta = info()
+                                assert meta.workflow_id == "wf-meta"
+                                assert meta.run_id == "run-meta-2"
+                                assert meta.first_execution_run_id == "run-meta-1"
+                                assert meta.continued_from_execution_run_id == .Some("run-meta-1")
+                                assert meta.attempt == 2
+                                assert meta.history_length == 12
+                                assert meta.history_size_bytes == 4_096
+                                assert meta.is_continue_as_new_suggested
+                                assert meta.workflow_execution_timeout == .Some(std.time.seconds(60))
+                                assert meta.workflow_run_timeout == .Some(std.time.seconds(30))
+                                assert meta.workflow_task_timeout == .Some(std.time.seconds(10))
+                                assert meta.priority.priority_key == 3
+                                assert meta.priority.fairness_key == "vip"
+                                // Initial memo arrived compressed via Zlib, decoded pre-codec into info().memo!
+                                if meta.memo.get_view("env") is .Some(env_payload) {
+                                    assert env_payload.encoding()? == .Some("json/plain")
+                                    assert env_payload.to_json<str>()? == "prod"
+                                } else {
+                                    assert false
+                                }
+                                assert meta.search_attributes.contains("region")
+                                assert View.info().workflow_id == "wf-meta"
+                                assert View.all_handlers_finished()
+
+                                // Workflow locals
+                                set_local("trace_id", "tr-99")
+                                assert get_local<str>("trace_id")? == .Some("tr-99")
+                                assert get_local<str>("missing")? == .None
+
+                                // Typed memo + search attribute upserts (set & unset).
+                                upsert_memo([
+                                    temporal.memo_set("stage", "paid"),
+                                    temporal.memo_unset("env"),
+                                ])?
+                                assert info().memo.contains("stage")
+                                assert !info().memo.contains("env")
+
+                                let tier_key = temporal.SearchAttributeKey.for_keyword("tier")
+                                let count_key = temporal.SearchAttributeKey.for_int("retries")
+                                let ts_key = temporal.SearchAttributeKey.for_datetime("updated_at")
+                                let region_key = temporal.SearchAttributeKey.for_keyword("region")
+                                upsert_search_attributes([
+                                    tier_key.value_set("gold"),
+                                    count_key.value_set(3i64),
+                                    ts_key.value_set(temporal.timestamp_from_ms(1_700_000_000_000)),
+                                    region_key.value_unset(),
+                                ])?
+                                assert info().search_attributes.contains("tier")
+                                assert info().search_attributes.contains("retries")
+                                assert info().search_attributes.contains("updated_at")
+                                assert !info().search_attributes.contains("region")
+
+                                // Suspend once so flush_pending_commands runs PayloadCodec.Zlib on wire commands,
+                                // then verify info().memo is STILL pre-codec json/plain (never overwritten with binary/zlib)!
+                                sleep(std.time.seconds(1))?
+                                if info().memo.get_view("stage") is .Some(stage_payload) {
+                                    assert stage_payload.encoding()? == .Some("json/plain")
+                                    assert stage_payload.to_json<str>()? == "paid"
+                                } else {
+                                    assert false
+                                }
+
+                                Outcome.completed("meta-ok")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    rebuild_failed_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                                err => Outcome.PayloadFailed { error: move err },
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let wf_ctx = temporal.SerializationContext.Workflow {
+                namespace_name: "prod",
+                workflow_id: "wf-meta",
+                workflow_type: "MetaWorkflow",
+            }
+            let conv = temporal.DataConverter.default()
+            let encoded_arg = conv.to_payload(wf_ctx, "init-arg")?
+            let init_memo: Map<str, temporal.Payload> = Map.new()
+            init_memo.insert("env", conv.to_payload(wf_ctx, "prod")?)
+            let init_sa: Map<str, temporal.Payload> = Map.new()
+            init_sa.insert("region", temporal.Payload.from_json("us-east"))
+
+            let act = temporal.activation.WorkflowActivation {
+                run_id: "run-meta-2",
+                timestamp_ms: 5_000,
+                is_replaying: false,
+                history_length: 12,
+                history_size_bytes: 4_096,
+                continue_as_new_suggested: true,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "MetaWorkflow",
+                        workflow_id: "wf-meta",
+                        arguments: [move encoded_arg],
+                        randomness_seed: 42,
+                        headers: Map.new(),
+                        continued_from_execution_run_id: .Some("run-meta-1"),
+                        continued_failure: .Some(temporal.Failure.application("prev", "PrevErr")),
+                        last_completion_result: .Some([temporal.Payload.from_json(123i64)]),
+                        first_execution_run_id: "run-meta-1",
+                        attempt: 2,
+                        workflow_execution_timeout_ms: .Some(60_000),
+                        workflow_run_timeout_ms: .Some(30_000),
+                        workflow_task_timeout_ms: .Some(10_000),
+                        namespace_name: "prod",
+                        task_queue: "meta-q",
+                        memo: move init_memo,
+                        search_attributes: move init_sa,
+                        priority: Priority { priority_key: 3, fairness_key: "vip", fairness_weight: 2.0 },
+                    },
+                ],
+            }
+
+            let c1 = unwrap_commands(engine.activate(act))
+            assert c1.len() == 3
+            match c1[0] {
+                .ModifyWorkflowProperties { upserted_memo } => {
+                    // Wire ModifyWorkflowProperties went through PayloadCodec.Zlib!
+                    if upserted_memo.get_view("stage") is .Some(p) {
+                        assert p.encoding()? == .Some("binary/zlib")
+                    } else {
+                        assert false
+                    }
+                    assert upserted_memo.contains("env")
+                },
+                _ => assert false,
+            }
+            match c1[1] {
+                .UpsertWorkflowSearchAttributes { search_attributes } => {
+                    if search_attributes.get_view("tier") is .Some(p) {
+                        assert p.metadata.get_view("type") == .Some(std.bytes.of_str("Keyword"))
+                    } else {
+                        assert false
+                    }
+                    if search_attributes.get_view("retries") is .Some(p) {
+                        assert p.metadata.get_view("type") == .Some(std.bytes.of_str("Int"))
+                    } else {
+                        assert false
+                    }
+                    if search_attributes.get_view("updated_at") is .Some(p) {
+                        assert p.metadata.get_view("type") == .Some(std.bytes.of_str("Datetime"))
+                    } else {
+                        assert false
+                    }
+                    if search_attributes.get_view("region") is .Some(p) {
+                        assert p.encoding()? == .Some("binary/null")
+                        assert p.metadata.get_view("type") == .Some(std.bytes.of_str("Keyword"))
+                    } else {
+                        assert false
+                    }
+                },
+                _ => assert false,
+            }
+            assert c1[2] == temporal.activation.WorkflowCommand.StartTimer {
+                seq: 1,
+                start_to_fire_timeout_ms: 1_000,
+            }
+
+            let c2 = unwrap_commands(engine.activate(step_activation("run-meta-2", 6_000, [.FireTimer { seq: 1 }])))
+            assert c2.len() == 1
+            assert c2[0].kind() == .CompleteWorkflowExecution
+        }
+    }
+}
+
+test "failure routing policy routes domain Failure, task Failure, CancelWorkflow, and PayloadError" {
+    // (a) Configured task_failure_error_types fails ONLY the Workflow Task.
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let config = EngineConfig {
+            failure_routing_policy: FailureRoutingPolicy {
+                task_failure_error_types: ["TransientBug"],
+            },
+        }
+        let (engine, handoff) = Engine.new(config)
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            Outcome.Failed {
+                                failure: temporal.Failure.application("retry task", "TransientBug"),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let completion = engine.activate(init_activation("run-task-fail"))
+            match completion {
+                .Failed { run_id, failure, .. } => {
+                    assert run_id == "run-task-fail"
+                    assert failure.error_type() == "TransientBug"
+                },
+                .Successful { .. } => assert false,
+            }
+        }
+    }
+
+    // (b) PayloadError (size limit exceeded during result encode) fails ONLY the Workflow Task.
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let tight = temporal.DataConverter.default().with_limits(
+            temporal.PayloadSizeLimits.default().with_warn_bytes(0).with_error_bytes(8),
+        )
+        let (engine, handoff) = Engine.new(EngineConfig { data_converter: tight })
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            Outcome.completed("this-string-exceeds-the-8-byte-wire-limit")
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let completion = engine.activate(init_activation("run-payload-fail"))
+            match completion {
+                .Failed { run_id, failure, .. } => {
+                    assert run_id == "run-payload-fail"
+                    assert failure.error_type() == "CodecError"
+                },
+                .Successful { .. } => assert false,
+            }
+        }
+    }
+
+    // (c) CancelWorkflow propagates reason and emits CancelWorkflowExecution.
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                sleep(std.time.seconds(60))?
+                                Outcome.completed("unreachable")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                                    assert is_canceled()
+                                    assert View.is_canceled()
+                                    assert cancellation_reason() == .Some("operator requested stop")
+                                    rebuild_failed_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info)
+                                },
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let c1 = unwrap_commands(engine.activate(init_activation("run-cancel-reason")))
+            assert c1.len() == 1
+            let c2 = unwrap_commands(engine.activate(step_activation(
+                "run-cancel-reason",
+                2_000,
+                [.CancelWorkflow { reason: "operator requested stop" }],
+            )))
+            assert c2 == [
+                temporal.activation.WorkflowCommand.CancelTimer { seq: 1 },
+                temporal.activation.WorkflowCommand.CancelWorkflowExecution,
+            ]
+        }
+    }
+}
+
+test "RemoveFromCache evicts parked carrier cleanly with zero commands and without firing cancel cleanup" {
+    let cancel_handler_ran = Shared.new_mutex<bool>(false)
+    defer Shared.release_mutex(move cancel_handler_ran)
+
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                let flag = cancel_handler_ran.share()
+                defer Shared.release_mutex(move flag)
+
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                sleep(std.time.seconds(120))?
+                                Outcome.completed("unreachable")
+                            } catch {
+                                temporal.Failure { info: .Canceled { .. }, .. } => {
+                                    // Eviction must NEVER look like durable Failure.Canceled!
+                                    Shared.with_mutex(flag) { mut ran => ran = true }
+                                    Outcome.completed("wrong-path")
+                                },
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    rebuild_failed_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let c1 = unwrap_commands(engine.activate(init_activation("run-evict")))
+            assert c1 == [temporal.activation.WorkflowCommand.StartTimer {
+                seq: 1,
+                start_to_fire_timeout_ms: 120_000,
+            }]
+
+            let c2 = unwrap_commands(engine.activate(step_activation(
+                "run-evict",
+                3_000,
+                [.RemoveFromCache { message: "cache full", reason: .CacheFull }],
+            )))
+            assert c2.is_empty()
+            assert engine.is_finished()
+        }
+    }
+
+    assert !Shared.with_mutex(cancel_handler_ran) { mut ran => ran }
+}

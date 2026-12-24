@@ -1,0 +1,216 @@
+/// 2-phase `sdk-core` Nexus operation runtime state inside [[RunState]]
+/// (`ScheduleNexusOperation` -> `ResolveNexusOperationStart` -> `ResolveNexusOperation`
+/// and `RequestCancelNexusOperation` across all 4 [[NexusOperationCancellationType]] modes).
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal.workflow
+
+/// Per-operation tracking record for a scheduled Nexus operation.
+priv struct NexusOperationTracker {
+    pub seq: u32
+    pub owner_scope_id: u32
+    pub cancellation_type: NexusOperationCancellationType
+    pub cancel_sent: bool
+    pub start_resolved: Option<Result<NexusOperationStarted, temporal.Failure>>
+    pub result_resolved: Option<Result<temporal.PayloadValue, temporal.Failure>>
+}
+
+/// Sub-state held inside [[RunState]] for workflow-initiated Nexus operations.
+priv struct NexusRuntimeState {
+    pub operations: Map<u32, NexusOperationTracker>
+}
+
+/// Construct an empty [[NexusRuntimeState]].
+priv fn new_nexus_runtime_state() -> NexusRuntimeState {
+    NexusRuntimeState { operations: Map.new() }
+}
+
+/// Stage a `ScheduleNexusOperation` command (Phase 1) and return its allocated `seq`.
+priv fn state_start_nexus_operation(
+    mut state: RunState,
+    spec: NexusOperationStartSpec,
+) -> u32 fails { temporal.Failure } {
+    if state.evicted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if state_check_read_only(mut state, "start_nexus_operation") {
+        fail TaskFailure.read_only_violation(
+            "cannot start Nexus operation inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    if state_is_active_scope_canceled(state) {
+        fail state_cancel_failure(state, "Nexus operation canceled before starting")
+    }
+    let seq = state.ledger.next_nexus_seq()
+    let scope_id = state_active_scope_id(state)
+    state_record_ledger(
+        mut state,
+        temporal.activation.WorkflowCommand.ScheduleNexusOperation {
+            seq,
+            endpoint: spec.endpoint.clone(),
+            service: spec.service.clone(),
+            operation: spec.operation.clone(),
+            input: temporal.Payload.null(),
+            schedule_to_close_timeout_ms: temporal.duration_to_ms_ceil(spec.schedule_to_close_timeout),
+            nexus_header: spec.headers.clone(),
+            cancellation_type: spec.cancellation_type,
+        },
+    )
+    state_push_pending_command(mut state, PendingCommand.ScheduleNexusOperation {
+        seq,
+        spec: spec.clone(),
+    })
+    state.nexus.operations.insert(
+        seq,
+        NexusOperationTracker {
+            seq,
+            owner_scope_id: scope_id,
+            cancellation_type: spec.cancellation_type,
+            cancel_sent: false,
+            start_resolved: .None,
+            result_resolved: .None,
+        },
+    )
+    let _ = state.cancel_scopes.modify(scope_id) { mut entry =>
+        entry.owned_nexus_operations.push(seq)
+    }
+    seq
+}
+
+/// Poll Phase 1 (`ResolveNexusOperationStart`) for Nexus operation `seq`.
+priv fn state_poll_nexus_start(
+    state: RunState,
+    seq: u32,
+) -> Poll<Result<NexusOperationStarted, temporal.Failure>> {
+    if state.evicted {
+        return .Ready(.Err(temporal.Failure.terminated("workflow evicted from cache")))
+    }
+    match state.nexus.operations.get_view(seq) {
+        .Some(tracker) => match tracker.start_resolved {
+            .Some(outcome) => .Ready(outcome.clone()),
+            .None => .Pending,
+        },
+        .None => .Ready(.Err(temporal.Failure.non_retryable(
+            "unknown Nexus operation sequence ${seq}",
+            "UnknownNexusOperation",
+        ))),
+    }
+}
+
+/// Poll Phase 2 (`ResolveNexusOperation`) for Nexus operation `seq`.
+priv fn state_poll_nexus_result(
+    state: RunState,
+    seq: u32,
+) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> {
+    if state.evicted {
+        return .Ready(.Err(temporal.Failure.terminated("workflow evicted from cache")))
+    }
+    match state.nexus.operations.get_view(seq) {
+        .Some(tracker) => match tracker.result_resolved {
+            .Some(outcome) => .Ready(outcome.clone()),
+            .None => .Pending,
+        },
+        .None => .Ready(.Err(temporal.Failure.non_retryable(
+            "unknown Nexus operation sequence ${seq}",
+            "UnknownNexusOperation",
+        ))),
+    }
+}
+
+/// Request cancellation of Nexus operation `seq` honoring all 4 [[NexusOperationCancellationType]] modes.
+///
+/// - `.Abandon`: resolves locally immediately as canceled; emits NO `RequestCancelNexusOperation` command.
+/// - `.TryCancel`: emits `RequestCancelNexusOperation` AND resolves locally immediately as canceled.
+/// - `.WaitCancellationRequested` / `.WaitCancellationCompleted`: emits `RequestCancelNexusOperation`
+///   and waits for `sdk-core` to deliver `ResolveNexusOperation`.
+priv fn state_cancel_nexus_operation(mut state: RunState, seq: u32) {
+    if state.evicted ||
+        state_check_read_only(mut state, "cancel_nexus_operation")
+    {
+        return
+    }
+    let (should_emit, resolve_locally): (bool, bool) = match state.nexus.operations.get_view(seq) {
+        .Some(tracker) => {
+            if tracker.result_resolved.is_some() || tracker.cancel_sent {
+                (false, false)
+            } else {
+                match tracker.cancellation_type {
+                    .Abandon => (false, true),
+                    .TryCancel => (true, true),
+                    .WaitCancellationRequested | .WaitCancellationCompleted => (true, false),
+                }
+            }
+        }
+        .None => (false, false),
+    }
+    if should_emit {
+        state_record_ledger(
+            mut state,
+            temporal.activation.WorkflowCommand.RequestCancelNexusOperation { seq },
+        )
+        state_push_pending_command(mut state, PendingCommand.RequestCancelNexusOperation { seq })
+    }
+    if should_emit || resolve_locally {
+        let cancel_err = temporal.Failure.canceled("Nexus operation canceled")
+        let _ = state.nexus.operations.modify(seq) { mut tracker =>
+            tracker.cancel_sent = true
+            if resolve_locally {
+                if tracker.start_resolved.is_none() {
+                    tracker.start_resolved = .Some(.Err(cancel_err.clone()))
+                }
+                if tracker.result_resolved.is_none() {
+                    tracker.result_resolved = .Some(.Err(cancel_err.clone()))
+                }
+            }
+        }
+    }
+}
+
+/// Apply Phase 1 `ResolveNexusOperationStart` job delivered by `sdk-core`.
+priv fn state_apply_resolve_nexus_start(
+    mut state: RunState,
+    seq: u32,
+    status: temporal.activation.NexusOperationStartStatus,
+) {
+    let (start_outcome, fail_result): (
+        Result<NexusOperationStarted, temporal.Failure>,
+        Option<temporal.Failure>,
+    ) = match status {
+        .OperationToken { token } => (
+            .Ok(NexusOperationStarted { seq, operation_token: .Some(token.clone()) }),
+            .None,
+        ),
+        .StartedSync => (
+            .Ok(NexusOperationStarted { seq, operation_token: .None }),
+            .None,
+        ),
+        .Failed { failure } => (.Err(failure.clone()), .Some(failure.clone())),
+    }
+    let _ = state.nexus.operations.modify(seq) { mut tracker =>
+        if tracker.start_resolved.is_none() {
+            tracker.start_resolved = .Some(start_outcome.clone())
+        }
+        if fail_result is .Some(err) && tracker.result_resolved.is_none() {
+            tracker.result_resolved = .Some(.Err(err.clone()))
+        }
+    }
+}
+
+/// Apply Phase 2 `ResolveNexusOperation` job delivered by `sdk-core`.
+priv fn state_apply_resolve_nexus_result(
+    mut state: RunState,
+    seq: u32,
+    result: Result<temporal.PayloadValue, temporal.Failure>,
+) {
+    let _ = state.nexus.operations.modify(seq) { mut tracker =>
+        if tracker.start_resolved.is_none() {
+            tracker.start_resolved = .Some(.Ok(NexusOperationStarted {
+                seq,
+                operation_token: .None,
+            }))
+        }
+        if tracker.result_resolved.is_none() {
+            tracker.result_resolved = .Some(result.clone())
+        }
+    }
+}

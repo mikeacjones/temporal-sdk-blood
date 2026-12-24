@@ -1,0 +1,491 @@
+/// Exhaustive `pkg/verify` model checking, mutation gates, `@tag("property")`
+/// `std.Tape` state-machine tests, and real ADR-0003 `Engine` tests proving
+/// workflow sticky-cache eviction (`RemoveFromCache`) vs durable cancellation
+/// (`CancelWorkflow` + `with_detached_cancellation`) invariants.
+///
+/// Mirrors `formal/tla/WorkflowEvictionCancellation.tla`.
+namespace temporal.workflow
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CarrierPhase {
+    Init,
+    WaitingMain,
+    DetachedCleanup,
+    Completed,
+    Canceled,
+    Evicted,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct EvictionCancelState {
+    pub phase: CarrierPhase
+    pub root_scope_canceled: bool
+    pub detached_active: bool
+    pub main_timer_pending: bool
+    pub cleanup_timer_pending: bool
+    pub last_cmd_count: u8
+    pub last_was_eviction: bool
+    pub cleanup_ran_on_evict: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum EvictionCancelAction {
+    Initialize,
+    FireMainTimer,
+    CancelWorkflowWithDetached,
+    FireCleanupTimer,
+    RemoveFromCache,
+}
+
+@derive(Copy, Eq, Show)
+priv enum EvictionCancelPred {
+    Settled,
+}
+
+@derive(Copy, Eq, Show)
+priv enum EvictionCancelLaw {
+    AdvanceProgress,
+}
+
+@derive(Copy, Eq, Show)
+priv struct EvictionCancelModel {
+    pub mutant_evict_emits_cancel_cmd: bool = false
+    pub mutant_evict_runs_detached_cleanup: bool = false
+    pub mutant_stuck_detached_cleanup: bool = false
+}
+
+priv fn eviction_cancel_init() -> EvictionCancelState {
+    EvictionCancelState {
+        phase: .Init,
+        root_scope_canceled: false,
+        detached_active: false,
+        main_timer_pending: false,
+        cleanup_timer_pending: false,
+        last_cmd_count: 0u8,
+        last_was_eviction: false,
+        cleanup_ran_on_evict: false,
+    }
+}
+
+impl verify.Model<EvictionCancelState, EvictionCancelAction> for EvictionCancelModel {
+    fn init(_m: EvictionCancelModel, mut out: Vec<EvictionCancelState>) {
+        out.push(eviction_cancel_init())
+    }
+
+    fn actions(m: EvictionCancelModel, s: EvictionCancelState, mut out: Vec<EvictionCancelAction>) {
+        match s.phase {
+            .Init => {
+                out.push(.Initialize)
+                out.push(.RemoveFromCache)
+            },
+            .WaitingMain => {
+                out.push(.FireMainTimer)
+                out.push(.CancelWorkflowWithDetached)
+                out.push(.RemoveFromCache)
+            },
+            .DetachedCleanup => {
+                if !m.mutant_stuck_detached_cleanup {
+                    out.push(.FireCleanupTimer)
+                    out.push(.RemoveFromCache)
+                }
+            },
+            .Completed | .Canceled => {
+                out.push(.RemoveFromCache)
+            },
+            .Evicted => {},
+        }
+    }
+
+    fn step(
+        m: EvictionCancelModel,
+        s: EvictionCancelState,
+        a: EvictionCancelAction,
+    ) -> Option<EvictionCancelState> {
+        let next = s
+        match a {
+            .Initialize => {
+                next.phase = .WaitingMain
+                next.main_timer_pending = true
+                next.last_cmd_count = 1u8
+                next.last_was_eviction = false
+            },
+            .FireMainTimer => {
+                next.phase = .Completed
+                next.main_timer_pending = false
+                next.last_cmd_count = 1u8
+                next.last_was_eviction = false
+            },
+            .CancelWorkflowWithDetached => {
+                next.root_scope_canceled = true
+                next.main_timer_pending = false
+                next.detached_active = true
+                next.cleanup_timer_pending = true
+                next.phase = .DetachedCleanup
+                next.last_cmd_count = 2u8
+                next.last_was_eviction = false
+            },
+            .FireCleanupTimer => {
+                next.detached_active = false
+                next.cleanup_timer_pending = false
+                next.phase = .Canceled
+                next.last_cmd_count = 1u8
+                next.last_was_eviction = false
+            },
+            .RemoveFromCache => {
+                if m.mutant_evict_runs_detached_cleanup && next.phase == .WaitingMain {
+                    next.cleanup_ran_on_evict = true
+                }
+                next.phase = .Evicted
+                next.main_timer_pending = false
+                next.cleanup_timer_pending = false
+                next.detached_active = false
+                next.last_cmd_count = if m.mutant_evict_emits_cancel_cmd { 1u8 } else { 0u8 }
+                next.last_was_eviction = true
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: EvictionCancelModel, s: EvictionCancelState, mut broken: Vec<verify.FailureId>) {
+        if s.last_was_eviction && (s.last_cmd_count != 0u8 || s.phase != .Evicted) {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("eviction_emitted_commands"),
+            ))
+        }
+        if s.cleanup_ran_on_evict {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("eviction_ran_detached_cleanup"),
+            ))
+        }
+        if s.detached_active && !s.root_scope_canceled {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("detached_without_cancel"),
+            ))
+        }
+        let settled = s.phase == .Completed || s.phase == .Canceled || s.phase == .Evicted
+        if settled && (s.main_timer_pending || s.cleanup_timer_pending || s.detached_active) {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("pending_timers_when_settled"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<EvictionCancelAction> for EvictionCancelModel {
+    fn action_name(_m: EvictionCancelModel, a: EvictionCancelAction) -> str {
+        match a {
+            .Initialize => "initialize",
+            .FireMainTimer => "fire_main_timer",
+            .CancelWorkflowWithDetached => "cancel_workflow_with_detached",
+            .FireCleanupTimer => "fire_cleanup_timer",
+            .RemoveFromCache => "remove_from_cache",
+        }
+    }
+}
+
+impl verify.Temporal<EvictionCancelState, EvictionCancelAction, EvictionCancelPred, EvictionCancelLaw>
+    for EvictionCancelModel
+{
+    fn holds(_m: EvictionCancelModel, p: EvictionCancelPred, s: EvictionCancelState) -> bool {
+        match p {
+            .Settled => s.phase == .Completed || s.phase == .Canceled || s.phase == .Evicted,
+        }
+    }
+
+    fn law(_m: EvictionCancelModel, a: EvictionCancelAction) -> Option<EvictionCancelLaw> {
+        match a {
+            .Initialize | .FireMainTimer | .FireCleanupTimer | .RemoveFromCache => {
+                .Some(.AdvanceProgress)
+            },
+            .CancelWorkflowWithDetached => .None,
+        }
+    }
+
+    fn law_bit(_m: EvictionCancelModel, law: EvictionCancelLaw) -> u8 {
+        match law {
+            .AdvanceProgress => 0u8,
+        }
+    }
+
+    fn properties(
+        _m: EvictionCancelModel,
+        mut props: Vec<verify.Property<EvictionCancelPred>>,
+        mut fair: Vec<verify.Fairness<EvictionCancelLaw>>,
+    ) {
+        props.push(verify.Property.Eventually { pred: .Settled })
+        fair.push(verify.Fairness.Weak { law: .AdvanceProgress })
+    }
+}
+
+test "eviction_cancel exhaustive pkg/verify model check proves RemoveFromCache vs detached cancel" {
+    let sp = verify.spec<EvictionCancelModel, EvictionCancelState, EvictionCancelAction>(
+        EvictionCancelModel {},
+    )
+    let space = sp.explore(verify.ExploreOptions {
+        name: "eviction_cancel_explore",
+        deadlock: false,
+    })
+    assert space.is_exhausted()
+    assert space.states_len() >= 6
+
+    sp.liveness(space, verify.LivenessOptions { name: "eviction_cancel_liveness" })
+}
+
+test "eviction_cancel mutation gates catch eviction commands, eviction cleanup, and stuck detached scope" {
+    let cmd_spec = verify.spec<EvictionCancelModel, EvictionCancelState, EvictionCancelAction>(
+        EvictionCancelModel { mutant_evict_emits_cancel_cmd: true },
+    )
+    let cmd_explored = cmd_spec.try_explore(verify.ExploreOptions {
+        name: "mutant_evict_cmd",
+        deadlock: false,
+    })
+    let cmd_gate = verify.breaks(
+        "eviction_emits_cancel_command",
+        cmd_explored.verdict,
+        verify.BreakOptions {
+            op: .Some("state"),
+            kind: .Some(.Custom("eviction_emitted_commands")),
+        },
+    )
+
+    let cleanup_spec = verify.spec<EvictionCancelModel, EvictionCancelState, EvictionCancelAction>(
+        EvictionCancelModel { mutant_evict_runs_detached_cleanup: true },
+    )
+    let cleanup_explored = cleanup_spec.try_explore(verify.ExploreOptions {
+        name: "mutant_evict_cleanup",
+        deadlock: false,
+    })
+    let cleanup_gate = verify.breaks(
+        "eviction_triggers_detached_cleanup",
+        cleanup_explored.verdict,
+        verify.BreakOptions {
+            op: .Some("state"),
+            kind: .Some(.Custom("eviction_ran_detached_cleanup")),
+        },
+    )
+
+    let stuck_spec = verify.spec<EvictionCancelModel, EvictionCancelState, EvictionCancelAction>(
+        EvictionCancelModel { mutant_stuck_detached_cleanup: true },
+    )
+    let stuck_space = stuck_spec.explore(verify.ExploreOptions {
+        name: "mutant_stuck_detached_explore",
+        deadlock: false,
+    })
+    let stuck_proof = stuck_spec.try_liveness(
+        stuck_space,
+        verify.LivenessOptions { name: "mutant_stuck_detached_liveness" },
+    )
+    let stuck_gate = verify.breaks(
+        "stuck_detached_cleanup_blocks_settlement",
+        stuck_proof,
+        verify.BreakOptions { kind: .Some(.Liveness) },
+    )
+
+    verify.assert_all_break([move cmd_gate, move cleanup_gate, move stuck_gate])
+}
+
+// ---------------------------------------------------------------------------
+// Real ADR-0003 Engine execution & @tag("property") interleaving verification
+// ---------------------------------------------------------------------------
+
+/// Drive the real ADR-0003 `Engine` with a workflow that sleeps on a main timer
+/// and runs `with_detached_cancellation` cleanup on durable `CancelWorkflow`,
+/// exercising every path: normal completion, durable cancel + detached cleanup,
+/// and `RemoveFromCache` eviction at any point.
+priv fn run_engine_eviction_cancel_trace(
+    trace: Vec<EvictionCancelAction>,
+) needs {
+    temporal.PayloadConverter,
+    temporal.PayloadCodec,
+    temporal.FailureConverter,
+    temporal.ExternalStorageDriver,
+    temporal.WorkflowInbound,
+    std.Log,
+    std.tasks.Tasks,
+} {
+    let cleanup_flag = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move cleanup_flag)
+
+    let (engine, handoff) = Engine.new()
+    defer Engine.close(move engine)
+    defer release_carrier_handoff(move handoff)
+
+    scope {
+        let task = fork {
+            let carrier_flag = cleanup_flag.share()
+            defer Shared.release_atomic(move carrier_flag)
+            if try { take_carrier(handoff)? } is .Ok(session) {
+                let (state, wake_rx, turn_tx, driver) = session.split()
+                let view_state = driver.share_state()
+                provide {
+                    Workflow.Live(move state, move wake_rx, move turn_tx),
+                    View.Live(move view_state),
+                } {
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let main_res: Result<str, temporal.Failure> = try {
+                            sleep(std.time.seconds(10))?
+                            "completed"
+                        }
+                        let outcome = match move main_res {
+                            .Ok(val) => Outcome.completed(val),
+                            .Err(err) => {
+                                if is_canceled() {
+                                    Shared.with(carrier_flag) { fl => fl.store(true, .SeqCst) }
+                                    let cleanup_res: Result<(), temporal.Failure> = try {
+                                        with_detached_cancellation { =>
+                                            sleep(std.time.seconds(2))?
+                                        }?
+                                    }
+                                    match move cleanup_res {
+                                        .Ok(()) => Outcome.Failed { failure: move err },
+                                        .Err(cerr) => Outcome.Failed { failure: move cerr },
+                                    }
+                                } else {
+                                    Outcome.Failed { failure: move err }
+                                }
+                            },
+                        }
+                        driver.finish(move outcome)
+                    }
+                }
+            }
+        }
+
+        let ts: u64 = 1_000
+        let saw_durable_cancel = false
+        for action in trace {
+            ts += 1_000
+            match action {
+                .Initialize => {
+                    let comp = engine.activate(cancel_init_activation("run-ec-prop", "EvictCancelWf", ts))
+                    let cmds = cancel_commands(comp)
+                    assert cmds.len() == 1
+                    assert cmds[0] is .StartTimer { seq: 1, .. }
+                },
+                .FireMainTimer => {
+                    let comp = engine.activate(cancel_activation("run-ec-prop", ts, [.FireTimer { seq: 1 }]))
+                    let cmds = cancel_commands(comp)
+                    assert cancel_completed_str(cmds) == "completed"
+                    assert engine.is_finished()
+                },
+                .CancelWorkflowWithDetached => {
+                    saw_durable_cancel = true
+                    let comp = engine.activate(cancel_activation("run-ec-prop", ts, [.CancelWorkflow { reason: "user" }]))
+                    let cmds = cancel_commands(comp)
+                    // Must cancel timer 1 and start detached cleanup timer 2.
+                    let saw_cancel_1 = false
+                    let saw_start_2 = false
+                    for c in cmds {
+                        if c is .CancelTimer { seq: 1 } {
+                            saw_cancel_1 = true
+                        }
+                        if c is .StartTimer { seq: 2, .. } {
+                            saw_start_2 = true
+                        }
+                    }
+                    assert saw_cancel_1
+                    assert saw_start_2
+                    assert !engine.is_finished()
+                },
+                .FireCleanupTimer => {
+                    let comp = engine.activate(cancel_activation("run-ec-prop", ts, [.FireTimer { seq: 2 }]))
+                    let cmds = cancel_commands(comp)
+                    assert has_cancel_workflow_command(cmds)
+                    assert engine.is_finished()
+                },
+                .RemoveFromCache => {
+                    let comp = engine.activate(cancel_activation(
+                        "run-ec-prop",
+                        ts,
+                        [.RemoveFromCache { message: "evict", reason: .CacheFull }],
+                    ))
+                    let cmds = cancel_commands(comp)
+                    assert cmds.is_empty()
+                    assert engine.is_finished()
+                },
+            }
+        }
+        // Always ensure carrier exits cleanly even on partial traces.
+        if !engine.is_finished() {
+            let comp = engine.activate(cancel_activation(
+                "run-ec-prop",
+                ts + 1_000,
+                [.RemoveFromCache { message: "cleanup", reason: .CacheFull }],
+            ))
+            assert cancel_commands(comp).is_empty()
+        }
+        task.join_ok()
+
+        // Invariant: detached cleanup MUST NOT have run unless durable CancelWorkflow arrived.
+        let ran_cleanup = Shared.with(cleanup_flag) { fl => fl.load(.SeqCst) }
+        if !saw_durable_cancel {
+            assert !ran_cleanup
+        } else {
+            assert ran_cleanup
+        }
+    }
+}
+
+test "eviction_cancel real Engine obeys RemoveFromCache vs detached cancel across all protocol traces" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        // 1. Eviction before InitializeWorkflow.
+        run_engine_eviction_cancel_trace([.RemoveFromCache])
+        // 2. Normal completion followed by cache eviction.
+        run_engine_eviction_cancel_trace([.Initialize, .FireMainTimer, .RemoveFromCache])
+        // 3. Eviction while parked waiting on main timer (must emit 0 commands and skip detached cleanup).
+        run_engine_eviction_cancel_trace([.Initialize, .RemoveFromCache])
+        // 4. Durable CancelWorkflow -> detached cleanup -> CancelWorkflowExecution.
+        run_engine_eviction_cancel_trace([
+            .Initialize,
+            .CancelWorkflowWithDetached,
+            .FireCleanupTimer,
+        ])
+        // 5. Durable CancelWorkflow -> eviction mid-detached-cleanup (must emit 0 commands).
+        run_engine_eviction_cancel_trace([
+            .Initialize,
+            .CancelWorkflowWithDetached,
+            .RemoveFromCache,
+        ])
+        // 6. Durable CancelWorkflow -> detached cleanup -> CancelWorkflowExecution -> eviction.
+        run_engine_eviction_cancel_trace([
+            .Initialize,
+            .CancelWorkflowWithDetached,
+            .FireCleanupTimer,
+            .RemoveFromCache,
+        ])
+    }
+}
+
+@tag("property")
+test "eviction_cancel property randomized traces preserve eviction vs detached cancel invariants" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let model = EvictionCancelModel {}
+    let state = eviction_cancel_init()
+    let steps = random.pick(8) + 1
+    for _ in 0..steps {
+        let enabled: Vec<EvictionCancelAction> = []
+        verify.Model.actions(model, state, mut enabled)
+        if enabled.is_empty() {
+            break
+        }
+        let idx = random.pick(enabled.len())
+        let action = enabled[idx]
+        if verify.Model.step(model, state, action) is .Some(next) {
+            state = next
+            let broken: Vec<verify.FailureId> = []
+            verify.Model.check(model, state, mut broken)
+            assert broken.is_empty()
+        }
+    }
+    let final_broken: Vec<verify.FailureId> = []
+    verify.Model.check(model, state, mut final_broken)
+    assert final_broken.is_empty()
+    assert !state.cleanup_ran_on_evict
+}

@@ -1,0 +1,794 @@
+/// Child workflow (2-phase `sdk-core` protocol), external workflow signal/cancel,
+/// continue-as-new staging, replay-quiet workflow log buffering, patch/memo/search
+/// attribute helpers, and deterministic `__stack_trace` formatting for `RunState`.
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal.workflow
+
+/// Buffered replay-quiet workflow log entry flushed to `std.Log` on the Engine thread.
+@derive(Eq, Show)
+priv struct WorkflowLogEntry {
+    pub level: LogLevel
+    pub message: str
+}
+
+/// Per-child workflow tracking state across Phase 1 (`ResolveChildWorkflowExecutionStart`)
+/// and Phase 2 (`ResolveChildWorkflowExecution`).
+priv struct ChildWorkflowTracker {
+    pub seq: u32
+    pub workflow_id: str
+    pub run_id: str
+    pub owner_scope_id: u32
+    pub cancellation_type: ChildWorkflowCancellationType
+    pub cancel_sent: bool
+    pub start_resolved: Option<Result<ChildWorkflowStarted, temporal.Failure>>
+    pub result_resolved: Option<Result<temporal.PayloadValue, temporal.Failure>>
+}
+
+/// Sub-state held inside [[RunState]] for child workflows and external workflow operations.
+priv struct ChildRuntimeState {
+    pub children: Map<u32, ChildWorkflowTracker>
+    pub external_signal_outcomes: Map<u32, Result<(), temporal.Failure>>
+    pub external_cancel_outcomes: Map<u32, Result<(), temporal.Failure>>
+}
+
+/// Construct an empty [[ChildRuntimeState]].
+priv fn new_child_runtime_state() -> ChildRuntimeState {
+    ChildRuntimeState {
+        children: Map.new(),
+        external_signal_outcomes: Map.new(),
+        external_cancel_outcomes: Map.new(),
+    }
+}
+
+/// Check and record a read-only violation if currently executing inside `init`,
+/// `QueryWorkflow`, or a `DoUpdate` validator.
+priv fn state_check_read_only(mut state: RunState, operation: str) -> bool {
+    if !state.handlers.in_read_only_callback {
+        return false
+    }
+    if state.handlers.read_only_violation.is_none() {
+        state.handlers.read_only_violation = .Some(
+            "cannot call '${operation}' inside read-only init, query, or update validator",
+        )
+    }
+    true
+}
+
+/// Queue a replay-quiet workflow log entry (suppressed when `info.is_replaying == true`).
+priv fn state_log(mut state: RunState, level: LogLevel, message: str) {
+    if state.evicted || state.info.is_replaying {
+        return
+    }
+    state.pending_logs.push(WorkflowLogEntry {
+        level,
+        message: message.clone(),
+    })
+}
+
+/// Stage a `StartChildWorkflowExecution` command (Phase 1) and return its allocated `seq`.
+priv fn state_start_child_workflow(
+    mut state: RunState,
+    spec: ChildWorkflowStartSpec,
+) -> u32 fails { temporal.Failure } {
+    if state.evicted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if state_check_read_only(mut state, "start_child_workflow") {
+        fail TaskFailure.read_only_violation(
+            "cannot start child workflow inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    if state_is_active_scope_canceled(state) {
+        fail state_cancel_failure(state, "child workflow canceled before starting")
+    }
+    match spec.versioning_override {
+        .Some(.Pinned { version }) | .Some(.OneTime { version }) => {
+            if version.deployment_name.is_empty() || version.build_id.is_empty() {
+                fail temporal.Failure.non_retryable(
+                    "child workflow versioning_override requires non-empty deployment_name and build_id",
+                    "InvalidChildWorkflowOptions",
+                )
+            }
+        },
+        _ => {},
+    }
+    let seq = state.ledger.next_child_workflow_seq()
+    let workflow_id = if spec.workflow_id.is_empty() {
+        state.random.next_uuid4()
+    } else {
+        spec.workflow_id.clone()
+    }
+    let scope_id = state_active_scope_id(state)
+    state_record_ledger(
+        mut state,
+        temporal.activation.WorkflowCommand.StartChildWorkflowExecution {
+            seq,
+            workflow_id: workflow_id.clone(),
+            workflow_type: spec.workflow_type.clone(),
+            parent_close_policy: spec.parent_close_policy,
+            workflow_id_reuse_policy: spec.id_reuse_policy,
+            cancellation_type: spec.cancellation_type,
+        },
+    )
+    state_push_pending_command(mut state, PendingCommand.StartChildWorkflow {
+        seq,
+        workflow_id: workflow_id.clone(),
+        spec: spec.clone(),
+    })
+    state.children.children.insert(
+        seq,
+        ChildWorkflowTracker {
+            seq,
+            workflow_id: move workflow_id,
+            run_id: "",
+            owner_scope_id: scope_id,
+            cancellation_type: spec.cancellation_type,
+            cancel_sent: false,
+            start_resolved: .None,
+            result_resolved: .None,
+        },
+    )
+    let _ = state.cancel_scopes.modify(scope_id) { mut entry =>
+        entry.owned_child_workflows.push(seq)
+    }
+    seq
+}
+
+/// Poll Phase 1 (`ResolveChildWorkflowExecutionStart`) for child workflow `seq`.
+priv fn state_poll_child_workflow_start(
+    state: RunState,
+    seq: u32,
+) -> Poll<Result<ChildWorkflowStarted, temporal.Failure>> {
+    if state.evicted {
+        return .Ready(.Err(temporal.Failure.terminated("workflow evicted from cache")))
+    }
+    match state.children.children.get_view(seq) {
+        .Some(tracker) => match tracker.start_resolved {
+            .Some(outcome) => .Ready(outcome.clone()),
+            .None => .Pending,
+        },
+        .None => .Ready(.Err(temporal.Failure.non_retryable(
+            "unknown child workflow sequence ${seq}",
+            "UnknownChildWorkflow",
+        ))),
+    }
+}
+
+/// Poll Phase 2 (`ResolveChildWorkflowExecution`) for child workflow `seq`.
+priv fn state_poll_child_workflow_result(
+    state: RunState,
+    seq: u32,
+) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> {
+    if state.evicted {
+        return .Ready(.Err(temporal.Failure.terminated("workflow evicted from cache")))
+    }
+    match state.children.children.get_view(seq) {
+        .Some(tracker) => match tracker.result_resolved {
+            .Some(outcome) => .Ready(outcome.clone()),
+            .None => .Pending,
+        },
+        .None => .Ready(.Err(temporal.Failure.non_retryable(
+            "unknown child workflow sequence ${seq}",
+            "UnknownChildWorkflow",
+        ))),
+    }
+}
+
+/// Cancel child workflow `seq`, honoring its [[ChildWorkflowCancellationType]].
+priv fn state_cancel_child_workflow(mut state: RunState, seq: u32, reason: str) {
+    if state.evicted || seq == 0 || state_check_read_only(mut state, "cancel_child_workflow") {
+        return
+    }
+    let emit_cancel = false
+    let cancel_err = if reason.is_empty() {
+        state_cancel_failure(state, "child workflow canceled")
+    } else {
+        temporal.Failure.canceled(reason)
+    }
+
+    let _ = state.children.children.modify(seq) { mut tracker =>
+        if tracker.result_resolved is .Some(_) {
+            return
+        }
+        match tracker.cancellation_type {
+            .Abandon => {
+                if tracker.start_resolved.is_none() {
+                    tracker.start_resolved = .Some(.Err(cancel_err.clone()))
+                }
+                tracker.result_resolved = .Some(.Err(cancel_err.clone()))
+            },
+            .TryCancel => {
+                if !tracker.cancel_sent {
+                    tracker.cancel_sent = true
+                    emit_cancel = true
+                }
+                if tracker.start_resolved.is_none() {
+                    tracker.start_resolved = .Some(.Err(cancel_err.clone()))
+                }
+                tracker.result_resolved = .Some(.Err(cancel_err.clone()))
+            },
+            .WaitCancellationRequested | .WaitCancellationCompleted => {
+                if !tracker.cancel_sent {
+                    tracker.cancel_sent = true
+                    emit_cancel = true
+                }
+            },
+        }
+    }
+
+    if emit_cancel {
+        state_record_ledger(
+            mut state,
+            temporal.activation.WorkflowCommand.CancelChildWorkflowExecution {
+                child_workflow_seq: seq,
+                reason: reason.clone(),
+            },
+        )
+        state_push_pending_command(mut state, PendingCommand.CancelChildWorkflow {
+            child_workflow_seq: seq,
+            reason: reason.clone(),
+        })
+    }
+}
+
+/// Stage a `SignalExternalWorkflowExecution` targeting child workflow `seq`.
+priv fn state_signal_child_workflow(
+    mut state: RunState,
+    seq: u32,
+    signal_name: str,
+    move input: Vec<temporal.PayloadValue>,
+    headers: Map<str, temporal.Payload>,
+) -> u32 fails { temporal.Failure } {
+    if state.evicted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if state_check_read_only(mut state, "signal_child_workflow") {
+        fail TaskFailure.read_only_violation(
+            "cannot signal child workflow inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    let child_workflow_id = match state.children.children.get_view(seq) {
+        .Some(tracker) => tracker.workflow_id.clone(),
+        .None => fail temporal.Failure.non_retryable(
+            "unknown child workflow sequence ${seq}",
+            "UnknownChildWorkflow",
+        ),
+    }
+    let signal_seq = state.ledger.next_signal_external_seq()
+    state_record_ledger(
+        mut state,
+        temporal.activation.WorkflowCommand.SignalExternalWorkflowExecution {
+            seq: signal_seq,
+            workflow_id: child_workflow_id.clone(),
+            child_workflow_id: child_workflow_id.clone(),
+            signal_name: signal_name.clone(),
+        },
+    )
+    state_push_pending_command(mut state, PendingCommand.SignalExternalWorkflow {
+        seq: signal_seq,
+        workflow_id: child_workflow_id.clone(),
+        run_id: "",
+        child_workflow_id: move child_workflow_id,
+        signal_name: signal_name.clone(),
+        input: move input,
+        headers: headers.clone(),
+    })
+    signal_seq
+}
+
+/// Stage a `SignalExternalWorkflowExecution` targeting external workflow `(workflow_id, run_id)`.
+priv fn state_signal_external_workflow(
+    mut state: RunState,
+    workflow_id: str,
+    run_id: str,
+    signal_name: str,
+    move input: Vec<temporal.PayloadValue>,
+    headers: Map<str, temporal.Payload>,
+) -> u32 fails { temporal.Failure } {
+    if state.evicted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if state_check_read_only(mut state, "signal_external_workflow") {
+        fail TaskFailure.read_only_violation(
+            "cannot signal external workflow inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    let signal_seq = state.ledger.next_signal_external_seq()
+    state_record_ledger(
+        mut state,
+        temporal.activation.WorkflowCommand.SignalExternalWorkflowExecution {
+            seq: signal_seq,
+            workflow_id: workflow_id.clone(),
+            run_id: run_id.clone(),
+            signal_name: signal_name.clone(),
+        },
+    )
+    state_push_pending_command(mut state, PendingCommand.SignalExternalWorkflow {
+        seq: signal_seq,
+        workflow_id: workflow_id.clone(),
+        run_id: run_id.clone(),
+        child_workflow_id: "",
+        signal_name: signal_name.clone(),
+        input: move input,
+        headers: headers.clone(),
+    })
+    signal_seq
+}
+
+/// Poll resolution of an external/child signal command `seq`.
+priv fn state_poll_external_signal(
+    state: RunState,
+    seq: u32,
+) -> Poll<Result<(), temporal.Failure>> {
+    if state.evicted {
+        return .Ready(.Err(temporal.Failure.terminated("workflow evicted from cache")))
+    }
+    match state.children.external_signal_outcomes.get_cloned(seq) {
+        .Some(outcome) => .Ready(move outcome),
+        .None => .Pending,
+    }
+}
+
+/// Stage a `CancelExternalWorkflowExecution` targeting `(workflow_id, run_id)`.
+priv fn state_cancel_external_workflow(
+    mut state: RunState,
+    workflow_id: str,
+    run_id: str,
+    reason: str,
+) -> u32 fails { temporal.Failure } {
+    if state.evicted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if state_check_read_only(mut state, "cancel_external_workflow") {
+        fail TaskFailure.read_only_violation(
+            "cannot cancel external workflow inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    let cancel_seq = state.ledger.next_cancel_external_seq()
+    state_record_ledger(
+        mut state,
+        temporal.activation.WorkflowCommand.CancelExternalWorkflowExecution {
+            seq: cancel_seq,
+            workflow_id: workflow_id.clone(),
+            run_id: run_id.clone(),
+            reason: reason.clone(),
+        },
+    )
+    state_push_pending_command(mut state, PendingCommand.CancelExternalWorkflow {
+        seq: cancel_seq,
+        workflow_id: workflow_id.clone(),
+        run_id: run_id.clone(),
+        reason: reason.clone(),
+    })
+    cancel_seq
+}
+
+/// Poll resolution of an external workflow cancel command `seq`.
+priv fn state_poll_external_cancel(
+    state: RunState,
+    seq: u32,
+) -> Poll<Result<(), temporal.Failure>> {
+    if state.evicted {
+        return .Ready(.Err(temporal.Failure.terminated("workflow evicted from cache")))
+    }
+    match state.children.external_cancel_outcomes.get_cloned(seq) {
+        .Some(outcome) => .Ready(move outcome),
+        .None => .Pending,
+    }
+}
+
+/// Stage a `ContinueAsNewSpec` in `RunState` and unwind via `Failure.continue_as_new()`.
+priv fn state_stage_continue_as_new(
+    mut state: RunState,
+    spec: ContinueAsNewSpec,
+) fails { temporal.Failure } {
+    if state.evicted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if state_check_read_only(mut state, "continue_as_new") {
+        fail TaskFailure.read_only_violation(
+            "cannot continue_as_new inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    let workflow_type = if spec.workflow_type.is_empty() {
+        state.info.workflow_type.clone()
+    } else {
+        spec.workflow_type.clone()
+    }
+    let task_queue = if spec.task_queue.is_empty() {
+        state.info.task_queue.clone()
+    } else {
+        spec.task_queue.clone()
+    }
+    state.pending_continue_as_new_groups = snapshot_active_event_groups(state.event_groups.stack)
+    state.pending_continue_as_new = .Some(ContinueAsNewSpec {
+        workflow_type: move workflow_type,
+        task_queue: move task_queue,
+        ..spec.clone()
+    })
+    fail temporal.Failure.continue_as_new()
+}
+
+/// Evaluate `patched(patch_id)` and stage a `SetPatchMarker` command if needed.
+priv fn state_patched(mut state: RunState, patch_id: str) -> bool {
+    if state.evicted || state_check_read_only(mut state, "patched") {
+        return false
+    }
+    let decision = state.patches.patched(patch_id, state.info.is_replaying)
+    if decision.emit_marker {
+        state_record_ledger(
+            mut state,
+            temporal.activation.WorkflowCommand.SetPatchMarker {
+                patch_id: patch_id.clone(),
+                deprecated: false,
+            },
+        )
+        state_push_pending_command(mut state, PendingCommand.SetPatchMarker {
+            patch_id: patch_id.clone(),
+            deprecated: false,
+        })
+    }
+    decision.has_patch
+}
+
+/// Evaluate `deprecate_patch(patch_id)` and stage a deprecated `SetPatchMarker` once.
+priv fn state_deprecate_patch(mut state: RunState, patch_id: str) {
+    if state.evicted || state_check_read_only(mut state, "deprecate_patch") {
+        return
+    }
+    if state.patches.deprecate_patch(patch_id) {
+        state_record_ledger(
+            mut state,
+            temporal.activation.WorkflowCommand.SetPatchMarker {
+                patch_id: patch_id.clone(),
+                deprecated: true,
+            },
+        )
+        state_push_pending_command(mut state, PendingCommand.SetPatchMarker {
+            patch_id: patch_id.clone(),
+            deprecated: true,
+        })
+    }
+}
+
+/// Stage a `ModifyWorkflowProperties` memo upsert and update `info.memo` pre-codec
+/// immediately so same-turn `info().memo` reads observe the updated entries.
+priv fn state_upsert_memo(
+    mut state: RunState,
+    updates: Vec<temporal.MemoUpdate>,
+) fails { temporal.PayloadError } {
+    if state.evicted || state_check_read_only(mut state, "upsert_memo") {
+        return
+    }
+    let context = state_workflow_context(state)
+    provide { temporal.PayloadConverter.Default } {
+        for update in updates {
+            match update.value {
+                .Some(value) => {
+                    let wire = match value {
+                        .Raw { payload } => payload.clone(),
+                        other => temporal.PayloadConverter.to_payload(context, other.clone())?,
+                    }
+                    state.info.memo.insert(update.key.clone(), move wire)
+                },
+                .None => {
+                    let _ = state.info.memo.remove(update.key)
+                },
+            }
+        }
+    }
+    state_record_ledger(
+        mut state,
+        temporal.activation.WorkflowCommand.ModifyWorkflowProperties {
+            upserted_memo: Map.new(),
+        },
+    )
+    state_push_pending_command(mut state, PendingCommand.ModifyWorkflowProperties {
+        updates: updates.clone(),
+    })
+}
+
+/// Stage an `UpsertWorkflowSearchAttributes` command and update `info.search_attributes`
+/// pre-codec immediately so same-turn `info().search_attributes` reads observe updates.
+priv fn state_upsert_search_attributes(
+    mut state: RunState,
+    updates: Vec<temporal.SearchAttributeUpdate>,
+) {
+    if state.evicted || state_check_read_only(mut state, "upsert_search_attributes") {
+        return
+    }
+    for update in updates {
+        if update.is_unset {
+            let _ = state.info.search_attributes.remove(update.key)
+        } else {
+            state.info.search_attributes.insert(update.key.clone(), update.payload.clone())
+        }
+    }
+    state_record_ledger(
+        mut state,
+        temporal.activation.WorkflowCommand.UpsertWorkflowSearchAttributes {
+            search_attributes: Map.new(),
+        },
+    )
+    state_push_pending_command(mut state, PendingCommand.UpsertWorkflowSearchAttributes {
+        updates: updates.clone(),
+    })
+}
+
+/// Push a decoded incoming signal onto the FIFO buffer for `signal_name` (used by `SignalChannel`).
+priv fn state_push_signal_channel(
+    mut state: RunState,
+    signal_name: str,
+    move args: Vec<temporal.PayloadValue>,
+) {
+    let pending: Option<Vec<temporal.PayloadValue>> = .Some(move args)
+    let idx = state.signal_queues.ensure(signal_name.clone(), std.VecDeque.new())
+    state.signal_queues.with_value_mut(idx) { mut queue =>
+        if std.mem.replace(mut pending, .None) is .Some(values) {
+            queue.push_back(move values)
+        }
+    }
+}
+
+/// Pop the oldest buffered signal payload list for `signal_name`, checking both
+/// `signal_queues` and unclaimed `pending_signals`.
+priv fn state_try_pop_signal(
+    mut state: RunState,
+    signal_name: str,
+) -> Option<Vec<temporal.PayloadValue>> {
+    if state_check_read_only(mut state, "try_pop_signal_values") {
+        return .None
+    }
+    let popped: Option<Vec<temporal.PayloadValue>> = .None
+    let _ = state.signal_queues.modify(signal_name) { mut queue =>
+        popped = queue.pop_front()
+    }
+    if popped.is_some() {
+        return move popped
+    }
+    // Fall back to unclaimed incoming signals when running without a derived handler dispatcher.
+    if !state.handlers.has_handler_dispatch {
+        let found: Option<Vec<temporal.PayloadValue>> = .None
+        let current = std.mem.replace(mut state.handlers.pending_signals, [])
+        let remaining: Vec<IncomingSignal> = []
+        for sig in move current {
+            if found.is_none() && sig.name == signal_name {
+                found = .Some(move sig.args)
+            } else {
+                remaining.push(move sig)
+            }
+        }
+        state.handlers.pending_signals = move remaining
+        return move found
+    }
+    .None
+}
+
+/// Return the number of buffered signals waiting for `signal_name`.
+priv fn state_pending_signal_count(state: RunState, signal_name: str) -> u64 {
+    let queued = state.signal_queues.get_view(signal_name).map { move q => q.len() } ?? 0
+    if state.handlers.has_handler_dispatch {
+        return queued
+    }
+    let extra: u64 = 0
+    for sig in state.handlers.pending_signals {
+        if sig.name == signal_name {
+            extra += 1
+        }
+    }
+    queued + extra
+}
+
+/// Build the deterministic built-in `"__stack_trace"` query response string.
+priv fn state_build_stack_trace(state: RunState) -> str {
+    let lines: Vec<str> = [
+        "workflow: ${state.info.workflow_type} (workflow_id=${state.info.workflow_id}, run_id=${state.info.run_id})",
+        "status: ${state.handlers.wait_site}",
+    ]
+    let pending_timers: Vec<str> = []
+    let pending_activities: Vec<str> = []
+    let pending_locals: Vec<str> = []
+    let pending_children: Vec<str> = []
+    for scope_id in state.cancel_scopes.keys() {
+        if state.cancel_scopes.get_view(scope_id) is .Some(scope) {
+            for t in scope.owned_timers {
+                if !state.timer_outcomes.contains(t) {
+                    pending_timers.push("${t}")
+                }
+            }
+            for a in scope.owned_activities {
+                if !state.activity_outcomes.contains(a) {
+                    pending_activities.push("${a}")
+                }
+            }
+            for la in scope.owned_local_activities {
+                if state.local_activities.get_view(la) is .Some(tracker) {
+                    if tracker.resolved.is_none() {
+                        pending_locals.push("${la}")
+                    }
+                }
+            }
+            for cw in scope.owned_child_workflows {
+                if state.children.children.get_view(cw) is .Some(tracker) {
+                    if tracker.result_resolved.is_none() {
+                        pending_children.push("${cw}:${tracker.workflow_id}")
+                    }
+                }
+            }
+        }
+    }
+    if !pending_timers.is_empty() {
+        let joined = std.text.join(pending_timers, ", ")
+        lines.push("pending_timers: ${joined}")
+    }
+    if !pending_activities.is_empty() {
+        let joined = std.text.join(pending_activities, ", ")
+        lines.push("pending_activities: ${joined}")
+    }
+    if !pending_locals.is_empty() {
+        let joined = std.text.join(pending_locals, ", ")
+        lines.push("pending_local_activities: ${joined}")
+    }
+    if !pending_children.is_empty() {
+        let joined = std.text.join(pending_children, ", ")
+        lines.push("pending_child_workflows: ${joined}")
+    }
+    if !state.handlers.active_handlers.is_empty() {
+        let active_names: Vec<str> = []
+        for entry in state.handlers.active_handlers {
+            active_names.push("${entry.kind}:${entry.name}")
+        }
+        let joined = std.text.join(active_names, ", ")
+        lines.push("active_handlers: ${joined}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn sort_interaction_definitions(
+    defs: Vec<InteractionDefinition>,
+) -> Vec<InteractionDefinition> {
+    let out = defs.clone()
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    move out
+}
+
+priv fn has_interaction_name(
+    defs: Vec<InteractionDefinition>,
+    name: str,
+) -> bool {
+    for d in defs {
+        if d.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Build the deterministic built-in `"__temporal_workflow_metadata"` query response.
+priv fn state_build_workflow_metadata(state: RunState) -> Metadata {
+    let queries = state.handlers.query_definitions.clone()
+    if !has_interaction_name(queries, QUERY_STACK_TRACE) {
+        queries.push(InteractionDefinition {
+            name: QUERY_STACK_TRACE,
+            description: "Current stack trace",
+        })
+    }
+    if !has_interaction_name(queries, QUERY_ENHANCED_STACK_TRACE) {
+        queries.push(InteractionDefinition {
+            name: QUERY_ENHANCED_STACK_TRACE,
+            description: "Current enhanced stack trace",
+        })
+    }
+    if !has_interaction_name(queries, QUERY_WORKFLOW_METADATA) {
+        queries.push(InteractionDefinition {
+            name: QUERY_WORKFLOW_METADATA,
+            description: "Current workflow metadata",
+        })
+    }
+    Metadata {
+        definition: Definition {
+            workflow_type: state.info.workflow_type.clone(),
+            query_definitions: sort_interaction_definitions(queries),
+            signal_definitions: sort_interaction_definitions(state.handlers.signal_definitions),
+            update_definitions: sort_interaction_definitions(state.handlers.update_definitions),
+        },
+        current_details: state.current_details.clone(),
+    }
+}
+
+/// Build the deterministic built-in `"__enhanced_stack_trace"` query response.
+priv fn state_build_enhanced_stack_trace(state: RunState) -> EnhancedStackTrace {
+    let wait_site = if state.completed && state.handlers.wait_site == "running" {
+        "completed"
+    } else {
+        state.handlers.wait_site.clone()
+    }
+    let wf_type = state.info.workflow_type.clone()
+    let primary_locations: Vec<StackTraceFileLocation> = [
+        StackTraceFileLocation {
+            file_path: "workflow://${wf_type}",
+            line: -1,
+            column: -1,
+            function_name: "${wf_type} [${wait_site}]",
+            internal_code: false,
+        },
+    ]
+
+    for scope_id in state.cancel_scopes.keys() {
+        if state.cancel_scopes.get_view(scope_id) is .Some(scope) {
+            for t in scope.owned_timers {
+                if !state.timer_outcomes.contains(t) {
+                    primary_locations.push(StackTraceFileLocation {
+                        file_path: "temporal.workflow/timer",
+                        line: -1,
+                        column: -1,
+                        function_name: "pending_timer(seq=${t})",
+                        internal_code: true,
+                    })
+                }
+            }
+            for a in scope.owned_activities {
+                if !state.activity_outcomes.contains(a) {
+                    primary_locations.push(StackTraceFileLocation {
+                        file_path: "temporal.workflow/activity",
+                        line: -1,
+                        column: -1,
+                        function_name: "pending_activity(seq=${a})",
+                        internal_code: true,
+                    })
+                }
+            }
+            for la in scope.owned_local_activities {
+                if state.local_activities.get_view(la) is .Some(tracker) {
+                    if tracker.resolved.is_none() {
+                        primary_locations.push(StackTraceFileLocation {
+                            file_path: "temporal.workflow/local_activity",
+                            line: -1,
+                            column: -1,
+                            function_name: "pending_local_activity(seq=${la}, type=${tracker.activity_type})",
+                            internal_code: true,
+                        })
+                    }
+                }
+            }
+            for cw in scope.owned_child_workflows {
+                if state.children.children.get_view(cw) is .Some(tracker) {
+                    if tracker.result_resolved.is_none() {
+                        primary_locations.push(StackTraceFileLocation {
+                            file_path: "temporal.workflow/child_workflow",
+                            line: -1,
+                            column: -1,
+                            function_name: "pending_child_workflow(seq=${cw}, workflow_id=${tracker.workflow_id})",
+                            internal_code: true,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let stacks: Vec<StackTrace> = [StackTrace { locations: move primary_locations }]
+    for entry in state.handlers.active_handlers {
+        stacks.push(StackTrace {
+            locations: [
+                StackTraceFileLocation {
+                    file_path: "workflow://${wf_type}/${entry.kind}",
+                    line: -1,
+                    column: -1,
+                    function_name: "${entry.kind}:${entry.name}",
+                    internal_code: false,
+                },
+            ],
+        })
+    }
+
+    EnhancedStackTrace {
+        sdk: StackTraceSdkInfo {
+            name: SDK_NAME,
+            version: SDK_VERSION,
+        },
+        sources: Map.new(),
+        stacks: move stacks,
+    }
+}

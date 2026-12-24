@@ -1,0 +1,461 @@
+/// Unit and runtime tests verifying read-only callback guards on workflow-local
+/// mutation (`set_local_value`), signal dequeue (`try_pop_signal_values`), and
+/// buffered `SignalChannel.receive` non-spinning behavior.
+namespace temporal.workflow
+
+test "read_only_mutation preserves existing and absent workflow locals" {
+    let (engine, handoff) = Engine.new()
+    defer Engine.close(move engine)
+    defer release_carrier_handoff(move handoff)
+
+    let session = take_carrier(handoff)?
+    let (state, wake_rx, turn_tx, driver) = session.split()
+    defer CarrierDriver.release(move driver)
+
+    let run_state = driver.share_state()
+    defer release_run_state(move run_state)
+
+    provide {
+        Workflow.Live(move state, move wake_rx, move turn_tx),
+    } {
+        let original = temporal.PayloadValue.from_json("original")
+        let changed = temporal.PayloadValue.from_json("changed")
+
+        Workflow.set_local_value("existing", original)
+
+        enter_read_only_callback(run_state)
+        Workflow.set_local_value("existing", changed)
+        Workflow.set_local_value("new", changed)
+
+        assert Workflow.get_local_value("existing") == .Some(original.clone())
+        assert Workflow.get_local_value("new").is_none()
+
+        let violation = exit_read_only_callback(run_state)
+        assert violation == .Some(
+            "cannot call 'set_local_value' inside read-only init, query, or update validator",
+        )
+
+        Workflow.set_local_value("existing", changed)
+        assert Workflow.get_local_value("existing") == .Some(changed)
+    }
+}
+
+test "read_only_mutation preserves buffered signal FIFO" {
+    let (engine, handoff) = Engine.new()
+    defer Engine.close(move engine)
+    defer release_carrier_handoff(move handoff)
+
+    let session = take_carrier(handoff)?
+    let (state, wake_rx, turn_tx, driver) = session.split()
+    defer CarrierDriver.release(move driver)
+
+    let run_state = driver.share_state()
+    defer release_run_state(move run_state)
+
+    provide {
+        Workflow.Live(move state, move wake_rx, move turn_tx),
+    } {
+        let first = temporal.PayloadValue.from_json("first")
+        let second = temporal.PayloadValue.from_json("second")
+
+        Shared.with_mutex(run_state) { mut run =>
+            state_push_signal_channel(mut run, "approve", [first.clone()])
+            state_push_signal_channel(mut run, "approve", [second.clone()])
+        }
+
+        assert Workflow.pending_signal_count("approve") == 2
+
+        enter_read_only_callback(run_state)
+        assert Workflow.try_pop_signal_values("approve").is_none()
+        assert Workflow.pending_signal_count("approve") == 2
+
+        assert exit_read_only_callback(run_state) == .Some(
+            "cannot call 'try_pop_signal_values' inside read-only init, query, or update validator",
+        )
+
+        assert Workflow.try_pop_signal_values("approve") == .Some([first])
+        assert Workflow.try_pop_signal_values("approve") == .Some([second])
+        assert Workflow.pending_signal_count("approve") == 0
+    }
+}
+
+test "read_only_mutation preserves unclaimed pending signals" {
+    let (engine, handoff) = Engine.new()
+    defer Engine.close(move engine)
+    defer release_carrier_handoff(move handoff)
+
+    let session = take_carrier(handoff)?
+    let (state, wake_rx, turn_tx, driver) = session.split()
+    defer CarrierDriver.release(move driver)
+
+    let run_state = driver.share_state()
+    defer release_run_state(move run_state)
+
+    provide {
+        Workflow.Live(move state, move wake_rx, move turn_tx),
+    } {
+        let value = temporal.PayloadValue.from_json("pending")
+        let other_value = temporal.PayloadValue.from_json("other-pending")
+
+        Shared.with_mutex(run_state) { mut run =>
+            run.handlers.pending_signals.push(IncomingSignal {
+                name: "other",
+                args: [other_value.clone()],
+            })
+            run.handlers.pending_signals.push(IncomingSignal {
+                name: "approve",
+                args: [value.clone()],
+            })
+        }
+
+        enter_read_only_callback(run_state)
+        assert Workflow.try_pop_signal_values("approve").is_none()
+        assert Workflow.pending_signal_count("approve") == 1
+        assert Workflow.pending_signal_count("other") == 1
+
+        assert exit_read_only_callback(run_state) == .Some(
+            "cannot call 'try_pop_signal_values' inside read-only init, query, or update validator",
+        )
+
+        Shared.with_mutex(run_state) { run =>
+            assert run.handlers.pending_signals.len() == 2
+            assert run.handlers.pending_signals[0].name == "other"
+            assert run.handlers.pending_signals[0].args == [other_value.clone()]
+            assert run.handlers.pending_signals[1].name == "approve"
+            assert run.handlers.pending_signals[1].args == [value.clone()]
+        }
+
+        assert Workflow.try_pop_signal_values("approve") == .Some([value])
+        assert Workflow.pending_signal_count("approve") == 0
+        assert Workflow.pending_signal_count("other") == 1
+        assert Workflow.try_pop_signal_values("other") == .Some([other_value])
+        assert Workflow.pending_signal_count("other") == 0
+    }
+}
+
+test "read_only_mutation retains first violation and resets between callbacks" {
+    let (engine, handoff) = Engine.new()
+    defer Engine.close(move engine)
+    defer release_carrier_handoff(move handoff)
+
+    let session = take_carrier(handoff)?
+    let (state, wake_rx, turn_tx, driver) = session.split()
+    defer CarrierDriver.release(move driver)
+
+    let run_state = driver.share_state()
+    defer release_run_state(move run_state)
+
+    provide {
+        Workflow.Live(move state, move wake_rx, move turn_tx),
+    } {
+        enter_read_only_callback(run_state)
+        Workflow.set_local_value("key", .Null)
+        let _ = Workflow.try_pop_signal_values("missing")
+
+        assert exit_read_only_callback(run_state) == .Some(
+            "cannot call 'set_local_value' inside read-only init, query, or update validator",
+        )
+
+        enter_read_only_callback(run_state)
+        let _ = Workflow.get_local_value("key")
+        let _ = Workflow.pending_signal_count("missing")
+        assert exit_read_only_callback(run_state).is_none()
+
+        // Prohibited receive on an empty queue must still record a violation.
+        enter_read_only_callback(run_state)
+        assert Workflow.try_pop_signal_values("missing").is_none()
+        assert exit_read_only_callback(run_state) == .Some(
+            "cannot call 'try_pop_signal_values' inside read-only init, query, or update validator",
+        )
+    }
+}
+
+test "read_only_mutation routes query violations to failed query responses" {
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        // 1. set_local_value inside query -> RespondToQuery.Failed and local remains absent.
+        let (eng1, ho1) = Engine.new()
+        defer Engine.close(move eng1)
+        defer release_carrier_handoff(move ho1)
+        scope {
+            let carrier = fork {
+                match try { take_carrier(ho1)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            if driver.await_initialize() {
+                                let run_ref = driver.share_state()
+                                defer release_run_state(move run_ref)
+                                run_query_drain_loop(run_ref) { _q =>
+                                    Workflow.set_local_value(
+                                        "query-key",
+                                        temporal.PayloadValue.from_json("forbidden"),
+                                    )
+                                    .Some(.Ok { value: temporal.PayloadValue.null() })
+                                }
+                                assert Workflow.get_local_value("query-key").is_none()
+                                driver.finish(Outcome.completed("ok"))
+                            }
+                            CarrierDriver.release(move driver)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let completion = eng1.activate(mk_test_activation("run-ro-local", 1000, false, [
+                .InitializeWorkflow {
+                    workflow_type: "BadLocalQuery",
+                    workflow_id: "wf-ro-local",
+                    arguments: [],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                },
+                .QueryWorkflow {
+                    query_id: "q-ro",
+                    query_type: "bad",
+                    arguments: [],
+                },
+            ]))
+            let .Successful { commands, .. } = move completion else {
+                assert false
+                return
+            }
+            assert commands.len() == 2
+            let .RespondToQuery {
+                query_id,
+                result: .Failed { failure },
+            } = commands[0] else {
+                assert false
+                return
+            }
+            assert query_id == "q-ro"
+            assert failure.error_type() == "ReadOnlyViolation"
+            assert failure.message.contains("set_local_value")
+            assert commands[1] is .CompleteWorkflowExecution { .. }
+            let _ = carrier.join()
+        }
+
+        // 2. try_pop_signal_values inside query -> RespondToQuery.Failed and signal remains consumable.
+        let (eng2, ho2) = Engine.new()
+        defer Engine.close(move eng2)
+        defer release_carrier_handoff(move ho2)
+        scope {
+            let carrier = fork {
+                match try { take_carrier(ho2)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            if driver.await_initialize() {
+                                let run_ref = driver.share_state()
+                                defer release_run_state(move run_ref)
+                                let seeded = temporal.PayloadValue.from_json("seeded")
+                                Shared.with_mutex(run_ref) { mut run =>
+                                    state_push_signal_channel(mut run, "approve", [seeded.clone()])
+                                }
+                                run_query_drain_loop(run_ref) { _q =>
+                                    let _ = Workflow.try_pop_signal_values("approve")
+                                    .Some(.Ok { value: temporal.PayloadValue.null() })
+                                }
+                                assert Workflow.pending_signal_count("approve") == 1
+                                assert Workflow.try_pop_signal_values("approve") == .Some([seeded])
+                                driver.finish(Outcome.completed("ok"))
+                            }
+                            CarrierDriver.release(move driver)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let completion = eng2.activate(mk_test_activation("run-ro-sig", 1000, false, [
+                .InitializeWorkflow {
+                    workflow_type: "BadSignalQuery",
+                    workflow_id: "wf-ro-sig",
+                    arguments: [],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                },
+                .QueryWorkflow {
+                    query_id: "q-ro-sig",
+                    query_type: "bad",
+                    arguments: [],
+                },
+            ]))
+            let .Successful { commands, .. } = move completion else {
+                assert false
+                return
+            }
+            assert commands.len() == 2
+            let .RespondToQuery {
+                query_id,
+                result: .Failed { failure },
+            } = commands[0] else {
+                assert false
+                return
+            }
+            assert query_id == "q-ro-sig"
+            assert failure.error_type() == "ReadOnlyViolation"
+            assert failure.message.contains("try_pop_signal_values")
+            assert commands[1] is .CompleteWorkflowExecution { .. }
+            let _ = carrier.join()
+        }
+    }
+}
+
+test "read_only_mutation latches validator failures" {
+    // 1. Validator local mutation latches ReadOnlyViolation task failure.
+    {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let session = take_carrier(handoff)?
+        let (state, wake_rx, turn_tx, driver) = session.split()
+        defer CarrierDriver.release(move driver)
+
+        let run_state = driver.share_state()
+        defer release_run_state(move run_state)
+
+        provide {
+            Workflow.Live(move state, move wake_rx, move turn_tx),
+        } {
+            enter_read_only_callback(run_state)
+            Workflow.set_local_value("validator-key", .Null)
+
+            let rejected = try {
+                let _ = finish_update_validator(
+                    run_state,
+                    "update-protocol-1",
+                    .Ok { value: () },
+                )?
+                false
+            } catch {
+                temporal.Failure { message, .. } =>
+                    message.contains("set_local_value"),
+                _ => ?,
+            }
+
+            assert rejected
+            assert Workflow.get_local_value("validator-key").is_none()
+
+            let .Some(failure) = peek_pending_task_failure(run_state) else {
+                assert false
+                return
+            }
+            assert failure.kind == .ReadOnlyViolation
+            assert failure.message.contains("set_local_value")
+        }
+    }
+
+    // 2. Fresh run: validator signal dequeue latches ReadOnlyViolation and preserves signal.
+    {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let session = take_carrier(handoff)?
+        let (state, wake_rx, turn_tx, driver) = session.split()
+        defer CarrierDriver.release(move driver)
+
+        let run_state = driver.share_state()
+        defer release_run_state(move run_state)
+
+        provide {
+            Workflow.Live(move state, move wake_rx, move turn_tx),
+        } {
+            let original = temporal.PayloadValue.from_json("keep-me")
+            Shared.with_mutex(run_state) { mut run =>
+                state_push_signal_channel(mut run, "approve", [original.clone()])
+            }
+
+            enter_read_only_callback(run_state)
+            assert Workflow.try_pop_signal_values("approve").is_none()
+
+            let rejected = try {
+                let _ = finish_update_validator(
+                    run_state,
+                    "update-protocol-2",
+                    .Ok { value: () },
+                )?
+                false
+            } catch {
+                temporal.Failure { message, .. } =>
+                    message.contains("try_pop_signal_values"),
+                _ => ?,
+            }
+
+            assert rejected
+
+            let .Some(failure) = peek_pending_task_failure(run_state) else {
+                assert false
+                return
+            }
+            assert failure.kind == .ReadOnlyViolation
+            assert failure.message.contains("try_pop_signal_values")
+
+            assert Workflow.pending_signal_count("approve") == 1
+            assert Workflow.try_pop_signal_values("approve") == .Some([original])
+            assert Workflow.pending_signal_count("approve") == 0
+        }
+    }
+}
+
+test "read_only_mutation terminates buffered SignalChannel.receive without spinning" {
+    let (engine, handoff) = Engine.new()
+    defer Engine.close(move engine)
+    defer release_carrier_handoff(move handoff)
+
+    let session = take_carrier(handoff)?
+    let (state, wake_rx, turn_tx, driver) = session.split()
+    defer CarrierDriver.release(move driver)
+
+    let run_state = driver.share_state()
+    defer release_run_state(move run_state)
+
+    provide {
+        Workflow.Live(move state, move wake_rx, move turn_tx),
+    } {
+        Shared.with_mutex(run_state) { mut run =>
+            state_push_signal_channel(
+                mut run,
+                "approve",
+                [temporal.PayloadValue.from_json("first")],
+            )
+        }
+
+        let channel = SignalChannel.new<str>("approve")
+
+        enter_read_only_callback(run_state)
+
+        let rejected = try {
+            let _ = channel.receive()?
+            false
+        } catch {
+            temporal.Failure { message, .. } =>
+                message.contains("read-only"),
+        }
+
+        assert rejected
+        assert Workflow.pending_signal_count("approve") == 1
+        assert exit_read_only_callback(run_state) == .Some(
+            "cannot call 'try_pop_signal_values' inside read-only init, query, or update validator",
+        )
+
+        assert channel.try_receive()? == .Some("first")
+        assert channel.is_empty()
+    }
+}

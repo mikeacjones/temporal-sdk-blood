@@ -1,0 +1,529 @@
+/// Two-pass external storage traversal helpers for `WorkflowActivation` (inbound
+/// retrieval) and `WorkflowCommand` (outbound offloading), preserving search
+/// attributes untouched and routing every storage error to
+/// `WorkflowActivationCompletion.Failed { force_cause: .ExternalStorageFailure }`.
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal.workflow
+
+priv fn payloads_have_external_storage_reference(payloads: Vec<temporal.Payload>) -> bool {
+    for payload in payloads {
+        if temporal.is_external_storage_reference(payload) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn payload_map_has_external_storage_reference(entries: Map<str, temporal.Payload>) -> bool {
+    let found = false
+    entries.for_each { _key, payload =>
+        if temporal.is_external_storage_reference(payload) {
+            found = true
+        }
+    }
+    found
+}
+
+/// Return whether any transformable payload-bearing field in `activation` contains a
+/// plain or codec-marked external storage reference (excluding search attributes).
+priv fn activation_has_external_storage_reference(
+    activation: temporal.activation.WorkflowActivation,
+) -> bool {
+    for job in activation.jobs {
+        let has_ref = match job {
+            .InitializeWorkflow {
+                arguments,
+                continued_failure,
+                last_completion_result,
+                memo,
+                ..
+            } => {
+                payloads_have_external_storage_reference(arguments)
+                    || payload_map_has_external_storage_reference(memo)
+                    || match continued_failure {
+                        .Some(f) => temporal.failure_has_external_storage_reference(f),
+                        .None => false,
+                    }
+                    || match last_completion_result {
+                        .Some(list) => payloads_have_external_storage_reference(list),
+                        .None => false,
+                    }
+            },
+            .ResolveActivity { result, .. } => match result {
+                .Completed { result: p } => temporal.is_external_storage_reference(p),
+                .Failed { failure } => temporal.failure_has_external_storage_reference(failure),
+                .Cancelled { failure } => temporal.failure_has_external_storage_reference(failure),
+                .Backoff { .. } => false,
+            },
+            .ResolveChildWorkflowExecutionStart { status, .. } => match status {
+                .Cancelled { failure } => temporal.failure_has_external_storage_reference(failure),
+                _ => false,
+            },
+            .ResolveChildWorkflowExecution { result, .. } => match result {
+                .Completed { result: p } => temporal.is_external_storage_reference(p),
+                .Failed { failure } => temporal.failure_has_external_storage_reference(failure),
+                .Cancelled { failure } => temporal.failure_has_external_storage_reference(failure),
+            },
+            .ResolveSignalExternalWorkflow { failure, .. } => match failure {
+                .Some(f) => temporal.failure_has_external_storage_reference(f),
+                .None => false,
+            },
+            .ResolveRequestCancelExternalWorkflow { failure, .. } => match failure {
+                .Some(f) => temporal.failure_has_external_storage_reference(f),
+                .None => false,
+            },
+            .ResolveNexusOperationStart { status, .. } => match status {
+                .Failed { failure } => temporal.failure_has_external_storage_reference(failure),
+                _ => false,
+            },
+            .ResolveNexusOperation { result, .. } => match result {
+                .Completed { result: p } => temporal.is_external_storage_reference(p),
+                .Failed { failure } => temporal.failure_has_external_storage_reference(failure),
+                .Cancelled { failure } => temporal.failure_has_external_storage_reference(failure),
+                .TimedOut { failure } => temporal.failure_has_external_storage_reference(failure),
+            },
+            .SignalWorkflow { input, .. } => payloads_have_external_storage_reference(input),
+            .QueryWorkflow { arguments, .. } => payloads_have_external_storage_reference(arguments),
+            .DoUpdate { input, .. } => payloads_have_external_storage_reference(input),
+            _ => false,
+        }
+        if has_ref {
+            return true
+        }
+    }
+    false
+}
+
+priv fn retrieve_single_external_payload(
+    converter: temporal.DataConverter,
+    context: temporal.SerializationContext,
+    move payload: temporal.Payload,
+) -> temporal.Payload
+    needs { temporal.PayloadCodec, temporal.ExternalStorageDriver }
+    fails { temporal.ExternalStorageError }
+{
+    let list = converter.retrieve_external_payloads(context, [move payload])?
+    let .Some(only) = list.try_pop() else {
+        fail temporal.ExternalStorageError.RetrieveFailed {
+            driver: temporal.ExternalStorageDriver.driver_name(),
+            detail: "retrieve_external_payloads returned empty list for 1 payload",
+        }
+    }
+    move only
+}
+
+priv fn store_single_external_payload(
+    converter: temporal.DataConverter,
+    context: temporal.SerializationContext,
+    move payload: temporal.Payload,
+) -> temporal.Payload
+    needs { temporal.PayloadCodec, temporal.ExternalStorageDriver }
+    fails { temporal.ExternalStorageError }
+{
+    let list = converter.store_external_payloads(context, [move payload])?
+    let .Some(only) = list.try_pop() else {
+        fail temporal.ExternalStorageError.StoreFailed {
+            driver: temporal.ExternalStorageDriver.driver_name(),
+            detail: "store_external_payloads returned empty list for 1 payload",
+        }
+    }
+    move only
+}
+
+priv fn retrieve_payload_map_external(
+    converter: temporal.DataConverter,
+    context: temporal.SerializationContext,
+    move entries: Map<str, temporal.Payload>,
+) -> Map<str, temporal.Payload>
+    needs { temporal.PayloadCodec, temporal.ExternalStorageDriver }
+    fails { temporal.ExternalStorageError }
+{
+    if entries.is_empty() {
+        return move entries
+    }
+    let pairs = entries.into_entries()
+    let count = pairs.len()
+    let keys: Vec<str> = Vec.with_capacity(count)
+    let values: Vec<temporal.Payload> = Vec.with_capacity(count)
+    for (key, value) in move pairs {
+        keys.push(move key)
+        values.push(move value)
+    }
+    let resolved = converter.retrieve_external_payloads(context, move values)?
+    if resolved.len() != keys.len() {
+        fail temporal.ExternalStorageError.RetrieveFailed {
+            driver: temporal.ExternalStorageDriver.driver_name(),
+            detail: "retrieve_external_payloads returned ${resolved.len()} payloads for ${keys.len()} map entries",
+        }
+    }
+    keys.reverse()
+    resolved.reverse()
+    let out: Map<str, temporal.Payload> = Map.with_capacity(count)
+    while keys.try_pop() is .Some(key) {
+        if resolved.try_pop() is .Some(payload) {
+            out.insert(move key, move payload)
+        }
+    }
+    move out
+}
+
+priv fn store_payload_map_external(
+    converter: temporal.DataConverter,
+    context: temporal.SerializationContext,
+    move entries: Map<str, temporal.Payload>,
+) -> Map<str, temporal.Payload>
+    needs { temporal.PayloadCodec, temporal.ExternalStorageDriver }
+    fails { temporal.ExternalStorageError }
+{
+    if entries.is_empty() {
+        return move entries
+    }
+    let pairs = entries.into_entries()
+    let count = pairs.len()
+    let keys: Vec<str> = Vec.with_capacity(count)
+    let values: Vec<temporal.Payload> = Vec.with_capacity(count)
+    for (key, value) in move pairs {
+        keys.push(move key)
+        values.push(move value)
+    }
+    let stored = converter.store_external_payloads(context, move values)?
+    if stored.len() != keys.len() {
+        fail temporal.ExternalStorageError.StoreFailed {
+            driver: temporal.ExternalStorageDriver.driver_name(),
+            detail: "store_external_payloads returned ${stored.len()} payloads for ${keys.len()} map entries",
+        }
+    }
+    keys.reverse()
+    stored.reverse()
+    let out: Map<str, temporal.Payload> = Map.with_capacity(count)
+    while keys.try_pop() is .Some(key) {
+        if stored.try_pop() is .Some(payload) {
+            out.insert(move key, move payload)
+        }
+    }
+    move out
+}
+
+/// Resolve all plain and codec-marked external storage references in `activation`
+/// using per-operation `EngineCodecContexts` before `Engine.activate` decodes payloads
+/// (leaving search attributes untouched).
+priv fn retrieve_activation_external_payloads_with_contexts(
+    converter: temporal.DataConverter,
+    workflow_context: temporal.SerializationContext,
+    contexts: EngineCodecContexts,
+    move activation: temporal.activation.WorkflowActivation,
+) -> temporal.activation.WorkflowActivation
+    needs { temporal.PayloadCodec, temporal.ExternalStorageDriver }
+    fails { temporal.ExternalStorageError }
+{
+    let effective_context = workflow_context.clone()
+    for job in activation.jobs {
+        if job is .InitializeWorkflow { namespace_name, workflow_id, workflow_type, .. } {
+            effective_context = temporal.SerializationContext.Workflow {
+                namespace_name: namespace_name.clone(),
+                workflow_id: workflow_id.clone(),
+                workflow_type: workflow_type.clone(),
+            }
+            break
+        }
+    }
+
+    let resolved_jobs: Vec<temporal.activation.ActivationJob> =
+        Vec.with_capacity(activation.jobs.len())
+    for job in move activation.jobs {
+        let next_job: temporal.activation.ActivationJob = match move job {
+            .InitializeWorkflow {
+                workflow_type,
+                workflow_id,
+                arguments,
+                randomness_seed,
+                headers,
+                identity,
+                continued_from_execution_run_id,
+                continued_failure,
+                last_completion_result,
+                first_execution_run_id,
+                attempt,
+                workflow_execution_timeout_ms,
+                workflow_run_timeout_ms,
+                workflow_task_timeout_ms,
+                namespace_name,
+                task_queue,
+                memo,
+                search_attributes,
+                priority,
+            } => {
+                let resolved_args = converter.retrieve_external_payloads(
+                    effective_context,
+                    move arguments,
+                )?
+                let resolved_failure: Option<temporal.Failure> = match move continued_failure {
+                    .Some(f) => .Some(temporal.retrieve_failure_external_payloads(
+                        converter,
+                        effective_context,
+                        f,
+                    )?),
+                    .None => .None,
+                }
+                let resolved_lcr: Option<Vec<temporal.Payload>> = match move last_completion_result {
+                    .Some(list) => .Some(converter.retrieve_external_payloads(
+                        effective_context,
+                        move list,
+                    )?),
+                    .None => .None,
+                }
+                let resolved_memo = retrieve_payload_map_external(
+                    converter,
+                    effective_context,
+                    move memo,
+                )?
+                .InitializeWorkflow {
+                    workflow_type: move workflow_type,
+                    workflow_id: move workflow_id,
+                    arguments: move resolved_args,
+                    randomness_seed,
+                    headers: move headers,
+                    identity: move identity,
+                    continued_from_execution_run_id: move continued_from_execution_run_id,
+                    continued_failure: move resolved_failure,
+                    last_completion_result: move resolved_lcr,
+                    first_execution_run_id: move first_execution_run_id,
+                    attempt,
+                    workflow_execution_timeout_ms,
+                    workflow_run_timeout_ms,
+                    workflow_task_timeout_ms,
+                    namespace_name: move namespace_name,
+                    task_queue: move task_queue,
+                    memo: move resolved_memo,
+                    search_attributes: move search_attributes,
+                    priority: move priority,
+                }
+            },
+            .ResolveActivity { seq, result } => {
+                let activity_context = codec_activity_context(contexts, seq, effective_context)
+                let next_result: temporal.activation.ActivityResolution = match move result {
+                    .Completed { result: p } => .Completed {
+                        result: retrieve_single_external_payload(
+                            converter,
+                            activity_context,
+                            move p,
+                        )?,
+                    },
+                    .Failed { failure } => .Failed {
+                        failure: temporal.retrieve_failure_external_payloads(
+                            converter,
+                            activity_context,
+                            failure,
+                        )?,
+                    },
+                    .Cancelled { failure } => .Cancelled {
+                        failure: temporal.retrieve_failure_external_payloads(
+                            converter,
+                            activity_context,
+                            failure,
+                        )?,
+                    },
+                    .Backoff { attempt, backoff_duration_ms, original_schedule_time_ms } => {
+                        .Backoff { attempt, backoff_duration_ms, original_schedule_time_ms }
+                    },
+                }
+                .ResolveActivity { seq, result: move next_result }
+            },
+            .ResolveChildWorkflowExecutionStart { seq, status } => {
+                let child_context = codec_child_context(contexts, seq, effective_context)
+                let next_status: temporal.activation.ChildWorkflowStartStatus = match move status {
+                    .Cancelled { failure } => .Cancelled {
+                        failure: temporal.retrieve_failure_external_payloads(
+                            converter,
+                            child_context,
+                            failure,
+                        )?,
+                    },
+                    other => move other,
+                }
+                .ResolveChildWorkflowExecutionStart { seq, status: move next_status }
+            },
+            .ResolveChildWorkflowExecution { seq, result } => {
+                let child_context = codec_child_context(contexts, seq, effective_context)
+                let next_result: temporal.activation.ChildWorkflowResolution = match move result {
+                    .Completed { result: p } => .Completed {
+                        result: retrieve_single_external_payload(
+                            converter,
+                            child_context,
+                            move p,
+                        )?,
+                    },
+                    .Failed { failure } => .Failed {
+                        failure: temporal.retrieve_failure_external_payloads(
+                            converter,
+                            child_context,
+                            failure,
+                        )?,
+                    },
+                    .Cancelled { failure } => .Cancelled {
+                        failure: temporal.retrieve_failure_external_payloads(
+                            converter,
+                            child_context,
+                            failure,
+                        )?,
+                    },
+                }
+                .ResolveChildWorkflowExecution { seq, result: move next_result }
+            },
+            .ResolveSignalExternalWorkflow { seq, failure } => {
+                let next_failure: Option<temporal.Failure> = match move failure {
+                    .Some(f) => .Some(temporal.retrieve_failure_external_payloads(
+                        converter,
+                        effective_context,
+                        f,
+                    )?),
+                    .None => .None,
+                }
+                .ResolveSignalExternalWorkflow { seq, failure: move next_failure }
+            },
+            .ResolveRequestCancelExternalWorkflow { seq, failure } => {
+                let next_failure: Option<temporal.Failure> = match move failure {
+                    .Some(f) => .Some(temporal.retrieve_failure_external_payloads(
+                        converter,
+                        effective_context,
+                        f,
+                    )?),
+                    .None => .None,
+                }
+                .ResolveRequestCancelExternalWorkflow { seq, failure: move next_failure }
+            },
+            .ResolveNexusOperationStart { seq, status } => {
+                let nexus_context = codec_nexus_context(contexts, seq, effective_context)
+                let next_status: temporal.activation.NexusOperationStartStatus = match move status {
+                    .Failed { failure } => .Failed {
+                        failure: temporal.retrieve_failure_external_payloads(
+                            converter,
+                            nexus_context,
+                            failure,
+                        )?,
+                    },
+                    other => move other,
+                }
+                .ResolveNexusOperationStart { seq, status: move next_status }
+            },
+            .ResolveNexusOperation { seq, result } => {
+                let is_system = contexts.system_nexus.contains(seq)
+                let nexus_context = codec_nexus_context(contexts, seq, effective_context)
+                let next_result: temporal.activation.NexusOperationResolution = match move result {
+                    .Completed { result: p } => .Completed {
+                        result: if is_system {
+                            move p
+                        } else {
+                            retrieve_single_external_payload(
+                                converter,
+                                nexus_context,
+                                move p,
+                            )?
+                        },
+                    },
+                    .Failed { failure } => .Failed {
+                        failure: temporal.retrieve_failure_external_payloads(
+                            converter,
+                            nexus_context,
+                            failure,
+                        )?,
+                    },
+                    .Cancelled { failure } => .Cancelled {
+                        failure: temporal.retrieve_failure_external_payloads(
+                            converter,
+                            nexus_context,
+                            failure,
+                        )?,
+                    },
+                    .TimedOut { failure } => .TimedOut {
+                        failure: temporal.retrieve_failure_external_payloads(
+                            converter,
+                            nexus_context,
+                            failure,
+                        )?,
+                    },
+                }
+                .ResolveNexusOperation { seq, result: move next_result }
+            },
+            .SignalWorkflow { signal_name, input, identity, headers } => {
+                let resolved_input = converter.retrieve_external_payloads(
+                    effective_context,
+                    move input,
+                )?
+                .SignalWorkflow {
+                    signal_name: move signal_name,
+                    input: move resolved_input,
+                    identity: move identity,
+                    headers: move headers,
+                }
+            },
+            .QueryWorkflow { query_id, query_type, arguments, headers } => {
+                let resolved_args = converter.retrieve_external_payloads(
+                    effective_context,
+                    move arguments,
+                )?
+                .QueryWorkflow {
+                    query_id: move query_id,
+                    query_type: move query_type,
+                    arguments: move resolved_args,
+                    headers: move headers,
+                }
+            },
+            .DoUpdate { id, protocol_instance_id, name, input, headers, run_validator } => {
+                let resolved_input = converter.retrieve_external_payloads(
+                    effective_context,
+                    move input,
+                )?
+                .DoUpdate {
+                    id: move id,
+                    protocol_instance_id: move protocol_instance_id,
+                    name: move name,
+                    input: move resolved_input,
+                    headers: move headers,
+                    run_validator,
+                }
+            },
+            other => move other,
+        }
+        resolved_jobs.push(move next_job)
+    }
+
+    temporal.activation.WorkflowActivation {
+        run_id: move activation.run_id,
+        timestamp_ms: activation.timestamp_ms,
+        is_replaying: activation.is_replaying,
+        history_length: activation.history_length,
+        history_size_bytes: activation.history_size_bytes,
+        continue_as_new_suggested: activation.continue_as_new_suggested,
+        deployment_version_for_current_task: move activation.deployment_version_for_current_task,
+        jobs: move resolved_jobs,
+    }
+}
+
+/// Resolve all plain and codec-marked external storage references in `activation`
+/// before `Engine.activate` decodes payloads (leaving search attributes untouched).
+pub fn retrieve_activation_external_payloads(
+    converter: temporal.DataConverter,
+    workflow_context: temporal.SerializationContext,
+    move activation: temporal.activation.WorkflowActivation,
+) -> temporal.activation.WorkflowActivation
+    needs { temporal.PayloadCodec, temporal.ExternalStorageDriver }
+    fails { temporal.ExternalStorageError }
+{
+    retrieve_activation_external_payloads_with_contexts(
+        converter,
+        workflow_context,
+        new_engine_codec_contexts(),
+        move activation,
+    )?
+}
+
+priv fn activation_has_eviction(activation: temporal.activation.WorkflowActivation) -> bool {
+    for job in activation.jobs {
+        if job is .RemoveFromCache { .. } {
+            return true
+        }
+    }
+    false
+}

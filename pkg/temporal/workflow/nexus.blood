@@ -1,0 +1,246 @@
+/// Workflow-side 2-phase Temporal Nexus client (`create_nexus_client`, `NexusClient`,
+/// `NexusOperationHandle<T>`, `NexusOperationOptions`, `NexusOperationCancellationType`).
+///
+/// Pure Blood (`caps: []`, zero FFI). Declares ONLY `needs { temporal.workflow.Workflow }`,
+/// executing `ScheduleNexusOperation` -> Phase 1 `ResolveNexusOperationStart` ->
+/// Phase 2 `ResolveNexusOperation` on the run's parked ADR-0003 carrier.
+namespace temporal.workflow
+
+/// Controls when `sdk-core` reports cancellation back to a workflow canceling a Nexus
+/// operation (`coresdk.nexus.NexusOperationCancellationType`).
+@derive(Copy, Eq, Hash, Show)
+pub enum NexusOperationCancellationType {
+    WaitCancellationCompleted,
+    Abandon,
+    TryCancel,
+    WaitCancellationRequested,
+}
+
+/// Options controlling `NexusClient.start_operation` and `NexusClient.execute_operation`.
+@derive(Eq, Show)
+pub struct NexusOperationOptions {
+    pub schedule_to_close_timeout: std.time.Duration = temporal.ZERO_DURATION
+    pub cancellation_type: NexusOperationCancellationType = .WaitCancellationCompleted
+    pub headers: Map<str, str> = Map.new()
+    pub summary: str = ""
+}
+
+/// Validate that `options.schedule_to_close_timeout` is non-negative.
+pub fn NexusOperationOptions.is_valid(options: NexusOperationOptions) -> bool {
+    options.schedule_to_close_timeout.ns >= 0
+}
+
+/// Low-level Nexus start specification passed into `Workflow.start_nexus_operation_values`.
+@derive(Eq, Show)
+pub struct NexusOperationStartSpec {
+    pub endpoint: str
+    pub service: str
+    pub operation: str
+    pub input: temporal.PayloadValue = .Null
+    pub schedule_to_close_timeout: std.time.Duration = temporal.ZERO_DURATION
+    pub cancellation_type: NexusOperationCancellationType = .WaitCancellationCompleted
+    pub headers: Map<str, str> = Map.new()
+    pub summary: str = ""
+}
+
+/// Phase 1 start result returned once `ResolveNexusOperationStart` succeeds.
+@derive(Eq, Show)
+pub struct NexusOperationStarted {
+    pub seq: u32
+    pub operation_token: Option<str> = .None
+}
+
+/// Typed durable handle to a started Nexus operation returning `T`.
+///
+/// Returned by [[NexusClient.start_operation]] after Phase 1 (`ResolveNexusOperationStart`),
+/// populating `handle.operation_token()` for asynchronous operations (`Option.None` for
+/// synchronous operations). Implements [[DurableHandle]] so Nexus handles compose directly
+/// in `join2`, `join_all`, `select2`, and `select_any`.
+pub struct NexusOperationHandle<T> {
+    priv seq: u32
+    priv operation_token: Option<str>
+    priv decode: fn(move temporal.PayloadValue) -> Result<T, temporal.PayloadError>
+}
+
+impl<T> Eq for NexusOperationHandle<T> {
+    fn eq(a: NexusOperationHandle<T>, b: NexusOperationHandle<T>) -> bool {
+        a.seq == b.seq && a.operation_token == b.operation_token
+    }
+}
+
+impl<T> Hash for NexusOperationHandle<T> {
+    fn hash(v: NexusOperationHandle<T>) -> u64 {
+        v.seq.hash()
+    }
+}
+
+impl<T> Show for NexusOperationHandle<T> {
+    fn show(x: NexusOperationHandle<T>, mut s: str) {
+        s.push("NexusOperationHandle(seq=${x.seq})")
+    }
+}
+
+/// Return the Nexus operation token assigned by an asynchronous handler (or `.None` if sync).
+pub fn NexusOperationHandle.operation_token<T>(handle: NexusOperationHandle<T>) -> Option<str> {
+    handle.operation_token.clone()
+}
+
+/// Block until the Nexus operation completes (Phase 2 `ResolveNexusOperation`) and decode `T`.
+///
+/// Conversion failures are latched as fatal Workflow Task failures via
+/// `Workflow.report_payload_error` rather than leaking `PayloadError` into workflow `fails` rows.
+pub fn NexusOperationHandle.result<T>(
+    handle: NexusOperationHandle<T>,
+) -> T
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    let value = try {
+        Workflow.await_nexus_operation_values(handle.seq)?
+    } catch {
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+            fail temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            },
+        error => fail Workflow.report_payload_error(error),
+    }
+    match (handle.decode)(move value) {
+        .Ok(decoded) => move decoded,
+        .Err(error) => fail Workflow.report_payload_error(error),
+    }
+}
+
+/// Return whether the Nexus operation has already resolved without blocking.
+pub fn NexusOperationHandle.is_ready<T>(handle: NexusOperationHandle<T>) -> bool needs { Workflow } {
+    Workflow.poll_nexus_operation_values(handle.seq) is .Ready(_)
+}
+
+/// Request cancellation of the Nexus operation honoring its [[NexusOperationCancellationType]].
+pub fn NexusOperationHandle.cancel<T>(handle: NexusOperationHandle<T>) needs { Workflow } {
+    Workflow.cancel_nexus_operation(handle.seq)
+}
+
+impl<T> DurableHandle<T> for NexusOperationHandle<T> {
+    fn handle_kind(handle: NexusOperationHandle<T>) -> DurableHandleKind {
+        .NexusOperation { seq: handle.seq }
+    }
+
+    fn decode_value(
+        handle: NexusOperationHandle<T>,
+        value: temporal.PayloadValue,
+    ) -> T fails { temporal.PayloadError } {
+        temporal.auto_unwrap_result((handle.decode)(value.clone()))?
+    }
+
+    fn decode_values(
+        handle: NexusOperationHandle<T>,
+        values: Vec<temporal.PayloadValue>,
+    ) -> T fails { temporal.PayloadError } {
+        decode_single_handle_values<T>(handle.decode, values)?
+    }
+}
+
+/// Workflow-side client handle bound to a Temporal Nexus endpoint.
+@derive(Eq, Show)
+pub struct NexusClient {
+    priv endpoint: str
+}
+
+/// Construct a workflow-side [[NexusClient]] targeting `endpoint`.
+pub fn create_nexus_client(endpoint: str) -> NexusClient {
+    NexusClient { endpoint: endpoint.clone() }
+}
+
+/// Return the Nexus endpoint name targeted by `client`.
+pub fn NexusClient.endpoint(client: NexusClient) -> str {
+    client.endpoint.clone()
+}
+
+/// Start a Nexus operation using `sdk-core`'s 2-phase protocol: emits
+/// `ScheduleNexusOperation` and awaits Phase 1 (`ResolveNexusOperationStart`), returning
+/// a [[NexusOperationHandle]] whose `operation_token()` is immediately populated.
+pub fn NexusClient.start_operation<
+    Req: temporal.Data,
+    Resp: temporal.Data,
+    Op: temporal.nexus.OperationTarget<Req, Resp>,
+>(
+    client: NexusClient,
+    operation: Op,
+    input: Req,
+    options: NexusOperationOptions = NexusOperationOptions {},
+) -> NexusOperationHandle<Resp>
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    if client.endpoint.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "nexus endpoint must not be empty",
+            "InvalidNexusOperationOptions",
+        )
+    }
+    if !options.is_valid() {
+        fail temporal.Failure.non_retryable(
+            "nexus schedule_to_close_timeout must not be negative",
+            "InvalidNexusOperationOptions",
+        )
+    }
+    let service = temporal.nexus.OperationTarget.service_name<Op>(operation)
+    let op_name = temporal.nexus.OperationTarget.operation_name<Op>(operation)
+    if service.is_empty() || op_name.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "nexus service and operation names must not be empty",
+            "InvalidNexusOperationOptions",
+        )
+    }
+    let started = try {
+        Workflow.start_nexus_operation_values(NexusOperationStartSpec {
+            endpoint: client.endpoint.clone(),
+            service: move service,
+            operation: move op_name,
+            input: Req.to_payload_value(input),
+            schedule_to_close_timeout: options.schedule_to_close_timeout,
+            cancellation_type: options.cancellation_type,
+            headers: options.headers.clone(),
+            summary: options.summary.clone(),
+        })?
+    } catch {
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+            fail temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            },
+        error => fail Workflow.report_payload_error(error),
+    }
+    NexusOperationHandle {
+        seq: started.seq,
+        operation_token: move started.operation_token,
+        decode: { move value => temporal.decode_data_result<Resp>(move value) },
+    }
+}
+
+/// Start a Nexus operation and block until its Phase 2 completion result `Resp`.
+pub fn NexusClient.execute_operation<
+    Req: temporal.Data,
+    Resp: temporal.Data,
+    Op: temporal.nexus.OperationTarget<Req, Resp>,
+>(
+    client: NexusClient,
+    operation: Op,
+    input: Req,
+    options: NexusOperationOptions = NexusOperationOptions {},
+) -> Resp
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    let handle = client.start_operation(operation, input, options)?
+    handle.result()?
+}

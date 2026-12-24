@@ -1,0 +1,506 @@
+/// Multi-activation tests for lexical cancellation scopes (`with_cancel_scope`,
+/// `cancel_scope`, `is_scope_canceled`), shielded cleanup (`with_detached_cancellation`),
+/// non-auto-cancelling `select2` / explicit `cancellation_handle()`, and cancellation
+/// behavior of `wait_condition`, `SignalChannel`, and `Lock` on the ADR-0003 `Engine`.
+namespace temporal.workflow
+
+priv fn cancel_init_activation(
+    run_id: str,
+    workflow_type: str,
+    timestamp_ms: u64 = 1_000,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying: false,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: workflow_type.clone(),
+                workflow_id: "wf-${run_id}",
+                arguments: [],
+                randomness_seed: 91,
+                headers: Map.new(),
+                task_queue: "cancel-tests",
+            },
+        ],
+    }
+}
+
+priv fn cancel_activation(
+    run_id: str,
+    timestamp_ms: u64,
+    move jobs: Vec<temporal.activation.ActivationJob>,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying: false,
+        jobs: move jobs,
+    }
+}
+
+priv fn cancel_commands(
+    completion: temporal.activation.WorkflowActivationCompletion,
+) -> Vec<temporal.activation.WorkflowCommand> {
+    match completion {
+        .Successful { commands, .. } => commands.clone(),
+        .Failed { failure, .. } => {
+            assert false
+            let _ = failure
+            []
+        },
+    }
+}
+
+priv fn cancel_completed_str(commands: Vec<temporal.activation.WorkflowCommand>) -> str {
+    for cmd in commands {
+        if cmd is .CompleteWorkflowExecution { result } {
+            let decoded = try result.to_json<str>()
+            if decoded is .Ok(text) {
+                return move text
+            }
+        }
+    }
+    assert false
+    ""
+}
+
+priv fn has_cancel_workflow_command(commands: Vec<temporal.activation.WorkflowCommand>) -> bool {
+    for cmd in commands {
+        if cmd is .CancelWorkflowExecution {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cancel_act_opts() -> ActivityOptions {
+    ActivityOptions { start_to_close_timeout: std.time.seconds(30) }
+}
+
+priv fn cancel_fail_outcome(move failure: temporal.Failure) -> Outcome {
+    Outcome.Failed { failure: move failure }
+}
+
+test "with_cancel_scope cancels owned timer and activity without canceling parent workflow" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let scope_status = with_cancel_scope { scope =>
+                                    assert !scope.is_canceled()
+                                    let t = start_timer(std.time.seconds(60))
+                                    let a: ActivityHandle<str> = start_activity("work", "1", cancel_act_opts())?
+                                    assert !t.is_ready()
+                                    assert !a.is_ready()
+                                    scope.cancel()
+                                    assert scope.is_canceled()
+                                    assert is_canceled()
+
+                                    // Timer resolves canceled immediately; activity had RequestCancelActivity queued.
+                                    assert t.is_ready()
+                                    let _ = a
+                                    "scope-canceled"
+                                }?
+                                // Parent scope must remain uncanceled after defer popped child scope.
+                                assert !is_canceled()
+                                Outcome.completed("${scope_status}:parent-ok")
+                            } catch {
+                                err => cancel_fail_outcome(move err),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = cancel_commands(engine.activate(cancel_init_activation("scope-local", "scope_wf")))
+            assert engine.is_finished()
+            assert c1[0] is .StartTimer { seq: 1, .. }
+            assert c1[1] is .ScheduleActivity { seq: 1, .. }
+            assert c1[2] is .CancelTimer { seq: 1 }
+            assert c1[3] is .RequestCancelActivity { seq: 1 }
+            assert !has_cancel_workflow_command(c1)
+            assert cancel_completed_str(c1) == "scope-canceled:parent-ok"
+        }
+    }
+}
+
+test "nested with_cancel_scope propagates cancellation to linked child but not detached child" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let summary = with_cancel_scope { outer =>
+                                    with_cancel_scope { inner =>
+                                        let inner_timer = start_timer(std.time.seconds(30))
+                                        let detached_state = with_detached_cancellation { =>
+                                            let shielded_timer = start_timer(std.time.seconds(10))
+                                            outer.cancel()
+                                            assert outer.is_canceled()
+                                            assert inner.is_canceled()
+                                            // Inside detached scope, active scope is shielded!
+                                            assert !is_canceled()
+                                            assert inner_timer.is_ready()
+                                            assert !shielded_timer.is_ready()
+                                            // Also verify scope.cancellation_handle() resolves immediately for canceled outer scope!
+                                            assert select2(shielded_timer, outer.cancellation_handle())? is .Second(())
+                                            shielded_timer.wait()?
+                                            "shielded-fired"
+                                        }?
+                                        assert is_canceled()
+                                        detached_state
+                                    }?
+                                }?
+                                assert !is_canceled()
+                                Outcome.completed(summary)
+                            } catch {
+                                err => cancel_fail_outcome(move err),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = cancel_commands(engine.activate(cancel_init_activation("nested-scope", "nested_wf")))
+            assert !engine.is_finished()
+            assert c1.len() == 3
+            assert c1[0] is .StartTimer { seq: 1, .. }
+            assert c1[1] is .StartTimer { seq: 2, .. }
+            assert c1[2] is .CancelTimer { seq: 1 }
+
+            let c2 = cancel_commands(engine.activate(cancel_activation("nested-scope", 11_000, [.FireTimer { seq: 2 }])))
+            assert engine.is_finished()
+            assert cancel_completed_str(c2) == "shielded-fired"
+        }
+    }
+}
+
+test "with_detached_cancellation completes cleanup timer and activity before CancelWorkflowExecution" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                try {
+                                    sleep(std.time.seconds(60))?
+                                    Outcome.completed("never")
+                                } catch {
+                                    temporal.Failure { info: .Canceled { .. }, .. } => {
+                                        assert is_canceled()
+                                        assert cancellation_reason() == .Some("customer aborted")
+                                        let refund = with_detached_cancellation { =>
+                                            assert !is_canceled()
+                                            sleep(std.time.seconds(5))?
+                                            let res: str = execute_activity(
+                                                "refund_order",
+                                                "order-42",
+                                                cancel_act_opts(),
+                                            )?
+                                            res
+                                        }?
+                                        assert refund == "refunded-42"
+                                        assert is_canceled()
+                                        fail temporal.Failure.canceled("cleanup complete: ${refund}")
+                                    },
+                                    _ => ?,
+                                }
+                            } catch {
+                                err => cancel_fail_outcome(move err),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            // Activation 1: unshielded sleep schedules timer seq 1.
+            let c1 = cancel_commands(engine.activate(cancel_init_activation("cleanup-run", "cleanup_wf")))
+            assert c1.len() == 1
+            assert c1[0] is .StartTimer { seq: 1, .. }
+
+            // Activation 2: CancelWorkflow arrives -> cancels timer 1, starts shielded cleanup timer 2.
+            // Must NOT emit CancelWorkflowExecution yet!
+            let c2 = cancel_commands(engine.activate(cancel_activation(
+                "cleanup-run",
+                5_000,
+                [.CancelWorkflow { reason: "customer aborted" }],
+            )))
+            assert !engine.is_finished()
+            assert !has_cancel_workflow_command(c2)
+            assert c2.len() == 2
+            assert c2[0] is .CancelTimer { seq: 1 }
+            assert c2[1] is .StartTimer { seq: 2, .. }
+
+            // Activation 3: cleanup timer fires -> schedules shielded cleanup activity seq 1.
+            // Still must NOT emit CancelWorkflowExecution!
+            let c3 = cancel_commands(engine.activate(cancel_activation("cleanup-run", 10_000, [.FireTimer { seq: 2 }])))
+            assert !engine.is_finished()
+            assert !has_cancel_workflow_command(c3)
+            assert c3.len() == 1
+            assert c3[0] is .ScheduleActivity { seq: 1, activity_type: "refund_order", .. }
+
+            // Activation 4: cleanup activity completes -> workflow re-raises Canceled -> CancelWorkflowExecution!
+            let c4 = cancel_commands(engine.activate(cancel_activation(
+                "cleanup-run",
+                12_000,
+                [.ResolveActivity { seq: 1, result: .Completed { result: temporal.Payload.from_json("refunded-42") } }],
+            )))
+            assert engine.is_finished()
+            assert c4.len() == 1
+            assert c4[0] is .CancelWorkflowExecution
+        }
+    }
+}
+
+priv fn select2_no_autocancel_wf_body() -> str needs { Workflow } fails { temporal.Failure } {
+    let wait_cancel_opts = ActivityOptions {
+        start_to_close_timeout: std.time.seconds(30),
+        cancellation_type: .WaitCancellationCompleted,
+    }
+    let a1: ActivityHandle<str> = start_activity("long_job", "1", wait_cancel_opts)?
+    let a2: ActivityHandle<str> = with_detached_cancellation { =>
+        let handle: ActivityHandle<str> = start_activity("shielded_job", "2", cancel_act_opts())?
+        handle
+    }?
+
+    // Neither handle resolves immediately on CancelWorkflow -> select2 must keep waiting!
+    let winner = match select2(a1, a2)? {
+        .First(v) => "first:${v}",
+        .Second(v) => "second:${v}",
+    }
+
+    // Explicit cancellation_handle() branch triggers immediately when already canceled.
+    let explicit_cancel = match select2(a1, cancellation_handle())? {
+        .First(_) => "act",
+        .Second(()) => "canceled-branch",
+    }
+    "${winner}|${explicit_cancel}"
+}
+
+test "select2 does not auto-cancel on CancelWorkflow unless cancellation_handle branch is included" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                Outcome.completed(select2_no_autocancel_wf_body()?)
+                            } catch {
+                                err => cancel_fail_outcome(move err),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = cancel_commands(engine.activate(cancel_init_activation("select-nocancel", "select_nc_wf")))
+            assert c1.len() == 2
+
+            // CancelWorkflow sends RequestCancelActivity for seq 1, leaves seq 2 shielded; select2 stays parked!
+            let c2 = cancel_commands(engine.activate(cancel_activation(
+                "select-nocancel",
+                2_000,
+                [.CancelWorkflow { reason: "stop" }],
+            )))
+            assert !engine.is_finished()
+            assert c2.len() == 1
+            assert c2[0] is .RequestCancelActivity { seq: 1 }
+
+            // Shielded activity seq 2 resolves -> first select2 picks Second, second select2 picks cancellation_handle!
+            let c3 = cancel_commands(engine.activate(cancel_activation(
+                "select-nocancel",
+                3_000,
+                [.ResolveActivity { seq: 2, result: .Completed { result: temporal.Payload.from_json("shielded-ok") } }],
+            )))
+            assert engine.is_finished()
+            assert cancel_completed_str(c3) == "second:shielded-ok|canceled-branch"
+        }
+    }
+}
+
+test "wait_condition_timeout cancels when unshielded and continues when detached" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let ch: SignalChannel<str> = SignalChannel.new("done")
+                                let unshielded_canceled = try {
+                                    let _ = wait_condition_timeout(std.time.seconds(30)) { => !ch.is_empty() }?
+                                    false
+                                } catch {
+                                    temporal.Failure { message, info: .Canceled { .. }, .. } =>
+                                        message == "abort wait",
+                                    _ => ?,
+                                }
+                                assert unshielded_canceled
+
+                                // Inside detached scope, wait_condition_timeout stays shielded and receives signal.
+                                let received = with_detached_cancellation { =>
+                                    let ok = wait_condition_timeout(std.time.seconds(10)) { => !ch.is_empty() }?
+                                    assert ok
+                                    ch.try_receive()? ?? ""
+                                }?
+                                Outcome.completed("detached:${received}")
+                            } catch {
+                                err => cancel_fail_outcome(move err),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = cancel_commands(engine.activate(cancel_init_activation("cond-cancel", "cond_cancel_wf")))
+            assert c1.len() == 1
+            assert c1[0] is .StartTimer { seq: 1, .. }
+
+            // CancelWorkflow cancels timer 1, unblocks wait_condition_timeout, starts shielded timer 2.
+            let c2 = cancel_commands(engine.activate(cancel_activation(
+                "cond-cancel",
+                2_000,
+                [.CancelWorkflow { reason: "abort wait" }],
+            )))
+            assert !engine.is_finished()
+            assert c2.len() == 2
+            assert c2[0] is .CancelTimer { seq: 1 }
+            assert c2[1] is .StartTimer { seq: 2, .. }
+
+            // Signal arrives in detached wait -> cancels timer 2 and completes.
+            let c3 = cancel_commands(engine.activate(cancel_activation(
+                "cond-cancel",
+                3_000,
+                [.SignalWorkflow { signal_name: "done", input: [temporal.Payload.from_json("ok")] }],
+            )))
+            assert engine.is_finished()
+            assert c3[0] is .CancelTimer { seq: 2 }
+            assert cancel_completed_str(c3) == "detached:ok"
+        }
+    }
+}
+
+test "Lock.lock and SignalChannel.receive clean up on workflow cancellation" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let lock = Lock.new()
+                                assert lock.try_lock()
+                                // Contended lock() parks on wait_condition; CancelWorkflow must fail Canceled
+                                // and errdefer must remove the waiter ticket so lock remains usable!
+                                let lock_canceled = try {
+                                    lock.lock()?
+                                    false
+                                } catch {
+                                    temporal.Failure { info: .Canceled { .. }, .. } => true,
+                                    _ => ?,
+                                }
+                                assert lock_canceled
+                                lock.unlock()
+                                assert lock.try_lock()
+                                lock.unlock()
+
+                                // Unshielded SignalChannel.receive also observes cancellation immediately.
+                                let ch: SignalChannel<str> = SignalChannel.new("never")
+                                let _ = ch.receive()?
+                                Outcome.completed("unreachable")
+                            } catch {
+                                err => cancel_fail_outcome(move err),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = cancel_commands(engine.activate(cancel_init_activation("sync-cancel", "sync_cancel_wf")))
+            assert c1.is_empty()
+
+            let c2 = cancel_commands(engine.activate(cancel_activation(
+                "sync-cancel",
+                2_000,
+                [.CancelWorkflow { reason: "shutdown" }],
+            )))
+            assert engine.is_finished()
+            assert c2.len() == 1
+            assert c2[0] is .CancelWorkflowExecution
+        }
+    }
+}

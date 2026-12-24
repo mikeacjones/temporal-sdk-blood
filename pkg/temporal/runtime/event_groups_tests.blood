@@ -1,0 +1,254 @@
+/// Runtime engine and property tests for explicit lexical Event Groups (`with_event_group`):
+/// nesting order, empty ID rejection, duplicate-ID replacement & restoration, error
+/// restoration, parking across activations, handler isolation, continue-as-new capture,
+/// and eviction.
+namespace temporal.workflow
+
+priv fn make_eg_init_activation(run_id: str, wf_type: str) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: 1_000,
+        is_replaying: false,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: wf_type.clone(),
+                workflow_id: "eg-wf-1",
+                arguments: [],
+                randomness_seed: 11,
+                headers: Map.new(),
+                identity: "",
+                continued_from_execution_run_id: .None,
+                continued_failure: .None,
+                last_completion_result: .None,
+                first_execution_run_id: run_id.clone(),
+                attempt: 1,
+                workflow_execution_timeout_ms: .None,
+                workflow_run_timeout_ms: .None,
+                workflow_task_timeout_ms: .None,
+                namespace_name: "default",
+                task_queue: "eg-tq",
+                memo: Map.new(),
+                search_attributes: Map.new(),
+                priority: Priority.default(),
+            },
+        ],
+    }
+}
+
+priv fn marker_ids(markers: Vec<temporal.activation.EventGroupMarker>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for m in markers {
+        if m is .Label { id, .. } {
+            ids.push(id.clone())
+        }
+    }
+    move ids
+}
+
+test "with_event_group emits ordered nested markers [outer], [outer, inner], [outer], [] and restores on duplicate ID and error" {
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(sess) {
+                    let (st, wake_rx, turn_tx, driver) = sess.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_st = driver.share_state()
+                        let outcome = provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            try {
+                                // Empty ID must fail before emitting any command.
+                                let empty_res = try with_event_group(EventGroup { id: "" }) { =>
+                                    let _ = start_timer(std.time.seconds(1))
+                                }
+                                assert empty_res is .Err(_)
+
+                                with_event_group(EventGroup { id: "outer", label: .Some("Outer") }) { =>
+                                    let t1 = start_timer(std.time.seconds(1)) // cmd 0: [outer]
+                                    with_event_group(EventGroup { id: "inner", label: .Some("Inner") }) { =>
+                                        let _ = start_timer(std.time.seconds(2)) // cmd 1: [outer, inner]
+                                    }?
+                                    // Same-ID nesting overrides label, then restores Outer on exit.
+                                    let _ = try with_event_group(EventGroup { id: "outer", label: .Some("Override") }) { =>
+                                        let _ = start_timer(std.time.seconds(3)) // cmd 2: [outer(Override)]
+                                        fail temporal.Failure.application("boom", "TestErr")
+                                    }
+                                    let _ = start_timer(std.time.seconds(4)) // cmd 3: [outer(Outer)]
+                                    t1.wait()?
+                                }?
+                                // Outside all groups: cmd 4 has no markers.
+                                let t5 = start_timer(std.time.seconds(5))
+                                t5.wait()?
+                                Outcome.completed("done")
+                            } catch {
+                                err => Outcome.Failed { failure: move err },
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move st, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            // Turn 1: commands 0..3 staged before parking on t1.wait().
+            let c1 = engine.activate(make_eg_init_activation("eg-run-1", "EgWorkflow"))
+            let .Successful { commands: cmds1, command_event_group_markers: m1, .. } = c1 else {
+                assert false
+                return
+            }
+            assert cmds1.len() == 4
+            assert marker_ids(m1.get_cloned(0u64) ?? []) == ["outer"]
+            assert marker_ids(m1.get_cloned(1u64) ?? []) == ["outer", "inner"]
+            assert marker_ids(m1.get_cloned(2u64) ?? []) == ["outer"]
+            assert marker_ids(m1.get_cloned(3u64) ?? []) == ["outer"]
+
+            // Verify label override on cmd 2 vs restored Outer label on cmd 3.
+            let m2 = m1.get_cloned(2u64) ?? []
+            let m3 = m1.get_cloned(3u64) ?? []
+            let .Label { label: .Some(l2_wire), .. } = m2[0] else {
+                assert false
+                return
+            }
+            let .Label { label: .Some(l3_wire), .. } = m3[0] else {
+                assert false
+                return
+            }
+            assert temporal.DataConverter.default().from_payload<str>(.Unspecified, l2_wire.clone())? == "Override"
+            assert temporal.DataConverter.default().from_payload<str>(.Unspecified, l3_wire.clone())? == "Outer"
+
+            // Turn 2: Fire timer 1 -> exits outer group, starts timer 5 ungrouped.
+            let c2 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "eg-run-1",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [.FireTimer { seq: 1 }],
+            })
+            let .Successful { commands: cmds2, command_event_group_markers: m2_turn, .. } = c2 else {
+                assert false
+                return
+            }
+            assert cmds2.len() == 1
+            assert m2_turn.is_empty()
+
+            // Turn 3: Fire timer 5 -> completes cleanly.
+            let c3 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "eg-run-1",
+                timestamp_ms: 7_000,
+                is_replaying: false,
+                jobs: [.FireTimer { seq: 5 }],
+            })
+            assert c3 is .Successful { .. }
+        }
+    }
+}
+
+test "with_event_group captures active markers on ContinueAsNewWorkflowExecution before unwinding" {
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(sess) {
+                    let (st, wake_rx, turn_tx, driver) = sess.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_st = driver.share_state()
+                        let outcome = provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            try {
+                                with_event_group(EventGroup { id: "rollover", label: .Some("Rollover") }) { =>
+                                    let _: () = continue_as_new<u64, ()>(42u64, ContinueAsNewOptions {})?
+                                }?
+                                Outcome.completed("unreachable")
+                            } catch {
+                                err => Outcome.Failed { failure: move err },
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move st, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = engine.activate(make_eg_init_activation("eg-can-1", "EgCanWorkflow"))
+            let .Successful { commands, command_event_group_markers, .. } = c1 else {
+                assert false
+                return
+            }
+            assert commands.len() == 1
+            assert commands[0] is .ContinueAsNewWorkflowExecution { .. }
+            assert marker_ids(command_event_group_markers.get_cloned(0u64) ?? []) == ["rollover"]
+        }
+    }
+}
+
+@tag("property")
+test "property: nested event group stack push/pop and handler isolation always restore exact prior snapshot" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let run = RunState.new(EngineConfig.default())
+    let scope_ids: Vec<u32> = []
+    let snapshots_before_push: Vec<Vec<EventGroup>> = []
+
+    let steps = random.pick(20) + 1
+    for _step in 0..steps {
+        let action = random.pick(4)
+        if action <= 1 || scope_ids.is_empty() {
+            snapshots_before_push.push(snapshot_active_event_groups(run.event_groups.stack))
+            let id = "g-${random.pick(4)}"
+            let label: Option<str> = if random.pick(2) == 0 {
+                .None
+            } else {
+                .Some("L-${random.pick(10)}")
+            }
+            let sid = state_push_event_group(mut run, EventGroup { id: move id, label: move label })?
+            scope_ids.push(sid)
+        } else if action == 2 {
+            // Simulate handler isolation: inside handler, stack is empty; after exit, exact stack restored.
+            let before_handler = snapshot_active_event_groups(run.event_groups.stack)
+            state_enter_handler_event_group_isolation(mut run)
+            assert snapshot_active_event_groups(run.event_groups.stack).is_empty()
+            let h_sid = state_push_event_group(mut run, EventGroup { id: "handler-only" })?
+            assert snapshot_active_event_groups(run.event_groups.stack).len() == 1
+            state_pop_event_group(mut run, h_sid)
+            state_exit_handler_event_group_isolation(mut run)
+            assert snapshot_active_event_groups(run.event_groups.stack) == before_handler
+        } else {
+            if scope_ids.try_pop() is .Some(sid) {
+                state_pop_event_group(mut run, sid)
+                if snapshots_before_push.try_pop() is .Some(expected) {
+                    assert snapshot_active_event_groups(run.event_groups.stack) == expected
+                }
+            }
+        }
+    }
+
+    while scope_ids.try_pop() is .Some(sid) {
+        state_pop_event_group(mut run, sid)
+        if snapshots_before_push.try_pop() is .Some(expected) {
+            assert snapshot_active_event_groups(run.event_groups.stack) == expected
+        }
+    }
+    assert snapshot_active_event_groups(run.event_groups.stack).is_empty()
+}

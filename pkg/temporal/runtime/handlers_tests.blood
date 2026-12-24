@@ -1,0 +1,525 @@
+/// Runtime unit & integration tests for read-only callback enforcement
+/// (`init`, `QueryWorkflow`, `DoUpdate` validator), `State<S>` borrow-depth
+/// anti-deadlock guard, `all_handlers_finished()` & `[TMPRL1102]` unfinished
+/// handler warnings, replay-quiet workflow logging (`log_debug`/`log_info`/
+/// `log_warn`/`log_error`), and stateless `"__stack_trace"` / unknown query/update
+/// handling.
+namespace temporal.workflow
+
+priv fn release_log_capture(move entries: Shared<Mutex<Vec<str>>>) {
+    Shared.release_mutex(move entries)
+}
+
+priv layer CaptureWorkflowLog(move entries: Shared<Mutex<Vec<str>>>): std.Log {
+    defer release_log_capture(move entries)
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool {
+        true
+    }
+
+    fn emit(
+        level: std.log.Level,
+        _target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        let out: str = "${level.as_str()}|${msg}"
+        for f in fields {
+            out.push("|")
+            match f {
+                .Str(k, v) => out.push("${k}=${v}"),
+                .Int(k, v) => out.push("${k}=${v}"),
+                .Uint(k, v) => out.push("${k}=${v}"),
+                .Bool(k, v) => out.push("${k}=${v}"),
+                .Float(k, v) => out.push("${k}=${v}"),
+            }
+        }
+        Shared.with_mutex(entries) { mut list =>
+            list.push(move out)
+        }
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(
+        move open: std.log.SpanOpen,
+        _status: std.log.SpanStatus,
+        _fields: [std.log.Field],
+    ) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv fn mk_test_activation(
+    run_id: str,
+    timestamp_ms: u64,
+    is_replaying: bool,
+    move jobs: Vec<temporal.activation.ActivationJob>,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying,
+        jobs: move jobs,
+    }
+}
+
+test "replay-quiet workflow logger suppresses logs during replay and attaches workflow fields live" {
+    let entries = Shared.new_mutex<Vec<str>>([])
+    let entries_cap = entries.share()
+    defer Shared.release_mutex(move entries)
+
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        CaptureWorkflowLog(move entries_cap),
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                match try { take_carrier(handoff)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            serve_driver_fn(move driver) { _args =>
+                                log_debug("turn1-replay-debug")
+                                log_info("turn1-replay-info")
+                                try {
+                                    sleep(temporal.duration_from_ms(100))?
+                                } catch {
+                                    err => return .Failed { failure: move err },
+                                }
+                                log_warn("turn2-live-warn")
+                                log_error("turn2-live-error")
+                                .Ok { value: "logged" }
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            // Turn 1 with is_replaying = true -> ZERO logs emitted!
+            let c1 = engine.activate(mk_test_activation("run-log-1", 1000, true, [
+                .InitializeWorkflow {
+                    workflow_type: "LogWorkflow",
+                    workflow_id: "wf-log-1",
+                    arguments: [],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                    namespace_name: "prod",
+                    task_queue: "logs-q",
+                },
+            ]))
+            assert c1 is .Successful { .. }
+            let count_after_replay = Shared.with_mutex(entries) { mut list => list.len() }
+            assert count_after_replay == 0
+
+            // Turn 2 with is_replaying = false -> warn & error emitted with metadata fields!
+            let c2 = engine.activate(mk_test_activation("run-log-1", 1100, false, [
+                .FireTimer { seq: 1 },
+            ]))
+            assert c2 is .Successful { .. }
+            carrier.join()
+        }
+    }
+
+    let snapshot = Shared.with_mutex(entries) { mut list => list.clone() }
+    assert snapshot.len() == 2
+    assert snapshot[0].starts_with("warn|turn2-live-warn|")
+    assert snapshot[0].contains("workflow_id=wf-log-1")
+    assert snapshot[0].contains("run_id=run-log-1")
+    assert snapshot[0].contains("workflow_type=LogWorkflow")
+    assert snapshot[0].contains("task_queue=logs-q")
+    assert snapshot[0].contains("namespace=prod")
+    assert snapshot[1].starts_with("error|turn2-live-error|")
+}
+
+test "State<S> borrow-depth guard prevents deadlock when sleep is called inside State.read" {
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                match try { take_carrier(handoff)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            let run_ref = driver.share_state()
+                            defer release_run_state(move run_ref)
+                            let wf_state = State.new_bound<u64>(42u64, driver.share_state())
+                            defer State.release(move wf_state)
+                            serve_driver_fn(move driver) { _args =>
+                                let outcome = wf_state.read { val =>
+                                    let _ = val
+                                    try {
+                                        sleep(temporal.duration_from_ms(100))?
+                                        HandlerOutcome.Ok { value: "unexpected" }
+                                    } catch {
+                                        err => HandlerOutcome.Failed { failure: move err },
+                                    }
+                                }
+                                // Confirm state was cleanly restored in defer after failure!
+                                assert wf_state.read { v => v == 42u64 }
+                                move outcome
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let c1 = engine.activate(mk_test_activation("run-guard-1", 1000, false, [
+                .InitializeWorkflow {
+                    workflow_type: "GuardWorkflow",
+                    workflow_id: "wf-guard-1",
+                    arguments: [],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                },
+            ]))
+            // Must NOT deadlock; fails cleanly with InvalidState error mentioning State.read/State.write!
+            let .Successful { commands, .. } = move c1 else {
+                assert false
+                return
+            }
+            let saw_fail = for cmd in commands {
+                if cmd is .FailWorkflowExecution { failure } {
+                    assert failure.error_type() == "InvalidState"
+                    assert failure.message.contains("State.read")
+                    break true
+                }
+            } else {
+                false
+            }
+            assert saw_fail
+            let _ = carrier.join()
+        }
+    }
+}
+
+test "read-only callback guard rejects commands in init and queries without emitting commands" {
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        // 1. Violation during start_workflow_context (init) -> fails Workflow Task with ReadOnlyViolation!
+        let (eng1, ho1) = Engine.new()
+        defer Engine.close(move eng1)
+        defer release_carrier_handoff(move ho1)
+        scope {
+            let carrier = fork {
+                match try { take_carrier(ho1)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            let ctx_opt = start_workflow_context<u64>(move driver) { _args =>
+                                let _ = Workflow.random_u64()
+                                .Ok { value: 1u64 }
+                            }
+                            if move ctx_opt is .Some(ctx) {
+                                RunContext.release(move ctx)
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let c1 = eng1.activate(mk_test_activation("run-ro-init", 1000, false, [
+                .InitializeWorkflow {
+                    workflow_type: "BadInit",
+                    workflow_id: "wf-ro-init",
+                    arguments: [],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                },
+            ]))
+            let .Failed { failure, .. } = move c1 else {
+                assert false
+                return
+            }
+            assert failure.error_type() == "ReadOnlyViolation"
+            carrier.join()
+        }
+
+        // 2. Violation during run_query_drain_loop -> RespondToQuery.Failed with ZERO timer commands!
+        let (eng2, ho2) = Engine.new()
+        defer Engine.close(move eng2)
+        defer release_carrier_handoff(move ho2)
+        scope {
+            let carrier = fork {
+                match try { take_carrier(ho2)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            if driver.await_initialize() {
+                                let run_ref = driver.share_state()
+                                defer release_run_state(move run_ref)
+                                run_query_drain_loop(run_ref) { _q =>
+                                    let _ = start_timer(temporal.duration_from_ms(500))
+                                    .Some(.Ok { value: temporal.PayloadValue.null() })
+                                }
+                                driver.finish(Outcome.completed("ok"))
+                            }
+                            CarrierDriver.release(move driver)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let c2 = eng2.activate(mk_test_activation("run-ro-q", 1000, false, [
+                .InitializeWorkflow {
+                    workflow_type: "BadQuery",
+                    workflow_id: "wf-ro-q",
+                    arguments: [],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                },
+                .QueryWorkflow {
+                    query_id: "q-ro",
+                    query_type: "bad",
+                    arguments: [],
+                },
+            ]))
+            let .Successful { commands, .. } = move c2 else {
+                assert false
+                return
+            }
+            // Only RespondToQuery.Failed + CompleteWorkflowExecution — ZERO StartTimer emitted!
+            assert commands.len() == 2
+            let .RespondToQuery { query_id, result: .Failed { failure } } = commands[0] else {
+                assert false
+                return
+            }
+            assert query_id == "q-ro"
+            assert failure.error_type() == "ReadOnlyViolation"
+            assert commands[1] is .CompleteWorkflowExecution { .. }
+            let _ = carrier.join()
+        }
+    }
+}
+
+test "all_handlers_finished and [TMPRL1102] unfinished handler warnings honor policy and replay" {
+    let entries = Shared.new_mutex<Vec<str>>([])
+    let entries_cap = entries.share()
+    defer Shared.release_mutex(move entries)
+
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        CaptureWorkflowLog(move entries_cap),
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                match try { take_carrier(handoff)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            if driver.await_initialize() {
+                                let run_ref = driver.share_state()
+                                defer release_run_state(move run_ref)
+                                assert all_handlers_finished()
+                                assert View.all_handlers_finished()
+
+                                let h1 = begin_active_handler(run_ref, "update", "slow_update", .WarnAndAbandon)
+                                let h2 = begin_active_handler(run_ref, "signal", "quiet_sig", .Abandon)
+                                assert !all_handlers_finished()
+                                assert !View.all_handlers_finished()
+
+                                // Warn while h1 (.WarnAndAbandon) and h2 (.Abandon) are still running:
+                                warn_unfinished_handlers(run_ref)
+
+                                end_active_handler(run_ref, h1)
+                                end_active_handler(run_ref, h2)
+                                assert all_handlers_finished()
+
+                                driver.finish(Outcome.completed("done"))
+                            }
+                            CarrierDriver.release(move driver)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let comp = engine.activate(mk_test_activation("run-tmprl", 1000, false, [
+                .InitializeWorkflow {
+                    workflow_type: "WarnWf",
+                    workflow_id: "wf-tmprl",
+                    arguments: [],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                },
+            ]))
+            assert comp is .Successful { .. }
+            carrier.join()
+        }
+    }
+
+    let snapshot = Shared.with_mutex(entries) { mut list => list.clone() }
+    assert snapshot.len() == 1
+    assert snapshot[0].contains("[TMPRL1102]")
+    assert snapshot[0].contains("update 'slow_update'")
+    assert !snapshot[0].contains("quiet_sig")
+}
+
+test "stateless workflow handles built-in __stack_trace, unknown query, and unknown update" {
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                match try { take_carrier(handoff)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            serve_driver_fn(move driver) { _args =>
+                                try {
+                                    sleep(temporal.duration_from_ms(5_000))?
+                                } catch {
+                                    err => return .Failed(move err),
+                                }
+                                .Ok("awake")
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let c1 = engine.activate(mk_test_activation("run-st", 1000, false, [
+                .InitializeWorkflow {
+                    workflow_type: "SleepWf",
+                    workflow_id: "wf-st",
+                    arguments: [],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                },
+            ]))
+            assert c1 == .Successful {
+                run_id: "run-st",
+                commands: [.StartTimer { seq: 1, start_to_fire_timeout_ms: 5_000 }],
+            }
+
+            let c2 = engine.activate(mk_test_activation("run-st", 1500, false, [
+                .QueryWorkflow { query_id: "q-st", query_type: "__stack_trace", arguments: [] },
+                .QueryWorkflow { query_id: "q-unk", query_type: "nope", arguments: [] },
+                .DoUpdate {
+                    id: "u-unk",
+                    protocol_instance_id: "p-unk",
+                    name: "missing_update",
+                    input: [],
+                    run_validator: true,
+                },
+            ]))
+            let .Successful { commands: cmds2, .. } = move c2 else {
+                assert false
+                return
+            }
+            assert cmds2.len() == 3
+            assert cmds2[0] is .UpdateResponse {
+                protocol_instance_id: "p-unk",
+                response: .Rejected { .. },
+            }
+            let .RespondToQuery { query_id: qid1, result: .Succeeded { response } } = cmds2[1] else {
+                let _ = carrier.join()
+                assert false
+                return
+            }
+            assert qid1 == "q-st"
+            let trace_payload = response.clone()
+            assert cmds2[2] is .RespondToQuery {
+                query_id: "q-unk",
+                result: .Failed { .. },
+            }
+
+            let c3 = engine.activate(mk_test_activation("run-st", 6000, false, [
+                .FireTimer { seq: 1 },
+            ]))
+            assert c3 is .Successful { .. }
+            assert engine.is_finished()
+            let _ = carrier.join()
+
+            let trace_val = temporal.DataConverter.default().from_payload<temporal.PayloadValue>(
+                .Unspecified,
+                move trace_payload,
+            )?
+            let trace = temporal.Data.from_payload_value<str>(trace_val)?
+            assert trace.contains("awaiting timer(seq=1)")
+            assert trace.contains("pending_timers: 1")
+        }
+    }
+}

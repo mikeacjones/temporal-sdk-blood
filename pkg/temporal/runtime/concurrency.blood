@@ -1,0 +1,513 @@
+/// Deterministic single-turn workflow concurrency combinators (`join2`, `join_all`,
+/// biased top-to-bottom `select2` / `select_any`, `wait_condition`,
+/// `wait_condition_timeout`) and lexical cancellation scopes (`with_cancel_scope`,
+/// `with_detached_cancellation`, `CancellationScope.cancellation_handle`).
+///
+/// All combinators require ONLY `needs { temporal.workflow.Workflow }` and execute
+/// strictly on the run's single parked workflow carrier thread (ADR-0003), guaranteeing
+/// deterministic evaluation order across VM, native, and sticky replay.
+namespace temporal.workflow
+
+/// Pure handle kind discriminant bridging durable workflow handles (`TimerHandle`,
+/// `ActivityHandle<T>`, `LocalActivityHandle<T>`, `SignalChannel<T>`, and
+/// `CancellationHandle`) to unified combinators without capability-bearing trait methods.
+@derive(Eq, Hash, Show)
+pub enum DurableHandleKind {
+    Timer { seq: u32 },
+    Activity { seq: u32 },
+    LocalActivity { seq: u32 },
+    ChildWorkflow { seq: u32 },
+    NexusOperation { seq: u32 },
+    Signal { name: str },
+    Cancellation { scope: Option<CancellationScope> },
+}
+
+/// Pure trait implemented by durable workflow handles that can participate in
+/// deterministic `join2`, `join_all`, `select2`, and `select_any`.
+pub trait DurableHandle<T> {
+    /// Return the pure handle discriminant describing what to poll through `Workflow`.
+    fn handle_kind(handle: Self) -> DurableHandleKind
+
+    /// Decode a single `PayloadValue` resolved for this handle into `T`.
+    fn decode_value(
+        handle: Self,
+        value: temporal.PayloadValue,
+    ) -> T from {} fails { temporal.PayloadError }
+
+    /// Decode a multi-payload argument list resolved for this handle into `T`.
+    fn decode_values(
+        handle: Self,
+        values: Vec<temporal.PayloadValue>,
+    ) -> T from {} fails { temporal.PayloadError }
+}
+
+/// Durable handle that resolves once the active (or specified) cancellation scope
+/// is canceled, allowing workflows to include an explicit cancellation branch in
+/// `select2` or `select_any`.
+@derive(Copy, Eq, Hash, Show)
+pub struct CancellationHandle {
+    priv scope: Option<CancellationScope> = .None
+}
+
+/// Construct a [[CancellationHandle]] observing cancellation of the active scope.
+pub fn cancellation_handle() -> CancellationHandle {
+    CancellationHandle { scope: .None }
+}
+
+/// Construct a [[CancellationHandle]] observing cancellation of `scope`.
+pub fn CancellationScope.cancellation_handle(scope: CancellationScope) -> CancellationHandle {
+    CancellationHandle { scope: .Some(scope) }
+}
+
+priv fn decode_single_handle_values<T>(
+    decode: fn(move temporal.PayloadValue) -> Result<T, temporal.PayloadError>,
+    values: Vec<temporal.PayloadValue>,
+) -> T from {} fails { temporal.PayloadError } {
+    let single = if values.is_empty() {
+        temporal.PayloadValue.null()
+    } else if values.len() == 1 {
+        values[0].clone()
+    } else {
+        fail temporal.PayloadError.InvalidJson {
+            detail: "expected 1 durable handle payload, got ${values.len()}",
+        }
+    }
+    temporal.auto_unwrap_result(decode(move single))?
+}
+
+impl DurableHandle<()> for TimerHandle {
+    fn handle_kind(handle: TimerHandle) -> DurableHandleKind {
+        .Timer { seq: handle.seq }
+    }
+
+    fn decode_value(
+        _handle: TimerHandle,
+        _value: temporal.PayloadValue,
+    ) -> () fails { temporal.PayloadError } {}
+
+    fn decode_values(
+        _handle: TimerHandle,
+        _values: Vec<temporal.PayloadValue>,
+    ) -> () fails { temporal.PayloadError } {}
+}
+
+impl<T> DurableHandle<T> for ActivityHandle<T> {
+    fn handle_kind(handle: ActivityHandle<T>) -> DurableHandleKind {
+        .Activity { seq: handle.seq }
+    }
+
+    fn decode_value(
+        handle: ActivityHandle<T>,
+        value: temporal.PayloadValue,
+    ) -> T fails { temporal.PayloadError } {
+        temporal.auto_unwrap_result((handle.decode)(value.clone()))?
+    }
+
+    fn decode_values(
+        handle: ActivityHandle<T>,
+        values: Vec<temporal.PayloadValue>,
+    ) -> T fails { temporal.PayloadError } {
+        decode_single_handle_values<T>(handle.decode, values)?
+    }
+}
+
+impl<T> DurableHandle<T> for LocalActivityHandle<T> {
+    fn handle_kind(handle: LocalActivityHandle<T>) -> DurableHandleKind {
+        .LocalActivity { seq: handle.seq }
+    }
+
+    fn decode_value(
+        handle: LocalActivityHandle<T>,
+        value: temporal.PayloadValue,
+    ) -> T fails { temporal.PayloadError } {
+        temporal.auto_unwrap_result((handle.decode)(value.clone()))?
+    }
+
+    fn decode_values(
+        handle: LocalActivityHandle<T>,
+        values: Vec<temporal.PayloadValue>,
+    ) -> T fails { temporal.PayloadError } {
+        decode_single_handle_values<T>(handle.decode, values)?
+    }
+}
+
+impl DurableHandle<()> for CancellationHandle {
+    fn handle_kind(handle: CancellationHandle) -> DurableHandleKind {
+        .Cancellation { scope: handle.scope }
+    }
+
+    fn decode_value(
+        _handle: CancellationHandle,
+        _value: temporal.PayloadValue,
+    ) -> () fails { temporal.PayloadError } {}
+
+    fn decode_values(
+        _handle: CancellationHandle,
+        _values: Vec<temporal.PayloadValue>,
+    ) -> () fails { temporal.PayloadError } {}
+}
+
+/// Outcome returned by biased deterministic 2-way [[select2]].
+@derive(Copy, Eq, Show)
+pub enum Select2<A, B> {
+    First(A),
+    Second(B),
+}
+
+/// Outcome returned by biased deterministic N-way [[select_any]], recording the
+/// winning handle's 0-based `index` and resolved `value`.
+@derive(Copy, Eq, Show)
+pub struct Selected<T> {
+    pub index: u64
+    pub value: T
+}
+
+priv fn active_canceled_failure() -> temporal.Failure needs { Workflow } {
+    match Workflow.cancellation_reason() {
+        .Some(reason) if !reason.is_empty() => temporal.Failure.canceled(reason),
+        _ => temporal.Failure.canceled("workflow canceled"),
+    }
+}
+
+/// Perform a single non-blocking poll of any [[DurableHandle]] through `Workflow`
+/// with raw `PayloadError` decoding.
+priv fn poll_handle_payload<T, H: DurableHandle<T>>(
+    handle: H,
+) -> Poll<Result<T, temporal.Failure>>
+    needs { Workflow }
+    fails { temporal.PayloadError }
+{
+    match DurableHandle.handle_kind<H>(handle) {
+        .Timer { seq } => match Workflow.poll_timer(TimerHandle { seq }) {
+            .Pending => .Pending,
+            .Ready(.Ok(())) => .Ready(.Ok(DurableHandle.decode_value<H>(handle, .Null)?)),
+            .Ready(.Err(err)) => .Ready(.Err(move err)),
+        },
+        .Activity { seq } => match Workflow.poll_activity_values(seq) {
+            .Pending => .Pending,
+            .Ready(.Ok(value)) => .Ready(.Ok(DurableHandle.decode_value<H>(handle, value)?)),
+            .Ready(.Err(err)) => .Ready(.Err(move err)),
+        },
+        .LocalActivity { seq } => match Workflow.poll_local_activity_values(seq) {
+            .Pending => .Pending,
+            .Ready(.Ok(value)) => .Ready(.Ok(DurableHandle.decode_value<H>(handle, value)?)),
+            .Ready(.Err(err)) => .Ready(.Err(move err)),
+        },
+        .ChildWorkflow { seq } => match Workflow.poll_child_workflow_values(seq) {
+            .Pending => .Pending,
+            .Ready(.Ok(value)) => .Ready(.Ok(DurableHandle.decode_value<H>(handle, value)?)),
+            .Ready(.Err(err)) => .Ready(.Err(move err)),
+        },
+        .NexusOperation { seq } => match Workflow.poll_nexus_operation_values(seq) {
+            .Pending => .Pending,
+            .Ready(.Ok(value)) => .Ready(.Ok(DurableHandle.decode_value<H>(handle, value)?)),
+            .Ready(.Err(err)) => .Ready(.Err(move err)),
+        },
+        .Signal { name } => match Workflow.try_pop_signal_values(name) {
+            .Some(values) => .Ready(.Ok(DurableHandle.decode_values<H>(handle, values)?)),
+            .None => .Pending,
+        },
+        .Cancellation { scope } => {
+            let canceled = match scope {
+                .Some(scope_id) => Workflow.is_scope_canceled(scope_id.id),
+                .None => Workflow.is_canceled(),
+            }
+            if canceled {
+                .Ready(.Ok(DurableHandle.decode_value<H>(handle, .Null)?))
+            } else {
+                .Pending
+            }
+        },
+    }
+}
+
+/// Workflow-aware non-blocking poll of any [[DurableHandle]], latching conversion
+/// failures as fatal Workflow Task failures.
+priv fn poll_handle<T, H: DurableHandle<T>>(
+    handle: H,
+) -> Poll<Result<T, temporal.Failure>>
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    try {
+        poll_handle_payload<T, H>(handle)?
+    } catch {
+        error => fail Workflow.report_payload_error(error),
+    }
+}
+
+/// Deterministically await both `first` and `second` durable handles until both
+/// resolve, returning `(A, B)`.
+///
+/// Always polls `first` before `second` in deterministic order. Does not auto-cancel
+/// on workflow cancellation; cancellation propagates through the underlying handles.
+pub fn join2<A, B, H1: DurableHandle<A>, H2: DurableHandle<B>>(
+    first: H1,
+    second: H2,
+) -> (A, B)
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    let first_value: Option<A> = .None
+    let second_value: Option<B> = .None
+
+    loop {
+        if first_value.is_none() {
+            if poll_handle<A, H1>(first)? is .Ready(outcome) {
+                match move outcome {
+                    .Ok(val) => first_value = .Some(move val),
+                    .Err(err) => fail move err,
+                }
+            }
+        }
+        if second_value.is_none() {
+            if poll_handle<B, H2>(second)? is .Ready(outcome) {
+                match move outcome {
+                    .Ok(val) => second_value = .Some(move val),
+                    .Err(err) => fail move err,
+                }
+            }
+        }
+        if first_value.is_some() && second_value.is_some() {
+            break
+        }
+        Workflow.wait_for_activation_progress()?
+    }
+
+    match (move first_value, move second_value) {
+        (.Some(a), .Some(b)) => (move a, move b),
+        _ => fail temporal.Failure.non_retryable(
+            "join2 completed without both values populated",
+            "InternalJoinState",
+        ),
+    }
+}
+
+/// Deterministically await every handle in `handles`, preserving input index order
+/// `0, 1, ...` in the returned `Vec<T>`.
+///
+/// Returns an empty vector immediately when `handles` is empty. Polls unresolved
+/// handles strictly in ascending index order and fails fast on the first handle error.
+/// Does not auto-cancel on workflow cancellation; cancellation propagates through the
+/// underlying handles.
+pub fn join_all<T, H: DurableHandle<T>>(
+    handles: [H],
+) -> Vec<T>
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    let count = handles.len()
+    if count == 0 {
+        return []
+    }
+
+    let slots: Vec<Option<T>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        slots.push(.None)
+    }
+    let remaining = count
+
+    loop {
+        for i in 0..count {
+            if slots[i].is_none() {
+                if poll_handle<T, H>(handles[i])? is .Ready(outcome) {
+                    match move outcome {
+                        .Ok(val) => {
+                            slots[i] = .Some(move val)
+                            remaining -= 1
+                        },
+                        .Err(err) => fail move err,
+                    }
+                }
+            }
+        }
+        if remaining == 0 {
+            break
+        }
+        Workflow.wait_for_activation_progress()?
+    }
+
+    let out: Vec<T> = Vec.with_capacity(count)
+    for slot in move slots {
+        match move slot {
+            .Some(val) => out.push(move val),
+            .None => fail temporal.Failure.non_retryable(
+                "join_all completed with unresolved slot",
+                "InternalJoinState",
+            ),
+        }
+    }
+    move out
+}
+
+/// Biased top-to-bottom deterministic 2-way select over `first` and `second`.
+///
+/// Always polls `first` before `second` on every activation turn (never randomized).
+/// When both handles resolve in the same activation, `Select2.First` always wins.
+/// Matching ADR-0003 and non-Python official Temporal SDKs, `select2` does NOT
+/// auto-cancel on workflow cancellation; include [[cancellation_handle]] as a branch
+/// when explicit cancellation selection is desired.
+pub fn select2<A, B, H1: DurableHandle<A>, H2: DurableHandle<B>>(
+    first: H1,
+    second: H2,
+) -> Select2<A, B>
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    loop {
+        if poll_handle<A, H1>(first)? is .Ready(outcome) {
+            match move outcome {
+                .Ok(val) => return .First(move val),
+                .Err(err) => fail move err,
+            }
+        }
+        if poll_handle<B, H2>(second)? is .Ready(outcome) {
+            match move outcome {
+                .Ok(val) => return .Second(move val),
+                .Err(err) => fail move err,
+            }
+        }
+        Workflow.wait_for_activation_progress()?
+    }
+}
+
+/// Biased top-to-bottom deterministic N-way select over `handles`.
+///
+/// Always polls handles strictly in index order `0, 1, ..., handles.len() - 1` on every
+/// activation turn (never randomized). When multiple handles resolve in the same
+/// activation, the smallest index always wins. Fails immediately with a non-retryable
+/// `InvalidSelectArguments` failure if `handles` is empty. Does NOT auto-cancel on
+/// workflow cancellation unless an explicit [[cancellation_handle]] or handle failure
+/// resolves.
+pub fn select_any<T, H: DurableHandle<T>>(
+    handles: [H],
+) -> Selected<T>
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    let count = handles.len()
+    if count == 0 {
+        fail temporal.Failure.non_retryable(
+            "select_any requires at least one handle",
+            "InvalidSelectArguments",
+        )
+    }
+
+    loop {
+        for i in 0..count {
+            if poll_handle<T, H>(handles[i])? is .Ready(outcome) {
+                match move outcome {
+                    .Ok(val) => return Selected { index: i, value: move val },
+                    .Err(err) => fail move err,
+                }
+            }
+        }
+        Workflow.wait_for_activation_progress()?
+    }
+}
+
+/// Park the workflow carrier until `predicate()` evaluates to `true`.
+///
+/// Evaluates `predicate()` before checking cancellation or parking so an already-true
+/// condition returns immediately. Fails with `Failure.Canceled` if the active
+/// non-detached cancellation scope is canceled before `predicate()` becomes `true`.
+@inline
+pub fn wait_condition(predicate: () -> bool)
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    loop {
+        if predicate() {
+            return
+        }
+        if Workflow.is_canceled() {
+            fail active_canceled_failure()
+        }
+        Workflow.wait_for_activation_progress()?
+    }
+}
+
+/// Park the workflow carrier until `predicate()` evaluates to `true` or `timeout`
+/// elapses, returning `true` if the condition was satisfied and `false` on timeout.
+///
+/// Evaluates `predicate()` before scheduling any timer so an already-true condition
+/// emits zero timer commands. Cancels the internal timer when `predicate()` becomes
+/// `true` prior to expiration. Fails with `Failure.Canceled` if the active
+/// non-detached cancellation scope is canceled before completion.
+@inline
+pub fn wait_condition_timeout(
+    timeout: std.time.Duration,
+    predicate: () -> bool,
+) -> bool
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    if timeout.ns < 0 {
+        fail temporal.Failure.non_retryable(
+            "wait_condition_timeout duration must be non-negative",
+            "InvalidTimeout",
+        )
+    }
+
+    let timer: Option<TimerHandle> = .None
+    loop {
+        if predicate() {
+            if timer is .Some(t) {
+                t.cancel()
+            }
+            return true
+        }
+        if timer is .Some(t) {
+            match poll_timer(t) {
+                .Ready(.Ok(())) => return false,
+                .Ready(.Err(err)) => fail move err,
+                .Pending => {},
+            }
+        }
+        if Workflow.is_canceled() {
+            if timer is .Some(t) {
+                t.cancel()
+            }
+            fail active_canceled_failure()
+        }
+        if timeout.ns == 0 {
+            return false
+        }
+        if timer.is_none() {
+            timer = .Some(start_timer(timeout))
+        }
+        Workflow.wait_for_activation_progress()?
+    }
+}
+
+/// Execute `body` inside a child lexical cancellation scope linked to the current
+/// scope, passing its [[CancellationScope]] so callers can cancel or inspect it.
+///
+/// Uses `defer` to pop the scope cleanly on normal return or error propagation (safe
+/// under ADR-0003's parked sticky carrier, which never unwinds `defer` on suspension).
+pub fn with_cancel_scope<R: ?Discard>(
+    body: (CancellationScope) -> R fails E,
+) -> R
+    needs { Workflow }
+    fails E
+{
+    let scope_id = Workflow.push_cancel_scope(false)
+    defer Workflow.pop_cancel_scope(scope_id)
+    body(CancellationScope { id: scope_id })?
+}
+
+/// Execute `body` inside a detached (non-cancellable) cancellation scope shielded from
+/// parent scope and root workflow cancellation.
+///
+/// Intended for durable Saga compensation and cleanup activities/timers after catching
+/// `Failure.Canceled`. Uses `defer` to pop the scope cleanly on exit.
+pub fn with_detached_cancellation<R: ?Discard>(
+    body: () -> R fails E,
+) -> R
+    needs { Workflow }
+    fails E
+{
+    let scope_id = Workflow.push_cancel_scope(true)
+    defer Workflow.pop_cancel_scope(scope_id)
+    body()?
+}

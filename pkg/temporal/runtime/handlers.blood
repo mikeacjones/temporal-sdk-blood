@@ -1,0 +1,694 @@
+/// Workflow message handler runtime queues, read-only callback guard,
+/// `[TMPRL1102]` unfinished-handler tracking & warnings, `State<S>` shared
+/// per-run workflow state handle, and `HandlerRuntimeState` hooks consumed by
+/// `@derive(temporal.Workflow)` and `Engine`.
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal.workflow
+
+/// Decoded incoming `SignalWorkflow` job buffered for handler or `SignalChannel` delivery.
+@derive(Eq, Show)
+pub struct IncomingSignal {
+    pub name: str
+    pub args: Vec<temporal.PayloadValue>
+    pub headers: Map<str, temporal.Payload> = Map.new()
+}
+
+/// Decoded incoming `QueryWorkflow` job waiting for read-only dispatch.
+@derive(Eq, Show)
+pub struct IncomingQuery {
+    pub query_id: str
+    pub query_type: str
+    pub args: Vec<temporal.PayloadValue>
+    pub headers: Map<str, temporal.Payload> = Map.new()
+}
+
+/// Decoded incoming `DoUpdate` job waiting for validator and handler execution.
+@derive(Eq, Show)
+pub struct IncomingUpdate {
+    pub id: str
+    pub protocol_instance_id: str
+    pub name: str
+    pub args: Vec<temporal.PayloadValue>
+    pub run_validator: bool
+    pub headers: Map<str, temporal.Payload> = Map.new()
+}
+
+/// Active signal or update handler record used for `all_handlers_finished()` and
+/// `[TMPRL1102]` unfinished-handler warnings.
+@derive(Eq, Show)
+priv struct ActiveHandlerEntry {
+    pub id: u32
+    pub kind: str
+    pub name: str
+    pub unfinished_policy: HandlerUnfinishedPolicy
+}
+
+/// Sub-state held inside [[RunState]] for signal/query/update dispatch, read-only
+/// enforcement, active handler counting, and deterministic `__stack_trace` wait sites.
+priv struct HandlerRuntimeState {
+    pub pending_signals: Vec<IncomingSignal>
+    pub pending_queries: std.VecDeque<IncomingQuery>
+    pub pending_updates: std.VecDeque<IncomingUpdate>
+    pub active_handlers: Vec<ActiveHandlerEntry>
+    pub next_handler_id: u32
+    pub has_handler_dispatch: bool
+    pub in_read_only_callback: bool
+    pub read_only_violation: Option<str>
+    pub state_borrow_depth: u32
+    pub wait_site: str
+    pub query_definitions: Vec<InteractionDefinition>
+    pub signal_definitions: Vec<InteractionDefinition>
+    pub update_definitions: Vec<InteractionDefinition>
+}
+
+/// Construct an empty [[HandlerRuntimeState]].
+priv fn new_handler_runtime_state() -> HandlerRuntimeState {
+    HandlerRuntimeState {
+        pending_signals: [],
+        pending_queries: std.VecDeque.new(),
+        pending_updates: std.VecDeque.new(),
+        active_handlers: [],
+        next_handler_id: 1u32,
+        has_handler_dispatch: false,
+        in_read_only_callback: false,
+        read_only_violation: .None,
+        state_borrow_depth: 0u32,
+        wait_site: "running",
+        query_definitions: [],
+        signal_definitions: [],
+        update_definitions: [],
+    }
+}
+
+/// Shared per-run workflow state handle allowing `run` and concurrent signal,
+/// query, and update handlers to access plain user state `S` on the single parked
+/// carrier without putting `Mutex` fields on `S` or deadlocking across suspensions.
+///
+/// The underlying OS mutex is NEVER held while user closures execute: `read` and
+/// `write` check out `S` from the mutex slot, increment `RunState.state_borrow_depth`,
+/// and restore both in `defer`. Any accidental `sleep`/`execute_activity`/`wait`
+/// inside `read`/`write` fails cleanly with `TaskFailure` instead of deadlocking.
+pub linear struct State<S> {
+    priv slot: Shared<Mutex<Option<S>>>
+    priv run_state: Option<Shared<Mutex<RunState>>>
+}
+
+/// Wrap an initial workflow state value `initial` inside a standalone [[State]] handle.
+pub fn State.new<S: Portable + std.Storable>(move initial: S) -> State<S> {
+    State {
+        slot: Shared.new_mutex(.Some(move initial)),
+        run_state: .None,
+    }
+}
+
+/// Wrap an initial workflow state value `initial` bound to a live `RunState` for
+/// borrow-depth anti-suspension checking during `State.read` / `State.write`.
+pub fn State.new_bound<S: Portable + std.Storable>(
+    move initial: S,
+    move run_state: Shared<Mutex<RunState>>,
+) -> State<S> {
+    State {
+        slot: Shared.new_mutex(.Some(move initial)),
+        run_state: .Some(move run_state),
+    }
+}
+
+/// Share an additional [[State]] handle referencing the same per-run workflow state.
+pub fn State.share<S>(state: State<S>) -> State<S> {
+    let shared_run: Option<Shared<Mutex<RunState>>> = match state.run_state {
+        .Some(rs) => .Some(rs.share()),
+        .None => .None,
+    }
+    State {
+        slot: state.slot.share(),
+        run_state: move shared_run,
+    }
+}
+
+/// Release a [[State]] handle.
+pub fn State.release<S>(move state: State<S>) {
+    let State { slot, run_state } = move state
+    if move run_state is .Some(rs) {
+        Shared.release_mutex(move rs)
+    }
+    Shared.release_mutex(move slot)
+}
+
+priv fn state_adjust_borrow_depth(
+    run_state: Option<Shared<Mutex<RunState>>>,
+    delta: i32,
+) {
+    if run_state is .Some(rs) {
+        Shared.with_mutex(rs) { mut run =>
+            if delta > 0 {
+                run.handlers.state_borrow_depth += 1
+            } else if run.handlers.state_borrow_depth > 0 {
+                run.handlers.state_borrow_depth -= 1
+            }
+        }
+    }
+}
+
+priv fn state_restore_slot<S: std.Storable>(
+    slot: Shared<Mutex<Option<S>>>,
+    run_state: Option<Shared<Mutex<RunState>>>,
+    move value: S,
+) {
+    let pending: Option<S> = .Some(move value)
+    Shared.with_mutex(slot) { mut cell =>
+        cell = std.mem.replace(mut pending, .None)
+    }
+    state_adjust_borrow_depth(run_state, -1)
+}
+
+/// Check out workflow state `S` from `state` without holding the OS mutex,
+/// incrementing `state_borrow_depth` (must be paired with `defer State.checkin`).
+pub fn State.checkout<S: std.Storable>(state: State<S>) -> S {
+    let taken = Shared.with_mutex(state.slot) { mut cell =>
+        std.mem.replace(mut cell, .None)
+    }
+    let value = match move taken {
+        .Some(v) => move v,
+        .None => {
+            assert false
+            let empty: Vec<S> = []
+            empty[0]
+        },
+    }
+    state_adjust_borrow_depth(state.run_state, 1)
+    move value
+}
+
+/// Restore workflow state `S` back into `state` and decrement `state_borrow_depth`.
+pub fn State.checkin<S: std.Storable>(state: State<S>, move value: S) {
+    state_restore_slot(state.slot, state.run_state, move value)
+}
+
+/// Borrow the underlying workflow state `S` read-only for the duration of `body`
+/// without holding the OS mutex across `body`.
+@inline
+pub fn State.read<S: std.Storable, R: ?Discard>(
+    state: State<S>,
+    body: (S) -> R fails E,
+) -> R fails E {
+    let value = State.checkout(state)
+    defer State.checkin(state, move value)
+    let snap: view S = value
+    body(snap)?
+}
+
+/// Borrow the underlying workflow state `S` mutably for the duration of `body`
+/// without holding the OS mutex across `body`.
+@inline
+pub fn State.write<S: std.Storable, R: ?Discard>(
+    state: State<S>,
+    body: (mut S) -> R fails E,
+) -> R fails E {
+    let value = State.checkout(state)
+    defer State.checkin(state, move value)
+    body(mut value)?
+}
+
+/// Linear context passed between `@derive(temporal.Workflow)`'s `{T}.start` and
+/// `{T}.finish`, carrying the initialized per-run [[State]], [[CarrierDriver]],
+/// and decoded `InitializeWorkflow` arguments.
+pub linear struct RunContext<S> {
+    pub driver: CarrierDriver
+    pub state: State<S>
+    pub arguments: Vec<temporal.PayloadValue>
+}
+
+/// Share an additional [[State]] handle from `ctx` (for `{T}.Handlers`).
+pub fn RunContext.share_state<S>(ctx: RunContext<S>) -> State<S> {
+    ctx.state.share()
+}
+
+/// Share an additional `Shared<Mutex<RunState>>` handle from `ctx`.
+pub fn RunContext.share_run_state<S>(ctx: RunContext<S>) -> Shared<Mutex<RunState>> {
+    ctx.driver.share_state()
+}
+
+/// Release a [[RunContext]] and its owned driver and state handles.
+pub fn RunContext.release<S>(move ctx: RunContext<S>) {
+    let RunContext { driver, state, .. } = move ctx
+    State.release(move state)
+    CarrierDriver.release(move driver)
+}
+
+/// Enable stateful handler dispatch on the active run so incoming signals route to
+/// `@temporal.Signal` handlers first before falling back to `SignalChannel`.
+pub fn enable_handler_dispatch(state: Shared<Mutex<RunState>>) {
+    Shared.with_mutex(state) { mut run =>
+        run.handlers.has_handler_dispatch = true
+    }
+}
+
+/// Enter a read-only callback (`init`, `QueryWorkflow`, or `DoUpdate` validator),
+/// clearing any previous violation marker.
+pub fn enter_read_only_callback(state: Shared<Mutex<RunState>>) {
+    Shared.with_mutex(state) { mut run =>
+        run.handlers.in_read_only_callback = true
+        run.handlers.read_only_violation = .None
+    }
+}
+
+/// Exit a read-only callback and return any recorded read-only violation message.
+pub fn exit_read_only_callback(state: Shared<Mutex<RunState>>) -> Option<str> {
+    Shared.with_mutex(state) { mut run =>
+        run.handlers.in_read_only_callback = false
+        std.mem.replace(mut run.handlers.read_only_violation, .None)
+    }
+}
+
+/// Latch a fatal workflow `TaskFailure` on `RunState` so that even if user workflow
+/// `run` code catches/swallows `temporal.Failure` around a suspension point,
+/// `Engine.activate` still fails the Workflow Task deterministically (ADR-0005).
+pub fn latch_task_failure(
+    state: view Shared<Mutex<RunState>>,
+    move failure: TaskFailure,
+) {
+    let pending: Option<TaskFailure> = .Some(move failure)
+    Shared.with_mutex(state) { mut run =>
+        if run.pending_task_failure.is_none() {
+            run.pending_task_failure = std.mem.replace(mut pending, .None)
+        }
+    }
+}
+
+/// Inspect any latched fatal `TaskFailure` on `RunState` without consuming it.
+pub fn peek_pending_task_failure(
+    state: view Shared<Mutex<RunState>>,
+) -> Option<TaskFailure> {
+    Shared.with_mutex(state) { mut run =>
+        run.pending_task_failure.clone()
+    }
+}
+
+/// Consume and return any latched fatal `TaskFailure` on `RunState`.
+priv fn take_pending_task_failure(
+    state: view Shared<Mutex<RunState>>,
+) -> Option<TaskFailure> {
+    Shared.with_mutex(state) { mut run =>
+        std.mem.replace(mut run.pending_task_failure, .None)
+    }
+}
+
+/// Record the start of a signal or update handler execution, incrementing
+/// `active_handler_count` and returning its tracking ID.
+pub fn begin_active_handler(
+    state: Shared<Mutex<RunState>>,
+    kind: str,
+    name: str,
+    unfinished_policy: HandlerUnfinishedPolicy,
+) -> u32 {
+    Shared.with_mutex(state) { mut run =>
+        let id = run.handlers.next_handler_id
+        run.handlers.next_handler_id += 1
+        run.handlers.active_handlers.push(ActiveHandlerEntry {
+            id,
+            kind: kind.clone(),
+            name: name.clone(),
+            unfinished_policy,
+        })
+        run.active_handler_count = run.handlers.active_handlers.len().to_u32()
+        state_enter_handler_event_group_isolation(mut run)
+        id
+    }
+}
+
+/// Record completion of active handler `handler_id`, decrementing `active_handler_count`.
+pub fn end_active_handler(state: Shared<Mutex<RunState>>, handler_id: u32) {
+    Shared.with_mutex(state) { mut run =>
+        let remaining: Vec<ActiveHandlerEntry> = []
+        let current = std.mem.replace(mut run.handlers.active_handlers, [])
+        for entry in move current {
+            if entry.id != handler_id {
+                remaining.push(move entry)
+            }
+        }
+        run.handlers.active_handlers = move remaining
+        run.active_handler_count = run.handlers.active_handlers.len().to_u32()
+        state_exit_handler_event_group_isolation(mut run)
+    }
+}
+
+/// Emit a replay-quiet `[TMPRL1102]` warning if any `.WarnAndAbandon` signal or
+/// update handler is still running when `run` finishes.
+pub fn warn_unfinished_handlers(state: Shared<Mutex<RunState>>) {
+    Shared.with_mutex(state) { mut run =>
+        let unfinished: Vec<str> = []
+        for entry in run.handlers.active_handlers {
+            if entry.unfinished_policy == .WarnAndAbandon {
+                unfinished.push("${entry.kind} '${entry.name}'")
+            }
+        }
+        if !unfinished.is_empty() {
+            let names = std.text.join(unfinished, ", ")
+            state_log(
+                mut run,
+                .Warn,
+                "[TMPRL1102] Workflow finished while handlers are still running: ${names}. Wait for temporal.workflow.all_handlers_finished() before returning or configure HandlerUnfinishedPolicy.Abandon.",
+            )
+        }
+    }
+}
+
+/// Pop the next queued incoming signal for stateful handler dispatch.
+pub fn pop_pending_signal(state: Shared<Mutex<RunState>>) -> Option<IncomingSignal> {
+    Shared.with_mutex(state) { mut run =>
+        if run.handlers.pending_signals.is_empty() {
+            .None
+        } else {
+            try { .Some(run.handlers.pending_signals.remove(0)?) } catch { std.NotFound => .None }
+        }
+    }
+}
+
+/// Return an unclaimed signal to the per-name `SignalChannel` FIFO buffer.
+pub fn requeue_unhandled_signal(
+    state: Shared<Mutex<RunState>>,
+    move signal: IncomingSignal,
+) {
+    let pending: Option<IncomingSignal> = .Some(move signal)
+    Shared.with_mutex(state) { mut run =>
+        if std.mem.replace(mut pending, .None) is .Some(item) {
+            state_push_signal_channel(mut run, item.name, move item.args)
+        }
+    }
+}
+
+priv fn upsert_interaction_definition(
+    mut list: Vec<InteractionDefinition>,
+    name: str,
+    description: str,
+) {
+    for i in 0..list.len() {
+        if list[i].name == name {
+            list[i] = InteractionDefinition {
+                name: name.clone(),
+                description: description.clone(),
+            }
+            return
+        }
+    }
+    list.push(InteractionDefinition {
+        name: name.clone(),
+        description: description.clone(),
+    })
+}
+
+/// Register a signal, query, or update handler definition on `RunState` for the
+/// built-in `"__temporal_workflow_metadata"` query (empty `name` for dynamic handlers).
+pub fn register_workflow_handler_metadata(
+    state: Shared<Mutex<RunState>>,
+    kind: str,
+    name: str,
+    description: str,
+) {
+    Shared.with_mutex(state) { mut run =>
+        if kind == "signal" {
+            upsert_interaction_definition(mut run.handlers.signal_definitions, name, description)
+        } else if kind == "query" {
+            upsert_interaction_definition(mut run.handlers.query_definitions, name, description)
+        } else if kind == "update" {
+            upsert_interaction_definition(mut run.handlers.update_definitions, name, description)
+        }
+    }
+}
+
+/// Pop the next queued incoming user query for read-only dispatch.
+///
+/// Built-in Temporal SDK queries (`"__stack_trace"`, `"__enhanced_stack_trace"`,
+/// and `"__temporal_workflow_metadata"`) are answered immediately here so user
+/// `@temporal.Query(dynamic: true)` handlers can never shadow them.
+pub fn pop_pending_query(state: Shared<Mutex<RunState>>) -> Option<IncomingQuery> {
+    while true {
+        let next = Shared.with_mutex(state) { mut run =>
+            run.handlers.pending_queries.pop_front()
+        }
+        let .Some(query) = move next else {
+            return .None
+        }
+        if try_respond_builtin_query(state, query.query_id, query.query_type) {
+            continue
+        }
+        return .Some(move query)
+    }
+    .None
+}
+
+/// Stage a successful `RespondToQuery` command for `query_id`.
+pub fn respond_query_ok(
+    state: Shared<Mutex<RunState>>,
+    query_id: str,
+    move result: temporal.PayloadValue,
+) {
+    let pending: Option<temporal.PayloadValue> = .Some(move result)
+    Shared.with_mutex(state) { mut run =>
+        if run.evicted {
+            return
+        }
+        if std.mem.replace(mut pending, .None) is .Some(value) {
+            state_record_ledger(
+                mut run,
+                temporal.activation.WorkflowCommand.RespondToQuery {
+                    query_id: query_id.clone(),
+                    result: .Succeeded { response: temporal.Payload.null() },
+                },
+            )
+            run.pending_commands.push(StagedPendingCommand {
+                command: PendingCommand.RespondToQuery {
+                    query_id: query_id.clone(),
+                    outcome: .Ok(move value),
+                },
+                event_groups: [],
+            })
+        }
+    }
+}
+
+/// Stage a failed `RespondToQuery` command for `query_id`.
+pub fn respond_query_err(
+    state: Shared<Mutex<RunState>>,
+    query_id: str,
+    move failure: temporal.Failure,
+) {
+    let pending: Option<temporal.Failure> = .Some(move failure)
+    Shared.with_mutex(state) { mut run =>
+        if run.evicted {
+            return
+        }
+        if std.mem.replace(mut pending, .None) is .Some(err) {
+            state_record_ledger(
+                mut run,
+                temporal.activation.WorkflowCommand.RespondToQuery {
+                    query_id: query_id.clone(),
+                    result: .Failed { failure: err.clone() },
+                },
+            )
+            run.pending_commands.push(StagedPendingCommand {
+                command: PendingCommand.RespondToQuery {
+                    query_id: query_id.clone(),
+                    outcome: .Err(move err),
+                },
+                event_groups: [],
+            })
+        }
+    }
+}
+
+/// Return whether `query_type` is a reserved built-in Temporal SDK query.
+pub fn is_builtin_query(query_type: str) -> bool {
+    query_type == QUERY_STACK_TRACE
+        || query_type == QUERY_ENHANCED_STACK_TRACE
+        || query_type == QUERY_WORKFLOW_METADATA
+}
+
+/// Stage the built-in deterministic `"__stack_trace"` query response for `query_id`.
+pub fn respond_builtin_stack_trace(state: Shared<Mutex<RunState>>, query_id: str) {
+    let trace = Shared.with_mutex(state) { mut run =>
+        state_build_stack_trace(run)
+    }
+    respond_query_ok(state, query_id, temporal.Data.to_payload_value<str>(trace))
+}
+
+/// Stage the built-in deterministic `"__enhanced_stack_trace"` query response for `query_id`.
+pub fn respond_builtin_enhanced_stack_trace(state: Shared<Mutex<RunState>>, query_id: str) {
+    let trace = Shared.with_mutex(state) { mut run =>
+        state_build_enhanced_stack_trace(run)
+    }
+    respond_query_ok(
+        state,
+        query_id,
+        temporal.Data.to_payload_value<EnhancedStackTrace>(trace),
+    )
+}
+
+/// Stage the built-in deterministic `"__temporal_workflow_metadata"` query response for `query_id`.
+pub fn respond_builtin_workflow_metadata(state: Shared<Mutex<RunState>>, query_id: str) {
+    let metadata = Shared.with_mutex(state) { mut run =>
+        state_build_workflow_metadata(run)
+    }
+    respond_query_ok(
+        state,
+        query_id,
+        temporal.Data.to_payload_value<Metadata>(metadata),
+    )
+}
+
+/// Answer `query_type` if it is a reserved built-in Temporal SDK query, returning `true`
+/// if handled.
+pub fn try_respond_builtin_query(
+    state: Shared<Mutex<RunState>>,
+    query_id: str,
+    query_type: str,
+) -> bool {
+    if query_type == QUERY_STACK_TRACE {
+        respond_builtin_stack_trace(state, query_id)
+        true
+    } else if query_type == QUERY_ENHANCED_STACK_TRACE {
+        respond_builtin_enhanced_stack_trace(state, query_id)
+        true
+    } else if query_type == QUERY_WORKFLOW_METADATA {
+        respond_builtin_workflow_metadata(state, query_id)
+        true
+    } else {
+        false
+    }
+}
+
+/// Pop the next queued incoming update for validator + handler dispatch.
+pub fn pop_pending_update(state: Shared<Mutex<RunState>>) -> Option<IncomingUpdate> {
+    Shared.with_mutex(state) { mut run =>
+        run.handlers.pending_updates.pop_front()
+    }
+}
+
+/// Stage `UpdateResponse.Accepted` for `protocol_instance_id`.
+pub fn accept_update(state: Shared<Mutex<RunState>>, protocol_instance_id: str) {
+    Shared.with_mutex(state) { mut run =>
+        if run.evicted {
+            return
+        }
+        state_record_ledger(
+            mut run,
+            temporal.activation.WorkflowCommand.UpdateResponse {
+                protocol_instance_id: protocol_instance_id.clone(),
+                response: .Accepted,
+            },
+        )
+        run.pending_commands.push(StagedPendingCommand {
+            command: PendingCommand.UpdateResponse {
+                protocol_instance_id: protocol_instance_id.clone(),
+                outcome: .Accepted,
+            },
+            event_groups: [],
+        })
+    }
+}
+
+/// Stage `UpdateResponse.Rejected` for `protocol_instance_id`.
+pub fn reject_update(
+    state: Shared<Mutex<RunState>>,
+    protocol_instance_id: str,
+    move failure: temporal.Failure,
+) {
+    let pending: Option<temporal.Failure> = .Some(move failure)
+    Shared.with_mutex(state) { mut run =>
+        if run.evicted {
+            return
+        }
+        if std.mem.replace(mut pending, .None) is .Some(err) {
+            state_record_ledger(
+                mut run,
+                temporal.activation.WorkflowCommand.UpdateResponse {
+                    protocol_instance_id: protocol_instance_id.clone(),
+                    response: .Rejected { failure: err.clone() },
+                },
+            )
+            run.pending_commands.push(StagedPendingCommand {
+                command: PendingCommand.UpdateResponse {
+                    protocol_instance_id: protocol_instance_id.clone(),
+                    outcome: .Rejected { failure: move err },
+                },
+                event_groups: [],
+            })
+        }
+    }
+}
+
+/// Stage `UpdateResponse.Completed` for `protocol_instance_id`.
+pub fn complete_update(
+    state: Shared<Mutex<RunState>>,
+    protocol_instance_id: str,
+    move result: temporal.PayloadValue,
+) {
+    let pending: Option<temporal.PayloadValue> = .Some(move result)
+    Shared.with_mutex(state) { mut run =>
+        if run.evicted {
+            return
+        }
+        if std.mem.replace(mut pending, .None) is .Some(value) {
+            state_record_ledger(
+                mut run,
+                temporal.activation.WorkflowCommand.UpdateResponse {
+                    protocol_instance_id: protocol_instance_id.clone(),
+                    response: .Completed { result: temporal.Payload.null() },
+                },
+            )
+            run.pending_commands.push(StagedPendingCommand {
+                command: PendingCommand.UpdateResponse {
+                    protocol_instance_id: protocol_instance_id.clone(),
+                    outcome: .Completed { result: move value },
+                },
+                event_groups: [],
+            })
+        }
+    }
+}
+
+/// Drain any remaining unhandled `QueryWorkflow` jobs on the Engine thread (e.g.
+/// built-in `"__stack_trace"`, `"__enhanced_stack_trace"`, and
+/// `"__temporal_workflow_metadata"` on stateless/finished workflows or unknown query errors).
+priv fn drain_unhandled_queries_on_engine(state: view Shared<Mutex<RunState>>) {
+    while true {
+        let next_query = Shared.with_mutex(state) { mut run =>
+            run.handlers.pending_queries.pop_front()
+        }
+        let .Some(query) = move next_query else {
+            return
+        }
+        if !try_respond_builtin_query(state, query.query_id, query.query_type) {
+            respond_query_err(
+                state,
+                query.query_id,
+                temporal.Failure.non_retryable(
+                    "unknown query type: ${query.query_type}",
+                    "UnknownQueryType",
+                ),
+            )
+        }
+    }
+}
+
+/// Drain any remaining unhandled `DoUpdate` jobs on the Engine thread by rejecting them
+/// with a non-retryable `UnknownUpdate` failure (for stateless workflows without handlers).
+priv fn drain_unhandled_updates_on_engine(state: view Shared<Mutex<RunState>>) {
+    while true {
+        let next_update = Shared.with_mutex(state) { mut run =>
+            run.handlers.pending_updates.pop_front()
+        }
+        let .Some(update) = move next_update else {
+            return
+        }
+        reject_update(
+            state,
+            update.protocol_instance_id,
+            temporal.Failure.non_retryable(
+                "unknown update: ${update.name}",
+                "UnknownUpdate",
+            ),
+        )
+    }
+}

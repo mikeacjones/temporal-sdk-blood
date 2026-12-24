@@ -1,0 +1,476 @@
+/// Child workflow handles and 2-phase execution (`start_child_workflow`,
+/// `execute_child_workflow`, `ChildWorkflowHandle<T>`), external workflow handles
+/// (`get_external_workflow_handle`, `ExternalWorkflowHandle`), and continue-as-new
+/// helpers (`continue_as_new`, `continue_as_new_as`, `continue_as_new_by_name`).
+///
+/// Pure Blood (`caps: []`, zero FFI). All operations declare ONLY
+/// `needs { temporal.workflow.Workflow }`, delegating wire serialization and command
+/// emission to the active runtime layer.
+namespace temporal.workflow
+
+// ============================================================================
+// Child Workflows (2-Phase sdk-core Start -> Resolve Protocol)
+// ============================================================================
+
+/// Execution identity assigned to a started child or external workflow run.
+@derive(Eq, Hash, Show)
+pub struct ChildWorkflowExecution {
+    pub workflow_id: str
+    pub run_id: str
+}
+
+/// Options controlling how a parent workflow starts a child workflow execution.
+///
+/// All fields carry defaults so callers can pass trailing struct labels (for example
+/// `start_child_workflow(ChildWorkflow.run, input, workflow_id: "child-1")`).
+@derive(Eq, Show)
+pub struct ChildWorkflowOptions {
+    pub workflow_id: str = ""
+    pub task_queue: str = ""
+    pub namespace_name: str = ""
+    pub execution_timeout: std.time.Duration = temporal.ZERO_DURATION
+    pub run_timeout: std.time.Duration = temporal.ZERO_DURATION
+    pub task_timeout: std.time.Duration = temporal.ZERO_DURATION
+    pub parent_close_policy: ParentClosePolicy = .Terminate
+    pub id_reuse_policy: temporal.WorkflowIdReusePolicy = .AllowDuplicate
+    pub cancellation_type: ChildWorkflowCancellationType = .WaitCancellationCompleted
+    pub cron_schedule: str = ""
+    pub retry_policy: Option<temporal.RetryPolicy> = .None
+    pub memo: Vec<temporal.MemoUpdate> = []
+    pub search_attributes: Vec<temporal.SearchAttributeUpdate> = []
+    pub headers: Map<str, temporal.Payload> = Map.new()
+    pub priority: Priority = Priority.default()
+    pub versioning_override: Option<temporal.VersioningOverride> = .None
+    pub summary: str = ""
+    pub details: str = ""
+}
+
+/// Validate that no configured child workflow timeout is negative and any
+/// pinned or one-time `versioning_override` specifies non-empty `deployment_name`
+/// and `build_id`.
+pub fn ChildWorkflowOptions.is_valid(options: ChildWorkflowOptions) -> bool {
+    if options.execution_timeout.ns < 0
+        || options.run_timeout.ns < 0
+        || options.task_timeout.ns < 0
+    {
+        return false
+    }
+    match options.versioning_override {
+        .Some(.Pinned { version }) | .Some(.OneTime { version }) =>
+            !version.deployment_name.is_empty() && !version.build_id.is_empty(),
+        _ => true,
+    }
+}
+
+/// Typed durable handle to a started child workflow execution returning `T`.
+///
+/// Returned by [[start_child_workflow]] after Phase 1 (`ResolveChildWorkflowExecutionStart`)
+/// completes, so `handle.execution()` / `handle.run_id()` are immediately populated.
+/// Implements [[DurableHandle]] so child workflow handles participate directly in
+/// deterministic `join2`, `join_all`, biased `select2`, and `select_any`.
+pub struct ChildWorkflowHandle<T> {
+    priv seq: u32
+    priv execution: ChildWorkflowExecution
+    priv decode: fn(move temporal.PayloadValue) -> Result<T, temporal.PayloadError>
+}
+
+impl<T> Eq for ChildWorkflowHandle<T> {
+    fn eq(a: ChildWorkflowHandle<T>, b: ChildWorkflowHandle<T>) -> bool {
+        a.seq == b.seq && a.execution == b.execution
+    }
+}
+
+impl<T> Hash for ChildWorkflowHandle<T> {
+    fn hash(v: ChildWorkflowHandle<T>) -> u64 {
+        v.seq.hash()
+    }
+}
+
+impl<T> Show for ChildWorkflowHandle<T> {
+    fn show(x: ChildWorkflowHandle<T>, mut s: str) {
+        s.push("ChildWorkflowHandle(seq=${x.seq}, workflow_id=${x.execution.workflow_id}, run_id=${x.execution.run_id})")
+    }
+}
+
+/// Return the child workflow's execution identity (`workflow_id` and `run_id`).
+pub fn ChildWorkflowHandle.execution<T>(
+    handle: ChildWorkflowHandle<T>,
+) -> ChildWorkflowExecution {
+    handle.execution.clone()
+}
+
+/// Return the child workflow's assigned `workflow_id`.
+pub fn ChildWorkflowHandle.workflow_id<T>(handle: ChildWorkflowHandle<T>) -> str {
+    handle.execution.workflow_id.clone()
+}
+
+/// Return the child workflow's first execution `run_id`.
+pub fn ChildWorkflowHandle.run_id<T>(handle: ChildWorkflowHandle<T>) -> str {
+    handle.execution.run_id.clone()
+}
+
+/// Return the child workflow's first execution `run_id` (alias matching Temporal SDK naming).
+pub fn ChildWorkflowHandle.first_execution_run_id<T>(handle: ChildWorkflowHandle<T>) -> str {
+    handle.execution.run_id.clone()
+}
+
+/// Block until the child workflow completes and decode its typed result `T`.
+pub fn ChildWorkflowHandle.result<T>(
+    handle: ChildWorkflowHandle<T>,
+) -> T
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    let value = await_child_workflow_payload(handle.seq)?
+    match (handle.decode)(move value) {
+        .Ok(decoded) => move decoded,
+        .Err(error) => fail Workflow.report_payload_error(error),
+    }
+}
+
+/// Return whether the child workflow has already reached a terminal outcome.
+pub fn ChildWorkflowHandle.is_ready<T>(handle: ChildWorkflowHandle<T>) -> bool needs { Workflow } {
+    Workflow.poll_child_workflow_values(handle.seq) is .Ready(_)
+}
+
+/// Request cancellation of the child workflow honoring its configured
+/// [[ChildWorkflowCancellationType]].
+pub fn ChildWorkflowHandle.cancel<T>(
+    handle: ChildWorkflowHandle<T>,
+    reason: str = "",
+) needs { Workflow } {
+    Workflow.cancel_child_workflow(handle.seq, reason)
+}
+
+/// Send a typed or dynamically named signal to the started child workflow and wait
+/// for server acknowledgment (`ResolveSignalExternalWorkflow`).
+pub fn ChildWorkflowHandle.signal<T, Arg, S: temporal.SignalTarget<Arg>>(
+    handle: ChildWorkflowHandle<T>,
+    signal: S,
+    input: Arg,
+    headers: Map<str, temporal.Payload> = Map.new(),
+) needs { Workflow } fails { temporal.Failure } {
+    let signal_name = temporal.SignalTarget.signal_name<S>(signal)
+    if signal_name.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "child workflow signal name must not be empty",
+            "InvalidSignalTarget",
+        )
+    }
+    let values = try {
+        temporal.SignalTarget.encode_arg<S>(signal, input)?
+    } catch {
+        error => fail Workflow.report_payload_error(error),
+    }
+    signal_child_workflow_payload(handle.seq, signal_name, values, headers)?
+}
+
+impl<T> DurableHandle<T> for ChildWorkflowHandle<T> {
+    fn handle_kind(handle: ChildWorkflowHandle<T>) -> DurableHandleKind {
+        .ChildWorkflow { seq: handle.seq }
+    }
+
+    fn decode_value(
+        handle: ChildWorkflowHandle<T>,
+        value: temporal.PayloadValue,
+    ) -> T fails { temporal.PayloadError } {
+        temporal.auto_unwrap_result((handle.decode)(value.clone()))?
+    }
+
+    fn decode_values(
+        handle: ChildWorkflowHandle<T>,
+        values: Vec<temporal.PayloadValue>,
+    ) -> T fails { temporal.PayloadError } {
+        decode_single_handle_values<T>(handle.decode, values)?
+    }
+}
+
+/// Start a child workflow execution using `sdk-core`'s 2-phase protocol: schedules
+/// `StartChildWorkflowExecution` and awaits `ResolveChildWorkflowExecutionStart` so
+/// the returned [[ChildWorkflowHandle]] immediately carries the child's `workflow_id`
+/// and `run_id`.
+///
+/// If `options.workflow_id` is empty, deterministically assigns a run-seeded UUID v4
+/// via `Workflow.uuid4()`.
+pub fn start_child_workflow<
+    Req,
+    Resp,
+    Wf: temporal.WorkflowTarget<Req, Resp>,
+>(
+    workflow: Wf,
+    input: Req,
+    options: ChildWorkflowOptions = ChildWorkflowOptions {},
+) -> ChildWorkflowHandle<Resp>
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    if !options.is_valid() {
+        fail temporal.Failure.non_retryable(
+            "child workflow options must not contain negative timeouts or empty versioning_override deployment_name/build_id",
+            "InvalidChildWorkflowOptions",
+        )
+    }
+    let workflow_type = temporal.WorkflowTarget.workflow_type<Wf>(workflow)
+    if workflow_type.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "child workflow type must not be empty",
+            "InvalidChildWorkflowOptions",
+        )
+    }
+    let encoded_input = try {
+        temporal.WorkflowTarget.encode_input<Wf>(workflow, input)?
+    } catch {
+        error => fail Workflow.report_payload_error(error),
+    }
+    let decode = temporal.WorkflowTarget.response_decoder<Wf>(workflow)
+    let workflow_id = if options.workflow_id.is_empty() {
+        Workflow.uuid4()
+    } else {
+        options.workflow_id.clone()
+    }
+    let spec = ChildWorkflowStartSpec {
+        workflow_type: move workflow_type,
+        workflow_id: move workflow_id,
+        task_queue: options.task_queue.clone(),
+        namespace_name: options.namespace_name.clone(),
+        input: move encoded_input,
+        execution_timeout: options.execution_timeout,
+        run_timeout: options.run_timeout,
+        task_timeout: options.task_timeout,
+        parent_close_policy: options.parent_close_policy,
+        id_reuse_policy: options.id_reuse_policy,
+        cancellation_type: options.cancellation_type,
+        cron_schedule: options.cron_schedule.clone(),
+        retry_policy: options.retry_policy.clone(),
+        memo: options.memo.clone(),
+        search_attributes: options.search_attributes.clone(),
+        headers: options.headers.clone(),
+        priority: options.priority.clone(),
+        versioning_override: options.versioning_override.clone(),
+        summary: options.summary.clone(),
+        details: options.details.clone(),
+    }
+    let started = start_child_workflow_payload(spec)?
+    ChildWorkflowHandle {
+        seq: started.seq,
+        execution: ChildWorkflowExecution {
+            workflow_id: started.workflow_id,
+            run_id: started.run_id,
+        },
+        decode,
+    }
+}
+
+/// Start a child workflow execution and await its completion, returning the decoded
+/// typed response `Resp`.
+pub fn execute_child_workflow<
+    Req,
+    Resp,
+    Wf: temporal.WorkflowTarget<Req, Resp>,
+>(
+    workflow: Wf,
+    input: Req,
+    options: ChildWorkflowOptions = ChildWorkflowOptions {},
+) -> Resp
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    let handle = start_child_workflow(workflow, input, options)?
+    handle.result()?
+}
+
+// ============================================================================
+// External Workflow Handles
+// ============================================================================
+
+/// Handle referencing another workflow execution for signaling or cancellation from
+/// inside a workflow.
+@derive(Eq, Hash, Show)
+pub struct ExternalWorkflowHandle {
+    priv workflow_id: str
+    priv run_id: str
+}
+
+/// Construct an [[ExternalWorkflowHandle]] targeting `workflow_id` (and optional `run_id`).
+pub fn get_external_workflow_handle(
+    workflow_id: str,
+    run_id: str = "",
+) -> ExternalWorkflowHandle {
+    ExternalWorkflowHandle {
+        workflow_id: workflow_id.clone(),
+        run_id: run_id.clone(),
+    }
+}
+
+/// Return the external workflow's `(workflow_id, run_id)` execution identity.
+pub fn ExternalWorkflowHandle.execution(
+    handle: ExternalWorkflowHandle,
+) -> ChildWorkflowExecution {
+    ChildWorkflowExecution {
+        workflow_id: handle.workflow_id.clone(),
+        run_id: handle.run_id.clone(),
+    }
+}
+
+/// Return the target external `workflow_id`.
+pub fn ExternalWorkflowHandle.workflow_id(handle: ExternalWorkflowHandle) -> str {
+    handle.workflow_id.clone()
+}
+
+/// Return the target external `run_id` (empty string targets the latest run).
+pub fn ExternalWorkflowHandle.run_id(handle: ExternalWorkflowHandle) -> str {
+    handle.run_id.clone()
+}
+
+/// Send a typed or dynamically named signal to the external workflow and await
+/// `ResolveSignalExternalWorkflow`.
+pub fn ExternalWorkflowHandle.signal<Arg, S: temporal.SignalTarget<Arg>>(
+    handle: ExternalWorkflowHandle,
+    signal: S,
+    input: Arg,
+    headers: Map<str, temporal.Payload> = Map.new(),
+) needs { Workflow } fails { temporal.Failure } {
+    if handle.workflow_id.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "external workflow_id must not be empty",
+            "InvalidExternalWorkflow",
+        )
+    }
+    let signal_name = temporal.SignalTarget.signal_name<S>(signal)
+    if signal_name.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "external workflow signal name must not be empty",
+            "InvalidSignalTarget",
+        )
+    }
+    let values = try {
+        temporal.SignalTarget.encode_arg<S>(signal, input)?
+    } catch {
+        error => fail Workflow.report_payload_error(error),
+    }
+    signal_external_workflow_payload(
+        handle.workflow_id,
+        handle.run_id,
+        signal_name,
+        values,
+        headers,
+    )?
+}
+
+/// Request cancellation of the external workflow and await
+/// `ResolveRequestCancelExternalWorkflow`.
+pub fn ExternalWorkflowHandle.cancel(
+    handle: ExternalWorkflowHandle,
+    reason: str = "",
+) needs { Workflow } fails { temporal.Failure } {
+    if handle.workflow_id.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "external workflow_id must not be empty",
+            "InvalidExternalWorkflow",
+        )
+    }
+    Workflow.cancel_external_workflow(handle.workflow_id, handle.run_id, reason)?
+}
+
+// ============================================================================
+// Continue-As-New
+// ============================================================================
+
+/// Options controlling a `ContinueAsNewWorkflowExecution` transition.
+@derive(Eq, Show)
+pub struct ContinueAsNewOptions {
+    pub task_queue: str = ""
+    pub run_timeout: std.time.Duration = temporal.ZERO_DURATION
+    pub task_timeout: std.time.Duration = temporal.ZERO_DURATION
+    pub retry_policy: Option<temporal.RetryPolicy> = .None
+    pub memo: Vec<temporal.MemoUpdate> = []
+    pub search_attributes: Vec<temporal.SearchAttributeUpdate> = []
+    pub headers: Map<str, temporal.Payload> = Map.new()
+    pub initial_versioning_behavior: ContinueAsNewVersioningBehavior = .Unspecified
+}
+
+/// Validate that no configured continue-as-new timeout is negative.
+pub fn ContinueAsNewOptions.is_valid(options: ContinueAsNewOptions) -> bool {
+    options.run_timeout.ns >= 0 && options.task_timeout.ns >= 0
+}
+
+/// Continue the current workflow execution as a new run of `workflow` (accepting either
+/// a typed `WorkflowRef<Req, _>` or a dynamic `str` workflow type name).
+///
+/// Stages the continue-as-new command and unwinds with `FailureInfo.ContinueAsNew`,
+/// which the workflow runtime emits as `ContinueWorkflowExecution` (never treated as an
+/// application failure).
+pub fn continue_as_new_as<
+    Req,
+    Wf: temporal.WorkflowStartTarget<Req>,
+    R,
+>(
+    workflow: Wf,
+    input: Req,
+    options: ContinueAsNewOptions = ContinueAsNewOptions {},
+) -> R
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    if !options.is_valid() {
+        fail temporal.Failure.non_retryable(
+            "continue_as_new options must not contain negative timeouts",
+            "InvalidContinueAsNewOptions",
+        )
+    }
+    let workflow_type = temporal.WorkflowStartTarget.workflow_type<Wf>(workflow)
+    if workflow_type.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "continue_as_new workflow type must not be empty",
+            "InvalidContinueAsNewOptions",
+        )
+    }
+    let encoded_input = try {
+        temporal.WorkflowStartTarget.encode_input<Wf>(workflow, input)?
+    } catch {
+        error => fail Workflow.report_payload_error(error),
+    }
+    let spec = ContinueAsNewSpec {
+        workflow_type: move workflow_type,
+        task_queue: options.task_queue.clone(),
+        input: move encoded_input,
+        run_timeout: options.run_timeout,
+        task_timeout: options.task_timeout,
+        retry_policy: options.retry_policy.clone(),
+        memo: options.memo.clone(),
+        search_attributes: options.search_attributes.clone(),
+        headers: options.headers.clone(),
+        initial_versioning_behavior: options.initial_versioning_behavior,
+    }
+    continue_as_new_payload(spec)?
+    fail temporal.Failure.continue_as_new()
+}
+
+/// Continue the current workflow execution as a new run of the same workflow type
+/// (`Workflow.info().workflow_type`).
+pub fn continue_as_new<Req: temporal.Data, R>(
+    input: Req,
+    options: ContinueAsNewOptions = ContinueAsNewOptions {},
+) -> R
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    continue_as_new_as(
+        Workflow.info().workflow_type,
+        input,
+        options,
+    )?
+}
+
+/// Deprecated compatibility alias for [[continue_as_new_as]] targeting an explicit
+/// dynamic `workflow_type` name.
+pub fn continue_as_new_by_name<Req: temporal.Data, R>(
+    workflow_type: str,
+    input: Req,
+    options: ContinueAsNewOptions = ContinueAsNewOptions {},
+) -> R
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    continue_as_new_as(workflow_type, input, options)?
+}

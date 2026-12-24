@@ -1,0 +1,502 @@
+/// Ergonomic stateful workflow carrier session helpers (`open_session`, `Session`,
+/// `EnableHandlers`, `share_stateful_handles`, `release_stateful_handles`, `run_stateful`)
+/// keeping `CarrierSession`, `RunState`, `Workflow.Live`, `View.Live`,
+/// `Workflow.WithHandlers`, and `serve_stateful_driver` out of application code.
+///
+/// Shares all underlying runtime logic with `Workflow.Live` (`layers.blood`) and
+/// `Workflow.WithHandlers` (`handler_layer.blood`) via common `priv fn` helpers so
+/// there is zero behavioral drift between the two layer families.
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal.workflow
+
+/// Opaque linear runtime handle extracted from a workflow carrier session via
+/// [[open_session]] and consumed by [[Session]].
+pub linear struct SessionRuntime {
+    priv state: Shared<Mutex<RunState>>
+    priv wake_rx: std.sync.Channel<CarrierWake>
+    priv turn_tx: std.sync.Sink<CarrierTurn>
+}
+
+/// Opaque linear handle enabling message-handler draining inside [[EnableHandlers]].
+pub linear struct HandlerScope {
+    priv run_state: Shared<Mutex<RunState>>
+}
+
+/// Split an incoming carrier session into an opaque [[SessionRuntime]] (for [[Session]])
+/// and its [[CarrierDriver]] (for stateful workflow startup).
+pub fn open_session(move session: CarrierSession) -> (SessionRuntime, CarrierDriver) {
+    let (state, wake_rx, turn_tx, driver) = CarrierSession.split(move session)
+    (
+        SessionRuntime {
+            state: move state,
+            wake_rx: move wake_rx,
+            turn_tx: move turn_tx,
+        },
+        move driver,
+    )
+}
+
+priv fn release_workflow_runtime(move runtime: SessionRuntime) {
+    let SessionRuntime { state, wake_rx, turn_tx } = move runtime
+    release_live_parts(move state, move wake_rx, move turn_tx)
+}
+
+priv fn release_handler_scope(move scope: HandlerScope) {
+    let HandlerScope { run_state } = move scope
+    release_run_state(move run_state)
+}
+
+// ============================================================================
+// Shared `Workflow.Live` / `Session` runtime helpers
+// ============================================================================
+
+priv fn live_report_payload_error(
+    state: view Shared<Mutex<RunState>>,
+    error: temporal.PayloadError,
+) -> temporal.Failure {
+    let failure = TaskFailure.codec_error(std.text.show(error))
+    latch_task_failure(state, failure.clone())
+    failure.to_failure()
+}
+
+priv fn live_sleep(
+    state: view Shared<Mutex<RunState>>,
+    wake_rx: view std.sync.Channel<CarrierWake>,
+    turn_tx: view std.sync.Sink<CarrierTurn>,
+    duration: std.time.Duration,
+) fails { temporal.Failure } {
+    let handle = Shared.with_mutex(state) { mut run => state_start_timer(mut run, duration) }
+    carrier_await_timer(state, wake_rx, turn_tx, handle)?
+}
+
+priv fn live_random_u64(state: view Shared<Mutex<RunState>>) -> u64 {
+    Shared.with_mutex(state) { mut run =>
+        if state_check_read_only(mut run, "random_u64") {
+            return 0u64
+        }
+        run.random.next_u64()
+    }
+}
+
+priv fn live_uuid4(state: view Shared<Mutex<RunState>>) -> str {
+    Shared.with_mutex(state) { mut run =>
+        if state_check_read_only(mut run, "uuid4") {
+            return "00000000-0000-4000-8000-000000000000"
+        }
+        run.random.next_uuid4()
+    }
+}
+
+priv fn live_execute_activity_values(
+    state: view Shared<Mutex<RunState>>,
+    wake_rx: view std.sync.Channel<CarrierWake>,
+    turn_tx: view std.sync.Sink<CarrierTurn>,
+    activity_type: str,
+    input: Vec<temporal.PayloadValue>,
+    options: ActivityOptions,
+) -> temporal.PayloadValue fails { temporal.Failure } {
+    let seq = Shared.with_mutex(state) { mut run =>
+        state_start_activity(mut run, activity_type, input.clone(), options)?
+    }
+    carrier_await_activity(state, wake_rx, turn_tx, seq)?
+}
+
+priv fn live_wait_for_activation_progress(
+    state: view Shared<Mutex<RunState>>,
+    wake_rx: view std.sync.Channel<CarrierWake>,
+    turn_tx: view std.sync.Sink<CarrierTurn>,
+) fails { temporal.Failure } {
+    Shared.with_mutex(state) { mut run => state_advance_pending_local_backoffs(mut run) }
+    carrier_set_wait_site(state, "awaiting activation progress")
+    carrier_park_for_activation(state, wake_rx, turn_tx)?
+}
+
+priv fn live_start_child_workflow_values(
+    state: view Shared<Mutex<RunState>>,
+    wake_rx: view std.sync.Channel<CarrierWake>,
+    turn_tx: view std.sync.Sink<CarrierTurn>,
+    spec: ChildWorkflowStartSpec,
+) -> ChildWorkflowStarted fails { temporal.Failure } {
+    let seq = Shared.with_mutex(state) { mut run => state_start_child_workflow(mut run, spec)? }
+    carrier_await_child_start(state, wake_rx, turn_tx, seq)?
+}
+
+priv fn live_signal_child_workflow_values(
+    state: view Shared<Mutex<RunState>>,
+    wake_rx: view std.sync.Channel<CarrierWake>,
+    turn_tx: view std.sync.Sink<CarrierTurn>,
+    seq: u32,
+    signal_name: str,
+    input: Vec<temporal.PayloadValue>,
+    headers: Map<str, temporal.Payload>,
+) fails { temporal.Failure } {
+    let signal_seq = Shared.with_mutex(state) { mut run =>
+        state_signal_child_workflow(mut run, seq, signal_name, input.clone(), headers)?
+    }
+    carrier_await_external_signal(state, wake_rx, turn_tx, signal_seq)?
+}
+
+priv fn live_signal_external_workflow_values(
+    state: view Shared<Mutex<RunState>>,
+    wake_rx: view std.sync.Channel<CarrierWake>,
+    turn_tx: view std.sync.Sink<CarrierTurn>,
+    workflow_id: str,
+    run_id: str,
+    signal_name: str,
+    input: Vec<temporal.PayloadValue>,
+    headers: Map<str, temporal.Payload>,
+) fails { temporal.Failure } {
+    let signal_seq = Shared.with_mutex(state) { mut run =>
+        state_signal_external_workflow(mut run, workflow_id, run_id, signal_name, input.clone(), headers)?
+    }
+    carrier_await_external_signal(state, wake_rx, turn_tx, signal_seq)?
+}
+
+priv fn live_cancel_external_workflow(
+    state: view Shared<Mutex<RunState>>,
+    wake_rx: view std.sync.Channel<CarrierWake>,
+    turn_tx: view std.sync.Sink<CarrierTurn>,
+    workflow_id: str,
+    run_id: str,
+    reason: str,
+) fails { temporal.Failure } {
+    let cancel_seq = Shared.with_mutex(state) { mut run =>
+        state_cancel_external_workflow(mut run, workflow_id, run_id, reason)?
+    }
+    carrier_await_external_cancel(state, wake_rx, turn_tx, cancel_seq)?
+}
+
+priv fn live_start_nexus_operation_values(
+    state: view Shared<Mutex<RunState>>,
+    wake_rx: view std.sync.Channel<CarrierWake>,
+    turn_tx: view std.sync.Sink<CarrierTurn>,
+    spec: NexusOperationStartSpec,
+) -> NexusOperationStarted fails { temporal.Failure } {
+    let seq = Shared.with_mutex(state) { mut run => state_start_nexus_operation(mut run, spec)? }
+    while true {
+        let polled = Shared.with_mutex(state) { mut run => state_poll_nexus_start(run, seq) }
+        match move polled {
+            .Ready(.Ok(started)) => return move started,
+            .Ready(.Err(failure)) => fail move failure,
+            .Pending => {
+                carrier_set_wait_site(state, "awaiting nexus_start(seq=${seq})")
+                carrier_park_for_activation(state, wake_rx, turn_tx)?
+            },
+        }
+    }
+    NexusOperationStarted { seq, operation_token: .None }
+}
+
+priv fn live_await_nexus_operation_values(
+    state: view Shared<Mutex<RunState>>,
+    wake_rx: view std.sync.Channel<CarrierWake>,
+    turn_tx: view std.sync.Sink<CarrierTurn>,
+    seq: u32,
+) -> temporal.PayloadValue fails { temporal.Failure } {
+    while true {
+        let polled = Shared.with_mutex(state) { mut run => state_poll_nexus_result(run, seq) }
+        match move polled {
+            .Ready(.Ok(value)) => return move value,
+            .Ready(.Err(failure)) => fail move failure,
+            .Pending => {
+                carrier_set_wait_site(state, "awaiting nexus_result(seq=${seq})")
+                carrier_park_for_activation(state, wake_rx, turn_tx)?
+            },
+        }
+    }
+    temporal.PayloadValue.null()
+}
+
+priv fn live_signal_with_start_values(
+    state: view Shared<Mutex<RunState>>,
+    wake_rx: view std.sync.Channel<CarrierWake>,
+    turn_tx: view std.sync.Sink<CarrierTurn>,
+    spec: SignalWithStartSpec,
+) -> temporal.WorkflowExecution fails { temporal.Failure, temporal.PayloadError } {
+    let workflow_id = spec.workflow_id.clone()
+    let seq = Shared.with_mutex(state) { mut run =>
+        state_start_system_signal_with_start(mut run, spec)?
+    }
+    while true {
+        let polled = Shared.with_mutex(state) { mut run => state_poll_nexus_start(run, seq) }
+        match move polled {
+            .Ready(.Ok(_)) => break,
+            .Ready(.Err(failure)) => fail move failure,
+            .Pending => {
+                carrier_set_wait_site(state, "awaiting signal_with_start(seq=${seq})")
+                carrier_park_for_activation(state, wake_rx, turn_tx)?
+            },
+        }
+    }
+    let resolved = loop {
+        let polled = Shared.with_mutex(state) { mut run => state_poll_nexus_result(run, seq) }
+        match move polled {
+            .Ready(.Ok(value)) => break move value,
+            .Ready(.Err(failure)) => fail move failure,
+            .Pending => {
+                carrier_set_wait_site(state, "awaiting signal_with_start_result(seq=${seq})")
+                carrier_park_for_activation(state, wake_rx, turn_tx)?
+            },
+        }
+    }
+    let run_id = extract_system_signal_with_start_run_id(resolved)?
+    temporal.WorkflowExecution {
+        workflow_id: move workflow_id,
+        run_id: move run_id,
+    }
+}
+
+// ============================================================================
+// Shared `Workflow.WithHandlers` / `EnableHandlers` helpers
+// ============================================================================
+
+priv fn handlers_start_nexus_operation_values(
+    run_state: view Shared<Mutex<RunState>>,
+    spec: NexusOperationStartSpec,
+) -> NexusOperationStarted needs { Workflow, MessageHandlers } fails { temporal.Failure } {
+    let seq = Shared.with_mutex(run_state) { mut run => state_start_nexus_operation(mut run, spec)? }
+    while true {
+        let polled = Shared.with_mutex(run_state) { mut run => state_poll_nexus_start(run, seq) }
+        match move polled {
+            .Ready(.Ok(started)) => return move started,
+            .Ready(.Err(err)) => fail move err,
+            .Pending => {
+                carrier_set_wait_site(run_state, "awaiting nexus_start(seq=${seq})")
+                park_turn_with_handlers(run_state)?
+            },
+        }
+    }
+    NexusOperationStarted { seq, operation_token: .None }
+}
+
+priv fn handlers_await_nexus_operation_values(
+    run_state: view Shared<Mutex<RunState>>,
+    seq: u32,
+) -> temporal.PayloadValue needs { Workflow, MessageHandlers } fails { temporal.Failure } {
+    while true {
+        match Workflow.poll_nexus_operation_values(seq) {
+            .Ready(.Ok(value)) => return move value,
+            .Ready(.Err(err)) => fail move err,
+            .Pending => {
+                carrier_set_wait_site(run_state, "awaiting nexus_result(seq=${seq})")
+                park_turn_with_handlers(run_state)?
+            },
+        }
+    }
+    temporal.PayloadValue.null()
+}
+
+priv fn handlers_signal_with_start_values(
+    run_state: view Shared<Mutex<RunState>>,
+    spec: SignalWithStartSpec,
+) -> temporal.WorkflowExecution needs { Workflow, MessageHandlers } fails { temporal.Failure, temporal.PayloadError } {
+    let workflow_id = spec.workflow_id.clone()
+    let seq = Shared.with_mutex(run_state) { mut run =>
+        state_start_system_signal_with_start(mut run, spec)?
+    }
+    while true {
+        let polled = Shared.with_mutex(run_state) { mut run => state_poll_nexus_start(run, seq) }
+        match move polled {
+            .Ready(.Ok(_)) => break,
+            .Ready(.Err(err)) => fail move err,
+            .Pending => {
+                carrier_set_wait_site(run_state, "awaiting signal_with_start(seq=${seq})")
+                park_turn_with_handlers(run_state)?
+            },
+        }
+    }
+    let resolved = loop {
+        match Workflow.poll_nexus_operation_values(seq) {
+            .Ready(.Ok(value)) => break move value,
+            .Ready(.Err(err)) => fail move err,
+            .Pending => {
+                carrier_set_wait_site(run_state, "awaiting signal_with_start_result(seq=${seq})")
+                park_turn_with_handlers(run_state)?
+            },
+        }
+    }
+    let run_id = extract_system_signal_with_start_run_id(resolved)?
+    temporal.WorkflowExecution {
+        workflow_id: move workflow_id,
+        run_id: move run_id,
+    }
+}
+
+/// Clean [[Workflow]] layer constructed from a [[SessionRuntime]] returned by [[open_session]].
+pub layer Session(move runtime: SessionRuntime): Workflow {
+    defer release_workflow_runtime(move runtime)
+
+    fn info() -> Info { Shared.with_mutex(runtime.state) { mut run => run.info.clone() } }
+    fn now() -> std.time.Timestamp { Shared.with_mutex(runtime.state) { mut run => run.now } }
+    fn report_payload_error(error: temporal.PayloadError) -> temporal.Failure { live_report_payload_error(runtime.state, error) }
+    fn sleep(duration: std.time.Duration) fails { temporal.Failure } { live_sleep(runtime.state, runtime.wake_rx, runtime.turn_tx, duration)? }
+    fn start_timer(duration: std.time.Duration) -> TimerHandle { Shared.with_mutex(runtime.state) { mut run => state_start_timer(mut run, duration) } }
+    fn start_timer_with_options(duration: std.time.Duration, options: TimerOptions) -> TimerHandle { Shared.with_mutex(runtime.state) { mut run => state_start_timer_with_options(mut run, duration, options) } }
+    fn await_timer(handle: TimerHandle) fails { temporal.Failure } { carrier_await_timer(runtime.state, runtime.wake_rx, runtime.turn_tx, handle)? }
+    fn poll_timer(handle: TimerHandle) -> Poll<Result<(), temporal.Failure>> { Shared.with_mutex(runtime.state) { mut run => state_poll_timer(run, handle.seq) } }
+    fn cancel_timer(handle: TimerHandle) { Shared.with_mutex(runtime.state) { mut run => state_cancel_timer(mut run, handle.seq) } }
+    fn random_u64() -> u64 { live_random_u64(runtime.state) }
+    fn uuid4() -> str { live_uuid4(runtime.state) }
+    fn patched(patch_id: str) -> bool { Shared.with_mutex(runtime.state) { mut run => state_patched(mut run, patch_id) } }
+    fn deprecate_patch(patch_id: str) { Shared.with_mutex(runtime.state) { mut run => state_deprecate_patch(mut run, patch_id) } }
+    fn is_canceled() -> bool { Shared.with_mutex(runtime.state) { mut run => state_is_active_scope_canceled(run) } }
+    fn cancellation_reason() -> Option<str> { Shared.with_mutex(runtime.state) { mut run => run.cancel_reason.clone() } }
+    fn all_handlers_finished() -> bool { Shared.with_mutex(runtime.state) { mut run => run.active_handler_count == 0 } }
+    fn execute_activity_values(activity_type: str, input: Vec<temporal.PayloadValue>, options: ActivityOptions) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } { live_execute_activity_values(runtime.state, runtime.wake_rx, runtime.turn_tx, activity_type, input, options)? }
+    fn start_activity_values(activity_type: str, input: Vec<temporal.PayloadValue>, options: ActivityOptions) -> u32 fails { temporal.Failure, temporal.PayloadError } { Shared.with_mutex(runtime.state) { mut run => state_start_activity(mut run, activity_type, input.clone(), options)? } }
+    fn await_activity_values(seq: u32) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } { carrier_await_activity(runtime.state, runtime.wake_rx, runtime.turn_tx, seq)? }
+    fn poll_activity_values(seq: u32) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> { Shared.with_mutex(runtime.state) { mut run => state_poll_activity(run, seq) } }
+    fn cancel_activity(seq: u32) { Shared.with_mutex(runtime.state) { mut run => state_cancel_activity(mut run, seq) } }
+    fn start_local_activity_values(activity_type: str, input: Vec<temporal.PayloadValue>, options: LocalActivityOptions) -> u32 fails { temporal.Failure, temporal.PayloadError } { Shared.with_mutex(runtime.state) { mut run => state_start_local_activity(mut run, activity_type, input.clone(), options)? } }
+    fn await_local_activity_values(seq: u32) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } { carrier_await_local_activity(runtime.state, runtime.wake_rx, runtime.turn_tx, seq)? }
+    fn poll_local_activity_values(seq: u32) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> { Shared.with_mutex(runtime.state) { mut run => state_poll_local_activity(mut run, seq) } }
+    fn local_activity_is_ready(seq: u32) -> bool { Shared.with_mutex(runtime.state) { mut run => state_local_activity_is_ready(run, seq) } }
+    fn cancel_local_activity(seq: u32) { Shared.with_mutex(runtime.state) { mut run => state_cancel_local_activity(mut run, seq) } }
+    fn wait_for_activation_progress() fails { temporal.Failure } { live_wait_for_activation_progress(runtime.state, runtime.wake_rx, runtime.turn_tx)? }
+    fn push_cancel_scope(detached: bool) -> u32 { Shared.with_mutex(runtime.state) { mut run => state_push_cancel_scope(mut run, detached) } }
+    fn pop_cancel_scope(scope_id: u32) { Shared.with_mutex(runtime.state) { mut run => state_pop_cancel_scope(mut run, scope_id) } }
+    fn push_event_group(group: EventGroup) -> u32 fails { temporal.Failure } { Shared.with_mutex(runtime.state) { mut run => state_push_event_group(mut run, group)? } }
+    fn pop_event_group(scope_id: u32) { Shared.with_mutex(runtime.state) { mut run => state_pop_event_group(mut run, scope_id) } }
+    fn cancel_scope(scope_id: u32) { Shared.with_mutex(runtime.state) { mut run => state_cancel_scope(mut run, scope_id) } }
+    fn is_scope_canceled(scope_id: u32) -> bool { Shared.with_mutex(runtime.state) { mut run => state_is_scope_canceled(run, scope_id) } }
+    fn upsert_memo(updates: Vec<temporal.MemoUpdate>) fails { temporal.PayloadError } { Shared.with_mutex(runtime.state) { mut run => state_upsert_memo(mut run, updates)? } }
+    fn upsert_search_attributes(updates: Vec<temporal.SearchAttributeUpdate>) fails { temporal.PayloadError } { Shared.with_mutex(runtime.state) { mut run => state_upsert_search_attributes(mut run, updates) } }
+    fn set_local_value(key: str, value: temporal.PayloadValue) { Shared.with_mutex(runtime.state) { mut run => if !state_check_read_only(mut run, "set_local_value") { run.workflow_locals.insert(key.clone(), value.clone()) } } }
+    fn get_local_value(key: str) -> Option<temporal.PayloadValue> { Shared.with_mutex(runtime.state) { mut run => run.workflow_locals.get_cloned(key) } }
+    fn try_pop_signal_values(signal_name: str) -> Option<Vec<temporal.PayloadValue>> { Shared.with_mutex(runtime.state) { mut run => state_try_pop_signal(mut run, signal_name) } }
+    fn pending_signal_count(signal_name: str) -> u64 { Shared.with_mutex(runtime.state) { mut run => state_pending_signal_count(run, signal_name) } }
+    fn start_child_workflow_values(spec: ChildWorkflowStartSpec) -> ChildWorkflowStarted fails { temporal.Failure, temporal.PayloadError } { live_start_child_workflow_values(runtime.state, runtime.wake_rx, runtime.turn_tx, spec)? }
+    fn await_child_workflow_values(seq: u32) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } { carrier_await_child_result(runtime.state, runtime.wake_rx, runtime.turn_tx, seq)? }
+    fn poll_child_workflow_values(seq: u32) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> { Shared.with_mutex(runtime.state) { mut run => state_poll_child_workflow_result(run, seq) } }
+    fn signal_child_workflow_values(seq: u32, signal_name: str, input: Vec<temporal.PayloadValue>, headers: Map<str, temporal.Payload>) fails { temporal.Failure, temporal.PayloadError } { live_signal_child_workflow_values(runtime.state, runtime.wake_rx, runtime.turn_tx, seq, signal_name, input, headers)? }
+    fn cancel_child_workflow(seq: u32, reason: str) { Shared.with_mutex(runtime.state) { mut run => state_cancel_child_workflow(mut run, seq, reason) } }
+    fn signal_external_workflow_values(workflow_id: str, run_id: str, signal_name: str, input: Vec<temporal.PayloadValue>, headers: Map<str, temporal.Payload>) fails { temporal.Failure, temporal.PayloadError } { live_signal_external_workflow_values(runtime.state, runtime.wake_rx, runtime.turn_tx, workflow_id, run_id, signal_name, input, headers)? }
+    fn cancel_external_workflow(workflow_id: str, run_id: str, reason: str) fails { temporal.Failure } { live_cancel_external_workflow(runtime.state, runtime.wake_rx, runtime.turn_tx, workflow_id, run_id, reason)? }
+    fn continue_as_new_values(spec: ContinueAsNewSpec) fails { temporal.Failure, temporal.PayloadError } { Shared.with_mutex(runtime.state) { mut run => state_stage_continue_as_new(mut run, spec)? } }
+    fn start_nexus_operation_values(spec: NexusOperationStartSpec) -> NexusOperationStarted fails { temporal.Failure, temporal.PayloadError } { live_start_nexus_operation_values(runtime.state, runtime.wake_rx, runtime.turn_tx, spec)? }
+    fn await_nexus_operation_values(seq: u32) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } { live_await_nexus_operation_values(runtime.state, runtime.wake_rx, runtime.turn_tx, seq)? }
+    fn poll_nexus_operation_values(seq: u32) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> { Shared.with_mutex(runtime.state) { mut run => state_poll_nexus_result(run, seq) } }
+    fn cancel_nexus_operation(seq: u32) { Shared.with_mutex(runtime.state) { mut run => state_cancel_nexus_operation(mut run, seq) } }
+    fn signal_with_start_values(spec: SignalWithStartSpec) -> temporal.WorkflowExecution fails { temporal.Failure, temporal.PayloadError } { live_signal_with_start_values(runtime.state, runtime.wake_rx, runtime.turn_tx, spec)? }
+    fn log(level: LogLevel, message: str) { Shared.with_mutex(runtime.state) { mut run => state_log(mut run, level, message) } }
+    fn current_details() -> str { Shared.with_mutex(runtime.state) { mut run => run.current_details.clone() } }
+    fn set_current_details(details: str) { Shared.with_mutex(runtime.state) { mut run => state_set_current_details(mut run, details) } }
+}
+
+/// Enable deterministic message-handler draining on `Workflow` suspension points
+/// using the [[HandlerScope]] supplied by [[share_stateful_handles]].
+pub layer EnableHandlers(move scope: HandlerScope): Workflow needs { Workflow, MessageHandlers } {
+    defer release_handler_scope(move scope)
+
+    fn info() -> Info { Workflow.info() }
+    fn now() -> std.time.Timestamp { Workflow.now() }
+    fn report_payload_error(error: temporal.PayloadError) -> temporal.Failure { Workflow.report_payload_error(error) }
+    fn sleep(duration: std.time.Duration) fails { temporal.Failure } { await_timer_with_handlers(scope.run_state, Workflow.start_timer(duration))? }
+    fn start_timer(duration: std.time.Duration) -> TimerHandle { Workflow.start_timer(duration) }
+    fn start_timer_with_options(duration: std.time.Duration, options: TimerOptions) -> TimerHandle { Workflow.start_timer_with_options(duration, options) }
+    fn await_timer(handle: TimerHandle) fails { temporal.Failure } { await_timer_with_handlers(scope.run_state, handle)? }
+    fn poll_timer(handle: TimerHandle) -> Poll<Result<(), temporal.Failure>> { Workflow.poll_timer(handle) }
+    fn cancel_timer(handle: TimerHandle) { Workflow.cancel_timer(handle) }
+    fn random_u64() -> u64 { Workflow.random_u64() }
+    fn uuid4() -> str { Workflow.uuid4() }
+    fn patched(patch_id: str) -> bool { Workflow.patched(patch_id) }
+    fn deprecate_patch(patch_id: str) { Workflow.deprecate_patch(patch_id) }
+    fn is_canceled() -> bool { Workflow.is_canceled() }
+    fn cancellation_reason() -> Option<str> { Workflow.cancellation_reason() }
+    fn all_handlers_finished() -> bool { Workflow.all_handlers_finished() }
+    fn execute_activity_values(activity_type: str, input: Vec<temporal.PayloadValue>, options: ActivityOptions) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } { await_activity_with_handlers(scope.run_state, Workflow.start_activity_values(activity_type, input, options)?)? }
+    fn start_activity_values(activity_type: str, input: Vec<temporal.PayloadValue>, options: ActivityOptions) -> u32 fails { temporal.Failure, temporal.PayloadError } { Workflow.start_activity_values(activity_type, input, options)? }
+    fn await_activity_values(seq: u32) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } { await_activity_with_handlers(scope.run_state, seq)? }
+    fn poll_activity_values(seq: u32) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> { Workflow.poll_activity_values(seq) }
+    fn cancel_activity(seq: u32) { Workflow.cancel_activity(seq) }
+    fn start_local_activity_values(activity_type: str, input: Vec<temporal.PayloadValue>, options: LocalActivityOptions) -> u32 fails { temporal.Failure, temporal.PayloadError } { Workflow.start_local_activity_values(activity_type, input, options)? }
+    fn await_local_activity_values(seq: u32) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } { await_local_activity_with_handlers(scope.run_state, seq)? }
+    fn poll_local_activity_values(seq: u32) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> { Workflow.poll_local_activity_values(seq) }
+    fn local_activity_is_ready(seq: u32) -> bool { Workflow.local_activity_is_ready(seq) }
+    fn cancel_local_activity(seq: u32) { Workflow.cancel_local_activity(seq) }
+    fn wait_for_activation_progress() fails { temporal.Failure } {
+        carrier_set_wait_site(scope.run_state, "awaiting activation progress")
+        park_turn_with_handlers(scope.run_state)?
+    }
+    fn push_cancel_scope(detached: bool) -> u32 { Workflow.push_cancel_scope(detached) }
+    fn pop_cancel_scope(scope_id: u32) { Workflow.pop_cancel_scope(scope_id) }
+    fn push_event_group(group: EventGroup) -> u32 fails { temporal.Failure } { Workflow.push_event_group(group)? }
+    fn pop_event_group(scope_id: u32) { Workflow.pop_event_group(scope_id) }
+    fn cancel_scope(scope_id: u32) { Workflow.cancel_scope(scope_id) }
+    fn is_scope_canceled(scope_id: u32) -> bool { Workflow.is_scope_canceled(scope_id) }
+    fn upsert_memo(updates: Vec<temporal.MemoUpdate>) fails { temporal.PayloadError } { Workflow.upsert_memo(updates)? }
+    fn upsert_search_attributes(updates: Vec<temporal.SearchAttributeUpdate>) fails { temporal.PayloadError } { Workflow.upsert_search_attributes(updates)? }
+    fn set_local_value(key: str, value: temporal.PayloadValue) { Workflow.set_local_value(key, value) }
+    fn get_local_value(key: str) -> Option<temporal.PayloadValue> { Workflow.get_local_value(key) }
+    fn try_pop_signal_values(signal_name: str) -> Option<Vec<temporal.PayloadValue>> { Workflow.try_pop_signal_values(signal_name) }
+    fn pending_signal_count(signal_name: str) -> u64 { Workflow.pending_signal_count(signal_name) }
+    fn start_child_workflow_values(spec: ChildWorkflowStartSpec) -> ChildWorkflowStarted fails { temporal.Failure, temporal.PayloadError } {
+        let seq = Shared.with_mutex(scope.run_state) { mut run => state_start_child_workflow(mut run, spec)? }
+        await_child_start_with_handlers(scope.run_state, seq)?
+    }
+    fn await_child_workflow_values(seq: u32) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } { await_child_result_with_handlers(scope.run_state, seq)? }
+    fn poll_child_workflow_values(seq: u32) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> { Workflow.poll_child_workflow_values(seq) }
+    fn signal_child_workflow_values(seq: u32, signal_name: str, input: Vec<temporal.PayloadValue>, headers: Map<str, temporal.Payload>) fails { temporal.Failure, temporal.PayloadError } {
+        let signal_seq = Shared.with_mutex(scope.run_state) { mut run => state_signal_child_workflow(mut run, seq, signal_name, input.clone(), headers)? }
+        await_external_signal_with_handlers(scope.run_state, signal_seq)?
+    }
+    fn cancel_child_workflow(seq: u32, reason: str) { Workflow.cancel_child_workflow(seq, reason) }
+    fn signal_external_workflow_values(workflow_id: str, run_id: str, signal_name: str, input: Vec<temporal.PayloadValue>, headers: Map<str, temporal.Payload>) fails { temporal.Failure, temporal.PayloadError } {
+        let signal_seq = Shared.with_mutex(scope.run_state) { mut run => state_signal_external_workflow(mut run, workflow_id, run_id, signal_name, input.clone(), headers)? }
+        await_external_signal_with_handlers(scope.run_state, signal_seq)?
+    }
+    fn cancel_external_workflow(workflow_id: str, run_id: str, reason: str) fails { temporal.Failure } {
+        let cancel_seq = Shared.with_mutex(scope.run_state) { mut run => state_cancel_external_workflow(mut run, workflow_id, run_id, reason)? }
+        await_external_cancel_with_handlers(scope.run_state, cancel_seq)?
+    }
+    fn continue_as_new_values(spec: ContinueAsNewSpec) fails { temporal.Failure, temporal.PayloadError } { Workflow.continue_as_new_values(spec)? }
+    fn start_nexus_operation_values(spec: NexusOperationStartSpec) -> NexusOperationStarted fails { temporal.Failure, temporal.PayloadError } { handlers_start_nexus_operation_values(scope.run_state, spec)? }
+    fn await_nexus_operation_values(seq: u32) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } { handlers_await_nexus_operation_values(scope.run_state, seq)? }
+    fn poll_nexus_operation_values(seq: u32) -> Poll<Result<temporal.PayloadValue, temporal.Failure>> { Workflow.poll_nexus_operation_values(seq) }
+    fn cancel_nexus_operation(seq: u32) { Workflow.cancel_nexus_operation(seq) }
+    fn signal_with_start_values(spec: SignalWithStartSpec) -> temporal.WorkflowExecution fails { temporal.Failure, temporal.PayloadError } { handlers_signal_with_start_values(scope.run_state, spec)? }
+    fn log(level: LogLevel, message: str) { Workflow.log(level, message) }
+    fn current_details() -> str { Workflow.current_details() }
+    fn set_current_details(details: str) { Workflow.set_current_details(details) }
+}
+
+/// Share the typed state handle, run state handle, and [[HandlerScope]] needed to wire
+/// `{T}.Handlers` and [[EnableHandlers]] for a started stateful workflow.
+pub fn share_stateful_handles<S: Portable + std.Storable>(
+    context: RunContext<S>,
+) -> (State<S>, Shared<Mutex<RunState>>, HandlerScope) {
+    let workflow_state = context.share_state()
+    let run_state = context.share_run_state()
+    let handlers = HandlerScope { run_state: context.share_run_state() }
+    (move workflow_state, move run_state, move handlers)
+}
+
+/// Release the shared state and run-state handles returned by [[share_stateful_handles]].
+pub fn release_stateful_handles<S: Portable + std.Storable>(
+    move workflow_state: State<S>,
+    move run_state: Shared<Mutex<RunState>>,
+) {
+    State.release(move workflow_state)
+    release_run_state(move run_state)
+}
+
+/// Share, scope, and release stateful workflow handles around a `finish` callback,
+/// returning early when startup produced `.None`.
+@inline
+pub fn run_stateful<S: Portable + std.Storable>(
+    move started: Option<RunContext<S>>,
+    finish: (
+        move RunContext<S>,
+        State<S>,
+        Shared<Mutex<RunState>>,
+        move HandlerScope,
+    ) -> (),
+) {
+    let .Some(context) = move started else {
+        return
+    }
+    let (state, run_state, handlers) = share_stateful_handles(context)
+    defer release_stateful_handles(move state, move run_state)
+    finish(move context, state, run_state, move handlers)
+}

@@ -1,0 +1,758 @@
+/// Multi-activation tests for 2-phase child workflows (`start_child_workflow`,
+/// `execute_child_workflow`, `ChildWorkflowHandle<T>`, `join2`/`select2`,
+/// cancellation types, parent close policy), external workflow handles
+/// (`get_external_workflow_handle`, `signal`, `cancel`), `continue_as_new` /
+/// `continue_as_new_by_name`, dynamic workflows via `WorkflowRegistry`,
+/// built-in `"__stack_trace"` query, and replay-quiet workflow logging.
+namespace temporal.workflow
+
+priv fn cw_init_activation(
+    run_id: str,
+    workflow_type: str,
+    timestamp_ms: u64 = 1_000,
+    is_replaying: bool = false,
+    history_length: u32 = 3,
+    history_size_bytes: u64 = 128,
+    continue_as_new_suggested: bool = false,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying,
+        history_length,
+        history_size_bytes,
+        continue_as_new_suggested,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: workflow_type.clone(),
+                workflow_id: "wf-${run_id}",
+                arguments: [],
+                randomness_seed: 55,
+                headers: Map.new(),
+                namespace_name: "default",
+                task_queue: "child-tests",
+            },
+        ],
+    }
+}
+
+priv fn cw_activation(
+    run_id: str,
+    timestamp_ms: u64,
+    move jobs: Vec<temporal.activation.ActivationJob>,
+    is_replaying: bool = false,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying,
+        jobs: move jobs,
+    }
+}
+
+priv fn cw_commands(
+    completion: temporal.activation.WorkflowActivationCompletion,
+) -> Vec<temporal.activation.WorkflowCommand> {
+    match completion {
+        .Successful { commands, .. } => commands.clone(),
+        .Failed { .. } => {
+            assert false
+            []
+        },
+    }
+}
+
+priv fn cw_completed_str(commands: Vec<temporal.activation.WorkflowCommand>) -> str {
+    for cmd in commands {
+        if cmd is .CompleteWorkflowExecution { result } {
+            if (try result.to_json<str>()) is .Ok(text) {
+                return move text
+            }
+        }
+    }
+    assert false
+    ""
+}
+
+priv fn cw_fail_parts(
+    move message: str,
+    move source: str,
+    move stack_trace: str,
+    move encoded_attributes: Option<temporal.Payload>,
+    move cause: Option<Box<temporal.Failure>>,
+    move info: temporal.FailureInfo,
+) -> Outcome {
+    Outcome.Failed {
+        failure: temporal.Failure {
+            message: move message,
+            source: move source,
+            stack_trace: move stack_trace,
+            encoded_attributes: move encoded_attributes,
+            cause: move cause,
+            info: move info,
+        },
+    }
+}
+
+priv fn cw_release_logs(move logs: Shared<Mutex<Vec<str>>>) {
+    Shared.release_mutex(move logs)
+}
+
+priv layer CwLogCapture(move logs: Shared<Mutex<Vec<str>>>): std.Log {
+    defer cw_release_logs(move logs)
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+
+    fn emit(
+        level: std.log.Level,
+        _target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        let line: str = "${level.as_str()}|${msg}"
+        for f in fields {
+            if f is .Str(k, v) {
+                line.push("|${k}=${v}")
+            }
+        }
+        Shared.with_mutex(logs) { mut list => list.push(move line) }
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(
+        move open: std.log.SpanOpen,
+        _status: std.log.SpanStatus,
+        _fields: [std.log.Field],
+    ) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv fn dynamic_child_runner(move session: CarrierSession) {
+    let (st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        Workflow.Live(move st, move wake_rx, move turn_tx),
+        View.Live(move view_st),
+    } {
+        serve_driver_fn(move driver) { _args =>
+            let wf_type = info().workflow_type
+            log_info("dynamic-start:${wf_type}")
+            try {
+                let child: ChildWorkflowHandle<str> = start_child_workflow(
+                    "SubTaskWf",
+                    "payload-1",
+                    workflow_id: "sub-1",
+                )?
+                log_info("dynamic-child-started:${child.run_id()}")
+                let out = child.result()?
+                .Ok { value: "${wf_type}:${out}" }
+            } catch {
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                    .Failed {
+                        failure: temporal.Failure {
+                            message: move message,
+                            source: move source,
+                            stack_trace: move stack_trace,
+                            encoded_attributes: move encoded_attributes,
+                            cause: move cause,
+                            info: move info,
+                        },
+                    },
+            }
+        }
+    }
+}
+
+test "2-phase child workflow populates execution run_id before completion and supports signal" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let child_ref: temporal.WorkflowRef<str, str> = temporal.WorkflowRef.new("ChildOrderWf")
+                                let sig_ref: temporal.SignalRef<str> = temporal.SignalRef.new("approve")
+                                let handle = start_child_workflow(
+                                    child_ref,
+                                    "req-1",
+                                    task_queue: "child-q",
+                                    parent_close_policy: .Abandon,
+                                    memo: [temporal.memo_set("origin", "parent")],
+                                    priority: Priority { priority_key: 3, fairness_key: "gold", fairness_weight: 2.0 },
+                                )?
+                                // Phase 1 completed: workflow_id (auto-UUID) and run_id are immediately available!
+                                assert handle.workflow_id().len() == 36
+                                assert handle.run_id() == "child-run-99"
+                                assert handle.first_execution_run_id() == "child-run-99"
+                                assert handle.execution().run_id == "child-run-99"
+                                assert !handle.is_ready()
+
+                                handle.signal(sig_ref, "go")?
+                                let res = handle.result()?
+                                assert handle.is_ready()
+                                Outcome.completed("${handle.run_id()}:${res}")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    cw_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            // Turn 1: schedules StartChildWorkflowExecution with Abandon policy, auto-UUID, memo, priority.
+            let c1 = cw_commands(engine.activate(cw_init_activation("cw-2phase", "ParentWf")))
+            assert c1.len() == 1
+            let assigned_wf_id = match c1[0] {
+                .StartChildWorkflowExecution {
+                    seq: 1,
+                    workflow_id,
+                    workflow_type: "ChildOrderWf",
+                    task_queue: "child-q",
+                    parent_close_policy: .Abandon,
+                    priority,
+                    ..
+                } => {
+                    assert workflow_id.len() == 36
+                    assert priority.priority_key == 3
+                    assert priority.fairness_key == "gold"
+                    workflow_id.clone()
+                },
+                _ => { assert false; "" },
+            }
+
+            // Turn 2: Phase 1 ResolveChildWorkflowExecutionStart -> handle returned -> emits child signal!
+            let c2 = cw_commands(engine.activate(cw_activation(
+                "cw-2phase",
+                2_000,
+                [.ResolveChildWorkflowExecutionStart {
+                    seq: 1,
+                    status: .Succeeded { run_id: "child-run-99" },
+                }],
+            )))
+            assert !engine.is_finished()
+            assert c2.len() == 1
+            assert c2[0] is .SignalExternalWorkflowExecution {
+                seq: 1,
+                signal_name: "approve",
+                ..
+            }
+            match c2[0] {
+                .SignalExternalWorkflowExecution { child_workflow_id, .. } => {
+                    assert child_workflow_id == assigned_wf_id
+                },
+                _ => assert false,
+            }
+
+            // Turn 3: Signal acknowledged -> parent parks on handle.result().
+            let c3 = cw_commands(engine.activate(cw_activation(
+                "cw-2phase",
+                3_000,
+                [.ResolveSignalExternalWorkflow { seq: 1, failure: .None }],
+            )))
+            assert c3.is_empty()
+            assert !engine.is_finished()
+
+            // Turn 4: Phase 2 ResolveChildWorkflowExecution -> parent completes!
+            let c4 = cw_commands(engine.activate(cw_activation(
+                "cw-2phase",
+                4_000,
+                [.ResolveChildWorkflowExecution {
+                    seq: 1,
+                    result: .Completed { result: temporal.Payload.from_json("child-ok") },
+                }],
+            )))
+            assert engine.is_finished()
+            assert cw_completed_str(c4) == "child-run-99:child-ok"
+        }
+    }
+}
+
+test "child workflow start failure and execute_child_workflow failure propagate typed Failures" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let start_failed = try {
+                                    let _: ChildWorkflowHandle<str> = start_child_workflow(
+                                        "ChildWf",
+                                        "dup",
+                                        workflow_id: "dup-id",
+                                    )?
+                                    false
+                                } catch {
+                                    temporal.Failure { message, info: .Application { error_type, .. }, .. } =>
+                                        error_type == "StartChildWorkflowFailed" && message.contains("WorkflowAlreadyExists"),
+                                    _ => ?,
+                                }
+                                assert start_failed
+
+                                let _: str = execute_child_workflow("ChildWf", "fail-me", workflow_id: "child-2")?
+                                Outcome.completed("unreachable")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    cw_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = cw_commands(engine.activate(cw_init_activation("cw-fail", "ParentFailWf")))
+            assert c1.len() == 1
+
+            // Child 1 fails Phase 1 with WorkflowAlreadyExists -> caught -> starts Child 2!
+            let c2 = cw_commands(engine.activate(cw_activation(
+                "cw-fail",
+                2_000,
+                [.ResolveChildWorkflowExecutionStart {
+                    seq: 1,
+                    status: .Failed {
+                        workflow_id: "dup-id",
+                        workflow_type: "ChildWf",
+                        cause: .WorkflowAlreadyExists,
+                    },
+                }],
+            )))
+            assert c2.len() == 1
+            assert c2[0] is .StartChildWorkflowExecution { seq: 2, workflow_id: "child-2", .. }
+
+            // Child 2 starts, then fails Phase 2 -> propagates FailWorkflowExecution!
+            let c3 = cw_commands(engine.activate(cw_activation(
+                "cw-fail",
+                3_000,
+                [.ResolveChildWorkflowExecutionStart { seq: 2, status: .Succeeded { run_id: "r-2" } }],
+            )))
+            assert c3.is_empty()
+
+            let c4 = cw_commands(engine.activate(cw_activation(
+                "cw-fail",
+                4_000,
+                [.ResolveChildWorkflowExecution {
+                    seq: 2,
+                    result: .Failed { failure: temporal.Failure.non_retryable("child crashed", "ChildBoom") },
+                }],
+            )))
+            assert engine.is_finished()
+            assert c4.len() == 1
+            assert c4[0] is .FailWorkflowExecution { .. }
+        }
+    }
+}
+
+test "ChildWorkflowHandle supports Abandon/WaitCancellationCompleted cancel and join2/select2" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                // 1) Abandon child resolves locally on cancel without emitting CancelChildWorkflowExecution.
+                                let abandoned: ChildWorkflowHandle<str> = start_child_workflow(
+                                    "ChildWf",
+                                    "a",
+                                    workflow_id: "c-abandon",
+                                    cancellation_type: .Abandon,
+                                )?
+                                abandoned.cancel("drop-local")
+                                assert abandoned.is_ready()
+
+                                // 2) WaitCancellationCompleted child raced in select2 against deadline timer.
+                                let slow: ChildWorkflowHandle<str> = start_child_workflow(
+                                    "ChildWf",
+                                    "b",
+                                    workflow_id: "c-slow",
+                                    cancellation_type: .WaitCancellationCompleted,
+                                )?
+                                let deadline = start_timer(std.time.seconds(5))
+                                let raced = match select2(slow, deadline)? {
+                                    .First(v) => "child:${v}",
+                                    .Second(()) => {
+                                        slow.cancel("timed-out")
+                                        "deadline"
+                                    },
+                                }
+
+                                // 3) Child workflow joined in parallel with a timer via join2.
+                                let fast: ChildWorkflowHandle<str> = start_child_workflow(
+                                    "ChildWf",
+                                    "c",
+                                    workflow_id: "c-fast",
+                                )?
+                                let t2 = start_timer(std.time.seconds(2))
+                                let (fast_val, _) = join2(fast, t2)?
+                                Outcome.completed("${raced}|${fast_val}")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    cw_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = cw_commands(engine.activate(cw_init_activation("cw-comb", "CombWf")))
+            assert c1.len() == 1
+            assert c1[0] is .StartChildWorkflowExecution { seq: 1, cancellation_type: .Abandon, .. }
+
+            // Resolve child 1 start -> abandoned locally (NO CancelChildWorkflowExecution!) -> starts child 2.
+            let c2 = cw_commands(engine.activate(cw_activation(
+                "cw-comb",
+                2_000,
+                [.ResolveChildWorkflowExecutionStart { seq: 1, status: .Succeeded { run_id: "r1" } }],
+            )))
+            assert c2.len() == 1
+            assert c2[0] is .StartChildWorkflowExecution { seq: 2, .. }
+
+            // Resolve child 2 start -> starts deadline timer seq 1 -> parks in select2.
+            let c3 = cw_commands(engine.activate(cw_activation(
+                "cw-comb",
+                3_000,
+                [.ResolveChildWorkflowExecutionStart { seq: 2, status: .Succeeded { run_id: "r2" } }],
+            )))
+            assert c3.len() == 1
+            assert c3[0] is .StartTimer { seq: 1, .. }
+
+            // Fire timer 1 -> select2 picks Second -> emits CancelChildWorkflowExecution(seq 2) + starts child 3!
+            let c4 = cw_commands(engine.activate(cw_activation("cw-comb", 8_000, [.FireTimer { seq: 1 }])))
+            assert c4.len() == 2
+            assert c4[0] is .CancelChildWorkflowExecution { child_workflow_seq: 2, reason: "timed-out" }
+            assert c4[1] is .StartChildWorkflowExecution { seq: 3, .. }
+
+            // Resolve child 3 start -> starts timer 2 -> parks in join2.
+            let c5 = cw_commands(engine.activate(cw_activation(
+                "cw-comb",
+                9_000,
+                [.ResolveChildWorkflowExecutionStart { seq: 3, status: .Succeeded { run_id: "r3" } }],
+            )))
+            assert c5.len() == 1
+            assert c5[0] is .StartTimer { seq: 2, .. }
+
+            // Resolve child 3 + fire timer 2 -> join2 completes!
+            let c6 = cw_commands(engine.activate(cw_activation(
+                "cw-comb",
+                11_000,
+                [
+                    .ResolveChildWorkflowExecution {
+                        seq: 3,
+                        result: .Completed { result: temporal.Payload.from_json("joined-ok") },
+                    },
+                    .FireTimer { seq: 2 },
+                ],
+            )))
+            assert engine.is_finished()
+            assert cw_completed_str(c6) == "deadline|joined-ok"
+        }
+    }
+}
+
+test "ExternalWorkflowHandle supports signal, cancel, and error propagation" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                            try {
+                                let ext = get_external_workflow_handle("ext-wf-1", "ext-run-1")
+                                assert ext.workflow_id() == "ext-wf-1"
+                                assert ext.run_id() == "ext-run-1"
+                                assert ext.execution() == ChildWorkflowExecution {
+                                    workflow_id: "ext-wf-1",
+                                    run_id: "ext-run-1",
+                                }
+                                ext.signal("notify", "hello-ext")?
+
+                                let cancel_failed = try {
+                                    ext.cancel("stop-ext")?
+                                    false
+                                } catch {
+                                    temporal.Failure { info: .Application { error_type, .. }, .. } =>
+                                        error_type == "ExternalWorkflowNotFound",
+                                    _ => ?,
+                                }
+                                assert cancel_failed
+                                Outcome.completed("ext-ok")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    cw_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let c1 = cw_commands(engine.activate(cw_init_activation("ext-run", "ExtWf")))
+            assert c1.len() == 1
+            assert c1[0] is .SignalExternalWorkflowExecution {
+                seq: 1,
+                workflow_id: "ext-wf-1",
+                run_id: "ext-run-1",
+                signal_name: "notify",
+                ..
+            }
+
+            let c2 = cw_commands(engine.activate(cw_activation(
+                "ext-run",
+                2_000,
+                [.ResolveSignalExternalWorkflow { seq: 1, failure: .None }],
+            )))
+            assert c2.len() == 1
+            assert c2[0] is .CancelExternalWorkflowExecution {
+                seq: 1,
+                workflow_id: "ext-wf-1",
+                run_id: "ext-run-1",
+                reason: "stop-ext",
+            }
+
+            let c3 = cw_commands(engine.activate(cw_activation(
+                "ext-run",
+                3_000,
+                [.ResolveRequestCancelExternalWorkflow {
+                    seq: 1,
+                    failure: .Some(temporal.Failure.non_retryable("missing", "ExternalWorkflowNotFound")),
+                }],
+            )))
+            assert engine.is_finished()
+            assert cw_completed_str(c3) == "ext-ok"
+        }
+    }
+}
+
+test "continue_as_new and continue_as_new_by_name emit ContinueAsNewWorkflowExecution" {
+    provide { temporal.DataServices, std.tasks.PoolTasks } {
+        // Case 1: same workflow type via continue_as_new when server suggests continue-as-new.
+        {
+            let (engine, handoff) = Engine.new()
+            defer Engine.close(move engine)
+            defer release_carrier_handoff(move handoff)
+
+            scope {
+                let task = fork {
+                    if try { take_carrier(handoff)? } is .Ok(session) {
+                        let (state, wake_rx, turn_tx, driver) = session.split()
+                        defer CarrierDriver.release(move driver)
+                        if driver.await_initialize() {
+                            let view_state = driver.share_state()
+                            let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                                try {
+                                    let wf_info = info()
+                                    assert wf_info.is_continue_as_new_suggested
+                                    assert wf_info.history_length == 10_500
+                                    assert wf_info.history_size_bytes == 20_000_000
+                                    let tag_key = temporal.SearchAttributeKey.for_keyword("Stage")
+                                    let res: str = continue_as_new(
+                                        "page-2",
+                                        memo: [temporal.memo_set("cursor", "p2")],
+                                        search_attributes: [tag_key.value_set("cont")],
+                                    )?
+                                    Outcome.completed(res)
+                                } catch {
+                                    temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                        cw_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                                }
+                            }
+                            driver.finish(move outcome)
+                        } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                    }
+                }
+                defer std.tasks.Task.join_ok(move task)
+
+                let c1 = cw_commands(engine.activate(cw_init_activation(
+                    "can-same",
+                    "PaginatedWf",
+                    1_000,
+                    false,
+                    10_500,
+                    20_000_000,
+                    true,
+                )))
+                assert engine.is_finished()
+                assert c1.len() == 1
+                match c1[0] {
+                    .ContinueAsNewWorkflowExecution { workflow_type, arguments, memo, search_attributes, .. } => {
+                        assert workflow_type == "PaginatedWf"
+                        assert arguments.len() == 1
+                        assert memo.contains("cursor")
+                        assert search_attributes.contains("Stage")
+                    },
+                    _ => assert false,
+                }
+            }
+        }
+
+        // Case 2: different workflow type via continue_as_new_by_name.
+        {
+            let (engine, handoff) = Engine.new()
+            defer Engine.close(move engine)
+            defer release_carrier_handoff(move handoff)
+
+            scope {
+                let task = fork {
+                    if try { take_carrier(handoff)? } is .Ok(session) {
+                        let (state, wake_rx, turn_tx, driver) = session.split()
+                        defer CarrierDriver.release(move driver)
+                        if driver.await_initialize() {
+                            let view_state = driver.share_state()
+                            let outcome = provide { Workflow.Live(move state, move wake_rx, move turn_tx), View.Live(move view_state) } {
+                                try {
+                                    let res: str = continue_as_new_by_name(
+                                        "NextStageWf",
+                                        "handoff-42",
+                                        task_queue: "stage-2-q",
+                                    )?
+                                    Outcome.completed(res)
+                                } catch {
+                                    temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                        cw_fail_parts(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                                }
+                            }
+                            driver.finish(move outcome)
+                        } else { release_live_parts(move state, move wake_rx, move turn_tx) }
+                    }
+                }
+                defer std.tasks.Task.join_ok(move task)
+
+                let c1 = cw_commands(engine.activate(cw_init_activation("can-name", "Stage1Wf")))
+                assert engine.is_finished()
+                assert c1.len() == 1
+                assert c1[0] is .ContinueAsNewWorkflowExecution {
+                    workflow_type: "NextStageWf",
+                    task_queue: "stage-2-q",
+                    ..
+                }
+            }
+        }
+    }
+}
+
+test "dynamic WorkflowRegistry dispatch, built-in __stack_trace query, and replay-quiet logging" {
+    let logs = Shared.new_mutex<Vec<str>>([])
+    let logs_cap = logs.share()
+    defer Shared.release_mutex(move logs)
+
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        CwLogCapture(move logs_cap),
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                let registry = temporal.WorkflowRegistry.new().register_dynamic(dynamic_child_runner)
+                assert registry.has_dynamic()
+                assert !registry.has_workflow("UnregisteredDynamicWf")
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    assert registry.dispatch("UnregisteredDynamicWf", move session)
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            // Turn 1 (replaying=true): log_info suppressed while starting child workflow.
+            let c1 = cw_commands(engine.activate(cw_init_activation(
+                "dyn-run",
+                "UnregisteredDynamicWf",
+                1_000,
+                true,
+            )))
+            assert c1.len() == 1
+            assert c1[0] is .StartChildWorkflowExecution { seq: 1, workflow_id: "sub-1", .. }
+            assert Shared.with_mutex(logs) { mut list => list.is_empty() }
+
+            // Turn 2 (replaying=false): child starts, live log emitted, __stack_trace query succeeds!
+            let c2 = cw_commands(engine.activate(cw_activation(
+                "dyn-run",
+                2_000,
+                [
+                    .ResolveChildWorkflowExecutionStart { seq: 1, status: .Succeeded { run_id: "sub-r1" } },
+                    .QueryWorkflow { query_id: "q-st", query_type: "__stack_trace", arguments: [] },
+                ],
+                false,
+            )))
+            assert !engine.is_finished()
+            assert c2.len() == 1
+            match c2[0] {
+                .RespondToQuery { query_id: "q-st", result: .Succeeded { response } } => {
+                    let trace = response.to_json<str>()?
+                    assert trace.contains("UnregisteredDynamicWf")
+                },
+                _ => assert false,
+            }
+            let captured = Shared.with_mutex(logs) { mut list => list.clone() }
+            assert captured.len() == 1
+            assert captured[0].contains("dynamic-child-started:sub-r1")
+            assert captured[0].contains("workflow_id=wf-dyn-run")
+
+            // Turn 3: child resolves -> dynamic workflow completes!
+            let c3 = cw_commands(engine.activate(cw_activation(
+                "dyn-run",
+                3_000,
+                [.ResolveChildWorkflowExecution {
+                    seq: 1,
+                    result: .Completed { result: temporal.Payload.from_json("sub-done") },
+                }],
+            )))
+            assert engine.is_finished()
+            assert cw_completed_str(c3) == "UnregisteredDynamicWf:sub-done"
+        }
+    }
+}

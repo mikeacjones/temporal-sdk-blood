@@ -1,0 +1,503 @@
+/// Deterministic workflow synchronization primitives (`Lock`, `Semaphore`, `Queue<T>`,
+/// and `SignalChannel<T>`) built over `wait_condition` and `Workflow` signal buffers.
+///
+/// All primitives are pure (`caps: []`), declare ONLY `needs { temporal.workflow.Workflow }`
+/// on blocking operations, and preserve deterministic FIFO ordering across activations.
+/// Type names omit the `Workflow` prefix (`temporal.workflow.Lock`, `Semaphore`, `Queue`)
+/// to honor Blood's `lex_stutter_type` Lexicon rule (matching `temporal.workflow.Info`
+/// and `temporal.workflow.View`), and `Lock` avoids shadowing Blood's prelude
+/// `std.sync.Mutex<T>`.
+namespace temporal.workflow
+
+priv fn remove_waiter(mut waiters: Vec<u64>, ticket: u64) {
+    let kept: Vec<u64> = Vec.with_capacity(waiters.len())
+    for entry in waiters {
+        if entry != ticket {
+            kept.push(entry)
+        }
+    }
+    waiters = move kept
+}
+
+priv fn is_front_waiter(waiters: Vec<u64>, ticket: u64) -> bool {
+    match waiters.get_cloned(0) {
+        .Some(front) => front == ticket,
+        .None => true,
+    }
+}
+
+// ============================================================================
+// Deterministic Workflow Lock (Mutex)
+// ============================================================================
+
+/// Deterministic FIFO mutual-exclusion lock for workflow execution.
+///
+/// Non-blocking inspection (`try_lock`, `unlock`, `is_locked`) is pure; blocking
+/// acquisition (`lock`, `lock_timeout`, `with_lock`) parks deterministically via
+/// [[wait_condition]] / [[wait_condition_timeout]].
+pub struct Lock {
+    priv locked: bool
+    priv waiters: Vec<u64>
+    priv next_ticket: u64
+}
+
+/// Construct an unlocked workflow [[Lock]].
+pub fn Lock.new() -> Lock {
+    Lock {
+        locked: false,
+        waiters: [],
+        next_ticket: 0,
+    }
+}
+
+/// Return whether `lock` is currently held.
+pub fn Lock.is_locked(lock: Lock) -> bool {
+    lock.locked
+}
+
+/// Attempt to acquire `lock` immediately without parking.
+///
+/// Returns `true` if the lock was acquired, or `false` if already held or contended.
+pub fn Lock.try_lock(mut lock: Lock) -> bool {
+    if !lock.locked && lock.waiters.is_empty() {
+        lock.locked = true
+        true
+    } else {
+        false
+    }
+}
+
+/// Acquire `lock`, parking via [[wait_condition]] in deterministic FIFO order until
+/// unlocked. Removes the waiter ticket cleanly on cancellation.
+pub fn Lock.lock(mut lock: Lock) needs { Workflow } fails { temporal.Failure } {
+    if !lock.locked && lock.waiters.is_empty() {
+        lock.locked = true
+        return
+    }
+    let ticket = lock.next_ticket
+    lock.next_ticket += 1
+    lock.waiters.push(ticket)
+    let acquired = false
+    errdefer {
+        if !acquired {
+            remove_waiter(mut lock.waiters, ticket)
+        }
+    }
+    wait_condition { => !lock.locked && is_front_waiter(lock.waiters, ticket) }?
+    remove_waiter(mut lock.waiters, ticket)
+    lock.locked = true
+    acquired = true
+}
+
+/// Attempt to acquire `lock` within `timeout`, returning `true` if acquired or
+/// `false` if `timeout` expired first.
+pub fn Lock.lock_timeout(
+    mut lock: Lock,
+    timeout: std.time.Duration,
+) -> bool
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    if timeout.ns < 0 {
+        fail temporal.Failure.non_retryable(
+            "lock lock_timeout duration must be non-negative",
+            "InvalidTimeout",
+        )
+    }
+    if !lock.locked && lock.waiters.is_empty() {
+        lock.locked = true
+        return true
+    }
+    let ticket = lock.next_ticket
+    lock.next_ticket += 1
+    lock.waiters.push(ticket)
+    let acquired = false
+    errdefer {
+        if !acquired {
+            remove_waiter(mut lock.waiters, ticket)
+        }
+    }
+    let ready = wait_condition_timeout(timeout) { =>
+        !lock.locked && is_front_waiter(lock.waiters, ticket)
+    }?
+    remove_waiter(mut lock.waiters, ticket)
+    if !ready {
+        return false
+    }
+    lock.locked = true
+    acquired = true
+    true
+}
+
+/// Release `lock`, allowing the next deterministic FIFO waiter to proceed.
+pub fn Lock.unlock(mut lock: Lock) {
+    lock.locked = false
+}
+
+/// Acquire `lock`, execute `body`, and release `lock` via `defer` on both normal
+/// return and error propagation.
+pub fn Lock.with_lock<R: ?Discard>(
+    mut lock: Lock,
+    body: () -> R fails E,
+) -> R
+    needs { Workflow }
+    fails { temporal.Failure, E }
+{
+    lock.lock()?
+    defer lock.unlock()
+    body()?
+}
+
+// ============================================================================
+// Deterministic Workflow Semaphore
+// ============================================================================
+
+/// Deterministic counting semaphore with FIFO waiter ordering for bounding concurrency
+/// inside a workflow.
+pub struct Semaphore {
+    priv available: u64
+    priv waiters: Vec<u64>
+    priv next_ticket: u64
+}
+
+/// Construct a workflow [[Semaphore]] initialized with `permits` available permits.
+pub fn Semaphore.new(permits: u64) -> Semaphore {
+    Semaphore {
+        available: permits,
+        waiters: [],
+        next_ticket: 0,
+    }
+}
+
+/// Return the number of currently available permits.
+pub fn Semaphore.available_permits(semaphore: Semaphore) -> u64 {
+    semaphore.available
+}
+
+/// Attempt to acquire a single permit immediately without parking.
+pub fn Semaphore.try_acquire(mut semaphore: Semaphore) -> bool {
+    semaphore.try_acquire_many(1)
+}
+
+/// Attempt to acquire `permits` permits immediately without parking.
+pub fn Semaphore.try_acquire_many(mut semaphore: Semaphore, permits: u64) -> bool {
+    if permits == 0 {
+        return true
+    }
+    if semaphore.available >= permits && semaphore.waiters.is_empty() {
+        semaphore.available -= permits
+        true
+    } else {
+        false
+    }
+}
+
+/// Acquire a single permit, parking via [[wait_condition]] in FIFO order until
+/// a permit becomes available.
+pub fn Semaphore.acquire(mut semaphore: Semaphore) needs { Workflow } fails { temporal.Failure } {
+    semaphore.acquire_many(1)?
+}
+
+/// Acquire `permits` permits atomically, parking via [[wait_condition]] in FIFO order
+/// until enough permits are available.
+pub fn Semaphore.acquire_many(
+    mut semaphore: Semaphore,
+    permits: u64,
+) needs { Workflow } fails { temporal.Failure } {
+    if permits == 0 {
+        return
+    }
+    if semaphore.available >= permits && semaphore.waiters.is_empty() {
+        semaphore.available -= permits
+        return
+    }
+    let ticket = semaphore.next_ticket
+    semaphore.next_ticket += 1
+    semaphore.waiters.push(ticket)
+    let acquired = false
+    errdefer {
+        if !acquired {
+            remove_waiter(mut semaphore.waiters, ticket)
+        }
+    }
+    wait_condition { =>
+        semaphore.available >= permits && is_front_waiter(semaphore.waiters, ticket)
+    }?
+    remove_waiter(mut semaphore.waiters, ticket)
+    semaphore.available -= permits
+    acquired = true
+}
+
+/// Attempt to acquire a single permit within `timeout`, returning `true` if acquired
+/// or `false` if `timeout` expired first.
+pub fn Semaphore.acquire_timeout(
+    mut semaphore: Semaphore,
+    timeout: std.time.Duration,
+) -> bool
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    if timeout.ns < 0 {
+        fail temporal.Failure.non_retryable(
+            "semaphore acquire_timeout duration must be non-negative",
+            "InvalidTimeout",
+        )
+    }
+    if semaphore.available >= 1 && semaphore.waiters.is_empty() {
+        semaphore.available -= 1
+        return true
+    }
+    let ticket = semaphore.next_ticket
+    semaphore.next_ticket += 1
+    semaphore.waiters.push(ticket)
+    let acquired = false
+    errdefer {
+        if !acquired {
+            remove_waiter(mut semaphore.waiters, ticket)
+        }
+    }
+    let ready = wait_condition_timeout(timeout) { =>
+        semaphore.available >= 1 && is_front_waiter(semaphore.waiters, ticket)
+    }?
+    remove_waiter(mut semaphore.waiters, ticket)
+    if !ready {
+        return false
+    }
+    semaphore.available -= 1
+    acquired = true
+    true
+}
+
+/// Release one permit back to `semaphore`.
+pub fn Semaphore.release(mut semaphore: Semaphore) {
+    semaphore.release_many(1)
+}
+
+/// Release `permits` permits back to `semaphore`.
+pub fn Semaphore.release_many(mut semaphore: Semaphore, permits: u64) {
+    semaphore.available += permits
+}
+
+/// Acquire one permit, run `body`, and release the permit via `defer` on exit.
+pub fn Semaphore.with_permit<R: ?Discard>(
+    mut semaphore: Semaphore,
+    body: () -> R fails E,
+) -> R
+    needs { Workflow }
+    fails { temporal.Failure, E }
+{
+    semaphore.acquire()?
+    defer semaphore.release()
+    body()?
+}
+
+// ============================================================================
+// Deterministic Workflow FIFO Queue
+// ============================================================================
+
+/// Deterministic unbounded amortized-O(1) FIFO queue for workflow coordination.
+pub struct Queue<T> {
+    priv inbox: Vec<T>
+    priv outbox: Vec<T>
+}
+
+/// Construct an empty workflow [[Queue]].
+pub fn Queue.new<T>() -> Queue<T> {
+    Queue {
+        inbox: [],
+        outbox: [],
+    }
+}
+
+/// Push `item` onto the back of `queue` without blocking.
+pub fn Queue.push<T>(mut queue: Queue<T>, move item: T) {
+    queue.inbox.push(move item)
+}
+
+/// Attempt to pop the oldest item from `queue` immediately without parking.
+pub fn Queue.try_pop<T>(mut queue: Queue<T>) -> Option<T> {
+    if queue.outbox.is_empty() {
+        while !queue.inbox.is_empty() {
+            if (try queue.inbox.pop()).ok() is .Some(item) {
+                queue.outbox.push(move item)
+            }
+        }
+    }
+    (try queue.outbox.pop()).ok()
+}
+
+/// Pop the oldest item from `queue`, parking via [[wait_condition]] until an item
+/// becomes available.
+pub fn Queue.pop<T>(mut queue: Queue<T>) -> T needs { Workflow } fails { temporal.Failure } {
+    loop {
+        if queue.try_pop() is .Some(item) {
+            return move item
+        }
+        wait_condition { => !queue.is_empty() }?
+    }
+}
+
+/// Pop the oldest item from `queue` within `timeout`, returning `.None` if `timeout`
+/// elapses while `queue` remains empty.
+pub fn Queue.pop_timeout<T>(
+    mut queue: Queue<T>,
+    timeout: std.time.Duration,
+) -> Option<T>
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    if timeout.ns < 0 {
+        fail temporal.Failure.non_retryable(
+            "queue pop_timeout duration must be non-negative",
+            "InvalidTimeout",
+        )
+    }
+    if queue.try_pop() is .Some(item) {
+        return .Some(move item)
+    }
+    let ready = wait_condition_timeout(timeout) { => !queue.is_empty() }?
+    if !ready {
+        return .None
+    }
+    queue.try_pop()
+}
+
+/// Return the number of items currently buffered in `queue`.
+pub fn Queue.len<T>(queue: Queue<T>) -> u64 {
+    queue.inbox.len() + queue.outbox.len()
+}
+
+/// Return whether `queue` currently holds zero items.
+pub fn Queue.is_empty<T>(queue: Queue<T>) -> bool {
+    queue.inbox.is_empty() && queue.outbox.is_empty()
+}
+
+// ============================================================================
+// Typed Workflow Signal Channel
+// ============================================================================
+
+/// Typed FIFO receiver reading incoming Temporal signals for `signal_name` directly
+/// from the active workflow runtime's deterministic signal buffer.
+///
+/// Implements [[DurableHandle]] so a `SignalChannel<T>` can also be passed directly
+/// into biased [[select2]], [[select_any]], [[join2]], and [[join_all]].
+@derive(Eq, Hash, Show)
+pub struct SignalChannel<T: temporal.Data> {
+    priv signal_name: str
+}
+
+/// Construct a [[SignalChannel]] bound to `signal_name`.
+pub fn SignalChannel.new<T: temporal.Data>(signal_name: str) -> SignalChannel<T> {
+    SignalChannel { signal_name: signal_name.clone() }
+}
+
+/// Construct a [[SignalChannel]] bound to a typed [[temporal.SignalRef]].
+pub fn SignalChannel.from_ref<T: temporal.Data>(
+    signal: temporal.SignalRef<T>,
+) -> SignalChannel<T> {
+    SignalChannel { signal_name: signal.name.clone() }
+}
+
+/// Construct a [[SignalChannel]] from either a typed [[temporal.SignalRef]] or a `str`
+/// signal name via [[temporal.SignalTarget]].
+pub fn signal_channel<T: temporal.Data, S: temporal.SignalTarget<T>>(
+    target: S,
+) -> SignalChannel<T> {
+    SignalChannel { signal_name: temporal.SignalTarget.signal_name<S>(target) }
+}
+
+/// Return the signal name observed by `channel`.
+pub fn SignalChannel.name<T: temporal.Data>(channel: SignalChannel<T>) -> str {
+    channel.signal_name.clone()
+}
+
+/// Attempt to pop and decode the next buffered signal without parking.
+pub fn SignalChannel.try_receive<T: temporal.Data>(
+    channel: SignalChannel<T>,
+) -> Option<T>
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    let .Some(values) = Workflow.try_pop_signal_values(channel.signal_name) else {
+        return .None
+    }
+    .Some(decode_workflow_values<T>(values)?)
+}
+
+/// Receive and decode the next signal, waiting for activation progress
+/// after an unsuccessful receive.
+pub fn SignalChannel.receive<T: temporal.Data>(
+    channel: SignalChannel<T>,
+) -> T
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    loop {
+        if channel.try_receive()? is .Some(value) {
+            return move value
+        }
+        if Workflow.is_canceled() {
+            fail active_canceled_failure()
+        }
+        Workflow.wait_for_activation_progress()?
+    }
+}
+
+/// Receive and decode the next signal within `timeout`, returning `.None` if `timeout`
+/// elapses before a signal arrives.
+pub fn SignalChannel.receive_timeout<T: temporal.Data>(
+    channel: SignalChannel<T>,
+    timeout: std.time.Duration,
+) -> Option<T>
+    needs { Workflow }
+    fails { temporal.Failure }
+{
+    if timeout.ns < 0 {
+        fail temporal.Failure.non_retryable(
+            "signal receive_timeout duration must be non-negative",
+            "InvalidTimeout",
+        )
+    }
+    if channel.try_receive()? is .Some(value) {
+        return .Some(move value)
+    }
+    let ready = wait_condition_timeout(timeout) { =>
+        Workflow.pending_signal_count(channel.signal_name) > 0
+    }?
+    if !ready {
+        return .None
+    }
+    channel.try_receive()?
+}
+
+/// Return the number of buffered incoming signals currently waiting on `channel`.
+pub fn SignalChannel.len<T: temporal.Data>(channel: SignalChannel<T>) -> u64 needs { Workflow } {
+    Workflow.pending_signal_count(channel.signal_name)
+}
+
+/// Return whether zero incoming signals are currently buffered on `channel`.
+pub fn SignalChannel.is_empty<T: temporal.Data>(
+    channel: SignalChannel<T>,
+) -> bool needs { Workflow } {
+    Workflow.pending_signal_count(channel.signal_name) == 0
+}
+
+impl<T: temporal.Data> DurableHandle<T> for SignalChannel<T> {
+    fn handle_kind(handle: SignalChannel<T>) -> DurableHandleKind {
+        .Signal { name: handle.signal_name.clone() }
+    }
+
+    fn decode_value(
+        _handle: SignalChannel<T>,
+        value: temporal.PayloadValue,
+    ) -> T fails { temporal.PayloadError } {
+        T.from_payload_value(value)?
+    }
+
+    fn decode_values(
+        _handle: SignalChannel<T>,
+        values: Vec<temporal.PayloadValue>,
+    ) -> T fails { temporal.PayloadError } {
+        T.from_payload_values(values)?
+    }
+}

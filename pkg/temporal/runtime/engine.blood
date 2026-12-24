@@ -1,0 +1,630 @@
+/// ADR-0003 Parked Sticky Carrier Runtime (`Engine`) with single-turn
+/// `std.sync.Channel` activation handoff, carrier-limit clamping, clean
+/// `RemoveFromCache` eviction (0 commands emitted), and ADR-0005 two-tier
+/// workflow-vs-task failure routing.
+///
+/// Pure Blood (`caps: []`, zero FFI). `std.tasks.PoolTasks` (or another `Tasks` layer)
+/// is provided at the Worker or test boundary.
+namespace temporal.workflow
+
+/// Auto-clamp a requested `max_cached_workflows` below `carrier_limit` (typically
+/// `std.tasks.Tasks.carrier_limit()` at the Worker boundary), reserving half the
+/// carrier pool (minimum 1 slot) for activity workers and pollers.
+pub fn clamp_max_cached_workflows(requested: u64, carrier_limit: u64) -> u64 {
+    let budget = if carrier_limit <= 2 { 1u64 } else { carrier_limit / 2 }
+    if requested == 0 || requested > budget {
+        budget
+    } else {
+        requested
+    }
+}
+
+/// Linear activation-loop engine driving one parked workflow carrier run.
+pub linear struct Engine {
+    priv state: Shared<Mutex<RunState>>
+    priv init_tx: std.sync.Sink<CarrierWake>
+    priv wake_tx: std.sync.Sink<CarrierWake>
+    priv turn_rx: std.sync.Channel<CarrierTurn>
+    priv carrier_started: bool
+    priv finished: bool
+    priv codec_contexts: EngineCodecContexts
+}
+
+/// Create an `(Engine, std.sync.Channel<CarrierSession>)` pair for one workflow run.
+pub fn Engine.new(
+    config: EngineConfig = EngineConfig.default(),
+) -> (Engine, std.sync.Channel<CarrierSession>) {
+    let init_ch = std.sync.Channel.new<CarrierWake>(1)
+    let wake_ch = std.sync.Channel.new<CarrierWake>(1)
+    let turn_ch = std.sync.Channel.new<CarrierTurn>(1)
+
+    let init_tx = init_ch.sink()
+    let wake_tx = wake_ch.sink()
+    let turn_tx_wf = turn_ch.sink()
+    let turn_tx_driver = turn_tx_wf.share()
+
+    let state = Shared.new_mutex(RunState.new(config))
+    let state_wf = state.share()
+    let state_driver = state.share()
+
+    let session = CarrierSession {
+        state: move state_wf,
+        wake_rx: move wake_ch,
+        turn_tx: move turn_tx_wf,
+        driver: CarrierDriver {
+            state: move state_driver,
+            init_rx: move init_ch,
+            turn_tx: move turn_tx_driver,
+        },
+    }
+
+    let handoff = std.sync.Channel.new<CarrierSession>(1)
+    match handoff.send(move session) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => CarrierSession.release(move item),
+        .Err(.Full { item }) => CarrierSession.release(move item),
+    }
+
+    (
+        Engine {
+            state: move state,
+            init_tx: move init_tx,
+            wake_tx: move wake_tx,
+            turn_rx: move turn_ch,
+            carrier_started: false,
+            finished: false,
+            codec_contexts: new_engine_codec_contexts(),
+        },
+        move handoff,
+    )
+}
+
+/// Return whether this workflow run has reached a terminal or evicted state.
+pub fn Engine.is_finished(engine: Engine) -> bool {
+    engine.finished
+}
+
+/// Close activation channels (waking any parked carrier to exit cleanly) and
+/// release all linear resources owned by `engine`.
+pub fn Engine.close(move engine: Engine) {
+    let Engine { state, init_tx, wake_tx, turn_rx, .. } = move engine
+    Shared.with_mutex(state) { mut run =>
+        run.evicted = true
+        run.pending_commands = []
+        run.pending_continue_as_new_groups = []
+        run.event_groups = new_event_group_runtime_state()
+    }
+    std.sync.Sink.close(init_tx)
+    std.sync.Sink.close(wake_tx)
+    std.sync.Sink.release(move init_tx)
+    std.sync.Sink.release(move wake_tx)
+    std.sync.Channel.release(move turn_rx)
+    Shared.release_mutex(move state)
+}
+
+/// Process a single `WorkflowActivation` on the parked carrier and produce the
+/// corresponding `WorkflowActivationCompletion`.
+pub fn Engine.activate(
+    mut engine: Engine,
+    activation: temporal.activation.WorkflowActivation,
+) -> temporal.activation.WorkflowActivationCompletion
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+    }
+{
+    let run_id = activation.run_id.clone()
+
+    // Check for RemoveFromCache eviction first: abort parked carrier cleanly with ZERO commands.
+    let is_eviction = for job in activation.jobs {
+        if job is .RemoveFromCache { .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    if is_eviction {
+        Shared.with_mutex(engine.state) { mut run =>
+            run.evicted = true
+            run.pending_commands = []
+        run.pending_continue_as_new_groups = []
+        run.event_groups = new_event_group_runtime_state()
+            run.ledger.apply_remove_from_cache()
+        }
+        if !engine.finished {
+            if engine.carrier_started {
+                let _ = engine.wake_tx.send(.Evict)
+                std.sync.Sink.close(engine.wake_tx)
+            } else {
+                let _ = engine.init_tx.send(.Evict)
+                std.sync.Sink.close(engine.init_tx)
+            }
+            let _ = try {
+                let _ = engine.turn_rx.recv()?
+                true
+            } catch {
+                std.sync.ChannelClosed => false,
+            }
+            engine.finished = true
+        }
+        return .Successful { run_id, commands: [] }
+    }
+
+    if engine.finished {
+        if activation_has_external_storage_reference(activation) {
+            return step_error_to_completion(
+                move run_id,
+                .ExternalStorage { detail: temporal.ExternalStorageError.NotConfigured.message() },
+            )
+        }
+        let _ = try {
+            apply_activation_jobs(engine.state, engine.codec_contexts, activation)?
+        } catch {
+            err => return step_error_to_completion(move run_id, err),
+        }
+        drain_unhandled_queries_on_engine(engine.state)
+        let (query_cmds, query_markers) = try {
+            flush_pending_commands(engine.state, mut engine.codec_contexts)?
+        } catch {
+            err => return step_error_to_completion(move run_id, err),
+        }
+        flush_pending_logs(engine.state)
+        return .Successful {
+            run_id,
+            commands: move query_cmds,
+            command_event_group_markers: move query_markers,
+        }
+    }
+
+    if activation_has_external_storage_reference(activation) {
+        return step_error_to_completion(
+            move run_id,
+            .ExternalStorage { detail: temporal.ExternalStorageError.NotConfigured.message() },
+        )
+    }
+
+    let apply_outcome = try {
+        apply_activation_jobs(engine.state, engine.codec_contexts, activation)?
+    } catch {
+        err => return step_error_to_completion(move run_id, err),
+    }
+    if move apply_outcome.workflow_failure is .Some(failure) {
+        let completion = complete_finished_turn(
+            engine.state,
+            move run_id,
+            [],
+            Map.new(),
+            Outcome.Failed { failure: move failure },
+        )
+        if completion is .Successful { .. } {
+            if !engine.finished {
+                if engine.carrier_started {
+                    let _ = engine.wake_tx.send(.Evict)
+                    std.sync.Sink.close(engine.wake_tx)
+                } else {
+                    let _ = engine.init_tx.send(.Evict)
+                    std.sync.Sink.close(engine.init_tx)
+                }
+                let _ = try {
+                    let _ = engine.turn_rx.recv()?
+                    true
+                } catch {
+                    std.sync.ChannelClosed => false,
+                }
+                engine.finished = true
+            }
+        }
+        return move completion
+    }
+    let saw_initialize = apply_outcome.saw_initialize
+
+    if !engine.carrier_started {
+        if !saw_initialize {
+            return .Failed {
+                run_id,
+                failure: TaskFailure.invalid_state(
+                    "first activation must include InitializeWorkflow",
+                ).to_failure(),
+            }
+        }
+        engine.carrier_started = true
+        let _ = engine.init_tx.send(.Initialize)
+    } else {
+        let _ = engine.wake_tx.send(.Advance)
+    }
+
+    let turn = match try { engine.turn_rx.recv()? } {
+        .Ok(reply) => move reply,
+        .Err(_) => {
+            engine.finished = true
+            return .Failed {
+                run_id,
+                failure: TaskFailure.invalid_state("workflow carrier exited unexpectedly").to_failure(),
+            }
+        },
+    }
+
+    if take_pending_task_failure(engine.state) is .Some(tf) {
+        Shared.with_mutex(engine.state) { mut run =>
+            run.task_aborted = true
+            run.pending_commands = []
+        run.pending_continue_as_new_groups = []
+        run.event_groups = new_event_group_runtime_state()
+            run.pending_logs = []
+        }
+        if turn is .Suspended {
+            let _ = engine.wake_tx.send(.Evict)
+            std.sync.Sink.close(engine.wake_tx)
+            let _ = try {
+                let _ = engine.turn_rx.recv()?
+                true
+            } catch {
+                std.sync.ChannelClosed => false,
+            }
+        }
+        engine.finished = true
+        return .Failed { run_id, failure: tf.to_failure() }
+    }
+
+    drain_unhandled_updates_on_engine(engine.state)
+    drain_unhandled_queries_on_engine(engine.state)
+    flush_pending_logs(engine.state)
+
+    let (commands, command_markers) = try {
+        flush_pending_commands(engine.state, mut engine.codec_contexts)?
+    } catch {
+        err => return step_error_to_completion(move run_id, err),
+    }
+
+    match move turn {
+        .Suspended => .Successful {
+            run_id,
+            commands: move commands,
+            command_event_group_markers: move command_markers,
+        },
+        .Finished { outcome } => {
+            engine.finished = true
+            complete_finished_turn(
+                engine.state,
+                move run_id,
+                move commands,
+                move command_markers,
+                move outcome,
+            )
+        },
+    }
+}
+
+priv fn activate_with_storage_inner(
+    mut engine: Engine,
+    activation: temporal.activation.WorkflowActivation,
+    offload_outbound: bool,
+) -> temporal.activation.WorkflowActivationCompletion
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+    }
+{
+    if activation_has_eviction(activation) {
+        return engine.activate(activation)
+    }
+
+    let (converter, workflow_context) = Shared.with_mutex(engine.state) { run =>
+        (run.data_converter, state_workflow_context(run))
+    }
+
+    let resolved_activation: Option<temporal.activation.WorkflowActivation> =
+        if activation_has_external_storage_reference(activation) {
+            let run_id = activation.run_id.clone()
+            let resolved = try {
+                retrieve_activation_external_payloads_with_contexts(
+                    converter,
+                    workflow_context,
+                    engine.codec_contexts,
+                    activation.clone(),
+                )?
+            } catch {
+                err => return step_error_to_completion(
+                    move run_id,
+                    .ExternalStorage { detail: err.message() },
+                ),
+            }
+            .Some(move resolved)
+        } else {
+            .None
+        }
+
+    let deferred_limits = converter.external_storage.is_some()
+    if deferred_limits {
+        Shared.with_mutex(engine.state) { mut run =>
+            run.data_converter = run.data_converter.without_external_storage().with_limits(
+                temporal.PayloadSizeLimits.unlimited(),
+            )
+        }
+    }
+    let raw_completion = match move resolved_activation {
+        .Some(resolved) => engine.activate(resolved),
+        .None => engine.activate(activation),
+    }
+    if deferred_limits {
+        Shared.with_mutex(engine.state) { mut run =>
+            run.data_converter = converter
+        }
+    }
+
+    if !offload_outbound || converter.external_storage.is_none() {
+        return move raw_completion
+    }
+
+    let (post_context, workflow_task_queue) = Shared.with_mutex(engine.state) { run =>
+        (state_workflow_context(run), run.info.task_queue.clone())
+    }
+    finalize_outbound_completion_with_storage(
+        converter,
+        post_context,
+        workflow_task_queue,
+        move raw_completion,
+    )
+}
+
+/// Process a single `WorkflowActivation` with two-pass external storage support:
+/// retrieves inbound plain or codec-encoded references via [[temporal.ExternalStorageDriver]]
+/// before activation decoding, and offloads outbound command payloads afterward.
+///
+/// Every external storage error routes strictly to
+/// `WorkflowActivationCompletion.Failed { force_cause: .ExternalStorageFailure }` and
+/// never emits `FailWorkflowExecution`.
+pub fn Engine.activate_with_storage(
+    mut engine: Engine,
+    activation: temporal.activation.WorkflowActivation,
+) -> temporal.activation.WorkflowActivationCompletion
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+    }
+{
+    activate_with_storage_inner(mut engine, activation, true)
+}
+
+/// Replay a previously committed sticky-cache `WorkflowActivation` by resolving
+/// inbound external storage references without re-uploading or re-checking outbound
+/// replay commands.
+///
+/// Every inbound external storage error routes strictly to
+/// `WorkflowActivationCompletion.Failed { force_cause: .ExternalStorageFailure }` and
+/// never emits `FailWorkflowExecution`.
+pub fn Engine.replay_with_storage(
+    mut engine: Engine,
+    activation: temporal.activation.WorkflowActivation,
+) -> temporal.activation.WorkflowActivationCompletion
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+    }
+{
+    activate_with_storage_inner(mut engine, activation, false)
+}
+
+/// Finalize a completed/failed/canceled/evicted workflow turn according to ADR-0005.
+priv fn complete_finished_turn(
+    state: view Shared<Mutex<RunState>>,
+    move run_id: str,
+    move commands: Vec<temporal.activation.WorkflowCommand>,
+    move command_markers: Map<u64, Vec<temporal.activation.EventGroupMarker>>,
+    move outcome: Outcome,
+) -> temporal.activation.WorkflowActivationCompletion
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    let out_commands = move commands
+    let out_markers = move command_markers
+    let (workflow_context, converter, policy, workflow_canceled, evicted) = Shared.with_mutex(state) { mut run =>
+        (
+            state_workflow_context(run),
+            run.data_converter,
+            run.failure_routing_policy.clone(),
+            run.workflow_canceled,
+            run.evicted,
+        )
+    }
+    if evicted {
+        return .Successful { run_id, commands: [] }
+    }
+
+    match move outcome {
+        .Evicted => .Successful { run_id, commands: [] },
+        .Completed { result } => {
+            let wire_payload = try {
+                converter.to_payload(workflow_context, result)?
+            } catch {
+                err => {
+                    return .Failed {
+                        run_id,
+                        failure: TaskFailure.codec_error(std.text.show(err)).to_failure(),
+                    }
+                },
+            }
+            let cmd = temporal.activation.WorkflowCommand.CompleteWorkflowExecution {
+                result: move wire_payload,
+            }
+            try {
+                Shared.with_mutex(state) { mut run =>
+                    run.ledger.record_command(cmd.clone())?
+                    run.completed = true
+                }
+            } catch {
+                err => {
+                    return .Failed {
+                        run_id,
+                        failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
+                    }
+                },
+            }
+            out_commands.push(move cmd)
+            .Successful {
+                run_id,
+                commands: move out_commands,
+                command_event_group_markers: move out_markers,
+            }
+        },
+        .Failed { failure } => {
+            if failure.is_continue_as_new() {
+                let (staged_can, staged_can_groups) = Shared.with_mutex(state) { mut run =>
+                    (
+                        std.mem.replace(mut run.pending_continue_as_new, .None),
+                        std.mem.replace(mut run.pending_continue_as_new_groups, []),
+                    )
+                }
+                let .Some(spec) = move staged_can else {
+                    return .Failed {
+                        run_id,
+                        failure: TaskFailure.invalid_state(
+                            "continue_as_new unwound without staged ContinueAsNewSpec",
+                        ).to_failure(),
+                    }
+                }
+                let cmd = try {
+                    encode_continue_as_new_command(workflow_context, converter, move spec)?
+                } catch {
+                    err => return step_error_to_completion(move run_id, err),
+                }
+                if !staged_can_groups.is_empty() {
+                    let encoded_can_markers = try {
+                        encode_event_group_markers(
+                            converter.without_external_storage(),
+                            workflow_context,
+                            staged_can_groups,
+                        )?
+                    } catch {
+                        err => return step_error_to_completion(
+                            move run_id,
+                            .Codec { detail: std.text.show(err) },
+                        ),
+                    }
+                    out_markers.insert(out_commands.len(), move encoded_can_markers)
+                }
+                try {
+                    Shared.with_mutex(state) { mut run =>
+                        run.ledger.record_command(cmd.clone())?
+                        run.completed = true
+                    }
+                } catch {
+                    err => {
+                        return .Failed {
+                            run_id,
+                            failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
+                        }
+                    },
+                }
+                out_commands.push(move cmd)
+                return .Successful {
+                    run_id,
+                    commands: move out_commands,
+                    command_event_group_markers: move out_markers,
+                }
+            }
+            match policy.classify(failure, workflow_canceled) {
+                .CancelWorkflow => {
+                    let cmd = temporal.activation.WorkflowCommand.CancelWorkflowExecution
+                    try {
+                        Shared.with_mutex(state) { mut run =>
+                            run.ledger.record_command(cmd.clone())?
+                            run.completed = true
+                        }
+                    } catch {
+                        err => {
+                            return .Failed {
+                                run_id,
+                                failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
+                            }
+                        },
+                    }
+                    out_commands.push(move cmd)
+                    .Successful {
+                        run_id,
+                        commands: move out_commands,
+                        command_event_group_markers: move out_markers,
+                    }
+                },
+                .FailWorkflow => {
+                    let wire_failure = try {
+                        converter.encode_failure(workflow_context, failure)?
+                    } catch {
+                        err => {
+                            return .Failed {
+                                run_id,
+                                failure: TaskFailure.codec_error(std.text.show(err)).to_failure(),
+                            }
+                        },
+                    }
+                    let cmd = temporal.activation.WorkflowCommand.FailWorkflowExecution {
+                        failure: move wire_failure,
+                    }
+                    try {
+                        Shared.with_mutex(state) { mut run =>
+                            run.ledger.record_command(cmd.clone())?
+                            run.completed = true
+                        }
+                    } catch {
+                        err => {
+                            return .Failed {
+                                run_id,
+                                failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
+                            }
+                        },
+                    }
+                    out_commands.push(move cmd)
+                    .Successful {
+                        run_id,
+                        commands: move out_commands,
+                        command_event_group_markers: move out_markers,
+                    }
+                },
+                .FailTask => {
+                    let wire_failure = try {
+                        converter.encode_failure(workflow_context, failure)?
+                    } catch {
+                        err => TaskFailure.codec_error(std.text.show(err))
+                            .with_cause(move failure)
+                            .to_failure(),
+                    }
+                    .Failed { run_id, failure: move wire_failure }
+                },
+            }
+        },
+        .PayloadFailed { error } => {
+            .Failed {
+                run_id,
+                failure: TaskFailure.codec_error(std.text.show(error)).to_failure(),
+            }
+        },
+        .TaskFailed { failure } => {
+            let force_cause: temporal.WorkflowTaskFailedCause = match failure.kind {
+                .ExternalStorageFailure => .ExternalStorageFailure,
+                _ => .Unspecified,
+            }
+            .Failed { run_id, failure: failure.to_failure(), force_cause }
+        },
+    }
+}

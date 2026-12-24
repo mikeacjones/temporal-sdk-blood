@@ -1,0 +1,550 @@
+/// Regression tests verifying read-only callback guards on `cancel_scope` and
+/// `cancel_nexus_operation`, query/validator failure routing, first-violation-wins
+/// reset semantics, and writable cancellation idempotency across all four
+/// `NexusOperationCancellationType` modes.
+namespace temporal.workflow
+
+priv fn dx1_nexus_spec(
+    mode: NexusOperationCancellationType,
+    operation: str,
+) -> NexusOperationStartSpec {
+    NexusOperationStartSpec {
+        endpoint: "ep-dx1",
+        service: "Billing",
+        operation: operation.clone(),
+        input: temporal.PayloadValue.from_json("payload"),
+        cancellation_type: mode,
+    }
+}
+
+priv fn dx1_count_cancel_nexus_commands(run: RunState) -> u64 {
+    let count: u64 = 0
+    for staged in run.pending_commands {
+        if staged.command is .RequestCancelNexusOperation { .. } {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn dx1_count_cancel_timer_commands(run: RunState) -> u64 {
+    let count: u64 = 0
+    for staged in run.pending_commands {
+        if staged.command is .CancelTimer { .. } {
+            count += 1
+        }
+    }
+    count
+}
+
+test "DX1 read-only scope cancellation preserves descendants" {
+    let (engine, handoff) = Engine.new()
+    defer Engine.close(move engine)
+    defer release_carrier_handoff(move handoff)
+
+    let session = take_carrier(handoff)?
+    let (state, wake_rx, turn_tx, driver) = session.split()
+    defer CarrierDriver.release(move driver)
+
+    let run_state = driver.share_state()
+    defer release_run_state(move run_state)
+
+    provide {
+        Workflow.Live(move state, move wake_rx, move turn_tx),
+    } {
+        let timer = Workflow.start_timer(std.time.seconds(10))
+        let nexus_seq = Shared.with_mutex(run_state) { mut run =>
+            state_start_nexus_operation(
+                mut run,
+                dx1_nexus_spec(.TryCancel, "charge"),
+            )?
+        }
+        let child_scope = Workflow.push_cancel_scope(false)
+        let child_timer = Workflow.start_timer(std.time.seconds(20))
+        Workflow.pop_cancel_scope(child_scope)
+
+        let detached_scope = Workflow.push_cancel_scope(true)
+        let detached_timer = Workflow.start_timer(std.time.seconds(30))
+        Workflow.pop_cancel_scope(detached_scope)
+
+        let baseline_commands: u64 = 0
+        Shared.with_mutex(run_state) { run =>
+            baseline_commands = run.pending_commands.len()
+        }
+
+        // Root scope (id == 0) cancellation inside read-only callback must be rejected
+        // and leave root, linked child, detached scope, and all owned operations intact.
+        enter_read_only_callback(run_state)
+        Workflow.cancel_scope(0u32)
+
+        assert !Workflow.is_scope_canceled(0u32)
+        assert !Workflow.is_scope_canceled(child_scope)
+        assert !Workflow.is_scope_canceled(detached_scope)
+        assert !timer.is_ready()
+        assert !child_timer.is_ready()
+        assert !detached_timer.is_ready()
+
+        Shared.with_mutex(run_state) { run =>
+            assert run.pending_commands.len() == baseline_commands
+            assert dx1_count_cancel_timer_commands(run) == 0
+            assert dx1_count_cancel_nexus_commands(run) == 0
+            let tracker = run.nexus.operations.get_view(nexus_seq)
+            assert tracker is .Some(t) && !t.cancel_sent && t.result_resolved.is_none()
+        }
+
+        assert exit_read_only_callback(run_state) == .Some(
+            "cannot call 'cancel_scope' inside read-only init, query, or update validator",
+        )
+
+        // Child scope cancellation inside read-only callback is also rejected.
+        enter_read_only_callback(run_state)
+        Workflow.cancel_scope(child_scope)
+        assert !Workflow.is_scope_canceled(child_scope)
+        assert !child_timer.is_ready()
+        assert exit_read_only_callback(run_state) == .Some(
+            "cannot call 'cancel_scope' inside read-only init, query, or update validator",
+        )
+
+        // Detached scope cancellation inside read-only callback is also rejected.
+        enter_read_only_callback(run_state)
+        Workflow.cancel_scope(detached_scope)
+        assert !Workflow.is_scope_canceled(detached_scope)
+        assert !detached_timer.is_ready()
+        assert exit_read_only_callback(run_state) == .Some(
+            "cannot call 'cancel_scope' inside read-only init, query, or update validator",
+        )
+
+        // When writable, canceling root scope (id == 0) works and preserves detached scope.
+        Workflow.cancel_scope(0u32)
+        assert Workflow.is_scope_canceled(0u32)
+        assert Workflow.is_scope_canceled(child_scope)
+        assert !Workflow.is_scope_canceled(detached_scope)
+        assert timer.is_ready()
+        assert child_timer.is_ready()
+        assert !detached_timer.is_ready()
+        Shared.with_mutex(run_state) { run =>
+            assert dx1_count_cancel_timer_commands(run) == 2
+            assert dx1_count_cancel_nexus_commands(run) == 1
+        }
+    }
+}
+
+test "DX1 read-only Nexus cancellation preserves trackers" {
+    let modes = [
+        NexusOperationCancellationType.Abandon,
+        NexusOperationCancellationType.TryCancel,
+        NexusOperationCancellationType.WaitCancellationRequested,
+        NexusOperationCancellationType.WaitCancellationCompleted,
+    ]
+    for mode in modes {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let session = take_carrier(handoff)?
+        let (state, wake_rx, turn_tx, driver) = session.split()
+        defer CarrierDriver.release(move driver)
+
+        let run_state = driver.share_state()
+        defer release_run_state(move run_state)
+
+        provide {
+            Workflow.Live(move state, move wake_rx, move turn_tx),
+        } {
+            let seq = Shared.with_mutex(run_state) { mut run =>
+                state_start_nexus_operation(mut run, dx1_nexus_spec(mode, "op"))?
+            }
+            let baseline_commands: u64 = 0
+            let baseline_ledger: u64 = 0
+            Shared.with_mutex(run_state) { run =>
+                baseline_commands = run.pending_commands.len()
+                baseline_ledger = run.ledger.command_log.len()
+            }
+
+            enter_read_only_callback(run_state)
+            Workflow.cancel_nexus_operation(seq)
+
+            Shared.with_mutex(run_state) { run =>
+                assert run.pending_commands.len() == baseline_commands
+                assert run.ledger.command_log.len() == baseline_ledger
+                assert dx1_count_cancel_nexus_commands(run) == 0
+                let .Some(tracker) = run.nexus.operations.get_view(seq) else {
+                    assert false
+                    return
+                }
+                assert !tracker.cancel_sent
+                assert tracker.start_resolved.is_none()
+                assert tracker.result_resolved.is_none()
+            }
+
+            assert exit_read_only_callback(run_state) == .Some(
+                "cannot call 'cancel_nexus_operation' inside read-only init, query, or update validator",
+            )
+
+            // Unknown sequence still records a violation in read-only mode.
+            enter_read_only_callback(run_state)
+            Workflow.cancel_nexus_operation(9999u32)
+            assert exit_read_only_callback(run_state) == .Some(
+                "cannot call 'cancel_nexus_operation' inside read-only init, query, or update validator",
+            )
+
+            // Already-completed sequence still records a violation in read-only mode.
+            Shared.with_mutex(run_state) { mut run =>
+                state_apply_resolve_nexus_result(
+                    mut run,
+                    seq,
+                    .Ok(temporal.PayloadValue.from_json("done")),
+                )
+            }
+            enter_read_only_callback(run_state)
+            Workflow.cancel_nexus_operation(seq)
+            Shared.with_mutex(run_state) { run =>
+                assert dx1_count_cancel_nexus_commands(run) == 0
+                let .Some(tracker) = run.nexus.operations.get_view(seq) else {
+                    assert false
+                    return
+                }
+                assert !tracker.cancel_sent
+            }
+            assert exit_read_only_callback(run_state) == .Some(
+                "cannot call 'cancel_nexus_operation' inside read-only init, query, or update validator",
+            )
+
+            // Evicted state short-circuits without recording a read-only violation.
+            Shared.with_mutex(run_state) { mut run =>
+                run.evicted = true
+            }
+            enter_read_only_callback(run_state)
+            Workflow.cancel_scope(0u32)
+            Workflow.cancel_nexus_operation(seq)
+            assert exit_read_only_callback(run_state).is_none()
+        }
+    }
+}
+
+test "DX1 query cancellation fails query only" {
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let (eng, ho) = Engine.new()
+        defer Engine.close(move eng)
+        defer release_carrier_handoff(move ho)
+        let carrier_ok = Shared.new_mutex(false)
+        defer Shared.release_mutex(move carrier_ok)
+        scope {
+            let carrier = fork {
+                match try { take_carrier(ho)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            if driver.await_initialize() {
+                                let run_ref = driver.share_state()
+                                defer release_run_state(move run_ref)
+                                let timer = Workflow.start_timer(std.time.seconds(5))
+                                let nx_seq: u32 = 0u32
+                                let nx_ok = false
+                                Shared.with_mutex(run_ref) { mut run =>
+                                    match try {
+                                        state_start_nexus_operation(
+                                            mut run,
+                                            dx1_nexus_spec(.TryCancel, "qop"),
+                                        )?
+                                    } {
+                                        .Ok(s) => {
+                                            nx_seq = s
+                                            nx_ok = true
+                                        },
+                                        .Err(_) => {
+                                            nx_ok = false
+                                        },
+                                    }
+                                }
+                                if nx_ok && nx_seq > 0u32 {
+                                    run_query_drain_loop(run_ref) { q =>
+                                        if q.query_type == "cancel_scope" {
+                                            Workflow.cancel_scope(0u32)
+                                        } else {
+                                            Workflow.cancel_nexus_operation(nx_seq)
+                                        }
+                                        .Some(.Ok { value: temporal.PayloadValue.null() })
+                                    }
+                                    let no_cancel_cmds = false
+                                    Shared.with_mutex(run_ref) { run =>
+                                        no_cancel_cmds = dx1_count_cancel_timer_commands(run) == 0
+                                            && dx1_count_cancel_nexus_commands(run) == 0
+                                    }
+                                    if !Workflow.is_scope_canceled(0u32)
+                                        && !timer.is_ready()
+                                        && no_cancel_cmds
+                                    {
+                                        Shared.with_mutex(carrier_ok) { mut flag =>
+                                            flag = true
+                                        }
+                                    }
+                                    driver.finish(Outcome.completed("still-usable"))
+                                }
+                            }
+                            CarrierDriver.release(move driver)
+                        }
+                    },
+                    .Err(_) => {
+                        Shared.with_mutex(carrier_ok) { mut flag =>
+                            flag = false
+                        }
+                    },
+                }
+            }
+            let completion = eng.activate(mk_test_activation("run-dx1-q", 1000, false, [
+                .InitializeWorkflow {
+                    workflow_type: "QueryCancel",
+                    workflow_id: "wf-dx1-q",
+                    arguments: [],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                },
+                .QueryWorkflow {
+                    query_id: "q-scope",
+                    query_type: "cancel_scope",
+                    arguments: [],
+                },
+                .QueryWorkflow {
+                    query_id: "q-nexus",
+                    query_type: "cancel_nexus",
+                    arguments: [],
+                },
+            ]))
+            let .Successful { commands, .. } = move completion else {
+                assert false
+                return
+            }
+            assert commands.len() == 5
+            let .RespondToQuery { query_id: q1, result: .Failed { failure: f1 } } = commands[2] else {
+                assert false
+                return
+            }
+            assert q1 == "q-scope"
+            assert f1.error_type() == "ReadOnlyViolation"
+            assert f1.message.contains("cancel_scope")
+
+            let .RespondToQuery { query_id: q2, result: .Failed { failure: f2 } } = commands[3] else {
+                assert false
+                return
+            }
+            assert q2 == "q-nexus"
+            assert f2.error_type() == "ReadOnlyViolation"
+            assert f2.message.contains("cancel_nexus_operation")
+
+            assert commands[4] is .CompleteWorkflowExecution { .. }
+            carrier.join_ok()
+            assert Shared.with_mutex(carrier_ok) { flag => flag }
+        }
+    }
+}
+
+test "DX1 validator cancellation latches violation" {
+    // 1. Validator calling cancel_scope latches ReadOnlyViolation task failure.
+    {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let session = take_carrier(handoff)?
+        let (state, wake_rx, turn_tx, driver) = session.split()
+        defer CarrierDriver.release(move driver)
+
+        let run_state = driver.share_state()
+        defer release_run_state(move run_state)
+
+        provide {
+            Workflow.Live(move state, move wake_rx, move turn_tx),
+        } {
+            let timer = Workflow.start_timer(std.time.seconds(5))
+            enter_read_only_callback(run_state)
+            Workflow.cancel_scope(0u32)
+
+            let rejected = try {
+                let _ = finish_update_validator(
+                    run_state,
+                    "dx1-update-scope",
+                    .Ok { value: () },
+                )?
+                false
+            } catch {
+                temporal.Failure { message, .. } => message.contains("cancel_scope"),
+                _ => ?,
+            }
+            assert rejected
+            assert !Workflow.is_scope_canceled(0u32)
+            assert !timer.is_ready()
+            let .Some(tf) = peek_pending_task_failure(run_state) else {
+                assert false
+                return
+            }
+            assert tf.kind == .ReadOnlyViolation
+            assert tf.message.contains("cancel_scope")
+        }
+    }
+
+    // 2. Validator calling cancel_nexus_operation latches ReadOnlyViolation task failure.
+    {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let session = take_carrier(handoff)?
+        let (state, wake_rx, turn_tx, driver) = session.split()
+        defer CarrierDriver.release(move driver)
+
+        let run_state = driver.share_state()
+        defer release_run_state(move run_state)
+
+        provide {
+            Workflow.Live(move state, move wake_rx, move turn_tx),
+        } {
+            let seq = Shared.with_mutex(run_state) { mut run =>
+                state_start_nexus_operation(
+                    mut run,
+                    dx1_nexus_spec(.WaitCancellationCompleted, "valop"),
+                )?
+            }
+            enter_read_only_callback(run_state)
+            Workflow.cancel_nexus_operation(seq)
+
+            let rejected = try {
+                let _ = finish_update_validator(
+                    run_state,
+                    "dx1-update-nexus",
+                    .Ok { value: () },
+                )?
+                false
+            } catch {
+                temporal.Failure { message, .. } => message.contains("cancel_nexus_operation"),
+                _ => ?,
+            }
+            assert rejected
+            Shared.with_mutex(run_state) { run =>
+                assert dx1_count_cancel_nexus_commands(run) == 0
+                let .Some(tracker) = run.nexus.operations.get_view(seq) else {
+                    assert false
+                    return
+                }
+                assert !tracker.cancel_sent
+            }
+            let .Some(tf) = peek_pending_task_failure(run_state) else {
+                assert false
+                return
+            }
+            assert tf.kind == .ReadOnlyViolation
+            assert tf.message.contains("cancel_nexus_operation")
+        }
+    }
+}
+
+test "DX1 cancellation violation resets between callbacks" {
+    let (engine, handoff) = Engine.new()
+    defer Engine.close(move engine)
+    defer release_carrier_handoff(move handoff)
+
+    let session = take_carrier(handoff)?
+    let (state, wake_rx, turn_tx, driver) = session.split()
+    defer CarrierDriver.release(move driver)
+
+    let run_state = driver.share_state()
+    defer release_run_state(move run_state)
+
+    provide {
+        Workflow.Live(move state, move wake_rx, move turn_tx),
+    } {
+        // First violation wins: cancel_scope followed by cancel_nexus_operation.
+        enter_read_only_callback(run_state)
+        Workflow.cancel_scope(0u32)
+        Workflow.cancel_nexus_operation(1u32)
+        assert exit_read_only_callback(run_state) == .Some(
+            "cannot call 'cancel_scope' inside read-only init, query, or update validator",
+        )
+
+        // Subsequent clean callback succeeds with no violation latched.
+        enter_read_only_callback(run_state)
+        assert !Workflow.is_scope_canceled(0u32)
+        assert exit_read_only_callback(run_state).is_none()
+
+        // Reverse order: cancel_nexus_operation followed by cancel_scope.
+        enter_read_only_callback(run_state)
+        Workflow.cancel_nexus_operation(1u32)
+        Workflow.cancel_scope(0u32)
+        assert exit_read_only_callback(run_state) == .Some(
+            "cannot call 'cancel_nexus_operation' inside read-only init, query, or update validator",
+        )
+    }
+}
+
+test "DX1 writable cancellation remains idempotent" {
+    let (engine, handoff) = Engine.new()
+    defer Engine.close(move engine)
+    defer release_carrier_handoff(move handoff)
+
+    let session = take_carrier(handoff)?
+    let (state, wake_rx, turn_tx, driver) = session.split()
+    defer CarrierDriver.release(move driver)
+
+    let run_state = driver.share_state()
+    defer release_run_state(move run_state)
+
+    provide {
+        Workflow.Live(move state, move wake_rx, move turn_tx),
+    } {
+        let s_abandon = Shared.with_mutex(run_state) { mut run =>
+            state_start_nexus_operation(mut run, dx1_nexus_spec(.Abandon, "ab"))?
+        }
+        let s_try = Shared.with_mutex(run_state) { mut run =>
+            state_start_nexus_operation(mut run, dx1_nexus_spec(.TryCancel, "tc"))?
+        }
+        let s_req = Shared.with_mutex(run_state) { mut run =>
+            state_start_nexus_operation(mut run, dx1_nexus_spec(.WaitCancellationRequested, "wcr"))?
+        }
+        let s_done = Shared.with_mutex(run_state) { mut run =>
+            state_start_nexus_operation(mut run, dx1_nexus_spec(.WaitCancellationCompleted, "wcc"))?
+        }
+
+        // Repeated individual cancellations emit zero duplicate commands.
+        Workflow.cancel_nexus_operation(s_abandon)
+        Workflow.cancel_nexus_operation(s_abandon)
+        Workflow.cancel_nexus_operation(s_try)
+        Workflow.cancel_nexus_operation(s_try)
+        Workflow.cancel_nexus_operation(s_req)
+        Workflow.cancel_nexus_operation(s_req)
+        Workflow.cancel_nexus_operation(s_done)
+        Workflow.cancel_nexus_operation(s_done)
+        Workflow.cancel_nexus_operation(9999u32)
+
+        Shared.with_mutex(run_state) { run =>
+            // Abandon emits 0; TryCancel, WaitCancellationRequested, WaitCancellationCompleted emit 1 each.
+            assert dx1_count_cancel_nexus_commands(run) == 3
+            assert run.nexus.operations.get_view(s_abandon) is .Some(a) && a.cancel_sent && a.result_resolved.is_some()
+            assert run.nexus.operations.get_view(s_try) is .Some(t) && t.cancel_sent && t.result_resolved.is_some()
+            assert run.nexus.operations.get_view(s_req) is .Some(r) && r.cancel_sent && r.result_resolved.is_none()
+            assert run.nexus.operations.get_view(s_done) is .Some(d) && d.cancel_sent && d.result_resolved.is_none()
+        }
+
+        // Repeated scope cancellation on root scope 0 emits zero duplicate commands.
+        let timer = Workflow.start_timer(std.time.seconds(5))
+        Workflow.cancel_scope(0u32)
+        Workflow.cancel_scope(0u32)
+        assert Workflow.is_scope_canceled(0u32)
+        assert timer.is_ready()
+        Shared.with_mutex(run_state) { run =>
+            assert dx1_count_cancel_timer_commands(run) == 1
+            assert dx1_count_cancel_nexus_commands(run) == 3
+        }
+    }
+}

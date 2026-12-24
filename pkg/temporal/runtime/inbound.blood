@@ -1,0 +1,603 @@
+/// Inbound activation job decoding and `temporal.WorkflowInbound` interception for
+/// `Engine.activate` (`InitializeWorkflow`, `SignalWorkflow`, `DoUpdate`, `QueryWorkflow`).
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal.workflow
+
+priv struct ApplyActivationOutcome {
+    pub saw_initialize: bool
+    pub workflow_failure: Option<temporal.Failure>
+}
+
+priv fn apply_initialize_job(
+    state: view Shared<Mutex<RunState>>,
+    converter: temporal.DataConverter,
+    activation: temporal.activation.WorkflowActivation,
+    job: temporal.activation.ActivationJob,
+) -> Option<temporal.Failure>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+    }
+    fails { ActivationStepError }
+{
+    let .InitializeWorkflow {
+        workflow_type,
+        workflow_id,
+        arguments,
+        randomness_seed,
+        headers,
+        continued_from_execution_run_id,
+        continued_failure,
+        last_completion_result,
+        first_execution_run_id,
+        attempt,
+        workflow_execution_timeout_ms,
+        workflow_run_timeout_ms,
+        workflow_task_timeout_ms,
+        namespace_name,
+        task_queue,
+        memo,
+        search_attributes,
+        priority,
+        ..
+    } = job else {
+        return .None
+    }
+    let inbound = match try temporal.WorkflowInbound.on_execute(
+        temporal.WorkflowExecuteInterceptInput {
+            workflow_type: workflow_type.clone(),
+            workflow_id: workflow_id.clone(),
+            run_id: activation.run_id.clone(),
+            headers: headers.clone(),
+            is_replaying: activation.is_replaying,
+        },
+    ) {
+        .Ok(transformed) => move transformed,
+        .Err(failure) => return .Some(move failure),
+    }
+    if inbound.workflow_id != workflow_id || inbound.run_id != activation.run_id {
+        fail ActivationStepError.NonDeterminism {
+            detail: "WorkflowInbound.on_execute must not mutate workflow_id or run_id",
+        }
+    }
+    if inbound.workflow_type.is_empty() {
+        fail ActivationStepError.NonDeterminism {
+            detail: "WorkflowInbound.on_execute must not clear workflow_type",
+        }
+    }
+    let effective_workflow_type = move inbound.workflow_type
+    let effective_headers = move inbound.headers
+    let context = temporal.SerializationContext.Workflow {
+        namespace_name: namespace_name.clone(),
+        workflow_id: workflow_id.clone(),
+        workflow_type: effective_workflow_type.clone(),
+    }
+    let (decoded_args, decoded_last_failure, decoded_memo) = try {
+        let args = converter.from_payloads<temporal.Arguments>(
+            context,
+            arguments.clone(),
+        )?
+        let lf: Option<temporal.Failure> = match continued_failure {
+            .Some(raw_failure) => .Some(
+                converter.decode_failure(context, raw_failure)?,
+            ),
+            .None => .None,
+        }
+        let pre_codec_memo: Map<str, temporal.Payload> = Map.new()
+        for key in memo.keys() {
+            if memo.get_cloned(key) is .Some(raw_payload) {
+                let decoded_list = temporal.PayloadCodec.decode(context, [move raw_payload])?
+                if decoded_list.try_pop() is .Some(pre_payload) {
+                    pre_codec_memo.insert(key.clone(), move pre_payload)
+                }
+            }
+        }
+        (move args, move lf, move pre_codec_memo)
+    } catch {
+        err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+    }
+    let resolved_first_run = if first_execution_run_id.is_empty() {
+        activation.run_id.clone()
+    } else {
+        first_execution_run_id.clone()
+    }
+    Shared.with_mutex(state) { mut run =>
+        run.info = Info {
+            workflow_id: workflow_id.clone(),
+            run_id: activation.run_id.clone(),
+            workflow_type: move effective_workflow_type,
+            task_queue: task_queue.clone(),
+            namespace_name: namespace_name.clone(),
+            attempt,
+            is_replaying: activation.is_replaying,
+            first_execution_run_id: move resolved_first_run,
+            continued_from_execution_run_id: continued_from_execution_run_id.clone(),
+            last_completion_result: last_completion_result.clone(),
+            last_failure: move decoded_last_failure,
+            headers: move effective_headers,
+            workflow_execution_timeout: workflow_execution_timeout_ms.map { move ms =>
+                temporal.duration_from_ms(ms)
+            },
+            workflow_run_timeout: workflow_run_timeout_ms.map { move ms =>
+                temporal.duration_from_ms(ms)
+            },
+            workflow_task_timeout: workflow_task_timeout_ms.map { move ms =>
+                temporal.duration_from_ms(ms)
+            },
+            history_length: activation.history_length,
+            history_size_bytes: activation.history_size_bytes,
+            is_continue_as_new_suggested: activation.continue_as_new_suggested,
+            current_deployment_version: activation.deployment_version_for_current_task.clone(),
+            memo: move decoded_memo,
+            search_attributes: search_attributes.clone(),
+            priority: priority.clone(),
+        }
+        run.random.reseed(randomness_seed)
+        run.initial_arguments = temporal.Arguments.into_values(move decoded_args)
+        run.initialized = true
+    }
+    .None
+}
+
+/// Apply all incoming activation jobs (except `RemoveFromCache`, handled earlier)
+/// to `RunState`, running `temporal.WorkflowInbound` interceptors and decoding wire
+/// payloads and failures via `DataConverter`.
+priv fn apply_activation_jobs(
+    state: view Shared<Mutex<RunState>>,
+    contexts: EngineCodecContexts,
+    activation: temporal.activation.WorkflowActivation,
+) -> ApplyActivationOutcome
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+    }
+    fails { ActivationStepError }
+{
+    let saw_initialize = false
+    let converter = Shared.with_mutex(state) { mut run =>
+        run.now = temporal.timestamp_from_ms(activation.timestamp_ms.to_i64())
+        run.info.is_replaying = activation.is_replaying
+        run.info.history_length = activation.history_length
+        run.info.history_size_bytes = activation.history_size_bytes
+        run.info.is_continue_as_new_suggested = activation.continue_as_new_suggested
+        run.info.current_deployment_version = activation.deployment_version_for_current_task.clone()
+        run.data_converter
+    }
+
+    // Pass 1: InitializeWorkflow, NotifyHasPatch, UpdateRandomSeed.
+    for job in activation.jobs {
+        match job {
+            .InitializeWorkflow { .. } => {
+                saw_initialize = true
+                if apply_initialize_job(state, converter, activation, job)? is .Some(failure) {
+                    return ApplyActivationOutcome {
+                        saw_initialize,
+                        workflow_failure: .Some(move failure),
+                    }
+                }
+            },
+            .NotifyHasPatch { patch_id } => {
+                Shared.with_mutex(state) { mut run =>
+                    run.patches.notify_has_patch(patch_id)
+                }
+            },
+            .UpdateRandomSeed { randomness_seed } => {
+                Shared.with_mutex(state) { mut run =>
+                    run.random.reseed(randomness_seed)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let workflow_context = Shared.with_mutex(state) { mut run =>
+        state_workflow_context(run)
+    }
+
+    // Pass 2: FireTimer, ResolveActivity, SignalWorkflow, DoUpdate, QueryWorkflow,
+    // CancelWorkflow, and child/external/Nexus resolutions.
+    for job in activation.jobs {
+        match job {
+            .FireTimer { seq } => {
+                try {
+                    Shared.with_mutex(state) { mut run =>
+                        run.ledger.apply_fire_timer(seq)?
+                        run.timer_outcomes.insert(seq, .Ok(()))
+                    }
+                } catch {
+                    err => fail ActivationStepError.NonDeterminism { detail: std.text.show(err) },
+                }
+            },
+            .ResolveActivity { seq, result } => {
+                let activity_context = codec_activity_context(contexts, seq, workflow_context)
+                let backoff_info: Option<LocalActivityBackoff> = .None
+                let outcome: Option<Result<temporal.PayloadValue, temporal.Failure>> = try {
+                    match result {
+                        .Completed { result: wire_payload } => {
+                            let decoded = converter.from_payload<temporal.PayloadValue>(
+                                activity_context,
+                                wire_payload.clone(),
+                            )?
+                            .Some(.Ok(move decoded))
+                        },
+                        .Failed { failure } => {
+                            let decoded = converter.decode_failure(activity_context, failure)?
+                            .Some(.Err(move decoded))
+                        },
+                        .Cancelled { failure } => {
+                            let decoded = converter.decode_failure(activity_context, failure)?
+                            .Some(.Err(move decoded))
+                        },
+                        .Backoff { attempt, backoff_duration_ms, original_schedule_time_ms } => {
+                            backoff_info = .Some(LocalActivityBackoff {
+                                attempt,
+                                backoff_duration_ms,
+                                original_schedule_time_ms,
+                            })
+                            .None
+                        },
+                    }
+                } catch {
+                    err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+                }
+                let pending_outcome = move outcome
+                try {
+                    Shared.with_mutex(state) { mut run =>
+                        run.ledger.apply_resolve_activity(seq, result)?
+                        if run.local_attempt_to_root.get_cloned(seq) is .Some(root_seq) {
+                            let _ = run.local_activities.modify(root_seq) { mut tracker =>
+                                if tracker.resolved is .None {
+                                    if backoff_info is .Some(info) {
+                                        tracker.pending_backoff = .Some(info)
+                                    } else if std.mem.replace(mut pending_outcome, .None) is .Some(resolved) {
+                                        tracker.resolved = .Some(move resolved)
+                                    }
+                                }
+                            }
+                        } else if !run.activity_outcomes.contains(seq) {
+                            if std.mem.replace(mut pending_outcome, .None) is .Some(resolved) {
+                                run.activity_outcomes.insert(seq, move resolved)
+                            }
+                        }
+                    }
+                } catch {
+                    err => fail ActivationStepError.NonDeterminism { detail: std.text.show(err) },
+                }
+            },
+            .SignalWorkflow { signal_name, input, headers, .. } => {
+                let inbound = match try temporal.WorkflowInbound.on_signal(
+                    temporal.WorkflowSignalInterceptInput {
+                        signal_name: signal_name.clone(),
+                        headers: headers.clone(),
+                        is_replaying: activation.is_replaying,
+                    },
+                ) {
+                    .Ok(transformed) => move transformed,
+                    .Err(failure) => {
+                        return ApplyActivationOutcome {
+                            saw_initialize,
+                            workflow_failure: .Some(move failure),
+                        }
+                    },
+                }
+                let decoded = try {
+                    converter.from_payloads<temporal.Arguments>(
+                        workflow_context,
+                        input.clone(),
+                    )?
+                } catch {
+                    err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+                }
+                let values = temporal.Arguments.into_values(move decoded)
+                let pending_sig: Option<IncomingSignal> = .Some(IncomingSignal {
+                    name: move inbound.signal_name,
+                    args: move values,
+                    headers: move inbound.headers,
+                })
+                Shared.with_mutex(state) { mut run =>
+                    if std.mem.replace(mut pending_sig, .None) is .Some(sig) {
+                        run.handlers.pending_signals.push(move sig)
+                    }
+                }
+            },
+            .DoUpdate { id, protocol_instance_id, name, input, headers, run_validator } => {
+                let inbound_res = try temporal.WorkflowInbound.on_update(
+                    temporal.WorkflowUpdateInterceptInput {
+                        update_name: name.clone(),
+                        update_id: id.clone(),
+                        headers: headers.clone(),
+                        is_replaying: activation.is_replaying,
+                    },
+                )
+                match move inbound_res {
+                    .Ok(inbound) => {
+                        let decoded = try {
+                            converter.from_payloads<temporal.Arguments>(
+                                workflow_context,
+                                input.clone(),
+                            )?
+                        } catch {
+                            err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+                        }
+                        let pending_upd: Option<IncomingUpdate> = .Some(IncomingUpdate {
+                            id: move inbound.update_id,
+                            protocol_instance_id: protocol_instance_id.clone(),
+                            name: move inbound.update_name,
+                            args: temporal.Arguments.into_values(move decoded),
+                            run_validator,
+                            headers: move inbound.headers,
+                        })
+                        try {
+                            Shared.with_mutex(state) { mut run =>
+                                run.ledger.apply_do_update(protocol_instance_id, run_validator)?
+                                if std.mem.replace(mut pending_upd, .None) is .Some(upd) {
+                                    run.handlers.pending_updates.push_back(move upd)
+                                }
+                            }
+                        } catch {
+                            err => fail ActivationStepError.NonDeterminism {
+                                detail: std.text.show(err),
+                            },
+                        }
+                    },
+                    .Err(failure) => {
+                        try {
+                            Shared.with_mutex(state) { mut run =>
+                                run.ledger.apply_do_update(protocol_instance_id, run_validator)?
+                            }
+                        } catch {
+                            err => fail ActivationStepError.NonDeterminism {
+                                detail: std.text.show(err),
+                            },
+                        }
+                        reject_update(state, protocol_instance_id, move failure)
+                    },
+                }
+            },
+            .ResolveChildWorkflowExecutionStart { seq, status } => {
+                let child_context = codec_child_context(contexts, seq, workflow_context)
+                let resolved_run_id: Option<str> = .None
+                let resolved_err: Option<temporal.Failure> = try {
+                    match status {
+                        .Succeeded { run_id } => {
+                            resolved_run_id = .Some(run_id.clone())
+                            .None
+                        },
+                        .Failed { workflow_id, workflow_type, cause } => .Some(
+                            temporal.Failure.non_retryable(
+                                "child workflow '${workflow_type}' (workflow_id='${workflow_id}') failed to start: ${std.text.show(cause)}",
+                                "StartChildWorkflowFailed",
+                            ),
+                        ),
+                        .Cancelled { failure } => .Some(
+                            converter.decode_failure(child_context, failure)?,
+                        ),
+                    }
+                } catch {
+                    err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+                }
+                let pending_err = move resolved_err
+                Shared.with_mutex(state) { mut run =>
+                    let _ = run.children.children.modify(seq) { mut tracker =>
+                        if tracker.start_resolved.is_none() {
+                            if resolved_run_id is .Some(rid) {
+                                tracker.run_id = rid.clone()
+                                tracker.start_resolved = .Some(.Ok(ChildWorkflowStarted {
+                                    seq,
+                                    workflow_id: tracker.workflow_id.clone(),
+                                    run_id: rid.clone(),
+                                }))
+                            } else if std.mem.replace(mut pending_err, .None) is .Some(fail_err) {
+                                tracker.start_resolved = .Some(.Err(fail_err.clone()))
+                                if tracker.result_resolved.is_none() {
+                                    tracker.result_resolved = .Some(.Err(move fail_err))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .ResolveChildWorkflowExecution { seq, result } => {
+                let child_context = codec_child_context(contexts, seq, workflow_context)
+                let outcome: Result<temporal.PayloadValue, temporal.Failure> = try {
+                    match result {
+                        .Completed { result: wire_payload } => .Ok(
+                            converter.from_payload<temporal.PayloadValue>(
+                                child_context,
+                                wire_payload.clone(),
+                            )?,
+                        ),
+                        .Failed { failure } => .Err(
+                            converter.decode_failure(child_context, failure)?,
+                        ),
+                        .Cancelled { failure } => .Err(
+                            converter.decode_failure(child_context, failure)?,
+                        ),
+                    }
+                } catch {
+                    err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+                }
+                let pending_res: Option<Result<temporal.PayloadValue, temporal.Failure>> = .Some(move outcome)
+                Shared.with_mutex(state) { mut run =>
+                    let _ = run.children.children.modify(seq) { mut tracker =>
+                        if tracker.result_resolved.is_none() {
+                            if std.mem.replace(mut pending_res, .None) is .Some(val) {
+                                tracker.result_resolved = .Some(move val)
+                            }
+                        }
+                    }
+                }
+            },
+            .ResolveSignalExternalWorkflow { seq, failure } => {
+                let outcome: Result<(), temporal.Failure> = try {
+                    match failure {
+                        .Some(raw) => .Err(converter.decode_failure(workflow_context, raw)?),
+                        .None => .Ok(()),
+                    }
+                } catch {
+                    err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+                }
+                let pending_sig_res: Option<Result<(), temporal.Failure>> = .Some(move outcome)
+                Shared.with_mutex(state) { mut run =>
+                    if !run.children.external_signal_outcomes.contains(seq) {
+                        if std.mem.replace(mut pending_sig_res, .None) is .Some(val) {
+                            run.children.external_signal_outcomes.insert(seq, move val)
+                        }
+                    }
+                }
+            },
+            .ResolveRequestCancelExternalWorkflow { seq, failure } => {
+                let outcome: Result<(), temporal.Failure> = try {
+                    match failure {
+                        .Some(raw) => .Err(converter.decode_failure(workflow_context, raw)?),
+                        .None => .Ok(()),
+                    }
+                } catch {
+                    err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+                }
+                let pending_cancel_res: Option<Result<(), temporal.Failure>> = .Some(move outcome)
+                Shared.with_mutex(state) { mut run =>
+                    if !run.children.external_cancel_outcomes.contains(seq) {
+                        if std.mem.replace(mut pending_cancel_res, .None) is .Some(val) {
+                            run.children.external_cancel_outcomes.insert(seq, move val)
+                        }
+                    }
+                }
+            },
+            .ResolveNexusOperationStart { seq, status } => {
+                let decoded_status: temporal.activation.NexusOperationStartStatus = try {
+                    match status {
+                        .OperationToken { token } => .OperationToken { token: token.clone() },
+                        .StartedSync => .StartedSync,
+                        .Failed { failure } => .Failed {
+                            failure: converter.decode_failure(workflow_context, failure)?,
+                        },
+                    }
+                } catch {
+                    err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+                }
+                Shared.with_mutex(state) { mut run =>
+                    state_apply_resolve_nexus_start(mut run, seq, decoded_status)
+                }
+            },
+            .ResolveNexusOperation { seq, result } => {
+                let is_system = contexts.system_nexus.contains(seq)
+                let nexus_context = codec_nexus_context(contexts, seq, workflow_context)
+                let outcome: Result<temporal.PayloadValue, temporal.Failure> = try {
+                    match result {
+                        .Completed { result: wire_payload } => {
+                            if is_system {
+                                let run_id = decode_system_signal_with_start_response(
+                                    wire_payload,
+                                )?
+                                .Ok(temporal.Data.to_payload_value<str>(run_id))
+                            } else {
+                                .Ok(converter.from_payload<temporal.PayloadValue>(
+                                    nexus_context,
+                                    wire_payload.clone(),
+                                )?)
+                            }
+                        },
+                        .Failed { failure } => .Err(
+                            converter.decode_failure(nexus_context, failure)?,
+                        ),
+                        .Cancelled { failure } => .Err(
+                            converter.decode_failure(nexus_context, failure)?,
+                        ),
+                        .TimedOut { failure } => .Err(
+                            converter.decode_failure(nexus_context, failure)?,
+                        ),
+                    }
+                } catch {
+                    err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+                }
+                Shared.with_mutex(state) { mut run =>
+                    state_apply_resolve_nexus_result(mut run, seq, outcome)
+                }
+            },
+            .QueryWorkflow { query_id, query_type, arguments, headers } => {
+                if is_builtin_query(query_type) {
+                    let decoded = try {
+                        converter.from_payloads<temporal.Arguments>(
+                            workflow_context,
+                            arguments.clone(),
+                        )?
+                    } catch {
+                        err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+                    }
+                    let pending_q: Option<IncomingQuery> = .Some(IncomingQuery {
+                        query_id: query_id.clone(),
+                        query_type: query_type.clone(),
+                        args: temporal.Arguments.into_values(move decoded),
+                        headers: headers.clone(),
+                    })
+                    Shared.with_mutex(state) { mut run =>
+                        if std.mem.replace(mut pending_q, .None) is .Some(q) {
+                            run.handlers.pending_queries.push_back(move q)
+                        }
+                    }
+                } else {
+                    // Queries are always live read-only requests even when a replay/simulator
+                    // activation carries `is_replaying: true`.
+                    let inbound_res = try temporal.WorkflowInbound.on_query(
+                        temporal.WorkflowQueryInterceptInput {
+                            query_type: query_type.clone(),
+                            headers: headers.clone(),
+                            is_replaying: false,
+                        },
+                    )
+                    match move inbound_res {
+                        .Ok(inbound) => {
+                            let decoded = try {
+                                converter.from_payloads<temporal.Arguments>(
+                                    workflow_context,
+                                    arguments.clone(),
+                                )?
+                            } catch {
+                                err => fail ActivationStepError.Codec {
+                                    detail: std.text.show(err),
+                                },
+                            }
+                            let pending_q: Option<IncomingQuery> = .Some(IncomingQuery {
+                                query_id: query_id.clone(),
+                                query_type: move inbound.query_type,
+                                args: temporal.Arguments.into_values(move decoded),
+                                headers: move inbound.headers,
+                            })
+                            Shared.with_mutex(state) { mut run =>
+                                if std.mem.replace(mut pending_q, .None) is .Some(q) {
+                                    run.handlers.pending_queries.push_back(move q)
+                                }
+                            }
+                        },
+                        .Err(failure) => {
+                            respond_query_err(state, query_id, move failure)
+                        },
+                    }
+                }
+            },
+            .CancelWorkflow { reason } => {
+                Shared.with_mutex(state) { mut run =>
+                    run.workflow_canceled = true
+                    if !reason.is_empty() {
+                        run.cancel_reason = .Some(reason.clone())
+                    }
+                    state_cancel_scope(mut run, 0u32)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    ApplyActivationOutcome {
+        saw_initialize,
+        workflow_failure: .None,
+    }
+}

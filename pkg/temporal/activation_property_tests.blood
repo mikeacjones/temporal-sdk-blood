@@ -1,0 +1,380 @@
+/// Shrinking `std.Tape` property tests for `temporal.activation`.
+namespace temporal.activation
+
+// 2. Shrinking property test (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+@tag("property")
+test "activation ledger invariants hold under arbitrary command and event schedules" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let ledger = ActivationLedger.new()
+    let expected_timers: Map<u32, TimerState> = Map.new()
+    let expected_activities: Map<u32, ActivityState> = Map.new()
+    let activity_modes: Map<u32, ActivityCancellationType> = Map.new()
+    let activity_server_resolved: Map<u32, bool> = Map.new()
+    let expected_updates: Map<str, UpdateState> = Map.new()
+    let expected_update_accept_recorded: Map<str, bool> = Map.new()
+    let expected_kinds: Vec<CommandKind> = []
+    let expected_seqs: Vec<Option<u32>> = []
+    let expected_status = WorkflowStatus.Running
+    let timer_count: u32 = 0
+    let activity_count: u32 = 0
+    let update_count: u32 = 0
+
+    let steps = random.pick(25) + 5
+    for _step in 0..steps {
+        let op = random.pick(12)
+        if op == 0 {
+            // Start a new timer with strictly monotonic 1-based seq.
+            let seq = ledger.next_timer_seq()
+            timer_count += 1
+            assert seq == timer_count
+            let cmd = WorkflowCommand.StartTimer { seq, start_to_fire_timeout_ms: 1_000 }
+            if expected_status == .Running {
+                ledger.record_command(cmd)?
+                expected_timers.insert(seq, .Pending)
+                expected_kinds.push(.StartTimer)
+                expected_seqs.push(.Some(seq))
+            } else {
+                assert expect_command_after_terminal(mut ledger, cmd)?
+            }
+        } else if op == 1 && timer_count > 0 {
+            // Fire an existing timer.
+            let seq = (random.pick(timer_count.to_u64()) + 1).to_u32()
+            let cur = expected_timers.lookup(seq)
+            let can_fire = expected_status == .Running && cur == .Some(.Pending)
+            if can_fire {
+                ledger.apply_fire_timer(seq)?
+                expected_timers.insert(seq, .Fired)
+            } else {
+                assert try {
+                    ledger.apply_fire_timer(seq)?
+                    false
+                } catch {
+                    LedgerError.InvalidTransition { .. } | LedgerError.UnknownSequence { .. } => true,
+                    _ => ?,
+                }
+            }
+        } else if op == 2 && timer_count > 0 {
+            // Cancel an existing timer (idempotent).
+            let seq = (random.pick(timer_count.to_u64()) + 1).to_u32()
+            let cur = expected_timers.lookup(seq)
+            let emitted = ledger.apply_cancel_timer(seq)
+            if expected_status == .Running && cur == .Some(.Pending) {
+                assert emitted
+                expected_timers.insert(seq, .Canceled)
+                ledger.record_command(WorkflowCommand.CancelTimer { seq })?
+                expected_kinds.push(.CancelTimer)
+                expected_seqs.push(.Some(seq))
+            } else {
+                assert !emitted
+            }
+        } else if op == 3 {
+            // Schedule a new activity with strictly monotonic 1-based seq and random cancel mode.
+            let seq = ledger.next_activity_seq()
+            activity_count += 1
+            assert seq == activity_count
+            let mode = match random.pick(3) {
+                0 => ActivityCancellationType.TryCancel,
+                1 => ActivityCancellationType.WaitCancellationCompleted,
+                _ => ActivityCancellationType.Abandon,
+            }
+            let cmd = sample_schedule_activity(seq, mode)
+            if expected_status == .Running {
+                ledger.record_command(cmd)?
+                expected_activities.insert(seq, .Pending)
+                activity_modes.insert(seq, mode)
+                activity_server_resolved.insert(seq, false)
+                expected_kinds.push(.ScheduleActivity)
+                expected_seqs.push(.Some(seq))
+            } else {
+                assert expect_command_after_terminal(mut ledger, cmd)?
+            }
+        } else if op == 4 && activity_count > 0 {
+            // Cancel an existing activity.
+            let seq = (random.pick(activity_count.to_u64()) + 1).to_u32()
+            let cur = expected_activities.lookup(seq)
+            let mode = activity_modes.lookup(seq) ?? .TryCancel
+            let decision = ledger.apply_cancel_activity(seq)
+            if expected_status == .Running && cur == .Some(.Pending) {
+                if mode == .Abandon {
+                    assert decision == ActivityCancelDecision {
+                        emit_cancel_command: false,
+                        resolve_locally: true,
+                    }
+                    expected_activities.insert(seq, .Canceled)
+                } else {
+                    assert decision == ActivityCancelDecision {
+                        emit_cancel_command: true,
+                        resolve_locally: false,
+                    }
+                    expected_activities.insert(seq, .CancelRequested)
+                    ledger.record_command(WorkflowCommand.RequestCancelActivity { seq })?
+                    expected_kinds.push(.RequestCancelActivity)
+                    expected_seqs.push(.Some(seq))
+                }
+            } else {
+                assert decision == ActivityCancelDecision {
+                    emit_cancel_command: false,
+                    resolve_locally: false,
+                }
+            }
+        } else if op == 5 && activity_count > 0 {
+            // Resolve an existing activity.
+            let seq = (random.pick(activity_count.to_u64()) + 1).to_u32()
+            let cur = expected_activities.lookup(seq)
+            let res_pick = random.pick(4)
+            let resolution = match res_pick {
+                0 => ActivityResolution.Completed { result: temporal.Payload.null() },
+                1 => ActivityResolution.Failed { failure: temporal.Failure.application("e", "E") },
+                2 => ActivityResolution.Cancelled { failure: temporal.Failure.canceled("c") },
+                _ => ActivityResolution.Backoff {
+                    attempt: 1,
+                    backoff_duration_ms: 50,
+                    original_schedule_time_ms: 100,
+                },
+            }
+            let mode = activity_modes.lookup(seq) ?? .TryCancel
+            let already_server_resolved = activity_server_resolved.lookup(seq) ?? false
+            let is_terminal_resolution = res_pick != 3
+            let can_resolve = expected_status == .Running
+                && (cur == .Some(.Pending) || cur == .Some(.CancelRequested))
+            let late_abandon_noop = expected_status == .Running
+                && cur == .Some(.Canceled)
+                && mode == .Abandon
+                && !already_server_resolved
+            if can_resolve {
+                ledger.apply_resolve_activity(seq, resolution)?
+                let next_state = match res_pick {
+                    0 => ActivityState.Completed,
+                    1 => ActivityState.Failed,
+                    2 => ActivityState.Canceled,
+                    _ => cur ?? .Pending,
+                }
+                expected_activities.insert(seq, next_state)
+                if is_terminal_resolution {
+                    activity_server_resolved.insert(seq, true)
+                }
+            } else if late_abandon_noop {
+                ledger.apply_resolve_activity(seq, resolution)?
+                if is_terminal_resolution {
+                    activity_server_resolved.insert(seq, true)
+                }
+            } else {
+                assert try {
+                    ledger.apply_resolve_activity(seq, resolution)?
+                    false
+                } catch {
+                    LedgerError.InvalidTransition { .. } | LedgerError.UnknownSequence { .. } => true,
+                    _ => ?,
+                }
+            }
+        } else if op == 6 {
+            // Start an update.
+            update_count += 1
+            let uid = "u-$update_count"
+            let run_val = random.pick(2) == 0
+            if expected_status == .Running {
+                ledger.apply_do_update(uid, run_val)?
+                expected_updates.insert(
+                    uid.clone(),
+                    if run_val { UpdateState.PendingValidation } else { UpdateState.Accepted },
+                )
+                expected_update_accept_recorded.insert(move uid, false)
+            } else {
+                assert try {
+                    ledger.apply_do_update(uid, run_val)?
+                    false
+                } catch {
+                    LedgerError.InvalidTransition { .. } => true,
+                    _ => ?,
+                }
+            }
+        } else if op == 7 && update_count > 0 {
+            // Step an update.
+            let idx = (random.pick(update_count.to_u64()) + 1).to_u32()
+            let uid = "u-$idx"
+            let cur = expected_updates.lookup(uid)
+            let accept_recorded = expected_update_accept_recorded.lookup(uid) ?? false
+            let out_pick = random.pick(3)
+            let outcome = match out_pick {
+                0 => UpdateOutcome.Accepted,
+                1 => UpdateOutcome.Rejected { failure: temporal.Failure.application("no", "No") },
+                _ => UpdateOutcome.Completed { result: temporal.Payload.null() },
+            }
+            let cmd = WorkflowCommand.UpdateResponse {
+                protocol_instance_id: uid.clone(),
+                response: move outcome,
+            }
+            if expected_status != .Running {
+                assert expect_command_after_terminal(mut ledger, cmd)?
+            } else {
+                let next_opt: Option<UpdateState> = match cur {
+                    .Some(.PendingValidation) => match out_pick {
+                        0 => .Some(.Accepted),
+                        1 => .Some(.Rejected),
+                        _ => .None,
+                    },
+                    .Some(.Accepted) => match out_pick {
+                        0 if !accept_recorded => .Some(.Accepted),
+                        1 if accept_recorded => .Some(.Rejected),
+                        2 if accept_recorded => .Some(.Completed),
+                        _ => .None,
+                    },
+                    _ => .None,
+                }
+                match next_opt {
+                    .Some(ns) => {
+                        ledger.record_command(cmd)?
+                        expected_updates.insert(uid.clone(), ns)
+                        if out_pick == 0 {
+                            expected_update_accept_recorded.insert(move uid, true)
+                        }
+                        expected_kinds.push(.UpdateResponse)
+                        expected_seqs.push(.None)
+                    },
+                    .None => {
+                        assert expect_invalid_transition_record(mut ledger, cmd)?
+                    },
+                }
+            }
+        } else if op == 8 {
+            // Query response (valid in Running, Completed, Failed, Canceled; blocked after Evicted).
+            let cmd = WorkflowCommand.RespondToQuery {
+                query_id: "q",
+                result: QueryResult.Succeeded { response: temporal.Payload.null() },
+            }
+            if expected_status == .Evicted {
+                assert expect_command_after_terminal(mut ledger, cmd)?
+            } else {
+                ledger.record_command(cmd)?
+                expected_kinds.push(.RespondToQuery)
+                expected_seqs.push(.None)
+            }
+        } else if op == 9 {
+            // Patch marker.
+            let cmd = WorkflowCommand.SetPatchMarker { patch_id: "p", deprecated: false }
+            if expected_status == .Running {
+                ledger.record_command(cmd)?
+                expected_kinds.push(.SetPatchMarker)
+                expected_seqs.push(.None)
+            } else {
+                assert expect_command_after_terminal(mut ledger, cmd)?
+            }
+        } else if op == 10 {
+            // Terminal workflow command (rarely triggered so runs exercise many steps first).
+            if random.pick(4) == 0 {
+                let term_pick = random.pick(3)
+                let cmd = match term_pick {
+                    0 => WorkflowCommand.CompleteWorkflowExecution { result: temporal.Payload.null() },
+                    1 => WorkflowCommand.FailWorkflowExecution {
+                        failure: temporal.Failure.application("f", "F"),
+                    },
+                    _ => WorkflowCommand.CancelWorkflowExecution,
+                }
+                if expected_status == .Running {
+                    ledger.record_command(cmd)?
+                    expected_status = match term_pick {
+                        0 => WorkflowStatus.Completed,
+                        1 => WorkflowStatus.Failed,
+                        _ => WorkflowStatus.Canceled,
+                    }
+                    expected_kinds.push(cmd.kind())
+                    expected_seqs.push(.None)
+                } else {
+                    assert expect_command_after_terminal(mut ledger, cmd)?
+                }
+            }
+        } else if op == 11 && expected_status != .Running && random.pick(3) == 0 {
+            ledger.apply_remove_from_cache()
+            expected_status = .Evicted
+        }
+
+        // Check invariants after every single step.
+        assert ledger.status() == expected_status
+        assert ledger.is_terminal() == (expected_status != .Running)
+        assert ledger.command_log_len() == expected_kinds.len()
+        for t in 1..=timer_count {
+            assert ledger.timer_state(t) == expected_timers.lookup(t)
+        }
+        for a in 1..=activity_count {
+            assert ledger.activity_state(a) == expected_activities.lookup(a)
+        }
+        for u in 1..=update_count {
+            let uid = "u-$u"
+            assert ledger.update_state(uid) == expected_updates.lookup(uid)
+        }
+    }
+
+    // Verify full replay log consistency and non-determinism detection.
+    for i in 0..expected_kinds.len() {
+        assert ledger.command_kind_at(i) == .Some(expected_kinds[i])
+        let seq = expected_seqs[i] ?? 1u32
+        let replay_cmd = match expected_kinds[i] {
+            .StartTimer => WorkflowCommand.StartTimer { seq, start_to_fire_timeout_ms: 1_000 },
+            .CancelTimer => WorkflowCommand.CancelTimer { seq },
+            .ScheduleActivity => sample_schedule_activity(seq, .TryCancel),
+            .RequestCancelActivity => WorkflowCommand.RequestCancelActivity { seq },
+            .SetPatchMarker => WorkflowCommand.SetPatchMarker { patch_id: "p", deprecated: false },
+            .RespondToQuery => WorkflowCommand.RespondToQuery {
+                query_id: "q",
+                result: QueryResult.Succeeded { response: temporal.Payload.null() },
+            },
+            .UpdateResponse => WorkflowCommand.UpdateResponse {
+                protocol_instance_id: "u-1",
+                response: UpdateOutcome.Accepted,
+            },
+            .CompleteWorkflowExecution => WorkflowCommand.CompleteWorkflowExecution {
+                result: temporal.Payload.null(),
+            },
+            .FailWorkflowExecution => WorkflowCommand.FailWorkflowExecution {
+                failure: temporal.Failure.application("f", "F"),
+            },
+            .CancelWorkflowExecution => WorkflowCommand.CancelWorkflowExecution,
+            .ScheduleLocalActivity => WorkflowCommand.ScheduleLocalActivity {
+                seq,
+                activity_id: "local-$seq",
+                activity_type: "local_act",
+            },
+            .RequestCancelLocalActivity => WorkflowCommand.RequestCancelLocalActivity { seq },
+            .ModifyWorkflowProperties => WorkflowCommand.ModifyWorkflowProperties {
+                upserted_memo: Map.new(),
+            },
+            .UpsertWorkflowSearchAttributes => WorkflowCommand.UpsertWorkflowSearchAttributes {
+                search_attributes: Map.new(),
+            },
+            .ContinueAsNewWorkflowExecution => WorkflowCommand.ContinueAsNewWorkflowExecution {
+                workflow_type: "wf",
+            },
+            .StartChildWorkflowExecution => WorkflowCommand.StartChildWorkflowExecution {
+                seq,
+                workflow_id: "child-$seq",
+                workflow_type: "child_wf",
+            },
+            .CancelChildWorkflowExecution => WorkflowCommand.CancelChildWorkflowExecution {
+                child_workflow_seq: seq,
+            },
+            .SignalExternalWorkflowExecution => WorkflowCommand.SignalExternalWorkflowExecution {
+                seq,
+                workflow_id: "ext-$seq",
+                signal_name: "sig",
+            },
+            .CancelExternalWorkflowExecution => WorkflowCommand.CancelExternalWorkflowExecution {
+                seq,
+                workflow_id: "ext-$seq",
+            },
+            .ScheduleNexusOperation => WorkflowCommand.ScheduleNexusOperation {
+                seq,
+                endpoint: "ep",
+                service: "svc",
+                operation: "op",
+                input: temporal.Payload.null(),
+            },
+            .RequestCancelNexusOperation => WorkflowCommand.RequestCancelNexusOperation { seq },
+        }
+        ledger.verify_replay_command(i, replay_cmd)?
+    }
+}
+

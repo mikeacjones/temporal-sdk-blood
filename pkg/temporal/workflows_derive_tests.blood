@@ -1,0 +1,790 @@
+/// End-to-end tests for `@derive(temporal.Workflow)`, `@derive(temporal.WorkflowFn)`,
+/// `@temporal.Init`, `@temporal.Signal`, `@temporal.Query`, `@temporal.Update`
+/// (with read-only validators, dynamic handlers, `State<S>`, `WorkflowRegistry`,
+/// built-in `"__stack_trace"`, and `SignalChannel` fallback).
+namespace temporal
+
+@derive(Data, Eq, Show)
+priv struct PurchaseInput {
+    pub order_id: str
+    pub initial_items: Vec<str> = []
+}
+
+@derive(Data, Eq, Show)
+priv struct PurchaseReceipt {
+    pub order_id: str
+    pub total_items: u64
+    pub approved_by: str
+}
+
+/// Pure user workflow state: zero `Mutex`, zero `Data`, zero `std.Json`.
+priv struct PurchaseState {
+    pub order_id: str = ""
+    pub approved: bool = false
+    pub approved_by: str = ""
+    pub items: Vec<str> = []
+}
+
+/// Compile-time read-only query helper declaring ONLY `needs { temporal.workflow.View }`.
+priv fn read_order_status(state: PurchaseState) -> str needs { temporal.workflow.View } {
+    "${state.order_id}:items=${state.items.len()}:approved=${state.approved}:canceled=${temporal.workflow.View.is_canceled()}"
+}
+
+@derive(Workflow)
+pub service Purchase {
+    @Init
+    fn init(input: PurchaseInput) -> PurchaseState
+
+    fn run(state: temporal.workflow.State<PurchaseState>, input: PurchaseInput) -> PurchaseReceipt
+        fails { Failure, PayloadError }
+
+    @Signal
+    fn approve(mut state: PurchaseState, approver: str)
+
+    @Query
+    fn status(state: PurchaseState) -> str
+
+    @Update(validator: "validate_add_item")
+    fn add_item(mut state: PurchaseState, sku: str) -> u64
+        fails { Failure }
+
+    fn validate_add_item(state: PurchaseState, sku: str)
+        fails { Failure }
+}
+
+priv layer PurchaseLive: Purchase needs { temporal.workflow.Workflow, temporal.workflow.View } {
+    fn init(input: PurchaseInput) -> PurchaseState {
+        PurchaseState {
+            order_id: input.order_id.clone(),
+            approved: false,
+            approved_by: "",
+            items: input.initial_items.clone(),
+        }
+    }
+
+    fn run(state: temporal.workflow.State<PurchaseState>, _input: PurchaseInput) -> PurchaseReceipt
+        fails { Failure, PayloadError }
+    {
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.approved }
+        }?
+        state.read { s =>
+            PurchaseReceipt {
+                order_id: s.order_id.clone(),
+                total_items: s.items.len(),
+                approved_by: s.approved_by.clone(),
+            }
+        }
+    }
+
+    fn approve(mut state: PurchaseState, approver: str) {
+        state.approved = true
+        state.approved_by = approver.clone()
+    }
+
+    fn status(state: PurchaseState) -> str {
+        read_order_status(state)
+    }
+
+    fn add_item(mut state: PurchaseState, sku: str) -> u64 fails { Failure } {
+        if sku == "oom" {
+            fail Failure.application("inventory full", "InventoryFull")
+        }
+        state.items.push(sku.clone())
+        state.items.len()
+    }
+
+    fn validate_add_item(state: PurchaseState, sku: str) fails { Failure } {
+        if sku.is_empty() || sku == "bad" {
+            fail Failure.non_retryable("invalid sku '${sku}'", "InvalidSku")
+        }
+        if state.approved {
+            fail Failure.non_retryable("order already approved", "OrderClosed")
+        }
+    }
+}
+
+priv fn serve_order_session(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { PurchaseLive } { Purchase.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { PurchaseLive, Purchase.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), PurchaseLive } {
+                        Purchase.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+// --- Dynamic handlers + awaiting update handler taking State<S> ---
+
+priv struct DynState {
+    pub signals_seen: Vec<str> = []
+    pub last_update: str = ""
+    pub done: bool = false
+}
+
+@derive(Workflow)
+pub service DynamicHub {
+    @Init
+    fn init() -> DynState
+
+    fn run(state: temporal.workflow.State<DynState>) -> str
+        fails { Failure, PayloadError }
+
+    @Signal(dynamic: true, unfinished_policy: .Abandon)
+    fn on_signal(mut state: DynState, name: str, args: Arguments)
+
+    @Query(dynamic: true)
+    fn on_query(state: DynState, name: str, args: Arguments) -> PayloadValue
+        fails { Failure }
+
+    @Update(dynamic: true, validator: "validate_dyn")
+    fn on_update(state: temporal.workflow.State<DynState>, name: str, args: Arguments) -> PayloadValue
+        fails { Failure }
+
+    fn validate_dyn(state: DynState, name: str, args: Arguments)
+        fails { Failure }
+}
+
+priv layer DynamicHubLive: DynamicHub needs { temporal.workflow.Workflow, temporal.workflow.View } {
+    fn init() -> DynState {
+        DynState {}
+    }
+
+    fn run(state: temporal.workflow.State<DynState>) -> str fails { Failure, PayloadError } {
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.done }
+        }?
+        let summary = state.read { s =>
+            let sigs = std.text.join(s.signals_seen, ",")
+            "sigs=[${sigs}];upd=${s.last_update}"
+        }
+        move summary
+    }
+
+    fn on_signal(mut state: DynState, name: str, args: Arguments) {
+        let val = Data.from_payload_values<str>(args.values.clone()) ?? ""
+        let tag = if val.is_empty() { name.clone() } else { "${name}:${val}" }
+        state.signals_seen.push(move tag)
+        if name == "finish" {
+            state.done = true
+        }
+    }
+
+    fn on_query(state: DynState, name: str, _args: Arguments) -> PayloadValue fails { Failure } {
+        if name == "count" {
+            Data.to_payload_value<u64>(state.signals_seen.len())
+        } else if name == "fail_me" {
+            fail Failure.non_retryable("query rejected", "QueryRejected")
+        } else {
+            Data.to_payload_value<str>("dyn:${name}:${state.last_update}")
+        }
+    }
+
+    fn validate_dyn(_state: DynState, name: str, _args: Arguments) fails { Failure } {
+        if name == "forbidden" {
+            fail Failure.non_retryable("forbidden dynamic update", "ForbiddenUpdate")
+        }
+    }
+
+    fn on_update(
+        state: temporal.workflow.State<DynState>,
+        name: str,
+        args: Arguments,
+    ) -> PayloadValue fails { Failure } {
+        let suffix = Data.from_payload_values<str>(args.values.clone()) ?? "none"
+        // Awaiting update handler using State<S>: sleep across an activation without holding any borrow!
+        if name == "delayed_set" {
+            temporal.workflow.sleep(duration_from_ms(500))?
+        }
+        state.write { mut s =>
+            s.last_update = "${name}=${suffix}"
+        }
+        Data.to_payload_value<str>("ok:${name}=${suffix}")
+    }
+}
+
+priv fn serve_dynamic_hub_session(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { DynamicHubLive } { DynamicHub.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { DynamicHubLive, DynamicHub.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), DynamicHubLive } {
+                        DynamicHub.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+// --- Standalone stateless @derive(temporal.WorkflowFn) ---
+
+@derive(WorkflowFn)
+pub fn greet_user(name: str) -> str needs { temporal.workflow.Workflow } {
+    "Hello, ${name} from ${temporal.workflow.info().workflow_id}!"
+}
+
+// --- Test helpers ---
+
+priv fn encode_test_payload<T: Data>(value: T) -> Payload
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { PayloadError }
+{
+    DataConverter.default().to_payload(SerializationContext.Unspecified, Data.to_payload_value(value))?
+}
+
+priv fn decode_test_payload<T: Data>(payload: Payload) -> T
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver }
+    fails { PayloadError }
+{
+    let val = DataConverter.default().from_payload<PayloadValue>(
+        SerializationContext.Unspecified,
+        payload.clone(),
+    )?
+    T.from_payload_value(val)?
+}
+
+priv fn mk_activation(
+    run_id: str,
+    timestamp_ms: u64,
+    move jobs: Vec<temporal.activation.ActivationJob>,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying: false,
+        jobs: move jobs,
+    }
+}
+
+test "derived PurchaseWorkflow descriptors have zero .defs() and exact typed refs" {
+    assert PurchaseWorkflow.name == "Purchase"
+    assert PurchaseWorkflow.run.name == "Purchase"
+    assert PurchaseWorkflow.approve.name == "approve"
+    assert PurchaseWorkflow.status.name == "status"
+    assert PurchaseWorkflow.add_item.name == "add_item"
+    assert greet_user_workflow.name == "greet_user"
+}
+
+priv fn make_order_registry() -> WorkflowRegistry {
+    WorkflowRegistry.new()
+        .register_runner(PurchaseWorkflow.run, serve_order_session)
+}
+
+priv fn make_fn_and_dynamic_registry() -> WorkflowRegistry {
+    WorkflowRegistry.new()
+        .register(greet_user.registration())
+        .register_dynamic { move session =>
+            let (run_st, wake_rx, turn_tx, driver) = session.split()
+            let view_st = driver.share_state()
+            provide {
+                temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+                temporal.workflow.View.Live(move view_st),
+            } {
+                defer temporal.workflow.CarrierDriver.release(move driver)
+                if driver.await_initialize() {
+                    let wf_type = temporal.workflow.info().workflow_type
+                    temporal.workflow.finish_driver_ok(driver, "dynamic:${wf_type}")
+                }
+            }
+        }
+}
+
+test "stateful @derive(temporal.Workflow) drives init, queries, validated updates, __stack_trace, and signals" {
+    provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        WorkflowInbound.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let registry = make_order_registry()
+        assert registry.has_workflow("Purchase")
+        assert !registry.has_dynamic()
+
+        let (engine, handoff) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move engine)
+        defer temporal.workflow.release_carrier_handoff(move handoff)
+
+        let input_payload = encode_test_payload(PurchaseInput {
+            order_id: "ord-42",
+            initial_items: ["sku-1"],
+        })?
+
+        let status_payload = Payload.null()
+        let count_payload_saved = Payload.null()
+        let trace_payload_saved = Payload.null()
+        let receipt_payload_saved = Payload.null()
+
+        scope {
+            let carrier = fork {
+                match try { temporal.workflow.take_carrier(handoff)? } {
+                    .Ok(session) => {
+                        let local_reg = make_order_registry()
+                        let _ = local_reg.dispatch("Purchase", move session)
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            // Turn 1: InitializeWorkflow -> init creates state, run parks on wait_condition.
+            let c1 = engine.activate(mk_activation("run-order-1", 1000, [
+                .InitializeWorkflow {
+                    workflow_type: "Purchase",
+                    workflow_id: "wf-order-42",
+                    arguments: [move input_payload],
+                    randomness_seed: 7,
+                    headers: Map.new(),
+                    task_queue: "orders",
+                },
+            ]))
+            assert c1 == .Successful { run_id: "run-order-1", commands: [] }
+
+            // Turn 2: Read-only QueryWorkflow("status") sees initialized state.
+            let c2 = engine.activate(mk_activation("run-order-1", 1100, [
+                .QueryWorkflow {
+                    query_id: "q-1",
+                    query_type: PurchaseWorkflow.status.name,
+                    arguments: [],
+                },
+            ]))
+            if c2 is .Successful { commands: cmds2, .. } {
+                assert cmds2.len() == 1
+                if cmds2[0] is .RespondToQuery { query_id, result: .Succeeded { response } } {
+                    assert query_id == "q-1"
+                    status_payload = response.clone()
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // Turn 3: Rejected Update validator (bad sku -> Rejected, zero Accepted, state unchanged).
+            let bad_sku = encode_test_payload("bad") ?? Payload.null()
+            let c3 = engine.activate(mk_activation("run-order-1", 1200, [
+                .DoUpdate {
+                    id: "upd-bad",
+                    protocol_instance_id: "proto-bad",
+                    name: PurchaseWorkflow.add_item.name,
+                    input: [move bad_sku],
+                    run_validator: true,
+                },
+            ]))
+            if c3 is .Successful { commands: cmds3, .. } {
+                assert cmds3.len() == 1
+                assert cmds3[0] is .UpdateResponse {
+                    protocol_instance_id: "proto-bad",
+                    response: .Rejected { .. },
+                }
+            } else {
+                assert false
+            }
+
+            // Turn 4: Valid Update -> Accepted + Completed(2), mutating state.
+            let good_sku = encode_test_payload("sku-2") ?? Payload.null()
+            let c4 = engine.activate(mk_activation("run-order-1", 1300, [
+                .DoUpdate {
+                    id: "upd-ok",
+                    protocol_instance_id: "proto-ok",
+                    name: PurchaseWorkflow.add_item.name,
+                    input: [move good_sku],
+                    run_validator: true,
+                },
+            ]))
+            if c4 is .Successful { commands: cmds4, .. } {
+                assert cmds4.len() == 2
+                assert cmds4[0] == .UpdateResponse {
+                    protocol_instance_id: "proto-ok",
+                    response: .Accepted,
+                }
+                if cmds4[1] is .UpdateResponse {
+                    protocol_instance_id: pid4,
+                    response: .Completed { result: cp },
+                } {
+                    assert pid4 == "proto-ok"
+                    count_payload_saved = cp.clone()
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // Turn 5: Built-in "__stack_trace" query works automatically alongside custom queries.
+            let c5 = engine.activate(mk_activation("run-order-1", 1400, [
+                .QueryWorkflow {
+                    query_id: "q-stack",
+                    query_type: "__stack_trace",
+                    arguments: [],
+                },
+            ]))
+            if c5 is .Successful { commands: cmds5, .. } {
+                assert cmds5.len() == 1
+                if cmds5[0] is .RespondToQuery { result: .Succeeded { response: tp }, .. } {
+                    trace_payload_saved = tp.clone()
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // Turn 6: SignalWorkflow("approve") unblocks wait_condition -> CompleteWorkflowExecution.
+            let approver_payload = encode_test_payload("alice") ?? Payload.null()
+            let c6 = engine.activate(mk_activation("run-order-1", 1500, [
+                .SignalWorkflow {
+                    signal_name: PurchaseWorkflow.approve.name,
+                    input: [move approver_payload],
+                },
+            ]))
+            if c6 is .Successful { commands: cmds6, .. } {
+                assert cmds6.len() == 1
+                if cmds6[0] is .CompleteWorkflowExecution { result: rp } {
+                    receipt_payload_saved = rp.clone()
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            assert engine.is_finished()
+
+            let _ = carrier.join()
+        }
+
+        assert decode_test_payload<str>(status_payload)? == "ord-42:items=1:approved=false:canceled=false"
+        assert decode_test_payload<u64>(count_payload_saved)? == 2
+        let trace_str = decode_test_payload<str>(trace_payload_saved)?
+        assert trace_str.contains("workflow: Purchase")
+        assert trace_str.contains("wf-order-42")
+        assert trace_str.contains("awaiting activation progress")
+        let receipt = decode_test_payload<PurchaseReceipt>(receipt_payload_saved)?
+        assert receipt == PurchaseReceipt {
+            order_id: "ord-42",
+            total_items: 2,
+            approved_by: "alice",
+        }
+    }
+}
+
+test "Turn-1 ordering runs @temporal.Init before Turn-1 signals and updates" {
+    provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        WorkflowInbound.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move engine)
+        defer temporal.workflow.release_carrier_handoff(move handoff)
+
+        let input_payload = encode_test_payload(PurchaseInput {
+            order_id: "ord-turn1",
+            initial_items: ["a"],
+        })?
+        let item_payload = encode_test_payload("b")?
+        let approver_payload = encode_test_payload("bob")?
+
+        let receipt_p = Payload.null()
+        scope {
+            let carrier = fork {
+                match try { temporal.workflow.take_carrier(handoff)? } {
+                    .Ok(session) => serve_order_session(move session),
+                    .Err(_) => {},
+                }
+            }
+
+            let c1 = engine.activate(mk_activation("run-turn1", 1000, [
+                .InitializeWorkflow {
+                    workflow_type: "Purchase",
+                    workflow_id: "wf-turn1",
+                    arguments: [move input_payload],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                },
+                .DoUpdate {
+                    id: "u1",
+                    protocol_instance_id: "p1",
+                    name: "add_item",
+                    input: [move item_payload],
+                    run_validator: false,
+                },
+                .SignalWorkflow {
+                    signal_name: "approve",
+                    input: [move approver_payload],
+                },
+            ]))
+            if c1 is .Successful { commands, .. } {
+                assert commands.len() == 3
+                assert commands[0] == .UpdateResponse { protocol_instance_id: "p1", response: .Accepted }
+                assert commands[1] is .UpdateResponse { protocol_instance_id: "p1", response: .Completed { .. } }
+                if commands[2] is .CompleteWorkflowExecution { result } {
+                    receipt_p = result.clone()
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            let _ = carrier.join()
+        }
+        let receipt = decode_test_payload<PurchaseReceipt>(receipt_p)?
+        assert receipt == PurchaseReceipt {
+            order_id: "ord-turn1",
+            total_items: 2,
+            approved_by: "bob",
+        }
+    }
+}
+
+test "dynamic signal, query, and awaiting update handlers execute cleanly across activations" {
+    provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        WorkflowInbound.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move engine)
+        defer temporal.workflow.release_carrier_handoff(move handoff)
+
+        let sig_arg = encode_test_payload("v1")?
+        let upd_arg = encode_test_payload("ready")?
+        let done_arg = encode_test_payload("now")?
+        let cnt_p_saved = Payload.null()
+        let ures_saved = Payload.null()
+        let final_p_saved = Payload.null()
+
+        scope {
+            let carrier = fork {
+                match try { temporal.workflow.take_carrier(handoff)? } {
+                    .Ok(session) => serve_dynamic_hub_session(move session),
+                    .Err(_) => {},
+                }
+            }
+
+            let c1 = engine.activate(mk_activation("run-dyn", 1000, [
+                .InitializeWorkflow {
+                    workflow_type: "DynamicHub",
+                    workflow_id: "wf-dyn",
+                    arguments: [],
+                    randomness_seed: 9,
+                    headers: Map.new(),
+                },
+            ]))
+            assert c1 == .Successful { run_id: "run-dyn", commands: [] }
+
+            // Dynamic signal + rejected dynamic update + dynamic query
+            let c2 = engine.activate(mk_activation("run-dyn", 1100, [
+                .SignalWorkflow { signal_name: "ping", input: [move sig_arg] },
+                .DoUpdate {
+                    id: "u-forbid",
+                    protocol_instance_id: "p-forbid",
+                    name: "forbidden",
+                    input: [],
+                    run_validator: true,
+                },
+                .QueryWorkflow { query_id: "q-cnt", query_type: "count", arguments: [] },
+            ]))
+            if c2 is .Successful { commands: cmds2, .. } {
+                assert cmds2.len() == 2
+                assert cmds2[0] is .UpdateResponse {
+                    protocol_instance_id: "p-forbid",
+                    response: .Rejected { .. },
+                }
+                if cmds2[1] is .RespondToQuery { result: .Succeeded { response: cnt_p }, .. } {
+                    cnt_p_saved = cnt_p.clone()
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            // Awaiting dynamic update ("delayed_set") sleeps on timer seq=1 across activations!
+            let c3 = engine.activate(mk_activation("run-dyn", 1200, [
+                .DoUpdate {
+                    id: "u-delay",
+                    protocol_instance_id: "p-delay",
+                    name: "delayed_set",
+                    input: [move upd_arg],
+                    run_validator: true,
+                },
+            ]))
+            if c3 is .Successful { commands: cmds3, .. } {
+                assert cmds3.len() == 2
+                assert cmds3[0] == .UpdateResponse { protocol_instance_id: "p-delay", response: .Accepted }
+                assert cmds3[1] == .StartTimer { seq: 1, start_to_fire_timeout_ms: 500 }
+            } else {
+                assert false
+            }
+
+            // Fire timer seq=1 -> dynamic update completes -> send finish signal -> workflow completes!
+            let c4 = engine.activate(mk_activation("run-dyn", 1700, [
+                .FireTimer { seq: 1 },
+            ]))
+            if c4 is .Successful { commands: cmds4, .. } {
+                assert cmds4.len() == 1
+                if cmds4[0] is .UpdateResponse {
+                    protocol_instance_id: pid4,
+                    response: .Completed { result: ures },
+                } {
+                    assert pid4 == "p-delay"
+                    ures_saved = ures.clone()
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+
+            let c5 = engine.activate(mk_activation("run-dyn", 1800, [
+                .SignalWorkflow { signal_name: "finish", input: [move done_arg] },
+            ]))
+            if c5 is .Successful { commands: cmds5, .. } {
+                assert cmds5.len() == 1
+                if cmds5[0] is .CompleteWorkflowExecution { result: final_p } {
+                    final_p_saved = final_p.clone()
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            let _ = carrier.join()
+        }
+        assert decode_test_payload<u64>(cnt_p_saved)? == 1
+        assert decode_test_payload<str>(ures_saved)? == "ok:delayed_set=ready"
+        assert decode_test_payload<str>(final_p_saved)? == "sigs=[ping:v1,finish:now];upd=delayed_set=ready"
+    }
+}
+
+test "@derive(temporal.WorkflowFn) and WorkflowRegistry static + dynamic dispatch" {
+    provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        WorkflowInbound.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let registry = make_fn_and_dynamic_registry()
+
+        assert registry.has_workflow("greet_user")
+        assert registry.has_dynamic()
+        assert registry.workflow_types().len() == 1
+
+        // 1. Static WorkflowFn dispatch
+        let (eng1, ho1) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move eng1)
+        defer temporal.workflow.release_carrier_handoff(move ho1)
+        let name_p = encode_test_payload("Ada")?
+        let greet_p = Payload.null()
+        scope {
+            let c = fork {
+                match try { temporal.workflow.take_carrier(ho1)? } {
+                    .Ok(session) => {
+                        let local_reg = make_fn_and_dynamic_registry()
+                        assert local_reg.dispatch("greet_user", move session)
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let comp = eng1.activate(mk_activation("run-fn-1", 1000, [
+                .InitializeWorkflow {
+                    workflow_type: "greet_user",
+                    workflow_id: "wf-fn-1",
+                    arguments: [move name_p],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                },
+            ]))
+            if comp is .Successful { commands, .. } {
+                if commands[0] is .CompleteWorkflowExecution { result } {
+                    greet_p = result.clone()
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            let _ = c.join()
+        }
+        assert decode_test_payload<str>(greet_p)? == "Hello, Ada from wf-fn-1!"
+
+        // 2. Dynamic fallback workflow dispatch for unregistered workflow type
+        let (eng2, ho2) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move eng2)
+        defer temporal.workflow.release_carrier_handoff(move ho2)
+        let dyn_p = Payload.null()
+        scope {
+            let c = fork {
+                match try { temporal.workflow.take_carrier(ho2)? } {
+                    .Ok(session) => {
+                        let local_reg = make_fn_and_dynamic_registry()
+                        assert local_reg.dispatch("UnregisteredWorkflow", move session)
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let comp = eng2.activate(mk_activation("run-dyn-wf", 1000, [
+                .InitializeWorkflow {
+                    workflow_type: "UnregisteredWorkflow",
+                    workflow_id: "wf-dyn-wf",
+                    arguments: [],
+                    randomness_seed: 2,
+                    headers: Map.new(),
+                },
+            ]))
+            if comp is .Successful { commands, .. } {
+                if commands[0] is .CompleteWorkflowExecution { result } {
+                    dyn_p = result.clone()
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+            let _ = c.join()
+        }
+        assert decode_test_payload<str>(dyn_p)? == "dynamic:UnregisteredWorkflow"
+
+        // 3. Registry without dynamic fallback cleanly releases session and returns false
+        let empty_reg = WorkflowRegistry.new()
+        let (eng3, ho3) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move eng3)
+        defer temporal.workflow.release_carrier_handoff(move ho3)
+        match try { temporal.workflow.take_carrier(ho3)? } {
+            .Ok(session) => assert !empty_reg.dispatch("Missing", move session),
+            .Err(_) => assert false,
+        }
+    }
+}

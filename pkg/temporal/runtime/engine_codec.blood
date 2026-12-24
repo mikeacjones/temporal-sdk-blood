@@ -1,0 +1,654 @@
+/// Engine-thread command encoding (`DataConverter` + `PayloadSizeLimits`),
+/// `ContinueAsNewWorkflowExecution` encoding, and replay-quiet `std.Log` flushing.
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal.workflow
+
+/// Internal error union mapping activation decode/encode, ledger, and external
+/// storage failures cleanly to `TaskFailure` (ADR-0005).
+priv enum ActivationStepError {
+    Codec { detail: str },
+    NonDeterminism { detail: str },
+    ExternalStorage { detail: str },
+}
+
+priv fn step_error_to_task_failure(error: ActivationStepError) -> temporal.Failure {
+    match error {
+        .Codec { detail } => TaskFailure.codec_error(detail).to_failure(),
+        .NonDeterminism { detail } => TaskFailure.non_determinism(detail).to_failure(),
+        .ExternalStorage { detail } => TaskFailure.external_storage(detail).to_failure(),
+    }
+}
+
+priv fn step_error_to_completion(
+    move run_id: str,
+    error: ActivationStepError,
+) -> temporal.activation.WorkflowActivationCompletion {
+    let force_cause: temporal.WorkflowTaskFailedCause = match error {
+        .ExternalStorage { .. } => .ExternalStorageFailure,
+        _ => .Unspecified,
+    }
+    .Failed {
+        run_id: move run_id,
+        failure: step_error_to_task_failure(error),
+        force_cause,
+    }
+}
+
+/// Flush any buffered replay-quiet workflow log entries to `std.Log` on the Engine
+/// thread, attaching `workflow_id`, `run_id`, `workflow_type`, `task_queue`, and
+/// `namespace` structured fields.
+priv fn flush_pending_logs(
+    state: view Shared<Mutex<RunState>>,
+) needs { std.Log } {
+    let (entries, workflow_info) = Shared.with_mutex(state) { mut run =>
+        let list = std.mem.replace(mut run.pending_logs, [])
+        (move list, run.info.clone())
+    }
+    if entries.is_empty() {
+        return
+    }
+    let fields: Vec<std.log.Field> = [
+        .Str("namespace", workflow_info.namespace_name),
+        .Str("task_queue", workflow_info.task_queue),
+        .Str("workflow_id", workflow_info.workflow_id),
+        .Str("run_id", workflow_info.run_id),
+        .Str("workflow_type", workflow_info.workflow_type),
+    ]
+    for entry in move entries {
+        match entry.level {
+            .Debug => std.Log.debug(entry.message, fields.view_of()),
+            .Info => std.Log.info(entry.message, fields.view_of()),
+            .Warn => std.Log.warn(entry.message, fields.view_of()),
+            .Error => std.Log.error(entry.message, fields.view_of()),
+        }
+    }
+}
+
+/// Encode memo updates into a wire `Map<str, temporal.Payload>`.
+priv fn encode_memo_updates(
+    converter: temporal.DataConverter,
+    context: temporal.SerializationContext,
+    move updates: Vec<temporal.MemoUpdate>,
+) -> Map<str, temporal.Payload>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+    fails { temporal.PayloadError }
+{
+    let encoded: Map<str, temporal.Payload> = Map.new()
+    for update in move updates {
+        let payload_val = match move update.value {
+            .Some(value) => move value,
+            .None => temporal.PayloadValue.null(),
+        }
+        let wire = converter.to_payload(context, payload_val)?
+        encoded.insert(move update.key, move wire)
+    }
+    move encoded
+}
+
+/// Encode search attribute updates into a wire `Map<str, temporal.Payload>` with size checks.
+priv fn encode_search_attribute_updates(
+    converter: temporal.DataConverter,
+    context: temporal.SerializationContext,
+    move updates: Vec<temporal.SearchAttributeUpdate>,
+) -> Map<str, temporal.Payload>
+    fails { temporal.PayloadError }
+{
+    let encoded: Map<str, temporal.Payload> = Map.new()
+    for update in move updates {
+        let _ = temporal.check_payload_wire_size(
+            converter.limits,
+            context,
+            update.payload,
+        )?
+        encoded.insert(move update.key, move update.payload)
+    }
+    move encoded
+}
+
+/// Encode a staged [[ContinueAsNewSpec]] into `WorkflowCommand.ContinueAsNewWorkflowExecution`.
+priv fn encode_continue_as_new_command(
+    workflow_context: temporal.SerializationContext,
+    converter: temporal.DataConverter,
+    move spec: ContinueAsNewSpec,
+) -> temporal.activation.WorkflowCommand
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+    fails { ActivationStepError }
+{
+    let can_context: temporal.SerializationContext = match workflow_context {
+        .Workflow { namespace_name, workflow_id, workflow_type } => .Workflow {
+            namespace_name: namespace_name.clone(),
+            workflow_id: workflow_id.clone(),
+            workflow_type: if spec.workflow_type.is_empty() {
+                workflow_type.clone()
+            } else {
+                spec.workflow_type.clone()
+            },
+        },
+        other => other.clone(),
+    }
+    let inner_converter = converter.without_external_storage()
+    try {
+        let arguments = inner_converter.to_payloads(
+            can_context,
+            temporal.Arguments.from_values(move spec.input),
+        )?
+        let memo = encode_memo_updates(inner_converter, can_context, move spec.memo)?
+        let search_attributes = encode_search_attribute_updates(
+            inner_converter,
+            can_context,
+            move spec.search_attributes,
+        )?
+        temporal.activation.WorkflowCommand.ContinueAsNewWorkflowExecution {
+            workflow_type: move spec.workflow_type,
+            task_queue: move spec.task_queue,
+            arguments: move arguments,
+            workflow_run_timeout_ms: temporal.duration_to_ms_ceil(spec.run_timeout),
+            workflow_task_timeout_ms: temporal.duration_to_ms_ceil(spec.task_timeout),
+            memo: move memo,
+            headers: move spec.headers,
+            search_attributes: move search_attributes,
+            retry_policy: move spec.retry_policy,
+            initial_versioning_behavior: spec.initial_versioning_behavior,
+        }
+    } catch {
+        err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+    }
+}
+
+/// Encode optional `summary` and `details` strings into wire `UserMetadata` via
+/// `DataConverter` (`PayloadConverter` + `PayloadCodec` + `PayloadSizeLimits`).
+///
+/// Returns `.None` when both `summary` and `details` are empty.
+priv fn encode_user_metadata(
+    converter: temporal.DataConverter,
+    context: temporal.SerializationContext,
+    summary: str,
+    details: str,
+) -> Option<UserMetadata>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+    fails { temporal.PayloadError }
+{
+    if summary.is_empty() && details.is_empty() {
+        return .None
+    }
+    let encoded_summary: Option<temporal.Payload> = if summary.is_empty() {
+        .None
+    } else {
+        .Some(converter.to_payload<str>(context, summary)?)
+    }
+    let encoded_details: Option<temporal.Payload> = if details.is_empty() {
+        .None
+    } else {
+        .Some(converter.to_payload<str>(context, details)?)
+    }
+    .Some(UserMetadata {
+        summary: move encoded_summary,
+        details: move encoded_details,
+    })
+}
+
+/// Per-run `SerializationContext` registry owned by [[Engine]] so inbound
+/// resolutions (`ResolveActivity`, `ResolveChildWorkflowExecution`,
+/// `ResolveChildWorkflowExecutionStart`) and outbound child/external signals
+/// (`SignalExternalWorkflow`) use the matching activity or target workflow
+/// serialization context per Temporal's `SerializationContext` specification.
+priv struct EngineCodecContexts {
+    pub activities: Map<u32, temporal.SerializationContext>
+    pub children: Map<u32, temporal.SerializationContext>
+    pub children_by_id: Map<str, temporal.SerializationContext>
+    pub nexus: Map<u32, temporal.SerializationContext>
+    pub system_nexus: Set<u32>
+}
+
+priv fn new_engine_codec_contexts() -> EngineCodecContexts {
+    EngineCodecContexts {
+        activities: Map.new(),
+        children: Map.new(),
+        children_by_id: Map.new(),
+        nexus: Map.new(),
+        system_nexus: Set.new(),
+    }
+}
+
+priv fn codec_activity_context(
+    contexts: EngineCodecContexts,
+    seq: u32,
+    fallback: temporal.SerializationContext,
+) -> temporal.SerializationContext {
+    contexts.activities.get_cloned(seq) ?? fallback.clone()
+}
+
+priv fn codec_child_context(
+    contexts: EngineCodecContexts,
+    seq: u32,
+    fallback: temporal.SerializationContext,
+) -> temporal.SerializationContext {
+    contexts.children.get_cloned(seq) ?? fallback.clone()
+}
+
+priv fn codec_nexus_context(
+    contexts: EngineCodecContexts,
+    seq: u32,
+    fallback: temporal.SerializationContext,
+) -> temporal.SerializationContext {
+    contexts.nexus.get_cloned(seq) ?? fallback.clone()
+}
+
+priv fn codec_signal_target_context(
+    contexts: EngineCodecContexts,
+    workflow_info: Info,
+    workflow_id: str,
+    child_workflow_id: str,
+    fallback: temporal.SerializationContext,
+) -> temporal.SerializationContext {
+    let target_id = if !child_workflow_id.is_empty() {
+        child_workflow_id
+    } else {
+        workflow_id
+    }
+    if target_id.is_empty() {
+        return fallback.clone()
+    }
+    contexts.children_by_id.get_cloned(target_id) ?? temporal.SerializationContext.Workflow {
+        namespace_name: workflow_info.namespace_name.clone(),
+        workflow_id: target_id.clone(),
+        workflow_type: "",
+    }
+}
+
+/// Encode staged `StagedPendingCommand`s into wire `WorkflowCommand`s and
+/// command-indexed `EventGroupMarker` maps using `DataConverter` on the Engine
+/// thread (each command was already recorded in `ActivationLedger` at staging time).
+priv fn flush_pending_commands(
+    state: view Shared<Mutex<RunState>>,
+    mut contexts: EngineCodecContexts,
+) -> (
+    Vec<temporal.activation.WorkflowCommand>,
+    Map<u64, Vec<temporal.activation.EventGroupMarker>>,
+)
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+    fails { ActivationStepError }
+{
+    let (staged, workflow_info, raw_converter) = Shared.with_mutex(state) { mut run =>
+        let list = std.mem.replace(mut run.pending_commands, [])
+        (move list, run.info.clone(), run.data_converter)
+    }
+    let converter = raw_converter.without_external_storage()
+
+    let workflow_context = temporal.SerializationContext.Workflow {
+        namespace_name: workflow_info.namespace_name.clone(),
+        workflow_id: workflow_info.workflow_id.clone(),
+        workflow_type: workflow_info.workflow_type.clone(),
+    }
+
+    let commands: Vec<temporal.activation.WorkflowCommand> = Vec.with_capacity(staged.len())
+    let command_markers: Map<u64, Vec<temporal.activation.EventGroupMarker>> = Map.new()
+    for staged_item in move staged {
+        let item = move staged_item.command
+        let staged_groups = move staged_item.event_groups
+        let command = try {
+            match move item {
+                .StartTimer { seq, start_to_fire_timeout_ms, summary, details } => {
+                    let user_metadata = encode_user_metadata(
+                        converter,
+                        workflow_context,
+                        summary,
+                        details,
+                    )?
+                    temporal.activation.WorkflowCommand.StartTimer {
+                        seq,
+                        start_to_fire_timeout_ms,
+                        user_metadata: move user_metadata,
+                    }
+                },
+                .CancelTimer { seq } => {
+                    temporal.activation.WorkflowCommand.CancelTimer { seq }
+                },
+                .ScheduleActivity { seq, activity_id, activity_type, options, input } => {
+                    options.activity_id = activity_id.clone()
+                    let context = activity_serialization_context(workflow_info, activity_type, options)
+                    contexts.activities.insert(seq, context.clone())
+                    let arguments = converter.to_payloads(
+                        context,
+                        temporal.Arguments.from_values(move input),
+                    )?
+                    let user_metadata = encode_user_metadata(
+                        converter,
+                        workflow_context,
+                        options.summary,
+                        options.details,
+                    )?
+                    let task_queue = if options.task_queue.is_empty() {
+                        workflow_info.task_queue.clone()
+                    } else {
+                        options.task_queue.clone()
+                    }
+                    temporal.activation.WorkflowCommand.ScheduleActivity {
+                        seq,
+                        activity_id: move activity_id,
+                        activity_type: move activity_type,
+                        task_queue: move task_queue,
+                        arguments: move arguments,
+                        headers: options.headers.clone(),
+                        schedule_to_close_timeout_ms: temporal.duration_to_ms_ceil(
+                            options.schedule_to_close_timeout,
+                        ),
+                        schedule_to_start_timeout_ms: temporal.duration_to_ms_ceil(
+                            options.schedule_to_start_timeout,
+                        ),
+                        start_to_close_timeout_ms: temporal.duration_to_ms_ceil(
+                            options.start_to_close_timeout,
+                        ),
+                        heartbeat_timeout_ms: temporal.duration_to_ms_ceil(options.heartbeat_timeout),
+                        retry_policy: options.retry_policy.clone(),
+                        do_not_eagerly_execute: options.do_not_eagerly_execute,
+                        cancellation_type: options.cancellation_type,
+                        priority: options.priority.clone(),
+                        user_metadata: move user_metadata,
+                    }
+                },
+                .RequestCancelActivity { seq } => {
+                    temporal.activation.WorkflowCommand.RequestCancelActivity { seq }
+                },
+                .ScheduleLocalActivity {
+                    seq,
+                    activity_id,
+                    activity_type,
+                    attempt,
+                    original_schedule_time_ms,
+                    options,
+                    input,
+                } => {
+                    options.activity_id = activity_id.clone()
+                    let context = local_activity_serialization_context(
+                        workflow_info,
+                        activity_type,
+                        options,
+                    )
+                    contexts.activities.insert(seq, context.clone())
+                    let arguments = converter.to_payloads(
+                        context,
+                        temporal.Arguments.from_values(move input),
+                    )?
+                    let user_metadata = encode_user_metadata(
+                        converter,
+                        workflow_context,
+                        options.summary,
+                        options.details,
+                    )?
+                    temporal.activation.WorkflowCommand.ScheduleLocalActivity {
+                        seq,
+                        activity_id: move activity_id,
+                        activity_type: move activity_type,
+                        attempt,
+                        original_schedule_time_ms,
+                        headers: options.headers.clone(),
+                        arguments: move arguments,
+                        schedule_to_close_timeout_ms: temporal.duration_to_ms_ceil(
+                            options.schedule_to_close_timeout,
+                        ),
+                        schedule_to_start_timeout_ms: 0,
+                        start_to_close_timeout_ms: temporal.duration_to_ms_ceil(
+                            options.start_to_close_timeout,
+                        ),
+                        retry_policy: options.retry_policy.clone(),
+                        local_retry_threshold_ms: temporal.duration_to_ms_ceil(
+                            options.local_retry_threshold,
+                        ),
+                        cancellation_type: options.cancellation_type,
+                        record_arguments_in_marker: options.record_arguments_in_marker,
+                        user_metadata: move user_metadata,
+                    }
+                },
+                .RequestCancelLocalActivity { seq } => {
+                    temporal.activation.WorkflowCommand.RequestCancelLocalActivity { seq }
+                },
+                .SetPatchMarker { patch_id, deprecated } => {
+                    temporal.activation.WorkflowCommand.SetPatchMarker {
+                        patch_id: move patch_id,
+                        deprecated,
+                    }
+                },
+                .ModifyWorkflowProperties { updates } => {
+                    let encoded = encode_memo_updates(converter, workflow_context, move updates)?
+                    temporal.activation.WorkflowCommand.ModifyWorkflowProperties {
+                        upserted_memo: move encoded,
+                    }
+                },
+                .UpsertWorkflowSearchAttributes { updates } => {
+                    let encoded = encode_search_attribute_updates(
+                        converter,
+                        workflow_context,
+                        move updates,
+                    )?
+                    temporal.activation.WorkflowCommand.UpsertWorkflowSearchAttributes {
+                        search_attributes: move encoded,
+                    }
+                },
+                .StartChildWorkflow { seq, workflow_id, spec } => {
+                    let child_ns = if spec.namespace_name.is_empty() {
+                        workflow_info.namespace_name.clone()
+                    } else {
+                        spec.namespace_name.clone()
+                    }
+                    let child_tq = if spec.task_queue.is_empty() {
+                        workflow_info.task_queue.clone()
+                    } else {
+                        spec.task_queue.clone()
+                    }
+                    let child_context = temporal.SerializationContext.Workflow {
+                        namespace_name: child_ns.clone(),
+                        workflow_id: workflow_id.clone(),
+                        workflow_type: spec.workflow_type.clone(),
+                    }
+                    contexts.children.insert(seq, child_context.clone())
+                    contexts.children_by_id.insert(workflow_id.clone(), child_context.clone())
+                    let encoded_input = converter.to_payloads(
+                        child_context,
+                        temporal.Arguments.from_values(move spec.input),
+                    )?
+                    let encoded_memo = encode_memo_updates(converter, child_context, move spec.memo)?
+                    let encoded_sa = encode_search_attribute_updates(
+                        converter,
+                        child_context,
+                        move spec.search_attributes,
+                    )?
+                    let user_metadata = encode_user_metadata(
+                        converter,
+                        child_context,
+                        spec.summary,
+                        spec.details,
+                    )?
+                    temporal.activation.WorkflowCommand.StartChildWorkflowExecution {
+                        seq,
+                        namespace_name: move child_ns,
+                        workflow_id: move workflow_id,
+                        workflow_type: move spec.workflow_type,
+                        task_queue: move child_tq,
+                        input: move encoded_input,
+                        workflow_execution_timeout_ms: temporal.duration_to_ms_ceil(
+                            spec.execution_timeout,
+                        ),
+                        workflow_run_timeout_ms: temporal.duration_to_ms_ceil(spec.run_timeout),
+                        workflow_task_timeout_ms: temporal.duration_to_ms_ceil(spec.task_timeout),
+                        parent_close_policy: spec.parent_close_policy,
+                        workflow_id_reuse_policy: spec.id_reuse_policy,
+                        cancellation_type: spec.cancellation_type,
+                        cron_schedule: move spec.cron_schedule,
+                        memo: move encoded_memo,
+                        headers: move spec.headers,
+                        search_attributes: move encoded_sa,
+                        retry_policy: move spec.retry_policy,
+                        priority: move spec.priority,
+                        versioning_override: move spec.versioning_override,
+                        user_metadata: move user_metadata,
+                    }
+                },
+                .CancelChildWorkflow { child_workflow_seq, reason } => {
+                    temporal.activation.WorkflowCommand.CancelChildWorkflowExecution {
+                        child_workflow_seq,
+                        reason: move reason,
+                    }
+                },
+                .SignalExternalWorkflow {
+                    seq,
+                    workflow_id,
+                    run_id,
+                    child_workflow_id,
+                    signal_name,
+                    input,
+                    headers,
+                } => {
+                    let signal_context = codec_signal_target_context(
+                        contexts,
+                        workflow_info,
+                        workflow_id,
+                        child_workflow_id,
+                        workflow_context,
+                    )
+                    let encoded_args = converter.to_payloads(
+                        signal_context,
+                        temporal.Arguments.from_values(move input),
+                    )?
+                    temporal.activation.WorkflowCommand.SignalExternalWorkflowExecution {
+                        seq,
+                        namespace_name: workflow_info.namespace_name.clone(),
+                        workflow_id: move workflow_id,
+                        run_id: move run_id,
+                        child_workflow_id: move child_workflow_id,
+                        signal_name: move signal_name,
+                        args: move encoded_args,
+                        headers: move headers,
+                    }
+                },
+                .CancelExternalWorkflow { seq, workflow_id, run_id, reason } => {
+                    temporal.activation.WorkflowCommand.CancelExternalWorkflowExecution {
+                        seq,
+                        namespace_name: workflow_info.namespace_name.clone(),
+                        workflow_id: move workflow_id,
+                        run_id: move run_id,
+                        reason: move reason,
+                    }
+                },
+                .ScheduleNexusOperation { seq, spec } => {
+                    let nexus_input_context = temporal.SerializationContext.Nexus {
+                        endpoint: spec.endpoint.clone(),
+                        service: spec.service.clone(),
+                        operation: spec.operation.clone(),
+                        is_input: true,
+                    }
+                    let nexus_output_context = temporal.SerializationContext.Nexus {
+                        endpoint: spec.endpoint.clone(),
+                        service: spec.service.clone(),
+                        operation: spec.operation.clone(),
+                        is_input: false,
+                    }
+                    contexts.nexus.insert(seq, move nexus_output_context)
+                    let encoded_input = converter.to_payload(nexus_input_context, spec.input)?
+                    temporal.activation.WorkflowCommand.ScheduleNexusOperation {
+                        seq,
+                        endpoint: move spec.endpoint,
+                        service: move spec.service,
+                        operation: move spec.operation,
+                        input: move encoded_input,
+                        schedule_to_close_timeout_ms: temporal.duration_to_ms_ceil(
+                            spec.schedule_to_close_timeout,
+                        ),
+                        nexus_header: move spec.headers,
+                        cancellation_type: spec.cancellation_type,
+                    }
+                },
+                .ScheduleSystemSignalWithStart { seq, spec } => {
+                    contexts.system_nexus.insert(seq)
+                    encode_system_signal_with_start_command(
+                        seq,
+                        workflow_info,
+                        converter,
+                        move spec,
+                    )?
+                },
+                .RequestCancelNexusOperation { seq } => {
+                    temporal.activation.WorkflowCommand.RequestCancelNexusOperation { seq }
+                },
+                .RespondToQuery { query_id, outcome } => {
+                    let wire_result = match move outcome {
+                        .Ok(value) => {
+                            let response = converter.to_payload(workflow_context, value)?
+                            temporal.activation.QueryResult.Succeeded {
+                                response: move response,
+                            }
+                        },
+                        .Err(failure) => {
+                            let encoded = converter.encode_failure(workflow_context, failure)?
+                            temporal.activation.QueryResult.Failed {
+                                failure: move encoded,
+                            }
+                        },
+                    }
+                    temporal.activation.WorkflowCommand.RespondToQuery {
+                        query_id: move query_id,
+                        result: move wire_result,
+                    }
+                },
+                .UpdateResponse { protocol_instance_id, outcome } => {
+                    let wire_response = match move outcome {
+                        .Accepted => temporal.activation.UpdateOutcome.Accepted,
+                        .Rejected { failure } => {
+                            let encoded = converter.encode_failure(workflow_context, failure)?
+                            temporal.activation.UpdateOutcome.Rejected {
+                                failure: move encoded,
+                            }
+                        },
+                        .Completed { result } => {
+                            let encoded = converter.to_payload(workflow_context, result)?
+                            temporal.activation.UpdateOutcome.Completed {
+                                result: move encoded,
+                            }
+                        },
+                    }
+                    temporal.activation.WorkflowCommand.UpdateResponse {
+                        protocol_instance_id: move protocol_instance_id,
+                        response: move wire_response,
+                    }
+                },
+            }
+        } catch {
+            err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+        }
+
+        let cmd_index = commands.len()
+        if !staged_groups.is_empty() {
+            let encoded_markers = try {
+                encode_event_group_markers(converter, workflow_context, staged_groups)?
+            } catch {
+                err => fail ActivationStepError.Codec { detail: std.text.show(err) },
+            }
+            command_markers.insert(cmd_index, move encoded_markers)
+        }
+        commands.push(move command)
+    }
+
+    (move commands, move command_markers)
+}
