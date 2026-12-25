@@ -1,0 +1,935 @@
+/// Workflow execution lifecycle, result long-polling, continue-as-new, visibility,
+/// cancel/terminate, and pagination property tests for `temporal.Client` & `WorkflowHandle`.
+namespace temporal
+
+test "temporal_client start and execute workflow typed WorkflowRef dynamic str Proto and multi-arg" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233")
+                .with_namespace("shop")
+                .with_identity("shop-client")
+                .with_rpc_timeout_ms(12_000),
+        )?
+        defer Client.close(move client)?
+
+        // 1. Start with full std.time.Duration options + typed WorkflowRef + memo via DataConverter.
+        control.script_rpc_response(.Workflow, "StartWorkflowExecution", start_response_bytes("run-1", "first-1"))
+        let start_options = StartWorkflowOptions.new("order-1", "orders-tq")
+            .with_id_reuse_policy(.RejectDuplicate)
+            .with_id_conflict_policy(.Fail)
+            .with_execution_timeout(std.time.seconds(60))
+            .with_run_timeout(std.time.seconds(30))
+            .with_task_timeout(std.time.seconds(5))
+            .with_retry_policy(RetryPolicy.default().with_maximum_attempts(3))
+            .with_cron_schedule("0 * * * *")
+            .with_start_delay(std.time.millis(2_500))
+            .with_memo("tenant", "acme")
+            .with_search_attribute(SearchAttributeKey.for_keyword("KeywordField").value_set("vip"))
+            .with_header("trace", Payload.from_json("t-1"))
+            .with_rpc_options(
+                RpcOptions.default()
+                    .with_header("x-call-id", "call-1")
+                    .with_binary_header("x-bin-hdr-bin", [42u8])
+                    .with_retry(true),
+            )
+        let wf_ref = WorkflowRef.new<OrderRequest, OrderReceipt>("ProcessOrder")
+        let handle = client.start_workflow(
+            wf_ref,
+            OrderRequest { order_id: "ord-1", cents: 1999 },
+            start_options,
+        )?
+        assert handle.workflow_id() == "order-1"
+        assert handle.run_id() == "run-1"
+        assert handle.first_execution_run_id() == "first-1"
+        assert handle.namespace_name() == "shop"
+
+        // Fire-and-forget start drops WorkflowHandle cleanly without close.
+        control.script_rpc_response(.Workflow, "StartWorkflowExecution", start_response_bytes("run-fire-forget"))
+        let _ = client.start_workflow(
+            wf_ref,
+            OrderRequest { order_id: "ord-ff", cents: 100 },
+            StartWorkflowOptions.new("order-ff", "orders-tq"),
+        )?
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 2
+        assert calls[0].rpc == "StartWorkflowExecution"
+        assert calls[0].timeout_ms == .Some(12_000)
+        assert calls[0].retry
+        assert calls[0].headers.lookup("x-call-id") == .Some("call-1")
+        assert calls[0].binary_headers.lookup("x-bin-hdr-bin") == .Some([42u8])
+
+        let decoded_req = temporal.proto.decode_start_workflow_execution_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        assert decoded_req.namespace_name == "shop"
+        assert decoded_req.workflow_id == "order-1"
+        assert decoded_req.workflow_type == "ProcessOrder"
+        assert decoded_req.identity == "shop-client"
+        assert decoded_req.request_id.starts_with("temporal-blood-")
+        assert decoded_req.workflow_id_reuse_policy == .RejectDuplicate
+        assert decoded_req.workflow_id_conflict_policy == .Fail
+        assert decoded_req.workflow_execution_timeout_ms == .Some(60_000)
+        assert decoded_req.workflow_run_timeout_ms == .Some(30_000)
+        assert decoded_req.workflow_task_timeout_ms == .Some(5_000)
+        assert decoded_req.cron_schedule == "0 * * * *"
+        assert decoded_req.workflow_start_delay_ms == .Some(2_500)
+        assert decoded_req.memo.contains("tenant")
+        assert decoded_req.search_attributes.contains("KeywordField")
+        assert decoded_req.header.contains("trace")
+
+        // 2. execute_workflow with WorkflowRef (zero turbofish!) overrides timeout.
+        control.script_rpc_response(.Workflow, "StartWorkflowExecution", start_response_bytes("run-2"))
+        control.script_rpc_response(
+            .Workflow,
+            "GetWorkflowExecutionHistory",
+            completed_history_response([
+                DataConverter.default().to_payload(
+                    .Unspecified,
+                    OrderReceipt { order_id: "ord-2", status: "paid" },
+                )?,
+            ]),
+        )
+        let receipt = client.execute_workflow(
+            wf_ref,
+            OrderRequest { order_id: "ord-2", cents: 500 },
+            StartWorkflowOptions.new("order-2", "orders-tq"),
+            RpcOptions.default().with_timeout(std.time.seconds(9)),
+        )?
+        assert receipt == OrderReceipt { order_id: "ord-2", status: "paid" }
+        let calls_after_json = control.recorded_rpc_calls()
+        assert calls_after_json[3].timeout_ms == .Some(9_000)
+
+        // 3. execute_workflow with Proto<T> round-trip (binary protobuf via Data trait).
+        let ship_ref = WorkflowRef.new<Proto<ShippingProto>, Proto<ShippingProto>>("ShipOrder")
+        let expected_ship = ShippingProto { tracking_id: "TRK-99", weight_grams: 450 }
+        control.script_rpc_response(.Workflow, "StartWorkflowExecution", start_response_bytes("run-3"))
+        control.script_rpc_response(
+            .Workflow,
+            "GetWorkflowExecutionHistory",
+            completed_history_response([
+                Payload.proto_binary(
+                    ShippingProto.message_type(expected_ship),
+                    ShippingProto.encode_proto(expected_ship),
+                ),
+            ]),
+        )
+        let ship_out = client.execute_workflow(
+            ship_ref,
+            Proto.new(expected_ship.clone()),
+            StartWorkflowOptions.new("ship-1", "ship-tq"),
+        )?
+        assert ship_out.value == expected_ship
+
+        // 4. Dynamic string target with tuple multi-arg input & std.bytes.Bytes output.
+        control.script_rpc_response(.Workflow, "StartWorkflowExecution", start_response_bytes("run-4"))
+        control.script_rpc_response(
+            .Workflow,
+            "GetWorkflowExecutionHistory",
+            completed_history_response([Payload.binary([10u8, 20u8])]),
+        )
+        let bin_out: std.bytes.Bytes = client.execute_workflow<(str, i64), std.bytes.Bytes, str>(
+            "MultiArgWf",
+            ("item-a", 7i64),
+            StartWorkflowOptions.new("multi-1", "multi-tq"),
+        )?
+        assert bin_out.into_vec() == [10u8, 20u8]
+        let multi_start_req = temporal.proto.decode_start_workflow_execution_request(
+            control.recorded_rpc_calls()[control.recorded_rpc_calls().len() - 2].request_bytes.view_of(),
+        )?
+        assert multi_start_req.input.len() == 2
+
+        // 5. Unit () input encodes to 0 wire payloads and () result accepts empty close payloads.
+        control.script_rpc_response(.Workflow, "StartWorkflowExecution", start_response_bytes("run-5"))
+        control.script_rpc_response(
+            .Workflow,
+            "GetWorkflowExecutionHistory",
+            completed_history_response([]),
+        )
+        let unit_ref = WorkflowRef.new<(), ()>("UnitWf")
+        client.execute_workflow(
+            unit_ref,
+            (),
+            StartWorkflowOptions.new("unit-1", "unit-tq"),
+        )?
+        let unit_start_req = temporal.proto.decode_start_workflow_execution_request(
+            control.recorded_rpc_calls()[control.recorded_rpc_calls().len() - 2].request_bytes.view_of(),
+        )?
+        assert unit_start_req.input.is_empty()
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "temporal_client result long-polls close events follows continue-as-new and maps terminal failures" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-poll", "run-a")?
+
+        // 1. Multi-page long-poll + ContinueAsNew -> follow_runs = true reaches final Completed run.
+        script_history_response(control, [], [1u8, 2u8])
+        script_history_response(
+            control,
+            [
+                BinaryHistoryEvent {
+                    event_id: 5,
+                    event_type: 6,
+                    attributes: .WorkflowExecutionContinuedAsNew {
+                        new_execution_run_id: "run-b",
+                        header: Map.new(),
+                        memo: Map.new(),
+                        search_attributes: Map.new(),
+                    },
+                },
+            ],
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "GetWorkflowExecutionHistory",
+            completed_history_response([Payload.from_json(42i64)]),
+        )
+        let result: i64 = handle.result<i64>(client)?
+        assert result == 42i64
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 3
+        let req1 = temporal.proto.decode_get_workflow_execution_history_request(
+            calls[1].request_bytes.view_of(),
+        )?
+        assert req1.next_page_token == [1u8, 2u8]
+        assert req1.wait_new_event
+        assert req1.history_event_filter_type == .CloseEvent
+        let req2 = temporal.proto.decode_get_workflow_execution_history_request(
+            calls[2].request_bytes.view_of(),
+        )?
+        assert req2.execution == .Some(WorkflowExecution { workflow_id: "wf-poll", run_id: "run-b" })
+        assert req2.next_page_token.is_empty()
+
+        // 2. ContinueAsNew with follow_runs = false fails ClientError.ContinuedAsNew.
+        script_history_response(
+            control,
+            [
+                BinaryHistoryEvent {
+                    event_id: 6,
+                    event_type: 6,
+                    attributes: .WorkflowExecutionContinuedAsNew {
+                        new_execution_run_id: "run-next",
+                        header: Map.new(),
+                        memo: Map.new(),
+                        search_attributes: Map.new(),
+                    },
+                },
+            ],
+        )
+        let got_can = try {
+            let _: PayloadValue = handle.result<PayloadValue>(client, RpcOptions.default(), false)?
+            false
+        } catch {
+            ClientError.ContinuedAsNew { new_execution_run_id } => new_execution_run_id == "run-next",
+            _ => ?,
+        }
+        assert got_can
+
+        // 3. Canceled -> Failure.canceled with details.
+        script_history_response(
+            control,
+            [
+                BinaryHistoryEvent {
+                    event_id: 7,
+                    event_type: 4,
+                    attributes: .WorkflowExecutionCanceled {
+                        details: [Payload.from_json("user-cancel")],
+                    },
+                },
+            ],
+        )
+        let got_canceled = try {
+            let _: () = handle.result<()>(client)?
+            false
+        } catch {
+            Failure { info: .Canceled { details }, .. } => details.len() == 1,
+            _ => ?,
+        }
+        assert got_canceled
+
+        // 4. Terminated -> Failure.terminated(reason).
+        script_history_response(
+            control,
+            [
+                BinaryHistoryEvent {
+                    event_id: 8,
+                    event_type: 5,
+                    attributes: .WorkflowExecutionTerminated {
+                        reason: "operator kill",
+                    },
+                },
+            ],
+        )
+        let got_terminated = try {
+            let _: () = handle.result<()>(client)?
+            false
+        } catch {
+            Failure { message, info: .Terminated, .. } => message == "operator kill",
+            _ => ?,
+        }
+        assert got_terminated
+
+        // 5. TimedOut -> Failure.timeout(..., .StartToClose).
+        script_history_response(
+            control,
+            [
+                BinaryHistoryEvent {
+                    event_id: 9,
+                    event_type: 7,
+                    attributes: .WorkflowExecutionTimedOut {},
+                },
+            ],
+        )
+        let got_timeout = try {
+            let _: () = handle.result<()>(client)?
+            false
+        } catch {
+            Failure { info: .Timeout { timeout_type: .StartToClose, .. }, .. } => true,
+            _ => ?,
+        }
+        assert got_timeout
+    }
+}
+
+test "temporal_client describe paginated history list count cancel and terminate" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233").with_identity("ops-cli"),
+        )?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-ops", "run-ops", "run-first")?
+
+        script_history_response(
+            control,
+            [
+                BinaryHistoryEvent { event_id: 1, event_type: 1 },
+                BinaryHistoryEvent { event_id: 2, event_type: 2 },
+            ],
+            [99u8],
+        )
+        script_history_response(
+            control,
+            [BinaryHistoryEvent { event_id: 3, event_type: 3 }],
+        )
+        let history = handle.fetch_history(client, 2)?
+        assert history.len() == 3
+        assert history[0].event_id == 1
+        assert history[2].event_id == 3
+
+        let info1 = WorkflowExecutionInfo.empty()
+        info1.workflow_type = "WfA"
+        let info2 = WorkflowExecutionInfo.empty()
+        info2.workflow_type = "WfB"
+        control.script_rpc_response(
+            .Workflow,
+            "ListWorkflowExecutions",
+            temporal.proto.encode_list_workflow_executions_response(
+                temporal.proto.ListWorkflowExecutionsResponse {
+                    executions: [move info1],
+                    next_page_token: [77u8],
+                },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "ListWorkflowExecutions",
+            temporal.proto.encode_list_workflow_executions_response(
+                temporal.proto.ListWorkflowExecutionsResponse {
+                    executions: [move info2],
+                },
+            ),
+        )
+        let listed = client.list_workflows("WorkflowType != ''", 1)?
+        assert listed.len() == 2
+        assert listed[0].workflow_type == "WfA"
+        assert listed[1].workflow_type == "WfB"
+
+        control.script_rpc_response(
+            .Workflow,
+            "CountWorkflowExecutions",
+            temporal.proto.encode_count_workflow_executions_response(WorkflowExecutionCount {
+                count: 5,
+                groups: [
+                    WorkflowCountGroup {
+                        group_values: [Payload.from_json("Running")],
+                        count: 2,
+                    },
+                    WorkflowCountGroup {
+                        group_values: [Payload.from_json("Completed")],
+                        count: 3,
+                    },
+                ],
+            }),
+        )
+        let count = client.count_workflows("GROUP BY ExecutionStatus")?
+        assert count.count == 5
+        assert count.groups.len() == 2
+        assert count.groups[1].count == 3
+
+        control.script_rpc_response(.Workflow, "RequestCancelWorkflowExecution", [])
+        handle.cancel(client, "no longer needed")?
+        control.script_rpc_response(.Workflow, "TerminateWorkflowExecution", [])
+        handle.terminate(
+            client,
+            "force stop",
+            TerminateWorkflowOptions.default().with_detail("detail-1"),
+        )?
+
+        let calls = control.recorded_rpc_calls()
+        let cancel_req = temporal.proto.decode_request_cancel_workflow_execution_request(
+            calls[calls.len() - 2].request_bytes.view_of(),
+        )?
+        assert cancel_req.reason == "no longer needed"
+        assert cancel_req.first_execution_run_id == "run-first"
+        assert cancel_req.identity == "ops-cli"
+        assert cancel_req.request_id.starts_with("temporal-blood-")
+
+        let term_req = temporal.proto.decode_terminate_workflow_execution_request(
+            calls[calls.len() - 1].request_bytes.view_of(),
+        )?
+        assert term_req.reason == "force stop"
+        assert term_req.details.len() == 1
+        assert term_req.first_execution_run_id == "run-first"
+    }
+}
+
+test "temporal_client result continues across empty long-poll timeout pages" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-long-poll", "run-lp-1")?
+
+        script_history_response(control, [], [])
+        script_history_response(control, [], [])
+        script_history_response(
+            control,
+            [
+                BinaryHistoryEvent {
+                    event_id: 9,
+                    event_type: 2,
+                    attributes: .WorkflowExecutionCompleted {
+                        result: [Payload.from_json("finished-after-timeout")],
+                    },
+                },
+            ],
+            [],
+        )
+
+        let result: str = handle.result<str>(client)?
+        assert result == "finished-after-timeout"
+        assert control.recorded_rpc_calls().len() == 3
+
+        script_history_response(
+            control,
+            [BinaryHistoryEvent { event_id: 1, event_type: 1, attributes: .Other }],
+            [],
+        )
+        let got_unexpected = try {
+            let _: PayloadValue = handle.result<PayloadValue>(client)?
+            false
+        } catch {
+            ClientError.UnexpectedResponse { rpc: "GetWorkflowExecutionHistory", .. } => true,
+            _ => ?,
+        }
+        assert got_unexpected
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "temporal_client execute_workflow rejects invalid rpc_options before Core.rpc_call" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.init(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        control.script_rpc_response(.Workflow, "StartWorkflowExecution", start_response_bytes("leaked-run"))
+
+        let bad_rpc_options = RpcOptions.default().with_timeout(ZERO_DURATION)
+        let start_options = StartWorkflowOptions.new("wf-invalid-exec-opts", "tq-1")
+        let order_ref = WorkflowRef.new<OrderRequest, OrderReceipt>("OrderWf")
+        let ship_ref = WorkflowRef.new<Proto<ShippingProto>, Proto<ShippingProto>>("ShipWf")
+        let sample_order = OrderRequest { order_id: "o-bad", cents: 10 }
+        let sample_ship = ShippingProto { tracking_id: "trk-bad", weight_grams: 50 }
+
+        let rejected_str = try {
+            let _: OrderReceipt = client.execute_workflow<OrderRequest, OrderReceipt, str>(
+                "OrderWf",
+                sample_order,
+                start_options,
+                bad_rpc_options,
+            )?
+            false
+        } catch {
+            ClientError.InvalidConfig { detail } => detail.contains("timeout"),
+            _ => ?,
+        }
+        assert rejected_str
+
+        let rejected_ref = try {
+            let _ = client.execute_workflow(
+                order_ref,
+                sample_order,
+                start_options,
+                bad_rpc_options,
+            )?
+            false
+        } catch {
+            ClientError.InvalidConfig { detail } => detail.contains("timeout"),
+            _ => ?,
+        }
+        assert rejected_ref
+
+        let rejected_proto = try {
+            let _ = client.execute_workflow(
+                ship_ref,
+                Proto.new(sample_ship),
+                start_options,
+                bad_rpc_options,
+            )?
+            false
+        } catch {
+            ClientError.InvalidConfig { detail } => detail.contains("timeout"),
+            _ => ?,
+        }
+        assert rejected_proto
+
+        assert !client.is_connected()
+        assert control.recorded_rpc_calls().is_empty()
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "temporal_client result follows new_execution_run_id on WorkflowExecutionCompleted when follow_runs is true and stops when false" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-cron", "cron-run-1")?
+
+        script_history_response(
+            control,
+            [
+                BinaryHistoryEvent {
+                    event_id: 5,
+                    event_type: 2,
+                    attributes: .WorkflowExecutionCompleted {
+                        result: [Payload.from_json("run-1-result")],
+                        workflow_task_completed_event_id: 4,
+                        new_execution_run_id: "cron-run-2",
+                    },
+                },
+            ],
+        )
+        script_history_response(
+            control,
+            [
+                BinaryHistoryEvent {
+                    event_id: 9,
+                    event_type: 2,
+                    attributes: .WorkflowExecutionCompleted {
+                        result: [Payload.from_json("run-2-final")],
+                        workflow_task_completed_event_id: 8,
+                        new_execution_run_id: "",
+                    },
+                },
+            ],
+        )
+
+        let followed_result: str = handle.result<str>(client, RpcOptions.default(), true)?
+        assert followed_result == "run-2-final"
+        let calls_after_follow = control.recorded_rpc_calls()
+        assert calls_after_follow.len() == 2
+        let second_req = temporal.proto.decode_get_workflow_execution_history_request(
+            calls_after_follow[1].request_bytes.view_of(),
+        )?
+        assert second_req.execution == .Some(WorkflowExecution {
+            workflow_id: "wf-cron",
+            run_id: "cron-run-2",
+        })
+
+        script_history_response(
+            control,
+            [
+                BinaryHistoryEvent {
+                    event_id: 5,
+                    event_type: 2,
+                    attributes: .WorkflowExecutionCompleted {
+                        result: [Payload.from_json("run-1-result")],
+                        workflow_task_completed_event_id: 4,
+                        new_execution_run_id: "cron-run-2",
+                    },
+                },
+            ],
+        )
+        let single_run_result: str = handle.result<str>(client, RpcOptions.default(), false)?
+        assert single_run_result == "run-1-result"
+        assert control.recorded_rpc_calls().len() == 3
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+@tag("property")
+test "temporal_client property continue-as-new chain and Zlib payload round-trip"(
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let chain_len = random.uint_span(0, 5)
+    let value_num = random.int_span(-10_000, 10_000)
+    let tag_len = random.uint_span(1, 16)
+    let tag_buf = std.bytes.Bytes.with_capacity(tag_len)
+    for _ in 0..tag_len {
+        let ch = random.uint_span(97, 122).to_u8()
+        tag_buf.push_byte(ch)
+    }
+    let tag_text = tag_buf.to_str()?
+
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.init(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let req = OrderRequest { order_id: tag_text.clone(), cents: value_num }
+        let expected = OrderReceipt { order_id: tag_text.clone(), status: "ok-${value_num}" }
+        let ctx = SerializationContext.Workflow {
+            namespace_name: "default",
+            workflow_id: "prop-wf-${tag_text}",
+            workflow_type: "PropWf",
+        }
+        let encoded_receipt = DataConverter.default().to_payload(ctx, expected)?
+
+        control.script_rpc_response(.Workflow, "StartWorkflowExecution", start_response_bytes("run-0"))
+        for step in 0..chain_len {
+            let next_run = "run-${step + 1}"
+            script_history_response(
+                control,
+                [
+                    BinaryHistoryEvent {
+                        event_id: (step + 1).to_i64(),
+                        event_type: 6,
+                        attributes: .WorkflowExecutionContinuedAsNew {
+                            new_execution_run_id: move next_run,
+                            header: Map.new(),
+                            memo: Map.new(),
+                            search_attributes: Map.new(),
+                        },
+                    },
+                ],
+            )
+        }
+        control.script_rpc_response(
+            .Workflow,
+            "GetWorkflowExecutionHistory",
+            completed_history_response([move encoded_receipt]),
+        )
+
+        let prop_ref = WorkflowRef.new<OrderRequest, OrderReceipt>("PropWf")
+        let actual = client.execute_workflow(
+            prop_ref,
+            req,
+            StartWorkflowOptions.new("prop-wf-${tag_text}", "prop-tq"),
+        )?
+        assert actual == expected
+        assert control.recorded_rpc_calls().len() == chain_len + 2
+        assert control.allocated_client_count() == 1
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+@tag("property")
+test "temporal_client property multi-page history and list pagination preserve exact order"(
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let page_count = random.uint_span(1, 5)
+    let expected_event_ids: Vec<i64> = []
+    let expected_wf_types: Vec<str> = []
+
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let next_eid: i64 = 1
+    for p in 0..page_count {
+        let items_in_page = random.uint_span(0, 4)
+        let events: Vec<BinaryHistoryEvent> = []
+        let infos: Vec<WorkflowExecutionInfo> = []
+        for _ in 0..items_in_page {
+            let eid = next_eid
+            next_eid += 1
+            expected_event_ids.push(eid)
+            events.push(BinaryHistoryEvent { event_id: eid, event_type: 1 })
+
+            let wf_type = "WfType-${eid}"
+            expected_wf_types.push(wf_type.clone())
+            let info = WorkflowExecutionInfo.empty()
+            info.workflow_type = move wf_type
+            infos.push(move info)
+        }
+        let token: Vec<u8> = if p + 1 < page_count { [(p + 1).to_u8()] } else { [] }
+        script_history_response(control, move events, token.clone())
+        control.script_rpc_response(
+            .Workflow,
+            "ListWorkflowExecutions",
+            temporal.proto.encode_list_workflow_executions_response(
+                temporal.proto.ListWorkflowExecutionsResponse {
+                    executions: move infos,
+                    next_page_token: move token,
+                },
+            ),
+        )
+    }
+
+    provide { Core.Memory(control) } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-pages")?
+
+        let got_history = handle.fetch_history(client)?
+        assert got_history.len() == expected_event_ids.len()
+        for i in 0..expected_event_ids.len() {
+            assert got_history[i].event_id == expected_event_ids[i]
+        }
+
+        let got_list = client.list_workflows()?
+        assert got_list.len() == expected_wf_types.len()
+        for i in 0..expected_wf_types.len() {
+            assert got_list[i].workflow_type == expected_wf_types[i]
+        }
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "client start_workflow and signal_with_start encode static_summary/static_details into field 23" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(
+        .Workflow,
+        "StartWorkflowExecution",
+        temporal.proto.encode_start_workflow_execution_response(
+            temporal.proto.StartWorkflowExecutionResponse { run_id: "run-um-start" },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "StartWorkflowExecution",
+        temporal.proto.encode_start_workflow_execution_response(
+            temporal.proto.StartWorkflowExecutionResponse { run_id: "run-um-empty" },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "SignalWithStartWorkflowExecution",
+        temporal.proto.encode_signal_with_start_workflow_execution_response(
+            temporal.proto.SignalWithStartWorkflowExecutionResponse { run_id: "run-um-sws" },
+        ),
+    )
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig {}),
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let _ = client.start_workflow(
+            "OrderWf",
+            "ord-1",
+            StartWorkflowOptions.new("wf-um-1", "tq-1")
+                .with_static_summary("Start order #1")
+                .with_static_details("## Order #1\nHigh priority"),
+        )?
+        let _ = client.start_workflow(
+            "OrderWf",
+            "ord-2",
+            StartWorkflowOptions.new("wf-um-2", "tq-1"),
+        )?
+        let _ = client.signal_with_start<str, str, WorkflowHandle, str, str>(
+            "OrderWf",
+            "ord-3",
+            "approve",
+            "alice",
+            StartWorkflowOptions.new("wf-um-3", "tq-1")
+                .with_static_summary("Signal-start order #3"),
+        )?
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 3
+
+        let req1 = temporal.proto.decode_start_workflow_execution_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        let .Some(um1) = move req1.user_metadata else {
+            assert false
+            return
+        }
+        let .Some(sum1) = move um1.summary else {
+            assert false
+            return
+        }
+        assert sum1.encoding()? == .Some("binary/zlib")
+        assert DataConverter.default().from_payload<str>(.Unspecified, move sum1)? == "Start order #1"
+        let .Some(det1) = move um1.details else {
+            assert false
+            return
+        }
+        assert DataConverter.default().from_payload<str>(.Unspecified, move det1)? == "## Order #1\nHigh priority"
+
+        let req2 = temporal.proto.decode_start_workflow_execution_request(
+            calls[1].request_bytes.view_of(),
+        )?
+        assert req2.user_metadata.is_none()
+
+        let req3 = temporal.proto.decode_signal_with_start_workflow_execution_request(
+            calls[2].request_bytes.view_of(),
+        )?
+        let .Some(um3) = move req3.user_metadata else {
+            assert false
+            return
+        }
+        let .Some(sum3) = move um3.summary else {
+            assert false
+            return
+        }
+        assert DataConverter.default().from_payload<str>(.Unspecified, move sum3)? == "Signal-start order #3"
+        assert um3.details.is_none()
+    }
+}
+
+test "typed search attributes (Keyword, Text, Int, Double, Bool, Datetime, KeywordList, unset) across options" {
+    let kw_key = SearchAttributeKey.for_keyword("Region")
+    let text_key = SearchAttributeKey.for_text("Note")
+    let int_key = SearchAttributeKey.for_int("Retries")
+    let dbl_key = SearchAttributeKey.for_float("Score")
+    let bool_key = SearchAttributeKey.for_bool("PriorityFlag")
+    let dt_key = SearchAttributeKey.for_datetime("Deadline")
+    let list_key = SearchAttributeKey.for_keyword_list("Tags")
+    let deadline = timestamp_from_ms(1_700_000_000_000)
+
+    let wf_options = StartWorkflowOptions.new("sa-wf", "sa-tq")
+        .with_search_attributes([
+            kw_key.value_set("us-west"),
+            text_key.value_set("rush order"),
+            int_key.value_set(42i64),
+            dbl_key.value_set(9.5),
+            bool_key.value_set(true),
+            dt_key.value_set(deadline),
+            list_key.value_set(["gold", "express"]),
+        ])
+        .with_search_attribute(text_key.value_unset())
+
+    assert wf_options.search_attributes.len() == 6
+    assert !wf_options.search_attributes.contains("Note")
+    assert wf_options.search_attributes.lookup("Region").get()?.metadata.lookup("type") == .Some(std.bytes.of_str("Keyword"))
+    assert wf_options.search_attributes.lookup("Retries").get()?.metadata.lookup("type") == .Some(std.bytes.of_str("Int"))
+    assert wf_options.search_attributes.lookup("Score").get()?.metadata.lookup("type") == .Some(std.bytes.of_str("Double"))
+    assert wf_options.search_attributes.lookup("PriorityFlag").get()?.metadata.lookup("type") == .Some(std.bytes.of_str("Bool"))
+    assert wf_options.search_attributes.lookup("Deadline").get()?.metadata.lookup("type") == .Some(std.bytes.of_str("Datetime"))
+    assert wf_options.search_attributes.lookup("Tags").get()?.metadata.lookup("type") == .Some(std.bytes.of_str("KeywordList"))
+
+    let sched_options = CreateScheduleOptions.default()
+        .with_search_attribute(kw_key.value_set("eu-central"))
+        .with_search_attributes([bool_key.value_set(false)])
+    assert sched_options.search_attributes.len() == 2
+
+    let act_options = StartActivityOptions.new("sa-act", "sa-tq")
+        .with_search_attribute(int_key.value_set(7i64))
+        .with_search_attributes([list_key.value_set(["batch"])])
+    assert act_options.search_attributes.len() == 2
+
+    let nexus_options = StartNexusOperationOptions.new("ep", "op")
+        .with_search_attribute(kw_key.value_set("ap-south"))
+        .with_search_attributes([dt_key.value_set(deadline)])
+    assert nexus_options.search_attributes.len() == 2
+}

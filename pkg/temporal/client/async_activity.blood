@@ -1,0 +1,390 @@
+/// Temporal Async Activity Completion client API and pure droppable `AsyncActivityHandle`
+/// value type (`Client.get_async_activity_handle`, `Client.get_async_activity_handle_by_id`,
+/// `AsyncActivityHandle.{complete,fail,heartbeat,report_cancellation}`).
+namespace temporal
+
+/// Target selector identifying an in-flight activity either by opaque `task_token` or
+/// by `(workflow_id, run_id, activity_id)` (with `workflow_id: .None` for Standalone Activities).
+@derive(Eq, Show)
+pub enum AsyncActivityTarget {
+    TaskToken { token: Vec<u8> },
+    Id {
+        workflow_id: Option<str> = .None
+        run_id: str = ""
+        activity_id: str
+    },
+}
+
+/// Pure droppable value handle targeting an asynchronously completed Temporal activity.
+///
+/// Operational methods borrow a [[Client]] (`complete`, `fail`, `heartbeat`,
+/// `report_cancellation`) with zero `linear` resources to release.
+@derive(Eq, Show)
+pub struct AsyncActivityHandle {
+    priv namespace_name: str
+    priv target: AsyncActivityTarget
+}
+
+/// Return the Temporal namespace targeted by `handle`.
+pub fn AsyncActivityHandle.namespace_name(handle: AsyncActivityHandle) -> str {
+    handle.namespace_name.clone()
+}
+
+/// Return the target identifier (task token or ID tuple) targeted by `handle`.
+pub fn AsyncActivityHandle.target(handle: AsyncActivityHandle) -> AsyncActivityTarget {
+    handle.target.clone()
+}
+
+/// Construct a droppable `AsyncActivityHandle` targeting an activity by opaque `task_token`.
+pub fn Client.get_async_activity_handle(
+    client: Client,
+    move task_token: Vec<u8>,
+) -> AsyncActivityHandle fails { ClientError } {
+    if task_token.is_empty() {
+        fail ClientError.InvalidConfig { detail: "task_token must not be empty" }
+    }
+    AsyncActivityHandle {
+        namespace_name: client.namespace_name.clone(),
+        target: .TaskToken { token: move task_token },
+    }
+}
+
+/// Construct a droppable `AsyncActivityHandle` targeting an activity by ID.
+///
+/// Pass `workflow_id: .None` for a Standalone Activity execution. For workflow activities,
+/// prefer [[Client.get_async_activity_handle_for_workflow]] (`(workflow_id, run_id, activity_id)`);
+/// passing `workflow_id: .Some(wf_id)` here is retained as a compatibility path through Phase 4.
+pub fn Client.get_async_activity_handle_by_id(
+    client: Client,
+    activity_id: str,
+    workflow_id: Option<str> = .None,
+    run_id: str = "",
+) -> AsyncActivityHandle fails { ClientError } {
+    if activity_id.is_empty() {
+        fail ClientError.InvalidConfig { detail: "activity_id must not be empty" }
+    }
+    AsyncActivityHandle {
+        namespace_name: client.namespace_name.clone(),
+        target: .Id {
+            workflow_id: workflow_id.clone(),
+            run_id: run_id.clone(),
+            activity_id: activity_id.clone(),
+        },
+    }
+}
+
+/// Construct a droppable `AsyncActivityHandle` targeting a workflow activity in canonical
+/// `(workflow_id, run_id, activity_id)` order.
+pub fn Client.get_async_activity_handle_for_workflow(
+    client: Client,
+    workflow_id: str,
+    run_id: str,
+    activity_id: str,
+) -> AsyncActivityHandle fails { ClientError } {
+    if workflow_id.is_empty() {
+        fail ClientError.InvalidConfig { detail: "workflow_id must not be empty" }
+    }
+    client.get_async_activity_handle_by_id(
+        activity_id,
+        .Some(workflow_id.clone()),
+        run_id,
+    )?
+}
+
+priv fn async_activity_serialization_context(handle: AsyncActivityHandle) -> SerializationContext {
+    match handle.target {
+        .TaskToken { .. } => .Activity {
+            namespace_name: handle.namespace_name.clone(),
+            workflow_id: "",
+            workflow_type: "",
+            activity_id: "",
+            activity_type: "",
+            task_queue: "",
+            is_local: false,
+        },
+        .Id { workflow_id, activity_id, .. } => .Activity {
+            namespace_name: handle.namespace_name.clone(),
+            workflow_id: match workflow_id {
+                .Some(wf_id) => wf_id.clone(),
+                .None => "",
+            },
+            workflow_type: "",
+            activity_id: activity_id.clone(),
+            activity_type: "",
+            task_queue: "",
+            is_local: false,
+        },
+    }
+}
+
+/// Complete the target activity with typed `result` (pass `()` for void completion).
+pub fn AsyncActivityHandle.complete<T: Data>(
+    handle: AsyncActivityHandle,
+    client: Client,
+    result: T,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log } fails { ClientError } {
+    validate_rpc_options(rpc_options)?
+    let snapshot = read_state_snapshot(client.state)
+    let context = async_activity_serialization_context(handle)
+    let encoded = encode_data_for_client<T>(snapshot.data_converter, context, result)?
+    match handle.target {
+        .TaskToken { token } => {
+            let req = temporal.proto.RespondActivityTaskCompletedRequest {
+                task_token: token.clone(),
+                result: move encoded,
+                identity: snapshot.identity,
+                namespace_name: handle.namespace_name.clone(),
+            }
+            let bytes = temporal.proto.encode_respond_activity_task_completed_request(req)
+            let _ = invoke_state_rpc(
+                client.state,
+                .Workflow,
+                "RespondActivityTaskCompleted",
+                move bytes,
+                rpc_options,
+                "",
+                "",
+                false,
+            )?
+        }
+        .Id { workflow_id, run_id, activity_id } => {
+            let wf_id = match workflow_id {
+                .Some(id) => id.clone(),
+                .None => "",
+            }
+            let req = temporal.proto.RespondActivityTaskCompletedByIdRequest {
+                namespace_name: handle.namespace_name.clone(),
+                workflow_id: wf_id.clone(),
+                run_id: run_id.clone(),
+                activity_id: activity_id.clone(),
+                result: move encoded,
+                identity: snapshot.identity,
+            }
+            let bytes = temporal.proto.encode_respond_activity_task_completed_by_id_request(req)
+            let _ = invoke_state_rpc(
+                client.state,
+                .Workflow,
+                "RespondActivityTaskCompletedById",
+                move bytes,
+                rpc_options,
+                wf_id,
+                run_id,
+                false,
+            )?
+        }
+    }
+}
+
+/// Fail the target activity with `failure` and typed `last_heartbeat_details`
+/// (pass `()` for no heartbeat details, a single `Data` value, or a tuple for multiple details).
+pub fn AsyncActivityHandle.fail<T: Data>(
+    handle: AsyncActivityHandle,
+    client: Client,
+    failure: Failure,
+    last_heartbeat_details: T,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) needs { ClientEffects } fails { ClientError } {
+    validate_rpc_options(rpc_options)?
+    let snapshot = read_state_snapshot(client.state)
+    let context = async_activity_serialization_context(handle)
+    let wire_failure = try {
+        snapshot.data_converter.encode_failure(context, failure)?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    let encoded_hb = encode_data_for_client<T>(
+        snapshot.data_converter,
+        context,
+        last_heartbeat_details,
+    )?
+    match handle.target {
+        .TaskToken { token } => {
+            let req = temporal.proto.RespondActivityTaskFailedRequest {
+                task_token: token.clone(),
+                failure: .Some(move wire_failure),
+                identity: snapshot.identity,
+                namespace_name: handle.namespace_name.clone(),
+                last_heartbeat_details: move encoded_hb,
+            }
+            let bytes = temporal.proto.encode_respond_activity_task_failed_request(req)
+            let _ = invoke_state_rpc(
+                client.state,
+                .Workflow,
+                "RespondActivityTaskFailed",
+                move bytes,
+                rpc_options,
+                "",
+                "",
+                false,
+            )?
+        }
+        .Id { workflow_id, run_id, activity_id } => {
+            let wf_id = match workflow_id {
+                .Some(id) => id.clone(),
+                .None => "",
+            }
+            let req = temporal.proto.RespondActivityTaskFailedByIdRequest {
+                namespace_name: handle.namespace_name.clone(),
+                workflow_id: wf_id.clone(),
+                run_id: run_id.clone(),
+                activity_id: activity_id.clone(),
+                failure: .Some(move wire_failure),
+                identity: snapshot.identity,
+                last_heartbeat_details: move encoded_hb,
+            }
+            let bytes = temporal.proto.encode_respond_activity_task_failed_by_id_request(req)
+            let _ = invoke_state_rpc(
+                client.state,
+                .Workflow,
+                "RespondActivityTaskFailedById",
+                move bytes,
+                rpc_options,
+                wf_id,
+                run_id,
+                false,
+            )?
+        }
+    }
+}
+
+/// Compatibility helper for failing an async activity with dynamic `Vec<PayloadValue>`
+/// heartbeat details. Prefer typed [[AsyncActivityHandle.fail]].
+pub fn AsyncActivityHandle.fail_with_values(
+    handle: AsyncActivityHandle,
+    client: Client,
+    failure: Failure,
+    last_heartbeat_details: Vec<PayloadValue> = [],
+    rpc_options: RpcOptions = RpcOptions.default(),
+) needs { ClientEffects } fails { ClientError } {
+    handle.fail(client, failure, Arguments.from_values(last_heartbeat_details.clone()), rpc_options)?
+}
+
+/// Record a heartbeat for the target activity with typed `details` (pass `()` for none).
+///
+/// Fails with `ClientError.AsyncActivityCanceled` when Temporal Server responds with
+/// `cancel_requested == true`.
+pub fn AsyncActivityHandle.heartbeat<T: Data>(
+    handle: AsyncActivityHandle,
+    client: Client,
+    details: T,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log } fails { ClientError } {
+    validate_rpc_options(rpc_options)?
+    let snapshot = read_state_snapshot(client.state)
+    let context = async_activity_serialization_context(handle)
+    let encoded = encode_data_for_client<T>(snapshot.data_converter, context, details)?
+    let response_bytes = match handle.target {
+        .TaskToken { token } => {
+            let req = temporal.proto.RecordActivityTaskHeartbeatRequest {
+                task_token: token.clone(),
+                details: move encoded,
+                identity: snapshot.identity,
+                namespace_name: handle.namespace_name.clone(),
+            }
+            let bytes = temporal.proto.encode_record_activity_task_heartbeat_request(req)
+            invoke_state_rpc(
+                client.state,
+                .Workflow,
+                "RecordActivityTaskHeartbeat",
+                move bytes,
+                rpc_options,
+                "",
+                "",
+                false,
+            )?
+        }
+        .Id { workflow_id, run_id, activity_id } => {
+            let wf_id = match workflow_id {
+                .Some(id) => id.clone(),
+                .None => "",
+            }
+            let req = temporal.proto.RecordActivityTaskHeartbeatByIdRequest {
+                namespace_name: handle.namespace_name.clone(),
+                workflow_id: wf_id.clone(),
+                run_id: run_id.clone(),
+                activity_id: activity_id.clone(),
+                details: move encoded,
+                identity: snapshot.identity,
+            }
+            let bytes = temporal.proto.encode_record_activity_task_heartbeat_by_id_request(req)
+            invoke_state_rpc(
+                client.state,
+                .Workflow,
+                "RecordActivityTaskHeartbeatById",
+                move bytes,
+                rpc_options,
+                wf_id,
+                run_id,
+                false,
+            )?
+        }
+    }
+    let response = try {
+        temporal.proto.decode_record_activity_task_heartbeat_response(response_bytes.view_of())?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    if response.cancel_requested {
+        fail ClientError.AsyncActivityCanceled
+    }
+}
+
+/// Report cancellation of the target activity with typed `details` (pass `()` for none).
+pub fn AsyncActivityHandle.report_cancellation<T: Data>(
+    handle: AsyncActivityHandle,
+    client: Client,
+    details: T,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log } fails { ClientError } {
+    validate_rpc_options(rpc_options)?
+    let snapshot = read_state_snapshot(client.state)
+    let context = async_activity_serialization_context(handle)
+    let encoded = encode_data_for_client<T>(snapshot.data_converter, context, details)?
+    match handle.target {
+        .TaskToken { token } => {
+            let req = temporal.proto.RespondActivityTaskCanceledRequest {
+                task_token: token.clone(),
+                details: move encoded,
+                identity: snapshot.identity,
+                namespace_name: handle.namespace_name.clone(),
+            }
+            let bytes = temporal.proto.encode_respond_activity_task_canceled_request(req)
+            let _ = invoke_state_rpc(
+                client.state,
+                .Workflow,
+                "RespondActivityTaskCanceled",
+                move bytes,
+                rpc_options,
+                "",
+                "",
+                false,
+            )?
+        }
+        .Id { workflow_id, run_id, activity_id } => {
+            let wf_id = match workflow_id {
+                .Some(id) => id.clone(),
+                .None => "",
+            }
+            let req = temporal.proto.RespondActivityTaskCanceledByIdRequest {
+                namespace_name: handle.namespace_name.clone(),
+                workflow_id: wf_id.clone(),
+                run_id: run_id.clone(),
+                activity_id: activity_id.clone(),
+                details: move encoded,
+                identity: snapshot.identity,
+            }
+            let bytes = temporal.proto.encode_respond_activity_task_canceled_by_id_request(req)
+            let _ = invoke_state_rpc(
+                client.state,
+                .Workflow,
+                "RespondActivityTaskCanceledById",
+                move bytes,
+                rpc_options,
+                wf_id,
+                run_id,
+                false,
+            )?
+        }
+    }
+}

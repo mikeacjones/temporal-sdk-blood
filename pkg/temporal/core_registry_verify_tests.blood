@@ -1,0 +1,677 @@
+/// Exhaustive `pkg/verify` finite-state model checks, mutation gates, and
+/// `@tag("property")` `std.Tape` state-machine tests for `LiveRegistry`
+/// refcount conservation (`external_refs` / `internal_refs`), early parent
+/// `RuntimeHandle` close while child handles/callbacks are in flight, and
+/// C-shim atomic refcount / callback abandonment / detached-pthread drop safety.
+///
+/// Mirrors `formal/tla/LiveRegistryAndCShim.tla` and `pkg/temporal.core/live/registry.blood`
+/// in pure Blood (`caps: []`, zero FFI) so Tier 1 CI verifies these invariants on
+/// every commit. Direct `verify.Sut` conformance against the real `LiveRegistry`
+/// lives in `pkg/temporal.core/live/registry_verify_tests.blood` (`@tag("core-ffi")`).
+namespace temporal
+
+@derive(Copy, Eq, Hash, Show)
+priv struct RegistryModelState {
+    pub rt_present: bool
+    pub rt_ext: u8
+    pub rt_int: u8
+    pub c1_present: bool
+    pub c1_ext: u8
+    pub c1_int: u8
+    pub c2_present: bool
+    pub c2_ext: u8
+    pub c2_int: u8
+    pub w_present: bool
+    pub w_ext: u8
+    pub w_int: u8
+    pub w_client: u8
+    pub srv_present: bool
+    pub srv_ext: u8
+    pub in_flight_replace: bool
+    pub in_flight_finalize: bool
+    pub in_flight_worker_op: u8
+    pub c_rt_refs: u8
+    pub c_cb_in_flight: bool
+    pub c_cb_cancelled: bool
+    pub c_cb_delivered: bool
+    pub c_rt_freed: u8
+    pub c_rt_freed_on_tokio: bool
+    pub c_c1_freed: u8
+    pub c_c2_freed: u8
+    pub c_w_freed: u8
+    pub c_srv_freed: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RegistryAction {
+    ConnectClient1,
+    ConnectClient2,
+    CreateWorker,
+    StartServer,
+    ShutdownServer,
+    ShutdownRuntime,
+    CloseClient1,
+    CloseClient2,
+    BeginWorkerOp,
+    FinishWorkerOp,
+    BeginReplaceClient,
+    FinishReplaceClientOk,
+    FinishReplaceClientErr,
+    BeginFinalizeWorker,
+    FinishFinalizeWorker,
+    SpawnTokioCallback,
+    CancelTokioCallback,
+    CompleteTokioCallback,
+}
+
+@derive(Copy, Eq, Show)
+priv enum RegistryPred {
+    Quiescent,
+    HasInFlight,
+}
+
+@derive(Copy, Eq, Show)
+priv enum RegistryLaw {
+    DrainInFlight,
+    CloseExternal,
+}
+
+@derive(Copy, Eq, Show)
+priv struct RegistryModel {
+    pub mutant_free_runtime_early: bool = false
+    pub mutant_drop_runtime_on_tokio_thread: bool = false
+    pub mutant_leak_cb_ref_on_cancel: bool = false
+    pub mutant_stuck_finalize: bool = false
+}
+
+priv fn registry_initial_state() -> RegistryModelState {
+    RegistryModelState {
+        rt_present: true,
+        rt_ext: 1u8,
+        rt_int: 0u8,
+        c1_present: false,
+        c1_ext: 0u8,
+        c1_int: 0u8,
+        c2_present: false,
+        c2_ext: 0u8,
+        c2_int: 0u8,
+        w_present: false,
+        w_ext: 0u8,
+        w_int: 0u8,
+        w_client: 0u8,
+        srv_present: false,
+        srv_ext: 0u8,
+        in_flight_replace: false,
+        in_flight_finalize: false,
+        in_flight_worker_op: 0u8,
+        c_rt_refs: 1u8,
+        c_cb_in_flight: false,
+        c_cb_cancelled: false,
+        c_cb_delivered: false,
+        c_rt_freed: 0u8,
+        c_rt_freed_on_tokio: false,
+        c_c1_freed: 0u8,
+        c_c2_freed: 0u8,
+        c_w_freed: 0u8,
+        c_srv_freed: 0u8,
+    }
+}
+
+priv fn dec_c_rt_ref(s: RegistryModelState, from_tokio: bool, mutant_tokio_drop: bool) -> RegistryModelState {
+    let next = s
+    if next.c_rt_refs > 0u8 {
+        next.c_rt_refs -= 1u8
+        if next.c_rt_refs == 0u8 {
+            next.c_rt_freed += 1u8
+            if from_tokio && mutant_tokio_drop {
+                next.c_rt_freed_on_tokio = true
+            }
+        }
+    }
+    next
+}
+
+priv fn release_rt_internal(s: RegistryModelState) -> RegistryModelState {
+    let next = s
+    if next.rt_int > 0u8 {
+        next.rt_int -= 1u8
+    }
+    if next.rt_present && next.rt_ext == 0u8 && next.rt_int == 0u8 {
+        next.rt_present = false
+        next = dec_c_rt_ref(next, false, false)
+    }
+    next
+}
+
+priv fn release_client_internal(s: RegistryModelState, client_slot: u8) -> RegistryModelState {
+    let next = s
+    if client_slot == 1u8 {
+        if next.c1_int > 0u8 {
+            next.c1_int -= 1u8
+        }
+        if next.c1_present && next.c1_ext == 0u8 && next.c1_int == 0u8 {
+            next.c1_present = false
+            next.c_c1_freed += 1u8
+            next = dec_c_rt_ref(next, false, false)
+            next = release_rt_internal(next)
+        }
+    } else if client_slot == 2u8 {
+        if next.c2_int > 0u8 {
+            next.c2_int -= 1u8
+        }
+        if next.c2_present && next.c2_ext == 0u8 && next.c2_int == 0u8 {
+            next.c2_present = false
+            next.c_c2_freed += 1u8
+            next = dec_c_rt_ref(next, false, false)
+            next = release_rt_internal(next)
+        }
+    }
+    next
+}
+
+priv fn release_worker_internal(s: RegistryModelState) -> RegistryModelState {
+    let next = s
+    if next.w_int > 0u8 {
+        next.w_int -= 1u8
+    }
+    if next.w_present && next.w_ext == 0u8 && next.w_int == 0u8 {
+        let parent_client = next.w_client
+        next.w_present = false
+        next.w_client = 0u8
+        next.c_w_freed += 1u8
+        next = release_client_internal(next, parent_client)
+    }
+    next
+}
+
+impl verify.Model<RegistryModelState, RegistryAction> for RegistryModel {
+    fn init(_m: RegistryModel, mut out: Vec<RegistryModelState>) {
+        out.push(registry_initial_state())
+    }
+
+    fn actions(m: RegistryModel, s: RegistryModelState, mut out: Vec<RegistryAction>) {
+        if s.rt_present && s.rt_ext > 0u8 {
+            if !s.c1_present && s.c_c1_freed == 0u8 {
+                out.push(.ConnectClient1)
+            }
+            if !s.c2_present && s.c_c2_freed == 0u8 {
+                out.push(.ConnectClient2)
+            }
+            if !s.srv_present && s.c_srv_freed == 0u8 {
+                out.push(.StartServer)
+            }
+            if !s.c_cb_in_flight && !s.c_cb_delivered {
+                out.push(.SpawnTokioCallback)
+            }
+            out.push(.ShutdownRuntime)
+        }
+        if s.c1_present && s.c1_ext > 0u8 {
+            if !s.w_present && s.c_w_freed == 0u8 {
+                out.push(.CreateWorker)
+            }
+            out.push(.CloseClient1)
+        }
+        if s.c2_present && s.c2_ext > 0u8 {
+            out.push(.CloseClient2)
+        }
+        if s.srv_present && s.srv_ext > 0u8 {
+            out.push(.ShutdownServer)
+        }
+        if s.w_present && s.w_ext > 0u8 {
+            if s.in_flight_worker_op == 0u8 {
+                out.push(.BeginWorkerOp)
+            }
+            if s.w_client == 1u8 && s.c2_present && s.c2_ext > 0u8 && !s.in_flight_replace {
+                out.push(.BeginReplaceClient)
+            }
+            if !s.in_flight_finalize {
+                out.push(.BeginFinalizeWorker)
+            }
+        }
+        if s.in_flight_worker_op > 0u8 {
+            out.push(.FinishWorkerOp)
+        }
+        if s.in_flight_replace {
+            out.push(.FinishReplaceClientOk)
+            out.push(.FinishReplaceClientErr)
+        }
+        if s.in_flight_finalize && !m.mutant_stuck_finalize {
+            out.push(.FinishFinalizeWorker)
+        }
+        if s.c_cb_in_flight {
+            if !s.c_cb_cancelled {
+                out.push(.CancelTokioCallback)
+            }
+            out.push(.CompleteTokioCallback)
+        }
+    }
+
+    fn step(m: RegistryModel, s: RegistryModelState, a: RegistryAction) -> Option<RegistryModelState> {
+        let next = s
+        match a {
+            .ConnectClient1 => {
+                next.rt_int += 1u8
+                next.c1_present = true
+                next.c1_ext = 1u8
+                next.c1_int = 0u8
+                next.c_rt_refs += 1u8
+            },
+            .ConnectClient2 => {
+                next.rt_int += 1u8
+                next.c2_present = true
+                next.c2_ext = 1u8
+                next.c2_int = 0u8
+                next.c_rt_refs += 1u8
+            },
+            .CreateWorker => {
+                next.c1_int += 1u8
+                next.w_present = true
+                next.w_ext = 1u8
+                next.w_int = 0u8
+                next.w_client = 1u8
+            },
+            .StartServer => {
+                next.rt_int += 1u8
+                next.srv_present = true
+                next.srv_ext = 1u8
+                next.c_rt_refs += 1u8
+            },
+            .ShutdownServer => {
+                next.srv_present = false
+                next.srv_ext = 0u8
+                next.c_srv_freed += 1u8
+                next = dec_c_rt_ref(next, false, false)
+                next = release_rt_internal(next)
+            },
+            .ShutdownRuntime => {
+                next.rt_ext -= 1u8
+                if m.mutant_free_runtime_early && next.rt_ext == 0u8 && next.rt_int > 0u8 {
+                    next.rt_present = false
+                    next.c_rt_refs -= 1u8
+                    next.c_rt_freed += 1u8
+                } else if next.rt_ext == 0u8 && next.rt_int == 0u8 {
+                    next.rt_present = false
+                    next = dec_c_rt_ref(next, false, false)
+                }
+            },
+            .CloseClient1 => {
+                next.c1_ext -= 1u8
+                if next.c1_ext == 0u8 && next.c1_int == 0u8 {
+                    next.c1_present = false
+                    next.c_c1_freed += 1u8
+                    next = dec_c_rt_ref(next, false, false)
+                    next = release_rt_internal(next)
+                }
+            },
+            .CloseClient2 => {
+                next.c2_ext -= 1u8
+                if next.c2_ext == 0u8 && next.c2_int == 0u8 {
+                    next.c2_present = false
+                    next.c_c2_freed += 1u8
+                    next = dec_c_rt_ref(next, false, false)
+                    next = release_rt_internal(next)
+                }
+            },
+            .BeginWorkerOp => {
+                next.w_int += 1u8
+                next.in_flight_worker_op += 1u8
+            },
+            .FinishWorkerOp => {
+                next.in_flight_worker_op -= 1u8
+                next = release_worker_internal(next)
+            },
+            .BeginReplaceClient => {
+                next.w_int += 1u8
+                next.c2_int += 1u8
+                next.in_flight_replace = true
+            },
+            .FinishReplaceClientOk => {
+                next.in_flight_replace = false
+                let old_client = next.w_client
+                next.w_client = 2u8
+                next = release_worker_internal(next)
+                next = release_client_internal(next, old_client)
+            },
+            .FinishReplaceClientErr => {
+                next.in_flight_replace = false
+                next = release_worker_internal(next)
+                next = release_client_internal(next, 2u8)
+            },
+            .BeginFinalizeWorker => {
+                next.w_ext -= 1u8
+                if next.w_ext == 0u8 {
+                    next.w_int += 1u8
+                    next.in_flight_finalize = true
+                }
+            },
+            .FinishFinalizeWorker => {
+                next.in_flight_finalize = false
+                next = release_worker_internal(next)
+            },
+            .SpawnTokioCallback => {
+                next.c_cb_in_flight = true
+                next.c_cb_cancelled = false
+                next.c_rt_refs += 1u8
+            },
+            .CancelTokioCallback => {
+                next.c_cb_cancelled = true
+            },
+            .CompleteTokioCallback => {
+                next.c_cb_in_flight = false
+                next.c_cb_delivered = true
+                let was_cancelled = next.c_cb_cancelled
+                next.c_cb_cancelled = false
+                if !(was_cancelled && m.mutant_leak_cb_ref_on_cancel) {
+                    next = dec_c_rt_ref(next, true, m.mutant_drop_runtime_on_tokio_thread)
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: RegistryModel, s: RegistryModelState, mut broken: Vec<verify.FailureId>) {
+        // 1. No double-free on any native handle.
+        if s.c_rt_freed > 1u8
+            || s.c_c1_freed > 1u8
+            || s.c_c2_freed > 1u8
+            || s.c_w_freed > 1u8
+            || s.c_srv_freed > 1u8
+        {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("double_free"),
+            ))
+        }
+
+        // 2. No use-after-free: parent runtime cannot be freed while any child or callback is live.
+        let any_child_or_cb = s.c1_present || s.c2_present || s.srv_present || s.c_cb_in_flight
+        if any_child_or_cb && s.c_rt_freed > 0u8 {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("runtime_use_after_free"),
+            ))
+        }
+        if s.w_present && ((s.w_client == 1u8 && !s.c1_present) || (s.w_client == 2u8 && !s.c2_present)) {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("client_use_after_free"),
+            ))
+        }
+
+        // 3. Exact refcount conservation for runtime, clients, worker, and C-shim atomic refs.
+        let expected_rt_int: u8 = (if s.c1_present { 1u8 } else { 0u8 })
+            + (if s.c2_present { 1u8 } else { 0u8 })
+            + (if s.srv_present { 1u8 } else { 0u8 })
+        if s.rt_int != expected_rt_int {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("rt_internal_ref_mismatch"),
+            ))
+        }
+
+        let expected_w_int: u8 = s.in_flight_worker_op
+            + (if s.in_flight_replace { 1u8 } else { 0u8 })
+            + (if s.in_flight_finalize { 1u8 } else { 0u8 })
+        if s.w_int != expected_w_int {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("worker_internal_ref_mismatch"),
+            ))
+        }
+
+        let expected_c_rt_refs: u8 = (if s.rt_present { 1u8 } else { 0u8 })
+            + (if s.c1_present { 1u8 } else { 0u8 })
+            + (if s.c2_present { 1u8 } else { 0u8 })
+            + (if s.srv_present { 1u8 } else { 0u8 })
+            + (if s.c_cb_in_flight { 1u8 } else { 0u8 })
+        if s.c_rt_refs != expected_c_rt_refs {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("c_shim_rt_ref_mismatch"),
+            ))
+        }
+
+        // 4. Final Tokio runtime drop must never run on a Tokio worker thread.
+        if s.c_rt_freed_on_tokio {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("tokio_self_drop"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<RegistryAction> for RegistryModel {
+    fn action_name(_m: RegistryModel, a: RegistryAction) -> str {
+        match a {
+            .ConnectClient1 => "connect_client_1",
+            .ConnectClient2 => "connect_client_2",
+            .CreateWorker => "create_worker",
+            .StartServer => "start_server",
+            .ShutdownServer => "shutdown_server",
+            .ShutdownRuntime => "shutdown_runtime",
+            .CloseClient1 => "close_client_1",
+            .CloseClient2 => "close_client_2",
+            .BeginWorkerOp => "begin_worker_op",
+            .FinishWorkerOp => "finish_worker_op",
+            .BeginReplaceClient => "begin_replace_client",
+            .FinishReplaceClientOk => "finish_replace_client_ok",
+            .FinishReplaceClientErr => "finish_replace_client_err",
+            .BeginFinalizeWorker => "begin_finalize_worker",
+            .FinishFinalizeWorker => "finish_finalize_worker",
+            .SpawnTokioCallback => "spawn_tokio_callback",
+            .CancelTokioCallback => "cancel_tokio_callback",
+            .CompleteTokioCallback => "complete_tokio_callback",
+        }
+    }
+}
+
+impl verify.Temporal<RegistryModelState, RegistryAction, RegistryPred, RegistryLaw> for RegistryModel {
+    fn holds(_m: RegistryModel, p: RegistryPred, s: RegistryModelState) -> bool {
+        match p {
+            .Quiescent => !s.rt_present
+                && !s.c1_present
+                && !s.c2_present
+                && !s.w_present
+                && !s.srv_present
+                && !s.c_cb_in_flight
+                && s.c_rt_refs == 0u8
+                && s.c_rt_freed == 1u8,
+            .HasInFlight => s.in_flight_worker_op > 0u8
+                || s.in_flight_replace
+                || s.in_flight_finalize
+                || s.c_cb_in_flight,
+        }
+    }
+
+    fn law(_m: RegistryModel, a: RegistryAction) -> Option<RegistryLaw> {
+        match a {
+            .FinishWorkerOp
+            | .FinishReplaceClientOk
+            | .FinishReplaceClientErr
+            | .FinishFinalizeWorker
+            | .CompleteTokioCallback => .Some(.DrainInFlight),
+            .ShutdownRuntime
+            | .CloseClient1
+            | .CloseClient2
+            | .ShutdownServer
+            | .BeginFinalizeWorker => .Some(.CloseExternal),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: RegistryModel, law: RegistryLaw) -> u8 {
+        match law {
+            .DrainInFlight => 0u8,
+            .CloseExternal => 1u8,
+        }
+    }
+
+    fn properties(
+        _m: RegistryModel,
+        mut props: Vec<verify.Property<RegistryPred>>,
+        mut fair: Vec<verify.Fairness<RegistryLaw>>,
+    ) {
+        props.push(verify.Property.Eventually { pred: .Quiescent })
+        fair.push(verify.Fairness.Weak { law: .DrainInFlight })
+        fair.push(verify.Fairness.Weak { law: .CloseExternal })
+    }
+}
+
+test "core_registry_verify exhaustive model check proves refcount conservation and C-shim drop safety" {
+    let sp = verify.spec<RegistryModel, RegistryModelState, RegistryAction>(RegistryModel {})
+    let space = sp.explore(verify.ExploreOptions {
+        name: "live_registry_c_shim_explore",
+        deadlock: false,
+    })
+    assert space.is_exhausted()
+    assert space.states_len() > 100
+
+    // Tarjan SCC liveness: under weak fairness of closing external handles and draining in-flight ops,
+    // all resources eventually reach quiescence with c_rt_freed == 1 and zero leaks.
+    sp.liveness(space, verify.LivenessOptions { name: "live_registry_c_shim_liveness" })
+}
+
+test "core_registry_verify mutation gates catch early runtime free, Tokio self-drop, cancel leak, and stuck finalize" {
+    let early_spec = verify.spec<RegistryModel, RegistryModelState, RegistryAction>(RegistryModel {
+        mutant_free_runtime_early: true,
+    })
+    let early_explored = early_spec.try_explore(verify.ExploreOptions {
+        name: "mutant_early_rt_free",
+        deadlock: false,
+    })
+    let early_gate = verify.breaks(
+        "free_runtime_while_children_alive",
+        early_explored.verdict,
+        verify.BreakOptions {
+            op: .Some("state"),
+            kind: .Some(.Custom("runtime_use_after_free")),
+        },
+    )
+
+    let tokio_spec = verify.spec<RegistryModel, RegistryModelState, RegistryAction>(RegistryModel {
+        mutant_drop_runtime_on_tokio_thread: true,
+    })
+    let tokio_explored = tokio_spec.try_explore(verify.ExploreOptions {
+        name: "mutant_tokio_self_drop",
+        deadlock: false,
+    })
+    let tokio_gate = verify.breaks(
+        "drop_runtime_on_tokio_callback_thread",
+        tokio_explored.verdict,
+        verify.BreakOptions {
+            op: .Some("state"),
+            kind: .Some(.Custom("tokio_self_drop")),
+        },
+    )
+
+    let leak_spec = verify.spec<RegistryModel, RegistryModelState, RegistryAction>(RegistryModel {
+        mutant_leak_cb_ref_on_cancel: true,
+    })
+    let leak_explored = leak_spec.try_explore(verify.ExploreOptions {
+        name: "mutant_leak_cb_ref",
+        deadlock: false,
+    })
+    let leak_gate = verify.breaks(
+        "leak_callback_ref_on_cancel",
+        leak_explored.verdict,
+        verify.BreakOptions {
+            op: .Some("state"),
+            kind: .Some(.Custom("c_shim_rt_ref_mismatch")),
+        },
+    )
+
+    let stuck_spec = verify.spec<RegistryModel, RegistryModelState, RegistryAction>(RegistryModel {
+        mutant_stuck_finalize: true,
+    })
+    let stuck_space = stuck_spec.explore(verify.ExploreOptions {
+        name: "mutant_stuck_finalize_explore",
+        deadlock: false,
+    })
+    let stuck_proof = stuck_spec.try_liveness(
+        stuck_space,
+        verify.LivenessOptions { name: "mutant_stuck_finalize_liveness" },
+    )
+    let stuck_gate = verify.breaks(
+        "stuck_finalize_blocks_quiescence",
+        stuck_proof,
+        verify.BreakOptions { kind: .Some(.Liveness) },
+    )
+
+    verify.assert_all_break([
+        move early_gate,
+        move tokio_gate,
+        move leak_gate,
+        move stuck_gate,
+    ])
+}
+
+@tag("property")
+test "core_registry_verify property randomized interleavings conserve refcounts through quiescence" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let model = RegistryModel {}
+    let state = registry_initial_state()
+    let steps = random.pick(28) + 4
+    for _ in 0..steps {
+        let enabled: Vec<RegistryAction> = []
+        verify.Model.actions(model, state, mut enabled)
+        if enabled.is_empty() {
+            break
+        }
+        let idx = random.pick(enabled.len())
+        let action = enabled[idx]
+        if verify.Model.step(model, state, action) is .Some(next) {
+            state = next
+            let broken: Vec<verify.FailureId> = []
+            verify.Model.check(model, state, mut broken)
+            assert broken.is_empty()
+        }
+    }
+
+    // Deterministically drain any remaining external handles and in-flight operations to quiescence.
+    for _ in 0..32 {
+        let enabled: Vec<RegistryAction> = []
+        verify.Model.actions(model, state, mut enabled)
+        if enabled.is_empty() {
+            break
+        }
+        let chosen: Option<RegistryAction> = .None
+        for act in enabled {
+            match act {
+                .FinishWorkerOp
+                | .FinishReplaceClientOk
+                | .FinishFinalizeWorker
+                | .CompleteTokioCallback
+                | .ShutdownServer
+                | .BeginFinalizeWorker
+                | .CloseClient1
+                | .CloseClient2
+                | .ShutdownRuntime => {
+                    chosen = .Some(act)
+                    break
+                },
+                _ => {},
+            }
+        }
+        let .Some(drain_action) = chosen else {
+            break
+        }
+        if verify.Model.step(model, state, drain_action) is .Some(next) {
+            state = next
+            let broken: Vec<verify.FailureId> = []
+            verify.Model.check(model, state, mut broken)
+            assert broken.is_empty()
+        }
+    }
+
+    assert !state.rt_present
+    assert !state.c1_present
+    assert !state.c2_present
+    assert !state.w_present
+    assert !state.srv_present
+    assert !state.c_cb_in_flight
+    assert state.c_rt_refs == 0u8
+    assert state.c_rt_freed == 1u8
+}

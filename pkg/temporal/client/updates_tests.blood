@@ -1,0 +1,842 @@
+/// Update lifecycle, polling, atomic update-with-start, protobuf messaging, and
+/// lazy-connect pre-install mutation replay regression tests.
+namespace temporal
+
+// ============================================================================
+// Update, Poll Update & Atomic Update-with-Start Tests
+// ============================================================================
+
+test "temporal_client update retry loop cached outcome polling and atomic update_with_start" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let wf_handle = client.get_workflow_handle("wf-upd", "run-upd")?
+
+        // 1. start_update retries when server returns stage Unspecified, then caches Completed outcome.
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            temporal.proto.encode_update_workflow_execution_response(
+                temporal.proto.UpdateWorkflowExecutionResponse { stage: .Unspecified },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            temporal.proto.encode_update_workflow_execution_response(
+                temporal.proto.UpdateWorkflowExecutionResponse {
+                    stage: .Completed,
+                    update_ref: .Some(temporal.proto.ProtoUpdateRef {
+                        workflow_execution: .Some(WorkflowExecution {
+                            workflow_id: "wf-upd",
+                            run_id: "run-upd",
+                        }),
+                        update_id: "upd-cached-1",
+                    }),
+                    outcome: .Some(.Success { payloads: [Payload.from_json(123i64)] }),
+                },
+            ),
+        )
+        let upd_ref = UpdateRef.new<str, i64>("increment")
+        {
+            let handle = wf_handle.start_update(
+                client,
+                upd_ref,
+                "by-one",
+                UpdateWorkflowOptions.default()
+                    .with_update_id("upd-cached-1")
+                    .with_wait_for_stage(.Completed),
+            )?
+            assert handle.update_id() == "upd-cached-1"
+            let calls_before_result = control.recorded_rpc_calls().len()
+            assert calls_before_result == 2
+            // Cached outcome must NOT invoke PollWorkflowExecutionUpdate!
+            let cached_val: i64 = handle.result<i64>(client)?
+            assert cached_val == 123i64
+            assert control.recorded_rpc_calls().len() == calls_before_result
+        }
+
+        // 2. start_update Accepted + PollWorkflowExecutionUpdate loop -> Failure.
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            temporal.proto.encode_update_workflow_execution_response(
+                temporal.proto.UpdateWorkflowExecutionResponse {
+                    stage: .Accepted,
+                    update_ref: .Some(temporal.proto.ProtoUpdateRef { update_id: "upd-poll-2" }),
+                },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "PollWorkflowExecutionUpdate",
+            temporal.proto.encode_poll_workflow_execution_update_response(
+                temporal.proto.PollWorkflowExecutionUpdateResponse { stage: .Accepted },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "PollWorkflowExecutionUpdate",
+            temporal.proto.encode_poll_workflow_execution_update_response(
+                temporal.proto.PollWorkflowExecutionUpdateResponse {
+                    stage: .Completed,
+                    outcome: .Some(.Failure {
+                        failure: Failure.non_retryable("update rejected", "BadState"),
+                    }),
+                },
+            ),
+        )
+        let poll_handle = wf_handle.start_update(client, "increment", "bad")?
+        let got_upd_failure = try {
+            let _: PayloadValue = poll_handle.result<PayloadValue>(client)?
+            false
+        } catch {
+            Failure { message, info: .Application { error_type, non_retryable, .. }, .. } => {
+                message == "update rejected" && error_type == "BadState" && non_retryable
+            }
+            _ => ?,
+        }
+        assert got_upd_failure
+
+        // 3. Atomic execute_update_with_start via ExecuteMultiOperation returns (WorkflowHandle, UpdResp).
+        control.script_rpc_response(
+            .Workflow,
+            "ExecuteMultiOperation",
+            temporal.proto.encode_execute_multi_operation_response(
+                temporal.proto.ExecuteMultiOperationResponse {
+                    responses: [
+                        .StartWorkflow {
+                            response: temporal.proto.StartWorkflowExecutionResponse {
+                                run_id: "uws-run-1",
+                                started: true,
+                            },
+                        },
+                        .UpdateWorkflow {
+                            response: temporal.proto.UpdateWorkflowExecutionResponse {
+                                stage: .Completed,
+                                outcome: .Some(.Success { payloads: [Payload.from_json(999i64)] }),
+                            },
+                        },
+                    ],
+                },
+            ),
+        )
+        let wf_ref = WorkflowRef.new<OrderRequest, OrderReceipt>("OrderWf")
+        let (uws_handle, uws_val) = client.execute_update_with_start(
+            wf_ref,
+            OrderRequest { order_id: "u1", cents: 50 },
+            upd_ref,
+            "set-999",
+            StartWorkflowOptions.new("wf-uws", "tq-1")
+                .with_id_conflict_policy(.UseExisting),
+        )?
+        assert uws_handle.run_id() == "uws-run-1"
+        assert uws_val == 999i64
+
+        let calls = control.recorded_rpc_calls()
+        let multi_call = calls[calls.len() - 1]
+        assert multi_call.rpc == "ExecuteMultiOperation"
+        let multi_req = temporal.proto.decode_execute_multi_operation_request(
+            multi_call.request_bytes.view_of(),
+        )?
+        assert multi_req.namespace_name == "default"
+        assert multi_req.resource_id == "wf-uws"
+        assert multi_req.operations.len() == 2
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "temporal_client execute_update transitions from Accepted to PollWorkflowExecutionUpdate" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        FailureConverter.WithEncodedAttributes,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let wf_handle = client.get_workflow_handle("wf-exec-upd", "run-exec-upd")?
+
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            temporal.proto.encode_update_workflow_execution_response(
+                temporal.proto.UpdateWorkflowExecutionResponse {
+                    stage: .Accepted,
+                    update_ref: .Some(temporal.proto.ProtoUpdateRef {
+                        workflow_execution: .Some(WorkflowExecution {
+                            workflow_id: "wf-exec-upd",
+                            run_id: "run-exec-upd-resolved",
+                        }),
+                        update_id: "upd-accepted-poll",
+                    }),
+                },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "PollWorkflowExecutionUpdate",
+            temporal.proto.encode_poll_workflow_execution_update_response(
+                temporal.proto.PollWorkflowExecutionUpdateResponse { stage: .Accepted },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "PollWorkflowExecutionUpdate",
+            temporal.proto.encode_poll_workflow_execution_update_response(
+                temporal.proto.PollWorkflowExecutionUpdateResponse {
+                    stage: .Completed,
+                    outcome: .Some(.Success { payloads: [Payload.from_json(42i64)] }),
+                },
+            ),
+        )
+
+        let upd_ref = UpdateRef.new<str, i64>("compute")
+        let result = wf_handle.execute_update(client, upd_ref, "go")?
+        assert result == 42i64
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 3
+        assert calls[0].rpc == "UpdateWorkflowExecution"
+        assert calls[1].rpc == "PollWorkflowExecutionUpdate"
+        assert calls[2].rpc == "PollWorkflowExecutionUpdate"
+        let poll_req = temporal.proto.decode_poll_workflow_execution_update_request(
+            calls[1].request_bytes.view_of(),
+        )?
+        if poll_req.update_ref is .Some(ref_info) {
+            assert ref_info.update_id == "upd-accepted-poll"
+            assert ref_info.workflow_execution == .Some(WorkflowExecution {
+                workflow_id: "wf-exec-upd",
+                run_id: "run-exec-upd-resolved",
+            })
+        } else {
+            assert false
+        }
+
+        // Encoded Failure surfaced via PollWorkflowExecutionUpdate is decoded via FailureConverter.
+        let ctx = SerializationContext.Workflow {
+            namespace_name: "default",
+            workflow_id: "wf-exec-upd",
+            workflow_type: "",
+        }
+        let wire_fail = DataConverter.default().encode_failure(
+            ctx,
+            Failure.non_retryable("poll-phase failure", "PollFail"),
+        )?
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            temporal.proto.encode_update_workflow_execution_response(
+                temporal.proto.UpdateWorkflowExecutionResponse {
+                    stage: .Accepted,
+                    update_ref: .Some(temporal.proto.ProtoUpdateRef {
+                        update_id: "upd-accepted-fail",
+                    }),
+                },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "PollWorkflowExecutionUpdate",
+            temporal.proto.encode_poll_workflow_execution_update_response(
+                temporal.proto.PollWorkflowExecutionUpdateResponse {
+                    stage: .Completed,
+                    outcome: .Some(.Failure { failure: move wire_fail }),
+                },
+            ),
+        )
+        let got_decoded_failure = try {
+            let _ = wf_handle.execute_update(client, upd_ref, "fail")?
+            false
+        } catch {
+            Failure { message, info: .Application { error_type, non_retryable, .. }, .. } => {
+                message == "poll-phase failure" && error_type == "PollFail" && non_retryable
+            }
+            _ => ?,
+        }
+        assert got_decoded_failure
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "temporal_client execute_update_with_start transitions from Accepted to PollWorkflowExecutionUpdate" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        control.script_rpc_response(
+            .Workflow,
+            "ExecuteMultiOperation",
+            temporal.proto.encode_execute_multi_operation_response(
+                temporal.proto.ExecuteMultiOperationResponse {
+                    responses: [
+                        .StartWorkflow {
+                            response: temporal.proto.StartWorkflowExecutionResponse {
+                                run_id: "uws-run-poll",
+                                started: true,
+                            },
+                        },
+                        .UpdateWorkflow {
+                            response: temporal.proto.UpdateWorkflowExecutionResponse {
+                                stage: .Accepted,
+                                update_ref: .Some(temporal.proto.ProtoUpdateRef {
+                                    update_id: "srv-uws-upd-1",
+                                }),
+                            },
+                        },
+                    ],
+                },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "PollWorkflowExecutionUpdate",
+            temporal.proto.encode_poll_workflow_execution_update_response(
+                temporal.proto.PollWorkflowExecutionUpdateResponse { stage: .Accepted },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "PollWorkflowExecutionUpdate",
+            temporal.proto.encode_poll_workflow_execution_update_response(
+                temporal.proto.PollWorkflowExecutionUpdateResponse {
+                    stage: .Completed,
+                    outcome: .Some(.Success { payloads: [Payload.from_json(777i64)] }),
+                },
+            ),
+        )
+
+        let wf_ref = WorkflowRef.new<OrderRequest, OrderReceipt>("OrderWf")
+        let upd_ref = UpdateRef.new<str, i64>("increment")
+        let (uws_handle, val) = client.execute_update_with_start(
+            wf_ref,
+            OrderRequest { order_id: "o-poll", cents: 25 },
+            upd_ref,
+            "bump",
+            StartWorkflowOptions.new("wf-uws-poll", "tq-1")
+                .with_id_conflict_policy(.UseExisting),
+        )?
+        assert uws_handle.run_id() == "uws-run-poll"
+        assert val == 777i64
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 3
+        assert calls[0].rpc == "ExecuteMultiOperation"
+        let multi_req = temporal.proto.decode_execute_multi_operation_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        assert multi_req.resource_id == "wf-uws-poll"
+        assert calls[1].rpc == "PollWorkflowExecutionUpdate"
+        assert calls[2].rpc == "PollWorkflowExecutionUpdate"
+        let poll_req = temporal.proto.decode_poll_workflow_execution_update_request(
+            calls[1].request_bytes.view_of(),
+        )?
+        if poll_req.update_ref is .Some(ref_info) {
+            assert ref_info.update_id == "srv-uws-upd-1"
+            assert ref_info.workflow_execution == .Some(WorkflowExecution {
+                workflow_id: "wf-uws-poll",
+                run_id: "uws-run-poll",
+            })
+        } else {
+            assert false
+        }
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+// ============================================================================
+// Lazy-Connect Pre-Install Mutation Replay Regression Tests
+// ============================================================================
+
+priv layer Core.ReplayRendezvous(
+    connect_entered: std.sync.Channel<u64>,
+    connect_release: std.sync.Channel<u64>,
+    replay_entered: std.sync.Channel<u64>,
+    replay_release: std.sync.Channel<u64>,
+    replay_paused: Shared<std.sync.Atomic<u64>>,
+    observe_api_key: bool,
+    observed_api_key: std.sync.Channel<str>,
+    control: MemoryCoreControl,
+): Core needs { Core } {
+    fn create_runtime(config: RuntimeConfig) -> RuntimeHandle fails { CoreError } {
+        Core.create_runtime(config)?
+    }
+
+    fn share_runtime(runtime: RuntimeHandle) -> RuntimeHandle fails { CoreError } {
+        Core.share_runtime(runtime)?
+    }
+
+    fn shutdown_runtime(move runtime: RuntimeHandle) fails { CoreError } {
+        Core.shutdown_runtime(move runtime)?
+    }
+
+    fn connect_client(
+        runtime: RuntimeHandle,
+        config: ClientConfig,
+    ) -> ClientHandle fails { CoreError } {
+        let _ = connect_entered.try_send(1)
+        let _ = std.sync.Channel.recv(connect_release) catch {
+            std.sync.ChannelClosed => 0u64,
+        }
+        Core.connect_client(runtime, config)?
+    }
+
+    fn share_client(client: ClientHandle) -> ClientHandle fails { CoreError } {
+        Core.share_client(client)?
+    }
+
+    fn rpc_call(client: ClientHandle, options: RpcCallOptions) -> Vec<u8> fails { CoreError } {
+        if observe_api_key {
+            let key_at_rpc = control.client_api_key(client.id()) ?? ""
+            let _ = observed_api_key.try_send(move key_at_rpc)
+        }
+        Core.rpc_call(client, options)?
+    }
+
+    fn update_headers(client: ClientHandle, headers: Map<str, str>) fails { CoreError } {
+        let seen = Shared.with(replay_paused) { atomic => atomic.fetch_add(1, .SeqCst) }
+        if seen == 0 {
+            let _ = replay_entered.try_send(client.id())
+            let _ = std.sync.Channel.recv(replay_release) catch {
+                std.sync.ChannelClosed => 0u64,
+            }
+        }
+        Core.update_headers(client, headers)?
+    }
+
+    fn update_binary_headers(
+        client: ClientHandle,
+        headers: Map<str, Vec<u8>>,
+    ) fails { CoreError } {
+        Core.update_binary_headers(client, headers)?
+    }
+
+    fn update_api_key(client: ClientHandle, api_key: str) fails { CoreError } {
+        Core.update_api_key(client, api_key)?
+    }
+
+    fn close_client(move client: ClientHandle) fails { CoreError } {
+        Core.close_client(move client)?
+    }
+
+    fn create_worker(client: ClientHandle, config: WorkerConfig) -> WorkerHandle fails { CoreError } {
+        Core.create_worker(client, config)?
+    }
+
+    fn share_worker(worker: WorkerHandle) -> WorkerHandle fails { CoreError } {
+        Core.share_worker(worker)?
+    }
+
+    fn validate_worker(worker: WorkerHandle) fails { CoreError } {
+        Core.validate_worker(worker)?
+    }
+
+    fn poll_workflow_activation(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        Core.poll_workflow_activation(worker)?
+    }
+
+    fn complete_workflow_activation(
+        worker: WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { CoreError } {
+        Core.complete_workflow_activation(worker, completion_bytes)?
+    }
+
+    fn poll_activity_task(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        Core.poll_activity_task(worker)?
+    }
+
+    fn complete_activity_task(
+        worker: WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { CoreError } {
+        Core.complete_activity_task(worker, completion_bytes)?
+    }
+
+    fn record_activity_heartbeat(
+        worker: WorkerHandle,
+        heartbeat_bytes: Vec<u8>,
+    ) fails { CoreError } {
+        Core.record_activity_heartbeat(worker, heartbeat_bytes)?
+    }
+
+    fn initiate_worker_shutdown(worker: WorkerHandle) fails { CoreError } {
+        Core.initiate_worker_shutdown(worker)?
+    }
+
+    fn finalize_worker_shutdown(move worker: WorkerHandle) fails { CoreError } {
+        Core.finalize_worker_shutdown(move worker)?
+    }
+
+    fn replace_client(worker: WorkerHandle, client: ClientHandle) fails { CoreError } {
+        Core.replace_client(worker, client)?
+    }
+
+    fn start_dev_server(
+        runtime: RuntimeHandle,
+        config: DevServerConfig,
+    ) -> (EphemeralServerHandle, EphemeralServerInfo) fails { CoreError } {
+        Core.start_dev_server(runtime, config)?
+    }
+
+    fn shutdown_ephemeral_server(move server: EphemeralServerHandle) fails { CoreError } {
+        Core.shutdown_ephemeral_server(move server)?
+    }
+}
+
+priv fn run_replay_task(
+    worker_channel: std.sync.Channel<RacedWorkerInput>,
+    connect_entered: std.sync.Channel<u64>,
+    connect_release: std.sync.Channel<u64>,
+    replay_entered: std.sync.Channel<u64>,
+    replay_release: std.sync.Channel<u64>,
+    move replay_paused: Shared<std.sync.Atomic<u64>>,
+    observe_api_key: bool,
+    observed_api_key: std.sync.Channel<str>,
+) -> bool fails { ClientError } {
+    defer Shared.release_atomic(move replay_paused)
+    let input = std.sync.Channel.recv(worker_channel) catch {
+        std.sync.ChannelClosed => return false,
+    }
+    let RacedWorkerInput { client, control } = move input
+    defer MemoryCoreControl.release(move control)
+    provide {
+        Core.Memory(control),
+        Core.ReplayRendezvous(
+            connect_entered,
+            connect_release,
+            replay_entered,
+            replay_release,
+            replay_paused,
+            observe_api_key,
+            observed_api_key,
+            control,
+        ),
+    } {
+        defer Client.close(move client)?
+        let _ = client.get_system_info()?
+    }
+    true
+}
+
+test "temporal_client lazy connect replay does not overwrite newer sequential updates" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    let connect_entered = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move connect_entered)
+    let connect_release = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move connect_release)
+    let replay_entered = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move replay_entered)
+    let replay_release = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move replay_release)
+    let replay_paused = Shared.new_atomic<u64>(0)
+    defer Shared.release_atomic(move replay_paused)
+    let observed_api_key = std.sync.Channel.new<str>(2)
+    defer std.sync.Channel.release(move observed_api_key)
+
+    control.script_rpc_response(.Workflow, "GetSystemInfo", [])
+
+    let h0: Map<str, str> = Map.new()
+    h0.insert("x-gen", "0")
+    let b0: Map<str, Vec<u8>> = Map.new()
+    b0.insert("x-gen-bin", [0u8])
+
+    let h1: Map<str, str> = Map.new()
+    h1.insert("x-gen", "1")
+    let b1: Map<str, Vec<u8>> = Map.new()
+    b1.insert("x-gen-bin", [1u8])
+
+    let h2: Map<str, str> = Map.new()
+    h2.insert("x-gen", "2")
+    let b2: Map<str, Vec<u8>> = Map.new()
+    b2.insert("x-gen-bin", [2u8])
+
+    provide { std.tasks.PoolTasks } {
+        let init_config = ClientConfig.from_target("127.0.0.1:7233")
+        init_config.headers = h0
+        init_config.binary_headers = b0
+        init_config.api_key = "k0"
+        let client_main = Client.init(move init_config)?
+        let worker_channel = std.sync.Channel.new<RacedWorkerInput>(1)
+
+        let enqueue_result: Result<(), ClientError> = try {
+            let child = client_main.for_namespace("default")?
+            let item = RacedWorkerInput {
+                client: move child,
+                control: control.share(),
+            }
+            match worker_channel.try_send(move item) {
+                .Ok(_) => {}
+                .Err(.Full { item: rejected }) | .Err(.Closed { item: rejected }) => {
+                    let RacedWorkerInput { client: rejected_client, control: rejected_ctrl } = move rejected
+                    defer MemoryCoreControl.release(move rejected_ctrl)
+                    provide { Core.Memory(rejected_ctrl) } {
+                        Client.close(move rejected_client)?
+                    }
+                    assert false
+                }
+            }
+        }
+
+        let scope_result: Result<(), ClientError> = if enqueue_result.is_ok() {
+            try {
+                scope {
+                    let task = fork {
+                        run_replay_task(
+                            worker_channel,
+                            connect_entered,
+                            connect_release,
+                            replay_entered,
+                            replay_release,
+                            replay_paused.share(),
+                            false,
+                            observed_api_key,
+                        )?
+                    }
+
+                    let _ = std.sync.Channel.recv(connect_entered) catch {
+                        std.sync.ChannelClosed => 0u64,
+                    }
+
+                    let gen1_res: Result<(), ClientError> = try {
+                        provide { Core.Memory(control) } {
+                            client_main.update_headers(h1)?
+                            client_main.update_binary_headers(b1)?
+                            client_main.update_api_key("k1")?
+                        }
+                    }
+
+                    let _ = connect_release.try_send(1)
+                    let _ = std.sync.Channel.recv(replay_entered) catch {
+                        std.sync.ChannelClosed => 0u64,
+                    }
+
+                    let gen2_res: Result<(), ClientError> = try {
+                        provide { Core.Memory(control) } {
+                            client_main.update_headers(h2)?
+                            client_main.update_binary_headers(b2)?
+                            client_main.update_api_key("k2")?
+                        }
+                    }
+
+                    let _ = replay_release.try_send(1)
+
+                    let task_res = std.tasks.Task.join(move task)
+                    gen1_res?
+                    gen2_res?
+                    let _ = task_res?
+                }
+            }
+        } else {
+            .Ok(())
+        }
+
+        let drain_result = try drain_raced_inputs(move worker_channel)
+
+        if enqueue_result.is_ok() && scope_result.is_ok() {
+            assert control.allocated_client_count() == 1
+            assert control.allocated_runtime_count() == 1
+            let calls = control.recorded_rpc_calls()
+            assert calls.len() == 1
+            let cid = calls[0].client_id
+            assert control.client_headers(cid) == .Some(h2)
+            assert control.client_binary_headers(cid) == .Some(b2)
+            assert control.client_api_key(cid) == .Some("k2")
+        }
+
+        let close_result: Result<(), ClientError> = try {
+            provide { Core.Memory(control) } {
+                Client.close(move client_main)?
+            }
+        }
+        enqueue_result?
+        scope_result?
+        drain_result?
+        close_result?
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "temporal_client concurrent lazy connect loser RPC observes in-flight mutations before executing" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    let connect_entered = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move connect_entered)
+    let connect_release = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move connect_release)
+    let replay_entered = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move replay_entered)
+    let replay_release = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move replay_release)
+    let replay_paused = Shared.new_atomic<u64>(0)
+    defer Shared.release_atomic(move replay_paused)
+    let observed_api_key = std.sync.Channel.new<str>(2)
+    defer std.sync.Channel.release(move observed_api_key)
+
+    control.script_rpc_response(.Workflow, "GetSystemInfo", [])
+    control.script_rpc_response(.Workflow, "GetSystemInfo", [])
+
+    let h1: Map<str, str> = Map.new()
+    h1.insert("x-auth", "v1")
+
+    provide { std.tasks.PoolTasks } {
+        let init_config = ClientConfig.from_target("127.0.0.1:7233")
+        init_config.api_key = "k0"
+        let client_main = Client.init(move init_config)?
+        let worker_channel = std.sync.Channel.new<RacedWorkerInput>(2)
+
+        let enqueue_result: Result<(), ClientError> = try {
+            for _ in 0..2 {
+                let child = client_main.for_namespace("default")?
+                let item = RacedWorkerInput {
+                    client: move child,
+                    control: control.share(),
+                }
+                match worker_channel.try_send(move item) {
+                    .Ok(_) => {}
+                    .Err(.Full { item: rejected }) | .Err(.Closed { item: rejected }) => {
+                        let RacedWorkerInput { client: rejected_client, control: rejected_ctrl } = move rejected
+                        defer MemoryCoreControl.release(move rejected_ctrl)
+                        provide { Core.Memory(rejected_ctrl) } {
+                            Client.close(move rejected_client)?
+                        }
+                        assert false
+                    }
+                }
+            }
+        }
+
+        let scope_result: Result<(), ClientError> = if enqueue_result.is_ok() {
+            try {
+                scope {
+                    let task_a = fork {
+                        run_replay_task(
+                            worker_channel,
+                            connect_entered,
+                            connect_release,
+                            replay_entered,
+                            replay_release,
+                            replay_paused.share(),
+                            true,
+                            observed_api_key,
+                        )?
+                    }
+                    let task_b = fork {
+                        run_replay_task(
+                            worker_channel,
+                            connect_entered,
+                            connect_release,
+                            replay_entered,
+                            replay_release,
+                            replay_paused.share(),
+                            true,
+                            observed_api_key,
+                        )?
+                    }
+
+                    let _ = std.sync.Channel.recv(connect_entered) catch {
+                        std.sync.ChannelClosed => 0u64,
+                    }
+                    let _ = std.sync.Channel.recv(connect_entered) catch {
+                        std.sync.ChannelClosed => 0u64,
+                    }
+
+                    let mutate_res: Result<(), ClientError> = try {
+                        provide { Core.Memory(control) } {
+                            client_main.update_headers(h1)?
+                            client_main.update_api_key("k1")?
+                        }
+                    }
+
+                    let _ = connect_release.try_send(1)
+                    let _ = std.sync.Channel.recv(replay_entered) catch {
+                        std.sync.ChannelClosed => 0u64,
+                    }
+
+                    let _ = connect_release.try_send(2)
+                    let first_observed = std.sync.Channel.recv(observed_api_key) catch {
+                        std.sync.ChannelClosed => "<channel-closed>",
+                    }
+                    let _ = replay_release.try_send(1)
+                    let second_observed = std.sync.Channel.recv(observed_api_key) catch {
+                        std.sync.ChannelClosed => "<channel-closed>",
+                    }
+
+                    let res_a = std.tasks.Task.join(move task_a)
+                    let res_b = std.tasks.Task.join(move task_b)
+                    mutate_res?
+                    let _ = res_a?
+                    let _ = res_b?
+
+                    assert first_observed == "k1"
+                    assert second_observed == "k1"
+                }
+            }
+        } else {
+            .Ok(())
+        }
+
+        let drain_result = try drain_raced_inputs(move worker_channel)
+
+        if enqueue_result.is_ok() && scope_result.is_ok() {
+            assert control.allocated_client_count() == 1
+            assert control.allocated_runtime_count() == 1
+            let calls = control.recorded_rpc_calls()
+            assert calls.len() == 2
+            let wid = calls[0].client_id
+            assert calls[1].client_id == wid
+            assert control.client_headers(wid) == .Some(h1)
+            assert control.client_api_key(wid) == .Some("k1")
+        }
+
+        let close_result: Result<(), ClientError> = try {
+            provide { Core.Memory(control) } {
+                Client.close(move client_main)?
+            }
+        }
+        enqueue_result?
+        scope_result?
+        drain_result?
+        close_result?
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}

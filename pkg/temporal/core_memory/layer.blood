@@ -1,0 +1,836 @@
+/// Client/worker state transitions and `Core.Memory` / `Core.MemoryDefault` layers.
+namespace temporal
+
+@derive(Copy)
+priv enum WorkerRecordKind {
+    WorkflowCompletion,
+    ActivityCompletion,
+    ActivityHeartbeat,
+    NexusCompletion,
+}
+
+
+priv fn mem_connect_client(
+    control: view MemoryCoreControl,
+    runtime: RuntimeHandle,
+    config: ClientConfig,
+) -> ClientHandle fails { CoreError } {
+    ClientConfig.validate(config)?
+    let runtime_id = runtime.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let runtime_live = state.runtimes.get_view(runtime_id).map { move entry => entry.refs.external_refs > 0 } ?? false
+        if !runtime_live {
+            fail CoreError.InvalidHandle { resource: "runtime", id: runtime_id }
+        }
+        if std.mem.replace(mut state.next_client_connect_failure, .None) is .Some(detail) {
+            fail CoreError.ConnectionFailed { detail: move detail }
+        }
+        let client_id = alloc_handle_id(mut state)
+        let _ = state.runtimes.modify(runtime_id) { mut entry =>
+            entry.refs.internal_refs += 1
+        }
+        state.clients.insert(
+            client_id,
+            ClientEntry {
+                runtime_id,
+                headers: config.headers.clone(),
+                binary_headers: config.binary_headers.clone(),
+                api_key: config.api_key.clone(),
+                plugins: config.plugins.clone(),
+                refs: HandleRefCounts { external_refs: 1, internal_refs: 0 },
+            },
+        )
+        ClientHandle.from_raw(client_id)
+    }
+}
+
+priv fn mem_share_client(
+    control: view MemoryCoreControl,
+    client: ClientHandle,
+) -> ClientHandle fails { CoreError } {
+    let id = client.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let _ = state.clients.modify(id) { mut entry =>
+            if entry.refs.external_refs > 0 {
+                entry.refs.external_refs += 1
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "client", id }
+        }
+        ClientHandle.from_raw(id)
+    }
+}
+
+priv fn mem_rpc_call(
+    control: view MemoryCoreControl,
+    client: ClientHandle,
+    options: RpcCallOptions,
+) -> Vec<u8> fails { CoreError } {
+    RpcCallOptions.validate(options)?
+    let client_id = client.id()
+    let key = rpc_route_key(options.service, options.rpc)
+    Shared.with_mutex(control.state) { mut state =>
+        let client_live = state.clients.get_view(client_id).map { move entry => entry.refs.external_refs > 0 } ?? false
+        if !client_live {
+            fail CoreError.InvalidHandle { resource: "client", id: client_id }
+        }
+        state.rpc_calls.push(RecordedRpcCall {
+            client_id,
+            service: options.service,
+            rpc: options.rpc.clone(),
+            request_bytes: options.request_bytes.clone(),
+            headers: options.headers.clone(),
+            binary_headers: options.binary_headers.clone(),
+            retry: options.retry,
+            timeout_ms: options.timeout_ms,
+        })
+        let popped: Option<ScriptedRpcOutcome> = .None
+        let _ = state.scripted_rpcs.modify(key) { mut queue =>
+            popped = queue.pop_front()
+        }
+        match move popped {
+            .Some(.Response { bytes }) => move bytes,
+            .Some(.Error { error }) => fail move error,
+            .None => fail CoreError.RpcFailed {
+                status_code: 12,
+                message: "unscripted rpc: ${key}",
+                details: [],
+            },
+        }
+    }
+}
+
+priv fn mem_update_headers(
+    control: view MemoryCoreControl,
+    client: ClientHandle,
+    headers: Map<str, str>,
+) fails { CoreError } {
+    validate_ascii_headers(headers)?
+    let id = client.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let _ = state.clients.modify(id) { mut entry =>
+            if entry.refs.external_refs > 0 {
+                entry.headers = headers.clone()
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "client", id }
+        }
+    }
+}
+
+priv fn mem_update_binary_headers(
+    control: view MemoryCoreControl,
+    client: ClientHandle,
+    headers: Map<str, Vec<u8>>,
+) fails { CoreError } {
+    validate_binary_headers(headers)?
+    let id = client.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let _ = state.clients.modify(id) { mut entry =>
+            if entry.refs.external_refs > 0 {
+                entry.binary_headers = headers.clone()
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "client", id }
+        }
+    }
+}
+
+priv fn mem_update_api_key(
+    control: view MemoryCoreControl,
+    client: ClientHandle,
+    api_key: str,
+) fails { CoreError } {
+    let id = client.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let _ = state.clients.modify(id) { mut entry =>
+            if entry.refs.external_refs > 0 {
+                entry.api_key = api_key.clone()
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "client", id }
+        }
+    }
+}
+
+priv fn mem_close_client(
+    control: view MemoryCoreControl,
+    move client: ClientHandle,
+) fails { CoreError } {
+    let id = client.into_raw()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let should_remove = false
+        let parent_runtime_id: u64 = 0
+        let _ = state.clients.modify(id) { mut entry =>
+            if entry.refs.external_refs > 0 {
+                entry.refs.external_refs -= 1
+                is_live = true
+                parent_runtime_id = entry.runtime_id
+                should_remove = entry.refs.external_refs == 0 && entry.refs.internal_refs == 0
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "client", id }
+        }
+        if should_remove {
+            let _ = state.clients.remove(id)
+            release_runtime_internal_ref(mut state, parent_runtime_id)
+        }
+    }
+}
+
+priv fn mem_create_worker(
+    control: view MemoryCoreControl,
+    client: ClientHandle,
+    config: WorkerConfig,
+) -> WorkerHandle fails { CoreError } {
+    WorkerConfig.validate(config)?
+    let client_id = client.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let client_live = false
+        let _ = state.clients.modify(client_id) { mut entry =>
+            if entry.refs.external_refs > 0 {
+                entry.refs.internal_refs += 1
+                client_live = true
+            }
+        }
+        if !client_live {
+            fail CoreError.InvalidHandle { resource: "client", id: client_id }
+        }
+        let worker_id = alloc_handle_id(mut state)
+        state.workers.insert(
+            worker_id,
+            WorkerEntry {
+                client_id,
+                config: config.clone(),
+                external_refs: 1,
+                shutting_down: false,
+                workflow_activations: std.VecDeque.new(),
+                activity_tasks: std.VecDeque.new(),
+                nexus_tasks: std.VecDeque.new(),
+                workflow_completions: [],
+                activity_completions: [],
+                activity_heartbeats: [],
+                nexus_completions: [],
+                eviction_requests: [],
+            },
+        )
+        WorkerHandle.from_raw(worker_id)
+    }
+}
+
+priv fn mem_share_worker(
+    control: view MemoryCoreControl,
+    worker: WorkerHandle,
+) -> WorkerHandle fails { CoreError } {
+    let id = worker.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let _ = state.workers.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.external_refs += 1
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "worker", id }
+        }
+        WorkerHandle.from_raw(id)
+    }
+}
+
+priv fn mem_validate_worker(
+    control: view MemoryCoreControl,
+    worker: WorkerHandle,
+) fails { CoreError } {
+    let id = worker.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = state.workers.get_view(id).map { move entry => entry.external_refs > 0 } ?? false
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "worker", id }
+        }
+        if std.mem.replace(mut state.next_worker_validate_failure, .None) is .Some(error) {
+            fail move error
+        }
+    }
+}
+
+priv fn mem_poll_worker_queue(
+    control: view MemoryCoreControl,
+    worker: WorkerHandle,
+    kind: WorkerQueueKind,
+) -> Vec<u8> fails { CoreError } {
+    let id = worker.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let is_shutting_down = false
+        let popped: Option<Vec<u8>> = .None
+        let _ = state.workers.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                is_live = true
+                is_shutting_down = entry.shutting_down
+                popped = match kind {
+                    .Workflow => entry.workflow_activations.pop_front(),
+                    .Activity => entry.activity_tasks.pop_front(),
+                    .Nexus => entry.nexus_tasks.pop_front(),
+                }
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "worker", id }
+        }
+        match move popped {
+            .Some(bytes) => move bytes,
+            .None => if is_shutting_down {
+                fail CoreError.PollShutdown
+            } else {
+                fail CoreError.ChannelClosed
+            },
+        }
+    }
+}
+
+priv fn mem_record_worker_bytes(
+    control: view MemoryCoreControl,
+    worker: WorkerHandle,
+    kind: WorkerRecordKind,
+    payload: Vec<u8>,
+) fails { CoreError } {
+    let id = worker.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let _ = state.workers.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                match kind {
+                    .WorkflowCompletion => entry.workflow_completions.push(payload.clone()),
+                    .ActivityCompletion => entry.activity_completions.push(payload.clone()),
+                    .ActivityHeartbeat => entry.activity_heartbeats.push(payload.clone()),
+                    .NexusCompletion => entry.nexus_completions.push(payload.clone()),
+                }
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "worker", id }
+        }
+    }
+}
+
+priv fn mem_request_workflow_eviction(
+    control: view MemoryCoreControl,
+    worker: WorkerHandle,
+    run_id: str,
+) fails { CoreError } {
+    let id = worker.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let _ = state.workers.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.eviction_requests.push(run_id.clone())
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "worker", id }
+        }
+    }
+}
+
+priv fn mem_initiate_worker_shutdown(
+    control: view MemoryCoreControl,
+    worker: WorkerHandle,
+) fails { CoreError } {
+    let id = worker.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let _ = state.workers.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.shutting_down = true
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "worker", id }
+        }
+    }
+}
+
+priv fn mem_finalize_worker_shutdown(
+    control: view MemoryCoreControl,
+    move worker: WorkerHandle,
+) fails { CoreError } {
+    let id = worker.into_raw()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let should_remove = false
+        let parent_client_id: u64 = 0
+        let _ = state.workers.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.external_refs -= 1
+                is_live = true
+                parent_client_id = entry.client_id
+                should_remove = entry.external_refs == 0
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "worker", id }
+        }
+        if should_remove {
+            let _ = state.workers.remove(id)
+            release_client_internal_ref(mut state, parent_client_id)
+        }
+    }
+}
+
+priv fn mem_replace_client(
+    control: view MemoryCoreControl,
+    worker: WorkerHandle,
+    client: ClientHandle,
+) fails { CoreError } {
+    let worker_id = worker.id()
+    let new_client_id = client.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let old_client_id = match state.workers.get_view(worker_id) {
+            .Some(entry) if entry.external_refs > 0 => entry.client_id,
+            _ => fail CoreError.InvalidHandle { resource: "worker", id: worker_id },
+        }
+        let new_client_live = state.clients.get_view(new_client_id).map { move entry => entry.refs.external_refs > 0 } ?? false
+        if !new_client_live {
+            fail CoreError.InvalidHandle { resource: "client", id: new_client_id }
+        }
+        if new_client_id != old_client_id {
+            let _ = state.clients.modify(new_client_id) { mut entry =>
+                entry.refs.internal_refs += 1
+            }
+            let _ = state.workers.modify(worker_id) { mut entry =>
+                entry.client_id = new_client_id
+            }
+            release_client_internal_ref(mut state, old_client_id)
+        }
+    }
+}
+
+
+/// Deterministic in-memory `Core` layer backed by a caller-owned `MemoryCoreControl`.
+pub layer Core.Memory(control: view MemoryCoreControl): Core {
+    fn create_runtime(config: RuntimeConfig) -> RuntimeHandle fails { CoreError } {
+        mem_create_runtime(control, config)?
+    }
+
+    fn share_runtime(runtime: RuntimeHandle) -> RuntimeHandle fails { CoreError } {
+        mem_share_runtime(control, runtime)?
+    }
+
+    fn shutdown_runtime(move runtime: RuntimeHandle) fails { CoreError } {
+        mem_shutdown_runtime(control, move runtime)?
+    }
+
+    fn connect_client(runtime: RuntimeHandle, config: ClientConfig) -> ClientHandle fails { CoreError } {
+        mem_connect_client(control, runtime, config)?
+    }
+
+    fn share_client(client: ClientHandle) -> ClientHandle fails { CoreError } {
+        mem_share_client(control, client)?
+    }
+
+    fn rpc_call(client: ClientHandle, options: RpcCallOptions) -> Vec<u8> fails { CoreError } {
+        mem_rpc_call(control, client, options)?
+    }
+
+    fn update_headers(client: ClientHandle, headers: Map<str, str>) fails { CoreError } {
+        mem_update_headers(control, client, headers)?
+    }
+
+    fn update_binary_headers(client: ClientHandle, headers: Map<str, Vec<u8>>) fails { CoreError } {
+        mem_update_binary_headers(control, client, headers)?
+    }
+
+    fn update_api_key(client: ClientHandle, api_key: str) fails { CoreError } {
+        mem_update_api_key(control, client, api_key)?
+    }
+
+    fn close_client(move client: ClientHandle) fails { CoreError } {
+        mem_close_client(control, move client)?
+    }
+
+    fn create_worker(client: ClientHandle, config: WorkerConfig) -> WorkerHandle fails { CoreError } {
+        mem_create_worker(control, client, config)?
+    }
+
+    fn share_worker(worker: WorkerHandle) -> WorkerHandle fails { CoreError } {
+        mem_share_worker(control, worker)?
+    }
+
+    fn validate_worker(worker: WorkerHandle) fails { CoreError } {
+        mem_validate_worker(control, worker)?
+    }
+
+    fn poll_workflow_activation(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        mem_poll_worker_queue(control, worker, .Workflow)?
+    }
+
+    fn complete_workflow_activation(worker: WorkerHandle, completion_bytes: Vec<u8>) fails { CoreError } {
+        mem_record_worker_bytes(control, worker, .WorkflowCompletion, completion_bytes)?
+    }
+
+    fn poll_activity_task(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        mem_poll_worker_queue(control, worker, .Activity)?
+    }
+
+    fn complete_activity_task(worker: WorkerHandle, completion_bytes: Vec<u8>) fails { CoreError } {
+        mem_record_worker_bytes(control, worker, .ActivityCompletion, completion_bytes)?
+    }
+
+    fn record_activity_heartbeat(worker: WorkerHandle, heartbeat_bytes: Vec<u8>) fails { CoreError } {
+        mem_record_worker_bytes(control, worker, .ActivityHeartbeat, heartbeat_bytes)?
+    }
+
+    fn request_workflow_eviction(worker: WorkerHandle, run_id: str) fails { CoreError } {
+        mem_request_workflow_eviction(control, worker, run_id)?
+    }
+
+    fn poll_nexus_task(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        mem_poll_worker_queue(control, worker, .Nexus)?
+    }
+
+    fn complete_nexus_task(worker: WorkerHandle, completion_bytes: Vec<u8>) fails { CoreError } {
+        mem_record_worker_bytes(control, worker, .NexusCompletion, completion_bytes)?
+    }
+
+    fn initiate_worker_shutdown(worker: WorkerHandle) fails { CoreError } {
+        mem_initiate_worker_shutdown(control, worker)?
+    }
+
+    fn finalize_worker_shutdown(move worker: WorkerHandle) fails { CoreError } {
+        mem_finalize_worker_shutdown(control, move worker)?
+    }
+
+    fn replace_client(worker: WorkerHandle, client: ClientHandle) fails { CoreError } {
+        mem_replace_client(control, worker, client)?
+    }
+
+    fn start_dev_server(
+        runtime: RuntimeHandle,
+        config: DevServerConfig,
+    ) -> (EphemeralServerHandle, EphemeralServerInfo) fails { CoreError } {
+        mem_start_dev_server(control, runtime, config)?
+    }
+
+    fn start_test_server(
+        runtime: RuntimeHandle,
+        config: TestServerConfig,
+    ) -> (EphemeralServerHandle, EphemeralServerInfo) fails { CoreError } {
+        mem_start_test_server(control, runtime, config)?
+    }
+
+    fn shutdown_ephemeral_server(move server: EphemeralServerHandle) fails { CoreError } {
+        mem_shutdown_ephemeral_server(control, move server)?
+    }
+}
+
+/// Thread-safe (`Shareable` across `std.tasks` `fork`s) deterministic in-memory `Core`
+/// layer backed by `control.share_state()`.
+pub layer Core.MemoryShared(move state: Shared<Mutex<MemoryCoreState>>): Core {
+    defer release_memory_core_state(move state)
+
+    fn create_runtime(config: RuntimeConfig) -> RuntimeHandle fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_create_runtime(c, config)?
+    }
+
+    fn share_runtime(runtime: RuntimeHandle) -> RuntimeHandle fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_share_runtime(c, runtime)?
+    }
+
+    fn shutdown_runtime(move runtime: RuntimeHandle) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_shutdown_runtime(c, move runtime)?
+    }
+
+    fn connect_client(runtime: RuntimeHandle, config: ClientConfig) -> ClientHandle fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_connect_client(c, runtime, config)?
+    }
+
+    fn share_client(client: ClientHandle) -> ClientHandle fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_share_client(c, client)?
+    }
+
+    fn rpc_call(client: ClientHandle, options: RpcCallOptions) -> Vec<u8> fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_rpc_call(c, client, options)?
+    }
+
+    fn update_headers(client: ClientHandle, headers: Map<str, str>) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_update_headers(c, client, headers)?
+    }
+
+    fn update_binary_headers(client: ClientHandle, headers: Map<str, Vec<u8>>) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_update_binary_headers(c, client, headers)?
+    }
+
+    fn update_api_key(client: ClientHandle, api_key: str) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_update_api_key(c, client, api_key)?
+    }
+
+    fn close_client(move client: ClientHandle) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_close_client(c, move client)?
+    }
+
+    fn create_worker(client: ClientHandle, config: WorkerConfig) -> WorkerHandle fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_create_worker(c, client, config)?
+    }
+
+    fn share_worker(worker: WorkerHandle) -> WorkerHandle fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_share_worker(c, worker)?
+    }
+
+    fn validate_worker(worker: WorkerHandle) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_validate_worker(c, worker)?
+    }
+
+    fn poll_workflow_activation(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_poll_worker_queue(c, worker, .Workflow)?
+    }
+
+    fn complete_workflow_activation(worker: WorkerHandle, completion_bytes: Vec<u8>) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_record_worker_bytes(c, worker, .WorkflowCompletion, completion_bytes)?
+    }
+
+    fn poll_activity_task(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_poll_worker_queue(c, worker, .Activity)?
+    }
+
+    fn complete_activity_task(worker: WorkerHandle, completion_bytes: Vec<u8>) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_record_worker_bytes(c, worker, .ActivityCompletion, completion_bytes)?
+    }
+
+    fn record_activity_heartbeat(worker: WorkerHandle, heartbeat_bytes: Vec<u8>) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_record_worker_bytes(c, worker, .ActivityHeartbeat, heartbeat_bytes)?
+    }
+
+    fn request_workflow_eviction(worker: WorkerHandle, run_id: str) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_request_workflow_eviction(c, worker, run_id)?
+    }
+
+    fn poll_nexus_task(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_poll_worker_queue(c, worker, .Nexus)?
+    }
+
+    fn complete_nexus_task(worker: WorkerHandle, completion_bytes: Vec<u8>) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_record_worker_bytes(c, worker, .NexusCompletion, completion_bytes)?
+    }
+
+    fn initiate_worker_shutdown(worker: WorkerHandle) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_initiate_worker_shutdown(c, worker)?
+    }
+
+    fn finalize_worker_shutdown(move worker: WorkerHandle) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_finalize_worker_shutdown(c, move worker)?
+    }
+
+    fn replace_client(worker: WorkerHandle, client: ClientHandle) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_replace_client(c, worker, client)?
+    }
+
+    fn start_dev_server(
+        runtime: RuntimeHandle,
+        config: DevServerConfig,
+    ) -> (EphemeralServerHandle, EphemeralServerInfo) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_start_dev_server(c, runtime, config)?
+    }
+
+    fn start_test_server(
+        runtime: RuntimeHandle,
+        config: TestServerConfig,
+    ) -> (EphemeralServerHandle, EphemeralServerInfo) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_start_test_server(c, runtime, config)?
+    }
+
+    fn shutdown_ephemeral_server(move server: EphemeralServerHandle) fails { CoreError } {
+        let c = MemoryCoreControl.from_state(state.share())
+        defer MemoryCoreControl.release(move c)
+        mem_shutdown_ephemeral_server(c, move server)?
+    }
+}
+
+/// Self-contained deterministic in-memory `Core` layer with automatic cleanup on `provide` exit.
+pub layer Core.MemoryDefault: Core {
+    let control: MemoryCoreControl = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    fn create_runtime(config: RuntimeConfig) -> RuntimeHandle fails { CoreError } {
+        mem_create_runtime(control, config)?
+    }
+
+    fn share_runtime(runtime: RuntimeHandle) -> RuntimeHandle fails { CoreError } {
+        mem_share_runtime(control, runtime)?
+    }
+
+    fn shutdown_runtime(move runtime: RuntimeHandle) fails { CoreError } {
+        mem_shutdown_runtime(control, move runtime)?
+    }
+
+    fn connect_client(runtime: RuntimeHandle, config: ClientConfig) -> ClientHandle fails { CoreError } {
+        mem_connect_client(control, runtime, config)?
+    }
+
+    fn share_client(client: ClientHandle) -> ClientHandle fails { CoreError } {
+        mem_share_client(control, client)?
+    }
+
+    fn rpc_call(client: ClientHandle, options: RpcCallOptions) -> Vec<u8> fails { CoreError } {
+        mem_rpc_call(control, client, options)?
+    }
+
+    fn update_headers(client: ClientHandle, headers: Map<str, str>) fails { CoreError } {
+        mem_update_headers(control, client, headers)?
+    }
+
+    fn update_binary_headers(client: ClientHandle, headers: Map<str, Vec<u8>>) fails { CoreError } {
+        mem_update_binary_headers(control, client, headers)?
+    }
+
+    fn update_api_key(client: ClientHandle, api_key: str) fails { CoreError } {
+        mem_update_api_key(control, client, api_key)?
+    }
+
+    fn close_client(move client: ClientHandle) fails { CoreError } {
+        mem_close_client(control, move client)?
+    }
+
+    fn create_worker(client: ClientHandle, config: WorkerConfig) -> WorkerHandle fails { CoreError } {
+        mem_create_worker(control, client, config)?
+    }
+
+    fn share_worker(worker: WorkerHandle) -> WorkerHandle fails { CoreError } {
+        mem_share_worker(control, worker)?
+    }
+
+    fn validate_worker(worker: WorkerHandle) fails { CoreError } {
+        mem_validate_worker(control, worker)?
+    }
+
+    fn poll_workflow_activation(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        mem_poll_worker_queue(control, worker, .Workflow)?
+    }
+
+    fn complete_workflow_activation(worker: WorkerHandle, completion_bytes: Vec<u8>) fails { CoreError } {
+        mem_record_worker_bytes(control, worker, .WorkflowCompletion, completion_bytes)?
+    }
+
+    fn poll_activity_task(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        mem_poll_worker_queue(control, worker, .Activity)?
+    }
+
+    fn complete_activity_task(worker: WorkerHandle, completion_bytes: Vec<u8>) fails { CoreError } {
+        mem_record_worker_bytes(control, worker, .ActivityCompletion, completion_bytes)?
+    }
+
+    fn record_activity_heartbeat(worker: WorkerHandle, heartbeat_bytes: Vec<u8>) fails { CoreError } {
+        mem_record_worker_bytes(control, worker, .ActivityHeartbeat, heartbeat_bytes)?
+    }
+
+    fn request_workflow_eviction(worker: WorkerHandle, run_id: str) fails { CoreError } {
+        mem_request_workflow_eviction(control, worker, run_id)?
+    }
+
+    fn poll_nexus_task(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        mem_poll_worker_queue(control, worker, .Nexus)?
+    }
+
+    fn complete_nexus_task(worker: WorkerHandle, completion_bytes: Vec<u8>) fails { CoreError } {
+        mem_record_worker_bytes(control, worker, .NexusCompletion, completion_bytes)?
+    }
+
+    fn initiate_worker_shutdown(worker: WorkerHandle) fails { CoreError } {
+        mem_initiate_worker_shutdown(control, worker)?
+    }
+
+    fn finalize_worker_shutdown(move worker: WorkerHandle) fails { CoreError } {
+        mem_finalize_worker_shutdown(control, move worker)?
+    }
+
+    fn replace_client(worker: WorkerHandle, client: ClientHandle) fails { CoreError } {
+        mem_replace_client(control, worker, client)?
+    }
+
+    fn start_dev_server(
+        runtime: RuntimeHandle,
+        config: DevServerConfig,
+    ) -> (EphemeralServerHandle, EphemeralServerInfo) fails { CoreError } {
+        mem_start_dev_server(control, runtime, config)?
+    }
+
+    fn start_test_server(
+        runtime: RuntimeHandle,
+        config: TestServerConfig,
+    ) -> (EphemeralServerHandle, EphemeralServerInfo) fails { CoreError } {
+        mem_start_test_server(control, runtime, config)?
+    }
+
+    fn shutdown_ephemeral_server(move server: EphemeralServerHandle) fails { CoreError } {
+        mem_shutdown_ephemeral_server(control, move server)?
+    }
+}

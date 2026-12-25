@@ -1,0 +1,412 @@
+/// Signal, workflow cancellation, patch marker (`core_patch`), and local-activity
+/// marker (`core_local_activity`) translation for `temporal.history`.
+namespace temporal.history
+
+priv fn parse_marker_details(
+    attributes: std.json.Cursor,
+) -> Map<str, Vec<temporal.Payload>> fails { temporal.workflow.TaskFailure } {
+    let details: Map<str, Vec<temporal.Payload>> = Map.new()
+    if opt_field(attributes, "details")? is .Some(details_cursor) {
+        if cursor_kind(details_cursor, "MarkerRecorded.details")? != .Null {
+            let iter = details_cursor
+            loop {
+                let .Some((key, val_cursor)) = next_object_field(mut iter, "MarkerRecorded.details")? else {
+                    break
+                }
+                details.insert(move key, parse_payloads(val_cursor)?)
+            }
+        }
+    }
+    move details
+}
+
+priv fn extract_patch_marker(
+    details: Map<str, Vec<temporal.Payload>>,
+) -> (str, bool) fails { temporal.workflow.TaskFailure } {
+    if details.get_view("patch-data") is .Some(patch_data_list) {
+        if patch_data_list.get_view(0) is .Some(first_payload) {
+            let stream = std.json.Cursor.new(first_payload.data.view_of())
+            let doc_opt = try { stream.next_doc()? } catch {
+                std.json.Bad { .. } => fail codec_error("malformed JSON in core_patch 'patch-data' payload"),
+            }
+            let .Some(doc) = doc_opt else {
+                fail codec_error("empty core_patch 'patch-data' payload")
+            }
+            let patch_id = str_or_empty(doc, "id", "patch_id")?
+            if patch_id.is_empty() {
+                fail codec_error("core_patch 'patch-data' payload missing non-empty 'id'")
+            }
+            return (move patch_id, bool_or_false(doc, "deprecated")?)
+        }
+    }
+    let id_list = match details.get_view("patch_id") {
+        .Some(list) => list,
+        .None => {
+            let .Some(list) = details.get_view("patchId") else {
+                fail codec_error("core_patch marker missing 'patch_id' or 'patch-data' detail")
+            }
+            list
+        },
+    }
+    let .Some(id_payload) = id_list.get_view(0) else {
+        fail codec_error("core_patch marker 'patch_id' detail has no payloads")
+    }
+    let id_text = try { std.text.from_utf8_slice(id_payload.data.view_of())? } catch {
+        std.Malformed { .. } => fail codec_error("patch marker payload is not valid UTF-8"),
+    }
+    let decoded_id: Option<str> = try { .Some(std.json.decode<str>(id_text)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let patch_id = decoded_id ?? move id_text
+    if patch_id.is_empty() {
+        fail codec_error("core_patch marker has empty patch_id")
+    }
+    let deprecated: bool = if details.get_view("deprecated") is .Some(dep_list) {
+        if dep_list.get_view(0) is .Some(dep_payload) {
+            if dep_payload.data.len() == 1 && (dep_payload.data[0] == 0u8 || dep_payload.data[0] == 1u8) {
+                dep_payload.data[0] != 0u8
+            } else {
+                let dep_text = try { std.text.from_utf8_slice(dep_payload.data.view_of())? } catch {
+                    std.Malformed { .. } => fail codec_error("patch marker deprecated flag is not valid UTF-8"),
+                }
+                try { std.json.decode<bool>(dep_text)? } catch {
+                    std.json.Bad { .. } => fail codec_error("invalid boolean in patch marker deprecated payload"),
+                }
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    (move patch_id, deprecated)
+}
+
+priv fn parse_optional_timestamp_ms(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+) -> Option<u64> fails { temporal.workflow.TaskFailure } {
+    let .Some(ts_cursor) = opt_field_alt(cursor, camel_key, snake_key)? else {
+        return .None
+    }
+    match cursor_kind(ts_cursor, camel_key)? {
+        .Null => .None,
+        .Str => {
+            let text = parse_json_str(ts_cursor, camel_key)?
+            let timestamp = try { std.time.parse_rfc3339(text)? } catch {
+                std.Malformed { .. } => fail codec_error("invalid RFC 3339 timestamp in '$camel_key': '$text'"),
+            }
+            if timestamp.ns < 0 {
+                fail codec_error("timestamp before Unix epoch in '$camel_key': '$text'")
+            }
+            .Some((timestamp.ns / 1_000_000).to_u64())
+        },
+        .Object => .Some(parse_seconds_nanos_ms(ts_cursor, camel_key)?),
+        _ => fail codec_error("expected JSON string, seconds/nanos object, or null for '$camel_key'"),
+    }
+}
+
+priv fn parse_optional_nonnegative_u64(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+) -> Option<u64> fails { temporal.workflow.TaskFailure } {
+    let .Some(field_cursor) = opt_field_alt(cursor, camel_key, snake_key)? else {
+        return .None
+    }
+    if cursor_kind(field_cursor, camel_key)? == .Null {
+        return .None
+    }
+    let raw = parse_json_i64(field_cursor, camel_key)?
+    if raw < 0 {
+        fail codec_error("negative integer $raw in '$camel_key'")
+    }
+    .Some(raw.to_u64())
+}
+
+priv fn is_canceled_marker_failure(failure: temporal.Failure) -> bool {
+    if failure.info is .Canceled { .. } {
+        return true
+    }
+    if failure.cause is .Some(inner) {
+        return inner.view().info is .Canceled { .. }
+    }
+    false
+}
+
+priv fn insert_local_activity_schedule_ordered(
+    mut expected_commands: Vec<temporal.activation.WorkflowCommand>,
+    seq: u32,
+    move schedule_command: temporal.activation.WorkflowCommand,
+) {
+    let prev_len = expected_commands.len()
+    let insert_at = prev_len
+    for idx in 0..prev_len {
+        let existing_seq_opt: Option<u32> = match expected_commands[idx] {
+            .ScheduleLocalActivity { seq: existing_seq, .. }
+            | .ScheduleActivity { seq: existing_seq, .. } => .Some(existing_seq),
+            _ => .None,
+        }
+        if existing_seq_opt is .Some(existing_seq) {
+            if existing_seq > seq {
+                insert_at = idx
+                break
+            }
+        }
+    }
+    expected_commands.push(move schedule_command)
+    let cursor = prev_len
+    while cursor > insert_at {
+        expected_commands.swap(cursor - 1, cursor)
+        cursor -= 1
+    }
+}
+
+priv fn handle_local_activity_marker(
+    mut state: TranslationState,
+    attributes: std.json.Cursor,
+    turn_index: u64,
+    completed_id: i64,
+) fails { temporal.workflow.TaskFailure } {
+    let details = parse_marker_details(attributes)?
+    let seq: u32 = 0
+    let attempt: u32 = 1
+    let activity_id: str = ""
+    let activity_type: str = ""
+    let complete_time_ms: Option<u64> = .None
+    let backoff_ms: Option<u64> = .None
+    let original_schedule_time_ms: Option<u64> = .None
+    let marker_activation_index: Option<u64> = .None
+
+    if details.get_view("data") is .Some(data_list) {
+        if data_list.get_view(0) is .Some(data_payload) {
+            let stream = std.json.Cursor.new(data_payload.data.view_of())
+            let doc_opt = try { stream.next_doc()? } catch {
+                std.json.Bad { .. } => fail codec_error("malformed JSON in core_local_activity 'data' payload"),
+            }
+            let .Some(doc) = doc_opt else {
+                fail codec_error("empty core_local_activity 'data' payload")
+            }
+            expect_object(doc, "LocalActivityMarkerData")?
+            seq = u32_or_default(doc, "seq", "seq", 0)?
+            let parsed_attempt = u32_or_default(doc, "attempt", "attempt", 1)?
+            attempt = if parsed_attempt == 0 { 1 } else { parsed_attempt }
+            activity_id = str_or_empty(doc, "activityId", "activity_id")?
+            activity_type = str_or_empty(doc, "activityType", "activity_type")?
+            complete_time_ms = parse_optional_timestamp_ms(
+                doc,
+                "completeTime",
+                "complete_time",
+            )?
+            backoff_ms = opt_duration_ms(doc, "backoff", "backoff")?
+            original_schedule_time_ms = parse_optional_timestamp_ms(
+                doc,
+                "originalScheduleTime",
+                "original_schedule_time",
+            )?
+            marker_activation_index = parse_optional_nonnegative_u64(
+                doc,
+                "activationIndex",
+                "activation_index",
+            )?
+        }
+    }
+
+    if seq == 0 {
+        seq = alloc_unclaimed_activity_seq(mut state)?
+    } else if !state.seen_local_activity_seqs.insert(seq) {
+        fail invalid_state("duplicate core_local_activity marker sequence $seq in history")
+    }
+
+    let has_input = details.contains("input")
+    let recorded_args: Vec<temporal.Payload> = details.get_cloned("input") ?? []
+    let backoff_next_attempt: u32 = if attempt < std.u32.MAX { attempt + 1 } else { attempt }
+    let resolution: temporal.activation.ActivityResolution = match backoff_ms {
+        .Some(duration_ms) => .Backoff {
+            attempt: backoff_next_attempt,
+            backoff_duration_ms: duration_ms,
+            original_schedule_time_ms: original_schedule_time_ms ?? 0,
+        },
+        .None => match opt_failure(attributes, "failure")? {
+            .Some(failure) => if is_canceled_marker_failure(failure) {
+                .Cancelled { failure: move failure }
+            } else {
+                .Failed { failure: move failure }
+            },
+            .None => {
+                let result_payloads = details.get_cloned("result") ?? []
+                .Completed { result: first_payload_or_null(result_payloads) }
+            },
+        },
+    }
+
+    let schedule_command = temporal.activation.WorkflowCommand.ScheduleLocalActivity {
+        seq,
+        activity_id: move activity_id,
+        activity_type: move activity_type,
+        attempt,
+        original_schedule_time_ms,
+        arguments: move recorded_args,
+        record_arguments_in_marker: has_input,
+    }
+
+    let target_activation_index = match marker_activation_index {
+        .Some(idx) => {
+            let effective_idx = if idx == 0 && turn_index == 0 { 1 } else { idx }
+            if effective_idx >= state.wft_current_activation_index {
+                effective_idx
+            } else {
+                state.wft_current_activation_index
+            }
+        },
+        .None => state.wft_current_activation_index + 1,
+    }
+
+    if target_activation_index == state.wft_current_activation_index && turn_index > 0 {
+        // Multiple local activities resolved together in the same intra-WFT activation
+        // (or a cross-WFT local activity resolved at activation_index 0 of a later WFT):
+        // schedule belongs to the preceding activation turn (ordered by ascending seq),
+        // and the resolution job joins the current activation batch in marker order.
+        insert_local_activity_schedule_ordered(
+            mut state.turns[turn_index - 1].expected_commands,
+            seq,
+            move schedule_command,
+        )
+        let current_ts = state.turns[turn_index].activation.timestamp_ms
+        if complete_time_ms is .Some(done_ms) {
+            if done_ms > current_ts {
+                state.turns[turn_index].activation.timestamp_ms = done_ms
+            }
+        }
+        state.turns[turn_index].activation.jobs.push(
+            temporal.activation.ActivationJob.ResolveActivity {
+                seq,
+                result: move resolution,
+            },
+        )
+        return
+    }
+
+    insert_local_activity_schedule_ordered(
+        mut state.turns[turn_index].expected_commands,
+        seq,
+        move schedule_command,
+    )
+
+    let next_turn_index = state.turns.len()
+    let prev_timestamp_ms = state.turns[turn_index].activation.timestamp_ms
+    let next_timestamp_ms = match complete_time_ms {
+        .Some(done_ms) if done_ms > prev_timestamp_ms => done_ms,
+        _ => prev_timestamp_ms,
+    }
+    let prev_history_len = state.turns[turn_index].activation.history_length
+    let prev_history_size_bytes = state.turns[turn_index].activation.history_size_bytes
+    let suggested = state.turns[turn_index].activation.continue_as_new_suggested
+    let deployment_version = state.turns[turn_index].activation.deployment_version_for_current_task.clone()
+    state.turns.push(HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: state.run_id.clone(),
+            timestamp_ms: next_timestamp_ms,
+            is_replaying: true,
+            history_length: prev_history_len,
+            history_size_bytes: prev_history_size_bytes,
+            continue_as_new_suggested: suggested,
+            deployment_version_for_current_task: move deployment_version,
+            jobs: [
+                temporal.activation.ActivationJob.ResolveActivity {
+                    seq,
+                    result: move resolution,
+                },
+            ],
+        },
+        expected_commands: [],
+    })
+    state.wft_current_activation_index = target_activation_index
+    state.current_turn_index = .Some(next_turn_index)
+    if completed_id > 0 {
+        state.turn_index_by_completed_id.insert(completed_id, next_turn_index)
+    }
+}
+
+priv fn handle_signal_cancel_marker_event(
+    mut state: TranslationState,
+    event_type: HistoryEventType,
+    event_cursor: std.json.Cursor,
+    event_id: i64,
+) fails { temporal.workflow.TaskFailure } {
+    match event_type {
+        .WorkflowExecutionSignaled => {
+            let attributes = require_attrs(
+                event_cursor,
+                "workflowExecutionSignaledEventAttributes",
+                "workflow_execution_signaled_event_attributes",
+                "WorkflowExecutionSignaled",
+                event_id,
+            )?
+            require_no_started_workflow_task(state, "WorkflowExecutionSignaled", event_id)?
+            let signal_name = str_or_empty(attributes, "signalName", "signal_name")?
+            let input = payloads_or_empty(attributes, "input")?
+            let identity = str_or_empty(attributes, "identity")?
+            let headers = headers_or_empty(attributes)?
+            state.pending_jobs.push(temporal.activation.ActivationJob.SignalWorkflow {
+                signal_name: move signal_name,
+                input: move input,
+                identity: move identity,
+                headers: move headers,
+            })
+        },
+        .WorkflowExecutionCancelRequested => {
+            let attributes_opt = opt_attrs(
+                event_cursor,
+                "workflowExecutionCancelRequestedEventAttributes",
+                "workflow_execution_cancel_requested_event_attributes",
+                "WorkflowExecutionCancelRequested",
+            )?
+            require_no_started_workflow_task(state, "WorkflowExecutionCancelRequested", event_id)?
+            let reason = if attributes_opt is .Some(attributes) {
+                str_or_empty(attributes, "cause")?
+            } else {
+                ""
+            }
+            state.pending_jobs.push(temporal.activation.ActivationJob.CancelWorkflow {
+                reason: move reason,
+            })
+        },
+        .MarkerRecorded => {
+            let attributes = require_attrs(
+                event_cursor,
+                "markerRecordedEventAttributes",
+                "marker_recorded_event_attributes",
+                "MarkerRecorded",
+                event_id,
+            )?
+            let completed_id = i64_or_zero(
+                attributes,
+                "workflowTaskCompletedEventId",
+                "workflow_task_completed_event_id",
+            )?
+            let turn_index = resolve_command_turn_index(state, completed_id, "MarkerRecorded", event_id)?
+            let marker_name = str_or_empty(attributes, "markerName", "marker_name")?
+            if marker_name == "core_patch" || marker_name == "patch" {
+                let details = parse_marker_details(attributes)?
+                let (patch_id, deprecated) = extract_patch_marker(details)?
+                let notify_turn = state.wft_first_turn_index ?? turn_index
+                state.turns[notify_turn].activation.jobs.push(
+                    temporal.activation.ActivationJob.NotifyHasPatch {
+                        patch_id: patch_id.clone(),
+                    },
+                )
+                state.turns[turn_index].expected_commands.push(
+                    temporal.activation.WorkflowCommand.SetPatchMarker {
+                        patch_id: move patch_id,
+                        deprecated,
+                    },
+                )
+            } else if marker_name == "core_local_activity" || marker_name == "LocalActivity" {
+                handle_local_activity_marker(mut state, attributes, turn_index, completed_id)?
+            }
+        },
+        _ => {},
+    }
+}

@@ -1,0 +1,467 @@
+/// Temporal Standalone Nexus Operations client API (`Client.start_nexus_operation`,
+/// `Client.execute_nexus_operation`, `Client.get_nexus_operation_handle`,
+/// `StandaloneNexusHandle.{result, operation_token, describe}`).
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal
+
+priv fn validate_start_nexus_operation_options(
+    service: str,
+    operation: str,
+    options: StartNexusOperationOptions,
+) fails { ClientError } {
+    if options.operation_id.is_empty() {
+        fail ClientError.InvalidConfig {
+            detail: "start_nexus_operation requires a non-empty operation_id",
+        }
+    }
+    if options.endpoint.is_empty() {
+        fail ClientError.InvalidConfig {
+            detail: "start_nexus_operation requires a non-empty endpoint",
+        }
+    }
+    if service.is_empty() || operation.is_empty() {
+        fail ClientError.InvalidConfig {
+            detail: "start_nexus_operation requires non-empty service and operation names",
+        }
+    }
+    validate_positive_duration("schedule_to_close_timeout", options.schedule_to_close_timeout)?
+    validate_positive_duration("schedule_to_start_timeout", options.schedule_to_start_timeout)?
+    validate_positive_duration("start_to_close_timeout", options.start_to_close_timeout)?
+    validate_rpc_options(options.rpc_options)?
+}
+
+priv fn encode_standalone_nexus_user_metadata(
+    converter: DataConverter,
+    context: SerializationContext,
+    summary: str,
+    details: str,
+) -> Option<temporal.workflow.UserMetadata>
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { ClientError }
+{
+    if summary.is_empty() && details.is_empty() {
+        return .None
+    }
+    let encoded_summary: Option<Payload> = if summary.is_empty() {
+        .None
+    } else {
+        try {
+            .Some(converter.to_payload<str>(context, summary)?)
+        } catch {
+            err => fail map_payload_error(move err),
+        }
+    }
+    let encoded_details: Option<Payload> = if details.is_empty() {
+        .None
+    } else {
+        try {
+            .Some(converter.to_payload<str>(context, details)?)
+        } catch {
+            err => fail map_payload_error(move err),
+        }
+    }
+    .Some(temporal.workflow.UserMetadata {
+        summary: move encoded_summary,
+        details: move encoded_details,
+    })
+}
+
+/// Start a standalone Temporal Nexus operation and return a pure droppable
+/// [[StandaloneNexusHandle]] pinned to the server-assigned `run_id`.
+pub fn Client.start_nexus_operation<
+    Req: Data,
+    Resp: Data,
+    Op: temporal.nexus.OperationTarget<Req, Resp>,
+>(
+    client: Client,
+    operation: Op,
+    input: Req,
+    options: StartNexusOperationOptions,
+) -> StandaloneNexusHandle<Resp>
+    needs { ClientEffects }
+    fails { ClientError }
+{
+    let service = temporal.nexus.OperationTarget.service_name<Op>(operation)
+    let op_name = temporal.nexus.OperationTarget.operation_name<Op>(operation)
+    validate_start_nexus_operation_options(service, op_name, options)?
+
+    let snapshot = read_state_snapshot(client.state)
+    let input_context = SerializationContext.Nexus {
+        endpoint: options.endpoint.clone(),
+        service: service.clone(),
+        operation: op_name.clone(),
+        is_input: true,
+    }
+    let encoded_input = try {
+        snapshot.data_converter.to_payload<Req>(input_context, input)?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    let user_metadata = encode_standalone_nexus_user_metadata(
+        snapshot.data_converter,
+        input_context,
+        options.static_summary,
+        options.static_details,
+    )?
+    let request = temporal.proto.StartNexusOperationExecutionRequest {
+        namespace_name: client.namespace_name.clone(),
+        identity: snapshot.identity,
+        request_id: resolve_request_id(options.request_id),
+        operation_id: options.operation_id.clone(),
+        endpoint: options.endpoint.clone(),
+        service: service.clone(),
+        operation: op_name.clone(),
+        schedule_to_close_timeout_ms: duration_opt_to_ms_ceil(options.schedule_to_close_timeout),
+        schedule_to_start_timeout_ms: duration_opt_to_ms_ceil(options.schedule_to_start_timeout),
+        start_to_close_timeout_ms: duration_opt_to_ms_ceil(options.start_to_close_timeout),
+        input: .Some(move encoded_input),
+        id_reuse_policy: options.id_reuse_policy,
+        id_conflict_policy: options.id_conflict_policy,
+        search_attributes: options.search_attributes.clone(),
+        nexus_header: options.headers.clone(),
+        user_metadata: move user_metadata,
+    }
+    let request_bytes = temporal.proto.encode_start_nexus_operation_execution_request(request)
+    let response_bytes = invoke_state_rpc(
+        client.state,
+        .Workflow,
+        "StartNexusOperationExecution",
+        move request_bytes,
+        options.rpc_options,
+        "",
+        "",
+        false,
+    )?
+    let response = try {
+        temporal.proto.decode_start_nexus_operation_execution_response(response_bytes.view_of())?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    if response.run_id.is_empty() {
+        fail ClientError.InvalidConfig {
+            detail: "StartNexusOperationExecution response missing non-empty run_id",
+        }
+    }
+    let (handle_endpoint, handle_service, handle_operation) = if response.started {
+        (options.endpoint.clone(), move service, move op_name)
+    } else {
+        ("", "", "")
+    }
+    StandaloneNexusHandle {
+        namespace_name: client.namespace_name.clone(),
+        operation_id: options.operation_id.clone(),
+        run_id: move response.run_id,
+        endpoint: move handle_endpoint,
+        service: move handle_service,
+        operation: move handle_operation,
+    }
+}
+
+/// Start a standalone Temporal Nexus operation and block until its terminal result `Resp`.
+pub fn Client.execute_nexus_operation<
+    Req: Data,
+    Resp: Data,
+    Op: temporal.nexus.OperationTarget<Req, Resp>,
+>(
+    client: Client,
+    operation: Op,
+    input: Req,
+    options: StartNexusOperationOptions,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Resp
+    needs { ClientEffects }
+    fails { ClientError, Failure }
+{
+    validate_rpc_options(rpc_options)?
+    let handle = client.start_nexus_operation(operation, input, options)?
+    handle.result(client, rpc_options)?
+}
+
+/// Construct a [[StandaloneNexusHandle]] referencing an existing standalone Nexus
+/// operation without performing any network RPC.
+pub fn Client.get_nexus_operation_handle<Resp>(
+    client: Client,
+    operation_id: str,
+    run_id: str = "",
+) -> StandaloneNexusHandle<Resp>
+    fails { ClientError }
+{
+    if operation_id.is_empty() {
+        fail ClientError.InvalidConfig {
+            detail: "get_nexus_operation_handle requires a non-empty operation_id",
+        }
+    }
+    StandaloneNexusHandle {
+        namespace_name: client.namespace_name.clone(),
+        operation_id: operation_id.clone(),
+        run_id: run_id.clone(),
+        endpoint: "",
+        service: "",
+        operation: "",
+    }
+}
+
+priv fn resolve_poll_output_context<Resp>(
+    handle: StandaloneNexusHandle<Resp>,
+    client: Client,
+    pinned_run_id: str,
+    propagated: Option<PropagatedNexusSerializationContext>,
+    rpc_options: RpcOptions,
+) -> SerializationContext
+    needs { Core }
+    fails { ClientError }
+{
+    if propagated is .Some(context)
+        && !context.endpoint.is_empty()
+        && !context.service.is_empty()
+        && !context.operation.is_empty()
+    {
+        return .Nexus {
+            endpoint: context.endpoint.clone(),
+            service: context.service.clone(),
+            operation: context.operation.clone(),
+            is_input: false,
+        }
+    }
+    if !handle.endpoint.is_empty() && !handle.service.is_empty() && !handle.operation.is_empty() {
+        return .Nexus {
+            endpoint: handle.endpoint.clone(),
+            service: handle.service.clone(),
+            operation: handle.operation.clone(),
+            is_input: false,
+        }
+    }
+    // Fallback for retrieved handles when Server does not populate field 6.
+    let lookup_handle: StandaloneNexusHandle<Resp> = StandaloneNexusHandle {
+        namespace_name: handle.namespace_name.clone(),
+        operation_id: handle.operation_id.clone(),
+        run_id: pinned_run_id.clone(),
+        endpoint: "",
+        service: "",
+        operation: "",
+    }
+    let desc = lookup_handle.describe(
+        client,
+        DescribeNexusOperationOptions { rpc_options: rpc_options.clone() },
+    )?
+    if desc.info is .Some(info)
+        && !info.endpoint.is_empty()
+        && !info.service.is_empty()
+        && !info.operation.is_empty()
+    {
+        return .Nexus {
+            endpoint: move info.endpoint,
+            service: move info.service,
+            operation: move info.operation,
+            is_input: false,
+        }
+    }
+    .Unspecified
+}
+
+priv fn pin_poll_run_id(
+    mut pinned: str,
+    returned: str,
+) -> str fails { ClientError } {
+    if returned.is_empty() {
+        fail ClientError.InvalidConfig {
+            detail: "PollNexusOperationExecution response missing non-empty run_id",
+        }
+    }
+    if pinned.is_empty() {
+        return returned.clone()
+    }
+    if pinned != returned {
+        fail ClientError.InvalidConfig {
+            detail: "PollNexusOperationExecution returned mismatched run_id '${returned}' (expected '${pinned}')",
+        }
+    }
+    pinned.clone()
+}
+
+/// Long-poll until the standalone Nexus operation reaches a terminal state and
+/// decode its result `Resp` (or fail with the operation's `temporal.Failure`).
+pub fn StandaloneNexusHandle.result<Resp: Data>(
+    handle: StandaloneNexusHandle<Resp>,
+    client: Client,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Resp
+    needs { ClientEffects }
+    fails { ClientError, Failure }
+{
+    validate_rpc_options(rpc_options)?
+    let snapshot = read_state_snapshot(client.state)
+    let pinned_run_id = handle.run_id.clone()
+
+    loop {
+        let request = temporal.proto.PollNexusOperationExecutionRequest {
+            namespace_name: handle.namespace_name.clone(),
+            operation_id: handle.operation_id.clone(),
+            run_id: pinned_run_id.clone(),
+            wait_stage: .Closed,
+        }
+        let req_bytes = temporal.proto.encode_poll_nexus_operation_execution_request(request)
+        let resp_bytes = invoke_state_rpc(
+            client.state,
+            .Workflow,
+            "PollNexusOperationExecution",
+            move req_bytes,
+            rpc_options,
+            "",
+            "",
+            false,
+        )?
+        let response = try {
+            temporal.proto.decode_poll_nexus_operation_execution_response(resp_bytes.view_of())?
+        } catch {
+            err => fail map_payload_error(move err),
+        }
+        pinned_run_id = pin_poll_run_id(mut pinned_run_id, response.run_id)?
+
+        if response.outcome is .Some(outcome) {
+            let output_context = resolve_poll_output_context(
+                handle,
+                client,
+                pinned_run_id,
+                response.propagated_context,
+                rpc_options,
+            )?
+            match move outcome {
+                .Result { payload } => {
+                    return try {
+                        snapshot.data_converter.from_payload<Resp>(output_context, move payload)?
+                    } catch {
+                        err => fail map_payload_error(move err),
+                    }
+                },
+                .Failure { failure } => {
+                    let decoded_failure = try {
+                        snapshot.data_converter.decode_failure(output_context, failure)?
+                    } catch {
+                        err => fail map_payload_error(move err),
+                    }
+                    fail move decoded_failure
+                },
+            }
+        }
+        if response.wait_stage == .Closed {
+            fail ClientError.InvalidConfig {
+                detail: "PollNexusOperationExecution returned Closed without a result or failure outcome",
+            }
+        }
+    }
+}
+
+/// Long-poll until the standalone Nexus operation has started (or closed) and return
+/// its asynchronous `operation_token` (or `.None` if it completed synchronously).
+pub fn StandaloneNexusHandle.operation_token<Resp>(
+    handle: StandaloneNexusHandle<Resp>,
+    client: Client,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Option<str>
+    needs { ClientEffects }
+    fails { ClientError, Failure }
+{
+    validate_rpc_options(rpc_options)?
+    let snapshot = read_state_snapshot(client.state)
+    let pinned_run_id = handle.run_id.clone()
+
+    loop {
+        let request = temporal.proto.PollNexusOperationExecutionRequest {
+            namespace_name: handle.namespace_name.clone(),
+            operation_id: handle.operation_id.clone(),
+            run_id: pinned_run_id.clone(),
+            wait_stage: .Started,
+        }
+        let req_bytes = temporal.proto.encode_poll_nexus_operation_execution_request(request)
+        let resp_bytes = invoke_state_rpc(
+            client.state,
+            .Workflow,
+            "PollNexusOperationExecution",
+            move req_bytes,
+            rpc_options,
+            "",
+            "",
+            false,
+        )?
+        let response = try {
+            temporal.proto.decode_poll_nexus_operation_execution_response(resp_bytes.view_of())?
+        } catch {
+            err => fail map_payload_error(move err),
+        }
+        pinned_run_id = pin_poll_run_id(mut pinned_run_id, response.run_id)?
+
+        if response.wait_stage == .Started {
+            return if response.operation_token.is_empty() {
+                .None
+            } else {
+                .Some(move response.operation_token)
+            }
+        }
+        if response.wait_stage == .Closed {
+            if response.outcome is .Some(.Failure { failure }) {
+                let output_context = resolve_poll_output_context(
+                    handle,
+                    client,
+                    pinned_run_id,
+                    response.propagated_context,
+                    rpc_options,
+                )?
+                let decoded_failure = try {
+                    snapshot.data_converter.decode_failure(output_context, failure)?
+                } catch {
+                    err => fail map_payload_error(move err),
+                }
+                fail move decoded_failure
+            }
+            return if response.operation_token.is_empty() {
+                .None
+            } else {
+                .Some(move response.operation_token)
+            }
+        }
+    }
+}
+
+/// Fetch full metadata (and optional input, outcome, or long-poll token) for the
+/// standalone Nexus operation via `DescribeNexusOperationExecution`.
+pub fn StandaloneNexusHandle.describe<Resp>(
+    handle: StandaloneNexusHandle<Resp>,
+    client: Client,
+    options: DescribeNexusOperationOptions = DescribeNexusOperationOptions.default(),
+) -> NexusOperationExecutionDescription
+    needs { Core }
+    fails { ClientError }
+{
+    validate_rpc_options(options.rpc_options)?
+    if !options.long_poll_token.is_empty() && handle.run_id.is_empty() {
+        fail ClientError.InvalidConfig {
+            detail: "DescribeNexusOperationExecution requires run_id when long_poll_token is set",
+        }
+    }
+    let request = temporal.proto.DescribeNexusOperationExecutionRequest {
+        namespace_name: handle.namespace_name.clone(),
+        operation_id: handle.operation_id.clone(),
+        run_id: handle.run_id.clone(),
+        include_input: options.include_input,
+        include_outcome: options.include_outcome,
+        long_poll_token: options.long_poll_token.clone(),
+    }
+    let req_bytes = temporal.proto.encode_describe_nexus_operation_execution_request(request)
+    let resp_bytes = invoke_state_rpc(
+        client.state,
+        .Workflow,
+        "DescribeNexusOperationExecution",
+        move req_bytes,
+        options.rpc_options,
+        "",
+        "",
+        false,
+    )?
+    try {
+        temporal.proto.decode_describe_nexus_operation_execution_response(resp_bytes.view_of())?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+}

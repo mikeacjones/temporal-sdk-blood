@@ -1,0 +1,560 @@
+namespace temporal.nexus
+
+// Exercise the same collision through direct injection and the workflow start.
+priv fn check_nexus_headers(
+    explicit: Map<str, str>,
+    expected: Map<str, str>,
+    expected_trace: Option<temporal.tracing.TraceContext>,
+) needs { temporal.propagation.ContextPropagator, temporal.HeaderCodec }
+    fails { temporal.PayloadError, temporal.Failure }
+{
+    let headers = temporal.propagation.inject_nexus_headers(
+        explicit.clone(),
+        .Nexus { endpoint: "orders", service: "Orders", operation: "create" },
+    )?
+    assert headers == expected
+    assert temporal.tracing.extract_nexus_trace_header(headers) == expected_trace
+
+    let captured = Shared.new_mutex(CapturedOutbound {})
+    defer Shared.release_mutex(move captured)
+    provide {
+        CaptureOutboundWorkflow(captured),
+        temporal.propagation.WorkflowOutboundPropagationLayer,
+    } {
+        let _ = temporal.workflow.Workflow.start_nexus_operation_values(
+            temporal.workflow.NexusOperationStartSpec {
+                endpoint: "orders",
+                service: "Orders",
+                operation: "create",
+                headers: explicit.clone(),
+            },
+        )?
+    }
+    Shared.with_mutex(captured) { state =>
+        assert state.nexus_calls == 1
+        assert state.nexus_headers == expected
+        assert temporal.tracing.extract_nexus_trace_header(state.nexus_headers) == expected_trace
+    }
+}
+
+@tag("conformance")
+test "nexus18_context explicit tenant wins with Identity" {
+    let explicit: Map<str, str> = Map.new()
+    explicit.insert("x-tenant", "explicit")
+    let ambient: Map<str, temporal.Payload> = Map.new()
+    ambient.insert("x-tenant", temporal.Payload.from_json("ambient"))
+    ambient.insert("x-label", temporal.Payload.binary(std.bytes.of_str("café")))
+    let expected = explicit.clone()
+    expected.insert("x-label", "café")
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys(["x-tenant", "x-label"], ambient),
+        temporal.HeaderCodec.Identity,
+    } {
+        check_nexus_headers(explicit, expected, .None)?
+    }
+}
+
+@tag("conformance")
+test "nexus18_context identical propagated traceparent never crosses the codec" {
+    let caller = temporal.tracing.TraceContext {
+        traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+    }
+    let explicit: Map<str, str> = Map.new()
+    explicit.insert("traceparent", caller.traceparent.clone())
+    let ambient: Map<str, temporal.Payload> = Map.new()
+    ambient.insert("traceparent", temporal.Payload.from_json(caller.traceparent))
+    let records = Shared.new_mutex<Vec<HeaderCodecRecord>>([])
+    defer Shared.release_mutex(move records)
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys(["traceparent"], ambient),
+        RecordingHeaderCodec(records),
+    } {
+        check_nexus_headers(explicit, explicit, .Some(move caller))?
+    }
+    assert Shared.with_mutex(records) { list => list.is_empty() }
+}
+
+@tag("conformance")
+test "nexus18_context_probe explicit trace wins and projected trace precedes ordinary payloads in either order" {
+    let caller = temporal.tracing.TraceContext {
+        traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+        tracestate: "caller=1",
+    }
+    let explicit: Map<str, str> = Map.new()
+    explicit.insert("traceparent", caller.traceparent.clone())
+    explicit.insert("tracestate", "caller=1")
+    let state: Map<str, str> = Map.new()
+    state.insert("TraCeSTate", "caller=1")
+    let mixed = state.clone()
+    mixed.insert("TRACEPARENT", caller.traceparent.clone())
+    let trace = temporal.tracing.TraceContext {
+        traceparent: "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01",
+        tracestate: "ambient=2",
+    }
+    let with_state = state.clone()
+    with_state.insert("traceparent", trace.traceparent.clone())
+    let projected: Map<str, str> = Map.new()
+    projected.insert("traceparent", trace.traceparent.clone())
+    projected.insert("tracestate", trace.tracestate.clone())
+    let ambient = temporal.tracing.inject_trace_header(Map.new(), trace)
+    ambient.insert("TRACEPARENT", temporal.Payload.from_json("other"))
+    ambient.insert("TraceState", temporal.Payload.from_json("other=3"))
+
+    let records = Shared.new_mutex<Vec<HeaderCodecRecord>>([])
+    defer Shared.release_mutex(move records)
+    let orders: Vec<Vec<str>> = [
+        ["TRACEPARENT", "TraceState", temporal.tracing.TRACER_HEADER_KEY],
+        [temporal.tracing.TRACER_HEADER_KEY, "TRACEPARENT", "TraceState"],
+    ]
+    for keys in orders {
+        provide {
+            temporal.propagation.ContextPropagator.None,
+            temporal.propagation.ContextPropagator.Keys(keys, ambient),
+            RecordingHeaderCodec(records),
+        } {
+            check_nexus_headers(explicit, explicit, .Some(caller.clone()))?
+            check_nexus_headers(mixed, mixed, .Some(caller.clone()))?
+            check_nexus_headers(state, with_state, .Some(temporal.tracing.TraceContext {
+                traceparent: trace.traceparent.clone(),
+                tracestate: "caller=1",
+            }))?
+            check_nexus_headers(Map.new(), projected, .Some(trace.clone()))?
+        }
+    }
+    assert Shared.with_mutex(records) { list => list.is_empty() }
+}
+
+@tag("conformance")
+test "nexus18_context_cold matching explicit parent preserves propagated W3C state" {
+    let trace = temporal.tracing.TraceContext {
+        traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+        tracestate: "vendor=42",
+    }
+    let ambient = temporal.tracing.inject_trace_header(Map.new(), trace)
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys([temporal.tracing.TRACER_HEADER_KEY], ambient),
+        temporal.HeaderCodec.Identity,
+    } {
+        for name in ["traceparent", "TraceParent", "TRACEPARENT"] {
+            let explicit: Map<str, str> = Map.new()
+            explicit.insert(name.clone(), trace.traceparent.clone())
+            let expected = explicit.clone()
+            expected.insert("tracestate", "vendor=42")
+            check_nexus_headers(explicit, expected, .Some(trace.clone()))?
+
+            explicit.insert("TRACESTATE", "caller=1")
+            check_nexus_headers(explicit, explicit, .Some(temporal.tracing.TraceContext {
+                traceparent: trace.traceparent.clone(),
+                tracestate: "caller=1",
+            }))?
+        }
+    }
+}
+
+@tag("conformance")
+test "nexus18_context_probe preserves explicit Traceparent through Nexus trace extraction" {
+    let explicit: Map<str, str> = Map.new()
+    let caller = temporal.tracing.TraceContext {
+        traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+    }
+    explicit.insert("Traceparent", caller.traceparent.clone())
+    let trace = temporal.tracing.TraceContext {
+        traceparent: "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01",
+        tracestate: "ambient=2",
+    }
+    let ambient = temporal.tracing.inject_trace_header(Map.new(), trace)
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys([temporal.tracing.TRACER_HEADER_KEY], ambient),
+        temporal.HeaderCodec.Identity,
+    } {
+        // The projected state belongs only to the projected parent.
+        check_nexus_headers(explicit, explicit, .Some(move caller))?
+    }
+}
+
+@tag("conformance")
+test "nexus18_context parent equality includes future extensions when attaching state" {
+    let explicit: Map<str, str> = Map.new()
+    let caller = temporal.tracing.TraceContext {
+        traceparent: "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-caller",
+    }
+    explicit.insert("Traceparent", caller.traceparent.clone())
+    let trace = temporal.tracing.TraceContext {
+        traceparent: "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-ambient",
+        tracestate: "ambient=2",
+    }
+    let ambient = temporal.tracing.inject_trace_header(Map.new(), trace)
+    // A later matching carrier cannot donate state either.
+    ambient.insert("_Tracer-Data", temporal.tracing.TraceContext {
+        traceparent: caller.traceparent.clone(),
+        tracestate: "later=1",
+    }.to_payload())
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys([temporal.tracing.TRACER_HEADER_KEY, "_Tracer-Data"], ambient),
+        temporal.HeaderCodec.Identity,
+    } {
+        // The projected state belongs only to the projected parent.
+        check_nexus_headers(explicit, explicit, .Some(move caller))?
+    }
+}
+
+@tag("conformance")
+test "nexus18_context_probe only the first unclaimed tenant spelling reaches the codec" {
+    let explicit: Map<str, str> = Map.new()
+    explicit.insert("X-Tenant", "caller")
+    let ambient: Map<str, temporal.Payload> = Map.new()
+    ambient.insert("x-tenant", temporal.Payload.from_json("lower"))
+    ambient.insert("X-TENANT", temporal.Payload.from_json("upper"))
+    let orders: Vec<Vec<str>> = [["x-tenant", "X-TENANT"], ["X-TENANT", "x-tenant"]]
+    for keys in orders {
+        let records = Shared.new_mutex<Vec<HeaderCodecRecord>>([])
+        defer Shared.release_mutex(move records)
+        let winner = HeaderCodecRecord { key: keys[0].clone(), context_tag: "nexus:orders:Orders:create:true" }
+        let text = if keys[0] == "x-tenant" { "lower" } else { "upper" }
+        let expected: Map<str, str> = Map.new()
+        expected.insert(keys[0].clone(), "enc[nexus:orders:Orders:create:true]:${text}")
+        provide {
+            temporal.propagation.ContextPropagator.None,
+            temporal.propagation.ContextPropagator.Keys(keys, ambient),
+            RecordingHeaderCodec(records),
+        } {
+            check_nexus_headers(explicit, explicit, .None)?
+            assert Shared.with_mutex(records) { list => list.is_empty() }
+            check_nexus_headers(Map.new(), expected, .None)?
+        }
+        // One call per path, with the original spelling and the input context.
+        assert Shared.with_mutex(records) { list => list.len() == 2 && list[0] == winner && list[1] == winner }
+    }
+}
+
+priv layer CheckTraceState: Dispatch needs { temporal.tracing.Tracer } {
+    fn dispatch_start(_service: str, _operation: str, _input: temporal.PayloadValue)
+        -> DispatchOutcome fails { HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        let active = temporal.tracing.Tracer.current_context()
+        assert active is .Some(span) && span.tracestate == "vendor=42"
+        .Sync { value: .Null, links: [] }
+    }
+
+    fn dispatch_cancel(_service: str, _operation: str, _token: str)
+        fails { HandlerError, temporal.Failure }
+    {
+        let active = temporal.tracing.Tracer.current_context()
+        assert active is .Some(span) && span.tracestate == "vendor=42"
+    }
+}
+
+@tag("conformance")
+test "nexus18_context higher versions retain the entire parent and expose the prefix for spans" {
+    for parent in [
+        "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-future",
+        "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-ab",
+        "fe-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-future-field",
+        "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-X=42 \t~café",
+        "02-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+    ] {
+        let trace = temporal.tracing.TraceContext { traceparent: parent.clone(), tracestate: "vendor=42" }
+        let ambient = temporal.tracing.inject_trace_header(Map.new(), trace)
+        check_trace_carriers([temporal.tracing.TRACER_HEADER_KEY], ambient, trace)?
+
+        let operation = OperationContext.empty()
+        operation.headers.insert("TraceParent", parent.clone())
+        operation.headers.insert("TraceState", "vendor=42")
+        let tracer = temporal.tracing.MemoryTracer.new()
+        defer temporal.tracing.MemoryTracer.release(move tracer)
+        provide {
+            temporal.tracing.Tracer.Memory(tracer),
+            Context.Static(operation, false),
+            CheckTraceState,
+            temporal.tracing.TracingNexusDispatchLayer,
+        } {
+            let _ = Dispatch.dispatch_start("Orders", "create", .Null)?
+            Dispatch.dispatch_cancel("Orders", "create", "token")?
+        }
+        let spans = tracer.spans()
+        assert spans.len() == 2
+        assert spans[0].name == "StartNexusOperation:Orders/create"
+        assert spans[1].name == "CancelNexusOperation:Orders/create"
+        for span in spans {
+            assert span.trace_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            assert span.parent_span_id == .Some("bbbbbbbbbbbbbbbb")
+        }
+    }
+}
+
+@tag("conformance")
+test "nexus18_context invalid projections yield both names to ordinary payloads in either order" {
+    let fallback = temporal.tracing.TraceContext {
+        traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+        tracestate: "ordinary=1",
+    }
+    let expected: Map<str, str> = Map.new()
+    expected.insert("TraceParent", fallback.traceparent.clone())
+    expected.insert("tracestate", fallback.tracestate.clone())
+    let ambient: Map<str, temporal.Payload> = Map.new()
+    ambient.insert("TraceParent", temporal.Payload.from_json(fallback.traceparent))
+    ambient.insert("tracestate", temporal.Payload.from_json(fallback.tracestate))
+    let orders: Vec<Vec<str>> = [
+        [temporal.tracing.TRACER_HEADER_KEY, "TraceParent", "tracestate"],
+        ["TraceParent", "tracestate", temporal.tracing.TRACER_HEADER_KEY],
+    ]
+    for invalid in [
+        "broken",
+        "00-00000000000000000000000000000000-bbbbbbbbbbbbbbbb-01",
+        "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-0000000000000000-01",
+        "ff-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+        "0g-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+        "00-Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+        "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbg-01",
+        "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-0F",
+        "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-0",
+        "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-extra",
+        "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01extra",
+        "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-extra\n",
+        "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-ex\rtra",
+        "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-ex\x00tra",
+        "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-ex\x7ftra",
+        "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-extra ",
+        "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-extra\t",
+        "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbb-01",
+        "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé-bbbbbbbbbbbbbbbb-01",
+    ] {
+        let trace = temporal.tracing.TraceContext { traceparent: invalid.clone(), tracestate: "ambient=2" }
+        ambient.insert(temporal.tracing.TRACER_HEADER_KEY.clone(), trace.to_payload())
+        provide {
+            temporal.propagation.ContextPropagator.None,
+            temporal.propagation.ContextPropagator.Keys([temporal.tracing.TRACER_HEADER_KEY], ambient),
+            temporal.HeaderCodec.Identity,
+        } {
+            check_nexus_headers(Map.new(), Map.new(), .None)?
+        }
+        for keys in orders {
+            provide {
+                temporal.propagation.ContextPropagator.None,
+                temporal.propagation.ContextPropagator.Keys(keys, ambient),
+                temporal.HeaderCodec.Identity,
+            } {
+                check_nexus_headers(Map.new(), expected, .Some(fallback.clone()))?
+            }
+        }
+    }
+}
+
+@tag("conformance")
+test "nexus18_context invalid explicit TraceParent blocks JSON fallback without rewriting headers" {
+    let fallback = temporal.tracing.TraceContext {
+        traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+    }
+    provide { temporal.propagation.ContextPropagator.None, temporal.HeaderCodec.Identity } {
+        for parent in ["", "broken", "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-extra\n"] {
+            let explicit: Map<str, str> = Map.new()
+            explicit.insert("TraceParent", parent.clone())
+            explicit.insert("TraceState", "vendor=42")
+            check_nexus_headers(explicit, explicit, .None)?
+            explicit.insert("_tracer-data", std.text.from_utf8(fallback.to_payload().data)?)
+            check_nexus_headers(explicit, explicit, .None)?
+        }
+    }
+}
+
+@tag("conformance")
+test "nexus18_context invalid explicit JSON parent is preserved but never extracted" {
+    provide { temporal.propagation.ContextPropagator.None, temporal.HeaderCodec.Identity } {
+        for parent in ["broken", "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-extra\n"] {
+            let explicit: Map<str, str> = Map.new()
+            let trace = temporal.tracing.TraceContext { traceparent: parent.clone(), tracestate: "vendor=42" }
+            explicit.insert("_Tracer-Data", std.text.from_utf8(trace.to_payload().data)?)
+            check_nexus_headers(explicit, explicit, .None)?
+        }
+    }
+}
+
+@tag("conformance")
+test "nexus18_context explicit JSON is a fallback until an ambient W3C parent is projected" {
+    let trace = temporal.tracing.TraceContext {
+        traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+        tracestate: "vendor=42",
+    }
+    let explicit: Map<str, str> = Map.new()
+    explicit.insert(temporal.tracing.TRACER_HEADER_KEY.clone(), std.text.from_utf8(trace.to_payload().data)?)
+    provide { temporal.propagation.ContextPropagator.None, temporal.HeaderCodec.Identity } {
+        check_nexus_headers(explicit, explicit, .Some(move trace))?
+    }
+
+    let projected = temporal.tracing.TraceContext {
+        traceparent: "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01",
+        tracestate: "ambient=2",
+    }
+    let ambient = temporal.tracing.inject_trace_header(Map.new(), projected)
+    let expected = explicit.clone()
+    expected.insert("traceparent", projected.traceparent.clone())
+    expected.insert("tracestate", projected.tracestate.clone())
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys([temporal.tracing.TRACER_HEADER_KEY], ambient),
+        temporal.HeaderCodec.Identity,
+    } {
+        check_nexus_headers(explicit, expected, .Some(move projected))?
+    }
+}
+
+priv fn check_trace_carriers(
+    keys: Vec<str>,
+    ambient: Map<str, temporal.Payload>,
+    trace: temporal.tracing.TraceContext,
+) fails { temporal.PayloadError, temporal.Failure } {
+    let expected: Map<str, str> = Map.new()
+    expected.insert("traceparent", trace.traceparent.clone())
+    if !trace.tracestate.is_empty() {
+        expected.insert("tracestate", trace.tracestate.clone())
+    }
+    let expected_trace: Option<temporal.tracing.TraceContext> = .Some(trace.clone())
+    let records = Shared.new_mutex<Vec<HeaderCodecRecord>>([])
+    defer Shared.release_mutex(move records)
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys(keys, ambient),
+    } {
+        provide { temporal.HeaderCodec.Identity } {
+            check_nexus_headers(Map.new(), expected, expected_trace)?
+        }
+        provide { RecordingHeaderCodec(records) } {
+            check_nexus_headers(Map.new(), expected, expected_trace)?
+        }
+        assert Shared.with_mutex(records) { list => list.is_empty() }
+        provide {
+            temporal.PayloadCodec.Identity,
+            temporal.PayloadCodec.Gzip(temporal.CompressionConfig.default()),
+            temporal.HeaderCodec.FromPayloadCodecDefault,
+        } {
+            check_nexus_headers(Map.new(), expected, expected_trace)?
+        }
+    }
+}
+
+@tag("conformance")
+test "nexus18_context_cold mixed case trace carrier stays readable with HeaderCodec enabled" {
+    let trace = temporal.tracing.TraceContext {
+        traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+        tracestate: "vendor=42",
+    }
+    for key in ["_tracer-data", "_Tracer-Data"] {
+        let ambient: Map<str, temporal.Payload> = Map.new()
+        ambient.insert(key.clone(), trace.to_payload())
+        check_trace_carriers([key.clone()], ambient, trace)?
+    }
+}
+
+@tag("conformance")
+test "nexus18_context_cold first valid carrier wins without borrowing state from another spelling" {
+    let parent = "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-future"
+    let without_state = temporal.tracing.TraceContext { traceparent: parent.clone() }
+    let with_state = temporal.tracing.TraceContext { traceparent: move parent, tracestate: "vendor=42" }
+    let ambient: Map<str, temporal.Payload> = Map.new()
+    ambient.insert("_Tracer-Data", without_state.to_payload())
+    ambient.insert("_tracer-data", with_state.to_payload())
+    check_trace_carriers(["_Tracer-Data", "_tracer-data"], ambient, without_state)?
+    check_trace_carriers(["_tracer-data", "_Tracer-Data"], ambient, with_state)?
+
+    let invalid = temporal.tracing.TraceContext {
+        traceparent: "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-extra\n",
+    }
+    let headers: Map<str, str> = Map.new()
+    headers.insert("traceparent", invalid.traceparent.clone())
+    assert temporal.tracing.extract_nexus_trace_header(headers).is_none()
+    ambient.insert("_TRACER-DATA", invalid.to_payload())
+    check_trace_carriers(["_TRACER-DATA", "_tracer-data"], ambient, with_state)?
+
+    ambient.insert("_TRACER-DATA", temporal.Payload.binary(std.bytes.of_str("malformed")))
+    ambient.insert("_tracer-data", temporal.tracing.TraceContext {
+        traceparent: "00-00000000000000000000000000000000-bbbbbbbbbbbbbbbb-01",
+        tracestate: "invalid=1",
+    }.to_payload())
+    check_trace_carriers(["_TRACER-DATA", "_tracer-data", "_Tracer-Data"], ambient, without_state)?
+    check_trace_carriers(["_Tracer-Data", "_tracer-data", "_TRACER-DATA"], ambient, without_state)?
+}
+
+@tag("conformance")
+test "nexus18_context valid W3C parent survives malformed tracestate without forwarding LF or CRLF" {
+    let parent = temporal.tracing.TraceContext {
+        traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+    }
+    let ambient: Map<str, temporal.Payload> = Map.new()
+    ambient.insert("_TRACER-DATA", temporal.tracing.TraceContext {
+        traceparent: parent.traceparent.clone(),
+        tracestate: "later=2",
+    }.to_payload())
+    ambient.insert("TraceState", temporal.Payload.from_json("ordinary=1"))
+    let fallback = temporal.tracing.TraceContext {
+        traceparent: parent.traceparent.clone(),
+        tracestate: "enc[nexus:orders:Orders:create:true]:ordinary=1",
+    }
+    let expected: Map<str, str> = Map.new()
+    expected.insert("traceparent", parent.traceparent.clone())
+    expected.insert("TraceState", fallback.tracestate.clone())
+    let call = HeaderCodecRecord { key: "TraceState", context_tag: "nexus:orders:Orders:create:true" }
+    let orders: Vec<Vec<str>> = [
+        ["TraceState", "_Tracer-Data", "_TRACER-DATA"],
+        ["_Tracer-Data", "_TRACER-DATA", "TraceState"],
+    ]
+    for state in ["vendor=42\n", "vendor=1\r\nx-other: value"] {
+        ambient.insert("_Tracer-Data", temporal.tracing.TraceContext {
+            traceparent: parent.traceparent.clone(),
+            tracestate: state.clone(),
+        }.to_payload())
+        check_trace_carriers(["_Tracer-Data", "_TRACER-DATA"], ambient, parent)?
+        for keys in orders {
+            let records = Shared.new_mutex<Vec<HeaderCodecRecord>>([])
+            defer Shared.release_mutex(move records)
+            provide {
+                temporal.propagation.ContextPropagator.None,
+                temporal.propagation.ContextPropagator.Keys(keys, ambient),
+                RecordingHeaderCodec(records),
+            } {
+                check_nexus_headers(Map.new(), expected, .Some(fallback.clone()))?
+            }
+            assert Shared.with_mutex(records) { list => list.len() == 2 && list[0] == call && list[1] == call }
+        }
+    }
+}
+
+@tag("conformance")
+test "nexus18_context W3C tracestate preserves valid lists byte for byte and drops invalid lists" {
+    let parent = temporal.tracing.TraceContext {
+        traceparent: "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-future",
+    }
+    let ambient: Map<str, temporal.Payload> = Map.new()
+    let limit = std.text.repeat("a", 256)
+    let tenant = std.text.repeat("1", 241)
+    let system = std.text.repeat("b", 14)
+    for state in [
+        "vendor=abc def \t,\t , 1a@sys-*/_= value",
+        "${limit}=${limit},${tenant}@${system}=2",
+        "${std.text.repeat(",", 31)}vendor=1",
+    ] {
+        let valid = temporal.tracing.TraceContext {
+            traceparent: parent.traceparent.clone(),
+            tracestate: state.clone(),
+        }
+        ambient.insert("_tracer-data", valid.to_payload())
+        check_trace_carriers(["_tracer-data"], ambient, valid)?
+    }
+    for state in [
+        "vendor", "Vendor=1", "1vendor=1", "tenant@1=1", "a@@b=1", "a@=1", "@a=1",
+        "a.b=1", "a =1", "a=", "a=1=2", "a=1, a=2", "a=1,broken", "a= ,b=2",
+        " a=1", "\ta=1", "a=1 ", "a=1\t", "a=\x00", "a=\x7f", "a=1\t2", "a=café",
+        "${limit}a=1", "a=${limit}a", "${tenant}1@a=1", "a@${system}b=1",
+        "${std.text.repeat(",", 32)}vendor=1",
+    ] {
+        ambient.insert("_tracer-data", temporal.tracing.TraceContext {
+            traceparent: parent.traceparent.clone(),
+            tracestate: state.clone(),
+        }.to_payload())
+        check_trace_carriers(["_tracer-data"], ambient, parent)?
+    }
+}

@@ -1,0 +1,803 @@
+/// Hermetic tests for Temporal Nexus GA:
+/// 1. `@derive(temporal.NexusService)` zero-`.defs()` contracts (`PaymentsNexus.authorize` sync
+///    + `PaymentsNexus.settle` workflow-run `OperationOutcome<SettleReceipt>`), stacked
+///    `NexusDispatch`, `start_workflow_run`, and `HandlerError` retryability.
+/// 2. `coresdk.nexus` Protobuf3 wire codecs (`NexusTask`, `NexusTaskCompletion`) and workflow
+///    Nexus activation/command codecs (`ScheduleNexusOperation`, `RequestCancelNexusOperation`,
+///    `ResolveNexusOperationStart`, `ResolveNexusOperation`).
+/// 3. Multi-activation Workflow `Engine` 2-phase Nexus client (`create_nexus_client`,
+///    `start_operation`, `execute_operation`, async token + sync start + Phase 1 failure,
+///    `join2` and `select2` over `NexusOperationHandle<T>`).
+/// 4. All 4 `NexusOperationCancellationType` modes (`WaitCancellationCompleted`, `Abandon`,
+///    `TryCancel`, `WaitCancellationRequested`) + lexical `with_cancel_scope` propagation.
+namespace temporal.nexus
+
+@derive(Eq, Show, temporal.Data)
+priv struct AuthRequest {
+    pub account_id: str
+    pub cents: i64
+}
+
+@derive(Eq, Show, temporal.Data)
+priv struct AuthReceipt {
+    pub auth_id: str
+    pub approved: bool
+}
+
+@derive(Eq, Show, temporal.Data)
+priv struct SettleRequest {
+    pub auth_id: str
+}
+
+@derive(Eq, Show, temporal.Data)
+priv struct SettleReceipt {
+    pub settlement_id: str
+}
+
+@derive(temporal.NexusService)
+priv service Payments {
+    fn authorize(req: AuthRequest) -> AuthReceipt fails { HandlerError }
+    fn settle(req: SettleRequest) -> OperationOutcome<SettleReceipt> fails { HandlerError, temporal.Failure }
+}
+
+priv layer PaymentsLive: Payments needs { Context } {
+    fn authorize(req: AuthRequest) -> AuthReceipt fails { HandlerError } {
+        if req.cents <= 0 {
+            fail HandlerError.bad_request("cents must be positive")
+        }
+        AuthReceipt { auth_id: "auth-${req.account_id}", approved: true }
+    }
+
+    fn settle(
+        req: SettleRequest,
+    ) -> OperationOutcome<SettleReceipt> fails { HandlerError, temporal.Failure } {
+        let wf_ref = temporal.WorkflowRef.new<SettleRequest, SettleReceipt>("SettlementWorkflow")
+        start_workflow_run(
+            wf_ref,
+            req.clone(),
+            temporal.StartWorkflowOptions.new("settle-${req.auth_id}", "payments-tq"),
+        )?
+    }
+}
+
+@derive(temporal.NexusService)
+priv service Refunds {
+    fn ping() -> str
+}
+
+priv layer RefundsLive: Refunds {
+    fn ping() -> str {
+        "pong"
+    }
+}
+
+priv fn nx_init_activation(
+    run_id: str,
+    workflow_type: str,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: 1_000,
+        is_replaying: false,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: workflow_type.clone(),
+                workflow_id: "wf-${run_id}",
+                arguments: [],
+                randomness_seed: 77,
+                headers: Map.new(),
+                namespace_name: "default",
+                task_queue: "nexus-tests",
+            },
+        ],
+    }
+}
+
+priv fn nx_activation(
+    run_id: str,
+    timestamp_ms: u64,
+    move jobs: Vec<temporal.activation.ActivationJob>,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying: false,
+        jobs: move jobs,
+    }
+}
+
+priv fn nx_commands(
+    completion: temporal.activation.WorkflowActivationCompletion,
+) -> Vec<temporal.activation.WorkflowCommand> {
+    match completion {
+        .Successful { commands, .. } => commands.clone(),
+        .Failed { .. } => {
+            assert false
+            []
+        },
+    }
+}
+
+priv fn nx_fail_outcome(move err: temporal.Failure) -> temporal.workflow.Outcome {
+    temporal.workflow.Outcome.Failed { failure: move err }
+}
+
+// ============================================================================
+// 1. `@derive(temporal.NexusService)` Zero-`.defs()`, Stacked Dispatch & HandlerError
+// ============================================================================
+
+test "temporal_nexus derive NexusService zero-defs sync workflow-run stacked dispatch and HandlerError" {
+    // Emitted const `PaymentsNexus` has typed OperationRef<Req, Resp> unwrapping OperationOutcome!
+    assert PaymentsNexus.authorize.service_name == "Payments"
+    assert PaymentsNexus.authorize.operation_name == "authorize"
+    assert PaymentsNexus.settle.service_name == "Payments"
+    assert PaymentsNexus.settle.operation_name == "settle"
+    assert RefundsNexus.ping.service_name == "Refunds"
+    assert RefundsNexus.ping.operation_name == "ping"
+
+    // HandlerError retryability per Nexus RPC spec.
+    assert !HandlerError.bad_request("bad").is_retryable()
+    assert !HandlerError.not_found("missing").is_retryable()
+    assert !HandlerError.not_implemented("todo").is_retryable()
+    assert HandlerError.internal("oops").is_retryable()
+    assert HandlerError.unavailable("down").is_retryable()
+    assert HandlerError.retryable(.BadRequest, "override").is_retryable()
+    assert !HandlerError.non_retryable(.Internal, "override").is_retryable()
+
+    let context = OperationContext {
+        endpoint: "payments-endpoint",
+        namespace_name: "default",
+        task_queue: "payments-tq",
+        service: "Payments",
+        operation: "settle",
+        request_id: "req-42",
+        headers: Map.new(),
+        callback_url: "https://temporal.internal/nexus/cb",
+        callback_headers: Map.new(),
+        links: [Link { url: "temporal:///wf/caller", link_type: "temporal.api.common.v1.Link" }],
+    }
+
+    provide {
+        Context.Static(context, false),
+        Dispatch.Empty,
+        PaymentsLive,
+        Payments.NexusDispatch,
+        RefundsLive,
+        Refunds.NexusDispatch,
+    } {
+        // Sync operation via Payments.NexusDispatch.
+        let auth_out = Dispatch.dispatch_start(
+            "Payments",
+            "authorize",
+            temporal.Data.to_payload_value<AuthRequest>(AuthRequest {
+                account_id: "acct-7",
+                cents: 1500,
+            }),
+        )?
+        match move auth_out {
+            .Sync { value, .. } => {
+                let receipt = temporal.Data.from_payload_value<AuthReceipt>(value)?
+                assert receipt == AuthReceipt { auth_id: "auth-acct-7", approved: true }
+            }
+            _ => assert false,
+        }
+
+        // HandlerError propagated cleanly on invalid input.
+        let bad_auth: Option<DispatchOutcome> = try Dispatch.dispatch_start(
+            "Payments",
+            "authorize",
+            temporal.Data.to_payload_value<AuthRequest>(AuthRequest {
+                account_id: "acct-7",
+                cents: -5,
+            }),
+        )
+        assert bad_auth.is_none()
+
+        // Workflow-run operation via start_workflow_run -> DispatchOutcome.Async with canonical token!
+        let expected_token = WorkflowOperationToken.new("default", "settle-auth-acct-7").encode()?
+        let settle_out = Dispatch.dispatch_start(
+            "Payments",
+            "settle",
+            temporal.Data.to_payload_value<SettleRequest>(SettleRequest { auth_id: "auth-acct-7" }),
+        )?
+        match move settle_out {
+            .Async { token, .. } => assert token == expected_token,
+            _ => assert false,
+        }
+
+        // Second stacked NexusService (`Refunds`) dispatches through the same stack!
+        let ping_out = Dispatch.dispatch_start("Refunds", "ping", .Null)?
+        match move ping_out {
+            .Sync { value, .. } => assert temporal.Data.from_payload_value<str>(value)? == "pong",
+            _ => assert false,
+        }
+
+        // Cancel dispatch succeeds for known async operation, rejects sync-only and unknown.
+        Dispatch.dispatch_cancel("Payments", "settle", expected_token)?
+        let sync_cancel: Option<()> = try Dispatch.dispatch_cancel("Payments", "authorize", expected_token)
+        assert sync_cancel.is_none()
+        let unknown_cancel: Option<()> = try Dispatch.dispatch_cancel("Unknown", "op", expected_token)
+        assert unknown_cancel.is_none()
+    }
+}
+
+// ============================================================================
+// 1b. Canonical `WorkflowOperationToken` Codec & Outcome Helpers Conformance
+// ============================================================================
+
+priv fn encode_raw_base64url(json: str) -> str {
+    let raw = std.bytes.of_str(json)
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+@tag("conformance")
+test "nexus18_workflow_handler_identity_start_token_codec_and_cross_sdk_fixtures" {
+    // 1. Canonical encoding is unpadded base64url JSON with t=1, ns, wid and NO run ID or v.
+    let token = WorkflowOperationToken.new("default", "order-42").encode()?
+    assert !token.contains("=")
+    assert !token.contains("+")
+    assert !token.contains("/")
+    let decoded_bytes = std.enc.base64_decode_vec_with(
+        std.bytes.of_str(token).view_of(),
+        .UrlNoPad,
+        .Strict,
+    )?
+    let decoded_json = std.text.from_utf8(decoded_bytes)?
+    assert decoded_json == "{\"t\":1,\"ns\":\"default\",\"wid\":\"order-42\"}"
+    assert WorkflowOperationToken.decode(token)? == WorkflowOperationToken.new("default", "order-42")
+
+    // 2. Round-trip escaped characters, Unicode, and slash-containing IDs.
+    let special_cases: Vec<(str, str)> = [
+        ("team/prod", "orders/2026/ord-42"),
+        ("ns\"quote\\slash", "wf/line\n\t\"escaped\"\\end"),
+        ("ns-日本語", "wf-🚀-café/1"),
+    ]
+    for pair in special_cases {
+        let (ns, wid) = pair
+        let tok = WorkflowOperationToken.new(ns, wid).encode()?
+        assert !tok.contains("=")
+        let round = WorkflowOperationToken.decode(tok)?
+        assert round == WorkflowOperationToken.new(ns, wid)
+    }
+
+    // 3. Cross-SDK fixtures: omitted t, absent or zero v, and padded base64url.
+    // Python and escaped .NET fixtures from sdk-rust's Nexus operation token tests.
+    let python = "eyJ0IjoxLCJucyI6ImRlZmF1bHQiLCJ3aWQiOiJteS13ZiJ9"
+    assert WorkflowOperationToken.decode(python)? == WorkflowOperationToken.new("default", "my-wf")
+    let escaped_id = "eyJucyI6Im5zL3dpdGhcdTAwMkJzcGVjaWFsIiwid2lkIjoid2Y_aWQ9MVx1MDAyNmZvbz1iYXIiLCJ0IjoxfQ"
+    assert WorkflowOperationToken.decode(escaped_id)? == WorkflowOperationToken.new("ns/with+special", "wf?id=1&foo=bar")
+    let omitted_t = encode_raw_base64url("{\"ns\":\"billing\",\"wid\":\"inv/1\"}")
+    assert WorkflowOperationToken.decode(omitted_t)? == WorkflowOperationToken.new("billing", "inv/1")
+
+    let zero_v_no_t = encode_raw_base64url("{\"ns\":\"billing\",\"wid\":\"inv/2\",\"v\":0}")
+    assert WorkflowOperationToken.decode(zero_v_no_t)? == WorkflowOperationToken.new("billing", "inv/2")
+
+    let explicit_t_zero_v = encode_raw_base64url("{\"t\":1,\"ns\":\"billing\",\"wid\":\"inv/3\",\"v\":0}")
+    assert WorkflowOperationToken.decode(explicit_t_zero_v)? == WorkflowOperationToken.new("billing", "inv/3")
+
+    let padded_raw = std.bytes.of_str("{\"t\":1,\"ns\":\"a\",\"wid\":\"b\"}")
+    let padded_tok = std.enc.base64_str(padded_raw.view_of(), .Url)
+    assert padded_tok.contains("=")
+    assert WorkflowOperationToken.decode(padded_tok)? == WorkflowOperationToken.new("a", "b")
+
+    // Escapes are decoded before comparing names. Unknown extensions are ignored.
+    let escaped = encode_raw_base64url(r#"{"\u006es":"billing","w\u0069d":"inv/4","extra":{"wid":"other"}}"#)
+    assert WorkflowOperationToken.decode(escaped)? == WorkflowOperationToken.new("billing", "inv/4")
+
+    // 4. Reject malformed envelopes, legacy wf: strings, missing/empty identities, wrong types, unsupported t or v.
+    let bad_tokens: Vec<str> = [
+        "",
+        "wf:order-42",
+        "wf:order-42/run-1",
+        "!!!not-base64!!!",
+        "a",
+        "${padded_tok}=",
+        "e30===",
+        "e3=0",
+        encode_raw_base64url(r#"{"ns":"a","ns":"b","wid":"w"}"#),
+        encode_raw_base64url(r#"{"ns":"a","wid":"w","wid":"x"}"#),
+        encode_raw_base64url(r#"{"ns":"a","wid":"w","t":1,"t":1}"#),
+        encode_raw_base64url(r#"{"ns":"a","wid":"w","v":0,"v":0}"#),
+        encode_raw_base64url(r#"{"ns":"a","n\u0073":"a","wid":"w"}"#),
+        encode_raw_base64url(r#"{"ns":"a","wid":"w","\u0077id":"w"}"#),
+        encode_raw_base64url(r#"{"ns":"a","wid":"w","t":2,"\u0074":1}"#),
+        encode_raw_base64url(r#"{"ns":"a","wid":"w","v":1,"\u0076":0}"#),
+        encode_raw_base64url("{not json"),
+        encode_raw_base64url("[]"),
+        encode_raw_base64url("\"plain\""),
+        encode_raw_base64url("42"),
+        encode_raw_base64url("{\"t\":1,\"wid\":\"order-1\"}"),
+        encode_raw_base64url("{\"t\":1,\"ns\":\"\",\"wid\":\"order-1\"}"),
+        encode_raw_base64url("{\"t\":1,\"ns\":\"default\"}"),
+        encode_raw_base64url("{\"t\":1,\"ns\":\"default\",\"wid\":\"\"}"),
+        encode_raw_base64url("{\"t\":1,\"ns\":123,\"wid\":\"order-1\"}"),
+        encode_raw_base64url("{\"t\":1,\"ns\":\"default\",\"wid\":true}"),
+        encode_raw_base64url("{\"t\":\"1\",\"ns\":\"default\",\"wid\":\"order-1\"}"),
+        encode_raw_base64url("{\"t\":true,\"ns\":\"default\",\"wid\":\"order-1\"}"),
+        encode_raw_base64url("{\"t\":1.5,\"ns\":\"default\",\"wid\":\"order-1\"}"),
+        encode_raw_base64url("{\"t\":0,\"ns\":\"default\",\"wid\":\"order-1\"}"),
+        encode_raw_base64url("{\"t\":2,\"ns\":\"default\",\"wid\":\"order-1\"}"),
+        encode_raw_base64url("{\"t\":-1,\"ns\":\"default\",\"wid\":\"order-1\"}"),
+        encode_raw_base64url("{\"t\":1,\"ns\":\"default\",\"wid\":\"order-1\",\"v\":\"0\"}"),
+        encode_raw_base64url("{\"t\":1,\"ns\":\"default\",\"wid\":\"order-1\",\"v\":null}"),
+        encode_raw_base64url("{\"t\":1,\"ns\":\"default\",\"wid\":\"order-1\",\"v\":1}"),
+        encode_raw_base64url("{\"t\":1,\"ns\":\"default\",\"wid\":\"order-1\",\"v\":-1}"),
+    ]
+    for bad in bad_tokens {
+        let res: Result<WorkflowOperationToken, HandlerError> = try {
+            WorkflowOperationToken.decode(bad)?
+        }
+        assert res is .Err(HandlerError { error_type: .BadRequest, .. })
+    }
+
+    // Encode rejects empty namespace_name or workflow_id.
+    let empty_ns: Result<str, HandlerError> = try { WorkflowOperationToken.new("", "w").encode()? }
+    assert empty_ns is .Err(HandlerError { error_type: .BadRequest, .. })
+    let empty_wid: Result<str, HandlerError> = try { WorkflowOperationToken.new("ns", "").encode()? }
+    assert empty_wid is .Err(HandlerError { error_type: .BadRequest, .. })
+
+    // 5. complete_sync_operation starts no workflow; start_workflow_operation shares typed path with start_workflow_run.
+    let sync_out = complete_sync_operation(SettleReceipt { settlement_id: "sync-1" })
+    assert sync_out == .Sync { value: SettleReceipt { settlement_id: "sync-1" } }
+
+    let context = OperationContext {
+        endpoint: "payments-endpoint",
+        namespace_name: "prod-ns",
+        task_queue: "default-tq",
+        service: "Payments",
+        operation: "settle",
+        request_id: "req-99",
+        headers: Map.new(),
+        callback_url: "https://temporal.internal/cb",
+        callback_headers: Map.new(),
+    }
+    provide { Context.Static(context, false) } {
+        let wf_ref = temporal.WorkflowRef.new<SettleRequest, SettleReceipt>("SettlementWorkflow")
+        let out_a = start_workflow_operation(
+            wf_ref,
+            SettleRequest { auth_id: "a1" },
+            temporal.StartWorkflowOptions.new("wf-shared-1", ""),
+        )?
+        let out_b = start_workflow_run(
+            wf_ref,
+            SettleRequest { auth_id: "a1" },
+            temporal.StartWorkflowOptions.new("wf-shared-1", ""),
+        )?
+        assert out_a == out_b
+        let expected = WorkflowOperationToken.new("prod-ns", "wf-shared-1").encode()?
+        match move out_a {
+            .WorkflowRun { token, .. } => assert token == expected,
+            _ => assert false,
+        }
+    }
+}
+
+// ============================================================================
+// 2. `coresdk.nexus` & Workflow Nexus Protobuf3 Wire Codecs Round-Trip
+// ============================================================================
+
+test "temporal_nexus coresdk.nexus task completion and workflow activation command wire codecs round-trip" {
+    let hdrs: Map<str, str> = Map.new()
+    hdrs.insert("x-trace", "abc")
+    let cb_hdrs: Map<str, str> = Map.new()
+    cb_hdrs.insert("cb-auth", "tok")
+    let start_task = temporal.proto.NexusTask {
+        variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+            task_token: [1u8, 2u8, 3u8],
+            request: .Some(temporal.proto.NexusRequest {
+                header: move hdrs,
+                scheduled_time: .Some(temporal.proto.Timestamp { seconds: 1_700_000_000, nanos: 0 }),
+                endpoint: "payments-ep",
+                variant: .Some(.StartOperation(temporal.proto.NexusStartOperationRequest {
+                    service: "Payments",
+                    operation: "authorize",
+                    request_id: "req-1",
+                    callback: "https://cb.local/1",
+                    payload: .Some(temporal.Payload.from_json("payload-1")),
+                    callback_header: move cb_hdrs,
+                    links: [Link { url: "temporal:///wf/1", link_type: "wf" }],
+                })),
+            }),
+            poller_group_id: "pg-1",
+        })),
+        request_deadline: .Some(temporal.proto.Timestamp { seconds: 1_700_000_060, nanos: 0 }),
+        endpoint: "payments-ep",
+    }
+    let start_bytes = temporal.proto.encode_nexus_task(start_task)
+    assert temporal.proto.decode_nexus_task(start_bytes.view_of())? == start_task
+
+    let cancel_task = temporal.proto.NexusTask {
+        variant: .Some(.CancelTask(temporal.proto.CancelNexusTask {
+            task_token: [9u8, 8u8],
+            reason: .WorkerShutdown,
+        })),
+    }
+    let cancel_bytes = temporal.proto.encode_nexus_task(cancel_task)
+    assert temporal.proto.decode_nexus_task(cancel_bytes.view_of())? == cancel_task
+
+    // NexusTaskCompletion: Sync, Async, HandlerError, AckCancel, Failure.
+    let comp_sync = temporal.proto.NexusTaskCompletion {
+        task_token: [1u8, 2u8],
+        status: .Some(.Completed(.StartOperation(.SyncSuccess {
+            payload: .Some(temporal.Payload.from_json("ok")),
+            links: [Link { url: "temporal:///wf/2", link_type: "wf" }],
+        }))),
+    }
+    assert temporal.proto.decode_nexus_task_completion(
+        temporal.proto.encode_nexus_task_completion(comp_sync).view_of(),
+    )? == comp_sync
+
+    let comp_async = temporal.proto.NexusTaskCompletion {
+        task_token: [3u8, 4u8],
+        status: .Some(.Completed(.StartOperation(.AsyncSuccess {
+            operation_token: "op-tok-99",
+            links: [],
+        }))),
+    }
+    assert temporal.proto.decode_nexus_task_completion(
+        temporal.proto.encode_nexus_task_completion(comp_async).view_of(),
+    )? == comp_async
+
+    let comp_err = temporal.proto.NexusTaskCompletion {
+        task_token: [5u8],
+        status: .Some(.Error(HandlerError.retryable(.Unavailable, "retry later"))),
+    }
+    assert temporal.proto.decode_nexus_task_completion(
+        temporal.proto.encode_nexus_task_completion(comp_err).view_of(),
+    )? == comp_err
+
+    let comp_ack = temporal.proto.NexusTaskCompletion {
+        task_token: [6u8],
+        status: .Some(.AckCancel),
+    }
+    assert temporal.proto.decode_nexus_task_completion(
+        temporal.proto.encode_nexus_task_completion(comp_ack).view_of(),
+    )? == comp_ack
+
+    // WorkflowActivation & WorkflowActivationCompletion Nexus jobs/commands wire round-trip.
+    let wf_act = temporal.activation.WorkflowActivation {
+        run_id: "nx-wire-1",
+        timestamp_ms: 5_000,
+        is_replaying: false,
+        jobs: [
+            .ResolveNexusOperationStart { seq: 1, status: .OperationToken { token: "tok-1" } },
+            .ResolveNexusOperationStart { seq: 2, status: .StartedSync },
+            .ResolveNexusOperation { seq: 1, result: .Completed { result: temporal.Payload.from_json("done") } },
+        ],
+    }
+    let wf_act_bytes = temporal.proto.encode_workflow_activation(wf_act)
+    assert temporal.proto.decode_workflow_activation(wf_act_bytes.view_of())? == wf_act
+
+    let nx_hdrs: Map<str, str> = Map.new()
+    nx_hdrs.insert("x-k", "v")
+    let wf_comp = temporal.activation.WorkflowActivationCompletion.Successful {
+        run_id: "nx-wire-1",
+        commands: [
+            .ScheduleNexusOperation {
+                seq: 1,
+                endpoint: "payments-ep",
+                service: "Payments",
+                operation: "settle",
+                input: temporal.Payload.from_json("in"),
+                schedule_to_close_timeout_ms: 30_000,
+                nexus_header: move nx_hdrs,
+                cancellation_type: .WaitCancellationRequested,
+            },
+            .RequestCancelNexusOperation { seq: 1 },
+        ],
+    }
+    let wf_comp_bytes = temporal.proto.encode_workflow_activation_completion(wf_comp)
+    assert temporal.proto.decode_workflow_activation_completion(wf_comp_bytes.view_of())? == wf_comp
+}
+
+// ============================================================================
+// 3. Multi-Activation Workflow Engine: 2-Phase NexusClient + join2 & select2
+// ============================================================================
+
+test "temporal_nexus workflow 2-phase NexusClient start_operation execute_operation join2 and select2" {
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move engine)
+        defer temporal.workflow.release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer temporal.workflow.CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome: temporal.workflow.Outcome = provide {
+                            temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                            temporal.workflow.View.Live(move view_state),
+                        } {
+                            try {
+                                let payments = temporal.workflow.create_nexus_client("payments-endpoint")
+                                // Op 1 (async): start_operation -> Phase 1 populates operation_token!
+                                let h1 = payments.start_operation(
+                                    PaymentsNexus.settle,
+                                    SettleRequest { auth_id: "a-1" },
+                                    temporal.workflow.NexusOperationOptions {
+                                        schedule_to_close_timeout: std.time.seconds(30),
+                                    },
+                                )?
+                                assert h1.operation_token() == .Some("tok-settle-1")
+                                assert !h1.is_ready()
+
+                                // Op 2 (sync): start_operation -> Phase 1 StartedSync (token is .None).
+                                let h2 = payments.start_operation(
+                                    PaymentsNexus.authorize,
+                                    AuthRequest { account_id: "acct-2", cents: 500 },
+                                )?
+                                assert h2.operation_token() == .None
+
+                                // Combine both NexusOperationHandles with deterministic join2!
+                                let (r1, r2) = temporal.workflow.join2(h1, h2)?
+                                assert h1.is_ready()
+                                assert h2.is_ready()
+                                temporal.workflow.Outcome.completed("${r1.settlement_id}:${r2.auth_id}")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    nx_fail_outcome(temporal.Failure {
+                                        message: move message,
+                                        source: move source,
+                                        stack_trace: move stack_trace,
+                                        encoded_attributes: move encoded_attributes,
+                                        cause: move cause,
+                                        info: move info,
+                                    }),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            // Turn 1: emits ScheduleNexusOperation(seq=1, Payments/settle).
+            let c1 = nx_commands(engine.activate(nx_init_activation("nx-2p", "OrderWf")))
+            assert c1.len() == 1
+            assert c1[0] is .ScheduleNexusOperation {
+                seq: 1,
+                endpoint: "payments-endpoint",
+                service: "Payments",
+                operation: "settle",
+                schedule_to_close_timeout_ms: 30_000,
+                ..
+            }
+
+            // Turn 2: Phase 1 ResolveNexusOperationStart(seq=1, OperationToken) -> starts Op 2!
+            let c2 = nx_commands(engine.activate(nx_activation(
+                "nx-2p",
+                2_000,
+                [.ResolveNexusOperationStart {
+                    seq: 1,
+                    status: .OperationToken { token: "tok-settle-1" },
+                }],
+            )))
+            assert c2.len() == 1
+            assert c2[0] is .ScheduleNexusOperation {
+                seq: 2,
+                endpoint: "payments-endpoint",
+                service: "Payments",
+                operation: "authorize",
+                ..
+            }
+
+            // Turn 3: Phase 1 StartedSync + Phase 2 Completed for both -> workflow completes!
+            let p1 = temporal.DataConverter.default().to_payload(
+                .Unspecified,
+                SettleReceipt { settlement_id: "stl-1" },
+            )?
+            let p2 = temporal.DataConverter.default().to_payload(
+                .Unspecified,
+                AuthReceipt { auth_id: "auth-2", approved: true },
+            )?
+            let c3 = nx_commands(engine.activate(nx_activation(
+                "nx-2p",
+                3_000,
+                [
+                    .ResolveNexusOperationStart { seq: 2, status: .StartedSync },
+                    .ResolveNexusOperation { seq: 2, result: .Completed { result: move p2 } },
+                    .ResolveNexusOperation { seq: 1, result: .Completed { result: move p1 } },
+                ],
+            )))
+            assert engine.is_finished()
+            assert c3.len() == 1
+            match c3[0] {
+                .CompleteWorkflowExecution { result } => {
+                    let decoded = temporal.DataConverter.default().from_payload<str>(
+                        .Unspecified,
+                        result.clone(),
+                    )?
+                    assert decoded == "stl-1:auth-2"
+                }
+                _ => assert false,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. All 4 `NexusOperationCancellationType` Modes + `with_cancel_scope`
+// ============================================================================
+
+test "temporal_nexus workflow cancellation honors Abandon TryCancel WaitCancellationRequested and WaitCancellationCompleted" {
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move engine)
+        defer temporal.workflow.release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer temporal.workflow.CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome: temporal.workflow.Outcome = provide {
+                            temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                            temporal.workflow.View.Live(move view_state),
+                        } {
+                            try {
+                                let payments = temporal.workflow.create_nexus_client("payments-endpoint")
+
+                                // 1. Abandon: cancel resolves locally immediately without RequestCancel command!
+                                let h_ab = payments.start_operation(
+                                    PaymentsNexus.settle,
+                                    SettleRequest { auth_id: "ab" },
+                                    temporal.workflow.NexusOperationOptions {
+                                        cancellation_type: .Abandon,
+                                    },
+                                )?
+                                h_ab.cancel()
+                                assert h_ab.is_ready()
+
+                                // 2. TryCancel: emits RequestCancelNexusOperation AND resolves locally immediately!
+                                let h_try = payments.start_operation(
+                                    PaymentsNexus.settle,
+                                    SettleRequest { auth_id: "try" },
+                                    temporal.workflow.NexusOperationOptions {
+                                        cancellation_type: .TryCancel,
+                                    },
+                                )?
+                                h_try.cancel()
+                                assert h_try.is_ready()
+
+                                // 3. WaitCancellationRequested: emits RequestCancelNexusOperation & waits for server!
+                                let h_wcr = payments.start_operation(
+                                    PaymentsNexus.settle,
+                                    SettleRequest { auth_id: "wcr" },
+                                    temporal.workflow.NexusOperationOptions {
+                                        cancellation_type: .WaitCancellationRequested,
+                                    },
+                                )?
+                                h_wcr.cancel()
+                                assert !h_wcr.is_ready()
+                                let wcr_canceled = try {
+                                    let _ = h_wcr.result()?
+                                    false
+                                } catch {
+                                    temporal.Failure { info: .Canceled { .. }, .. } => true,
+                                    _ => ?,
+                                }
+                                assert wcr_canceled
+
+                                // 4. WaitCancellationCompleted via lexical with_cancel_scope!
+                                let wcc_res: Result<bool, str> = temporal.workflow.with_cancel_scope { scope =>
+                                    try {
+                                        let h_wcc = payments.start_operation(
+                                            PaymentsNexus.settle,
+                                            SettleRequest { auth_id: "wcc" },
+                                            temporal.workflow.NexusOperationOptions {
+                                                cancellation_type: .WaitCancellationCompleted,
+                                            },
+                                        )?
+                                        scope.cancel()
+                                        assert !h_wcc.is_ready()
+                                        let _ = h_wcc.result()?
+                                        .Ok(false)
+                                    } catch {
+                                        temporal.Failure { info: .Canceled { .. }, .. } => .Ok(true),
+                                        _ => .Err("unexpected failure in wcc scope"),
+                                    }
+                                }
+                                assert wcc_res == .Ok(true)
+                                temporal.workflow.Outcome.completed("all-4-cancel-modes-ok")
+                            } catch {
+                                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    nx_fail_outcome(temporal.Failure {
+                                        message: move message,
+                                        source: move source,
+                                        stack_trace: move stack_trace,
+                                        encoded_attributes: move encoded_attributes,
+                                        cause: move cause,
+                                        info: move info,
+                                    }),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            // Turn 1: schedules seq=1 (Abandon).
+            let c1 = nx_commands(engine.activate(nx_init_activation("nx-cancel", "CancelWf")))
+            assert c1.len() == 1
+            assert c1[0] is .ScheduleNexusOperation { seq: 1, cancellation_type: .Abandon, .. }
+
+            // Turn 2: ResolveStart(seq=1) -> Abandon cancel emits NO RequestCancel -> schedules seq=2 (TryCancel)!
+            let c2 = nx_commands(engine.activate(nx_activation(
+                "nx-cancel",
+                2_000,
+                [.ResolveNexusOperationStart { seq: 1, status: .OperationToken { token: "t1" } }],
+            )))
+            assert c2.len() == 1
+            assert c2[0] is .ScheduleNexusOperation { seq: 2, cancellation_type: .TryCancel, .. }
+
+            // Turn 3: ResolveStart(seq=2) -> TryCancel emits RequestCancel(seq=2) AND schedules seq=3 (WaitCancellationRequested)!
+            let c3 = nx_commands(engine.activate(nx_activation(
+                "nx-cancel",
+                3_000,
+                [.ResolveNexusOperationStart { seq: 2, status: .OperationToken { token: "t2" } }],
+            )))
+            assert c3.len() == 2
+            assert c3[0] is .RequestCancelNexusOperation { seq: 2 }
+            assert c3[1] is .ScheduleNexusOperation { seq: 3, cancellation_type: .WaitCancellationRequested, .. }
+
+            // Turn 4: ResolveStart(seq=3) -> emits RequestCancel(seq=3) and parks waiting for server resolution!
+            let c4 = nx_commands(engine.activate(nx_activation(
+                "nx-cancel",
+                4_000,
+                [.ResolveNexusOperationStart { seq: 3, status: .OperationToken { token: "t3" } }],
+            )))
+            assert c4.len() == 1
+            assert c4[0] is .RequestCancelNexusOperation { seq: 3 }
+
+            // Turn 5: ResolveNexusOperation(seq=3, Cancelled) -> schedules seq=4 (WaitCancellationCompleted)!
+            let c5 = nx_commands(engine.activate(nx_activation(
+                "nx-cancel",
+                5_000,
+                [.ResolveNexusOperation {
+                    seq: 3,
+                    result: .Cancelled { failure: temporal.Failure.canceled("server acked") },
+                }],
+            )))
+            assert c5.len() == 1
+            assert c5[0] is .ScheduleNexusOperation { seq: 4, cancellation_type: .WaitCancellationCompleted, .. }
+
+            // Turn 6: ResolveStart(seq=4) -> scope.cancel() emits RequestCancel(seq=4) and parks!
+            let c6 = nx_commands(engine.activate(nx_activation(
+                "nx-cancel",
+                6_000,
+                [.ResolveNexusOperationStart { seq: 4, status: .OperationToken { token: "t4" } }],
+            )))
+            assert c6.len() == 1
+            assert c6[0] is .RequestCancelNexusOperation { seq: 4 }
+
+            // Turn 7: ResolveNexusOperation(seq=4, Cancelled) -> completes workflow!
+            let c7 = nx_commands(engine.activate(nx_activation(
+                "nx-cancel",
+                7_000,
+                [.ResolveNexusOperation {
+                    seq: 4,
+                    result: .Cancelled { failure: temporal.Failure.canceled("wcc completed") },
+                }],
+            )))
+            assert engine.is_finished()
+            assert c7.len() == 1
+            assert c7[0] is .CompleteWorkflowExecution { .. }
+        }
+    }
+}

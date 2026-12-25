@@ -1,0 +1,371 @@
+/// Client tests for Standalone Nexus Operations (`start_nexus_operation`,
+/// `execute_nexus_operation`, `get_nexus_operation_handle`, `result`,
+/// `operation_token`, `describe`) using scripted `Core.Memory` RPCs.
+namespace temporal
+
+@derive(Data, Eq, Show)
+priv struct StandaloneChargeReq {
+    pub account_id: str
+    pub cents: u64
+}
+
+@derive(Data, Eq, Show)
+priv struct StandaloneChargeResp {
+    pub receipt_id: str
+}
+
+test "standalone nexus start, poll intermediate stage, typed result, and droppable handle with defer Client.close" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(
+        .Workflow,
+        "StartNexusOperationExecution",
+        temporal.proto.encode_start_nexus_operation_execution_response(
+            temporal.proto.StartNexusOperationExecutionResponse {
+                run_id: "nexus-run-1",
+                started: true,
+            },
+        ),
+    )
+    // Poll 1: intermediate Started stage (should loop).
+    control.script_rpc_response(
+        .Workflow,
+        "PollNexusOperationExecution",
+        temporal.proto.encode_poll_nexus_operation_execution_response(
+            temporal.proto.PollNexusOperationExecutionResponse {
+                run_id: "nexus-run-1",
+                wait_stage: .Started,
+                operation_token: "tok-async-1",
+            },
+        ),
+    )
+    // Poll 2: terminal Closed with typed JSON payload.
+    let resp_payload = Payload.json_raw("{\"receipt_id\":\"rcpt-42\"}")
+    control.script_rpc_response(
+        .Workflow,
+        "PollNexusOperationExecution",
+        temporal.proto.encode_poll_nexus_operation_execution_response(
+            temporal.proto.PollNexusOperationExecutionResponse {
+                run_id: "nexus-run-1",
+                wait_stage: .Closed,
+                operation_token: "tok-async-1",
+                outcome: .Some(.Result { payload: move resp_payload }),
+            },
+        ),
+    )
+
+    let charge_op: temporal.nexus.OperationRef<StandaloneChargeReq, StandaloneChargeResp> =
+        temporal.nexus.OperationRef.new("Payments", "charge")
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233")
+                .with_namespace("billing")
+                .with_identity("sdk-test"),
+        )?
+        defer Client.close(move client)?
+
+        let handle = client.start_nexus_operation(
+            charge_op,
+            StandaloneChargeReq { account_id: "acct-7", cents: 1_500 },
+            StartNexusOperationOptions.new("op-charge-1", "payments-ep")
+                .with_schedule_to_close_timeout(std.time.seconds(30))
+                .with_header("x-tenant", "acme")
+                .with_request_id("req-charge-1"),
+        )?
+        assert handle.operation_id() == "op-charge-1"
+        assert handle.run_id() == "nexus-run-1"
+        assert handle.namespace_name() == "billing"
+
+        // Typed handle infers StandaloneChargeResp automatically.
+        let result = handle.result(client)?
+        assert result == StandaloneChargeResp { receipt_id: "rcpt-42" }
+        // Handle is a pure droppable value; dropping it before `defer Client.close(move client)?` compiles!
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 3
+    assert calls[0].rpc == "StartNexusOperationExecution"
+    assert calls[1].rpc == "PollNexusOperationExecution"
+    assert calls[2].rpc == "PollNexusOperationExecution"
+
+    let start_req = temporal.proto.decode_start_nexus_operation_execution_request(
+        calls[0].request_bytes.view_of(),
+    )?
+    assert start_req.namespace_name == "billing"
+    assert start_req.operation_id == "op-charge-1"
+    assert start_req.endpoint == "payments-ep"
+    assert start_req.service == "Payments"
+    assert start_req.operation == "charge"
+    assert start_req.request_id == "req-charge-1"
+    assert start_req.nexus_header.get_cloned("x-tenant") == .Some("acme")
+}
+
+test "standalone nexus get_nexus_operation_handle requires no initial RPC and falls back to Describe when field 6 is absent" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(
+        .Workflow,
+        "PollNexusOperationExecution",
+        temporal.proto.encode_poll_nexus_operation_execution_response(
+            temporal.proto.PollNexusOperationExecutionResponse {
+                run_id: "run-existing-9",
+                wait_stage: .Closed,
+                outcome: .Some(.Result { payload: Payload.from_json("ok-value") }),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "DescribeNexusOperationExecution",
+        temporal.proto.encode_describe_nexus_operation_execution_response(
+            NexusOperationExecutionDescription {
+                run_id: "run-existing-9",
+                info: .Some(NexusOperationExecutionInfo {
+                    operation_id: "op-existing",
+                    run_id: "run-existing-9",
+                    endpoint: "ep-fallback",
+                    service: "Svc",
+                    operation: "Op",
+                    status: .Completed,
+                }),
+            },
+        ),
+    )
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let handle = client.get_nexus_operation_handle<str>("op-existing")?
+        assert control.recorded_rpc_calls().is_empty()
+        assert handle.operation_id() == "op-existing"
+        assert handle.run_id().is_empty()
+
+        let value = handle.result(client)?
+        assert value == "ok-value"
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 2
+    assert calls[0].rpc == "PollNexusOperationExecution"
+    assert calls[1].rpc == "DescribeNexusOperationExecution"
+}
+
+test "standalone nexus rejects mismatched run_id, malformed closed poll, and invalid options, and maps Failure outcomes" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    // 1. Mismatched run_id on Poll.
+    control.script_rpc_response(
+        .Workflow,
+        "PollNexusOperationExecution",
+        temporal.proto.encode_poll_nexus_operation_execution_response(
+            temporal.proto.PollNexusOperationExecutionResponse {
+                run_id: "run-wrong",
+                wait_stage: .Closed,
+                outcome: .Some(.Result { payload: Payload.from_json("x") }),
+            },
+        ),
+    )
+    // 2. Closed without outcome.
+    control.script_rpc_response(
+        .Workflow,
+        "PollNexusOperationExecution",
+        temporal.proto.encode_poll_nexus_operation_execution_response(
+            temporal.proto.PollNexusOperationExecutionResponse {
+                run_id: "run-1",
+                wait_stage: .Closed,
+                outcome: .None,
+            },
+        ),
+    )
+    // 3. Failure outcome.
+    control.script_rpc_response(
+        .Workflow,
+        "PollNexusOperationExecution",
+        temporal.proto.encode_poll_nexus_operation_execution_response(
+            temporal.proto.PollNexusOperationExecutionResponse {
+                run_id: "run-1",
+                wait_stage: .Closed,
+                outcome: .Some(.Failure {
+                    failure: Failure.non_retryable("op failed", "OpFailed"),
+                }),
+                propagated_context: .Some(PropagatedNexusSerializationContext {
+                    endpoint: "ep",
+                    service: "Svc",
+                    operation: "Op",
+                }),
+            },
+        ),
+    )
+    // 4. operation_token poll returning Started with token.
+    control.script_rpc_response(
+        .Workflow,
+        "PollNexusOperationExecution",
+        temporal.proto.encode_poll_nexus_operation_execution_response(
+            temporal.proto.PollNexusOperationExecutionResponse {
+                run_id: "run-1",
+                wait_stage: .Started,
+                operation_token: "tok-999",
+            },
+        ),
+    )
+
+    let op_ref: temporal.nexus.OperationRef<str, str> = temporal.nexus.OperationRef.new("Svc", "Op")
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        // Invalid options rejected client-side before any RPC.
+        let bad_id = try client.start_nexus_operation(
+            op_ref,
+            "in",
+            StartNexusOperationOptions.new("", "ep"),
+        )
+        assert bad_id is .Err(ClientError.InvalidConfig { .. })
+
+        let bad_ep = try client.start_nexus_operation(
+            op_ref,
+            "in",
+            StartNexusOperationOptions.new("op-1", ""),
+        )
+        assert bad_ep is .Err(ClientError.InvalidConfig { .. })
+
+        let bad_get = try client.get_nexus_operation_handle<str>("")
+        assert bad_get is .Err(ClientError.InvalidConfig { .. })
+
+        let h = client.get_nexus_operation_handle<str>("op-1", "run-1")?
+
+        let mismatch_res: Option<str> = try h.result(client)
+        assert mismatch_res.is_none()
+
+        let missing_outcome: Option<str> = try h.result(client)
+        assert missing_outcome.is_none()
+
+        let failed_res: Option<str> = try h.result(client)
+        assert failed_res.is_none()
+
+        let token = h.operation_token(client)?
+        assert token == .Some("tok-999")
+    }
+}
+
+test "standalone nexus rejects empty run_id on Start/Poll, validates execute rpc_options before Start, and resolves reused target via Describe" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    // 1. Start returning empty run_id must be rejected.
+    control.script_rpc_response(
+        .Workflow,
+        "StartNexusOperationExecution",
+        temporal.proto.encode_start_nexus_operation_execution_response(
+            temporal.proto.StartNexusOperationExecutionResponse { run_id: "", started: true },
+        ),
+    )
+    // 2. Poll returning empty run_id must be rejected.
+    control.script_rpc_response(
+        .Workflow,
+        "PollNexusOperationExecution",
+        temporal.proto.encode_poll_nexus_operation_execution_response(
+            temporal.proto.PollNexusOperationExecutionResponse {
+                run_id: "",
+                wait_stage: .Closed,
+                outcome: .Some(.Result { payload: Payload.from_json("x") }),
+            },
+        ),
+    )
+    // 3. UseExisting (started == false) -> Poll omits field 6 -> must fall back to Describe using pinned run_id.
+    control.script_rpc_response(
+        .Workflow,
+        "StartNexusOperationExecution",
+        temporal.proto.encode_start_nexus_operation_execution_response(
+            temporal.proto.StartNexusOperationExecutionResponse {
+                run_id: "run-reused-7",
+                started: false,
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "PollNexusOperationExecution",
+        temporal.proto.encode_poll_nexus_operation_execution_response(
+            temporal.proto.PollNexusOperationExecutionResponse {
+                run_id: "run-reused-7",
+                wait_stage: .Closed,
+                outcome: .Some(.Result { payload: Payload.from_json("reused-ok") }),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "DescribeNexusOperationExecution",
+        temporal.proto.encode_describe_nexus_operation_execution_response(
+            NexusOperationExecutionDescription {
+                run_id: "run-reused-7",
+                info: .Some(NexusOperationExecutionInfo {
+                    operation_id: "op-reused",
+                    run_id: "run-reused-7",
+                    endpoint: "original-ep",
+                    service: "OriginalSvc",
+                    operation: "OriginalOp",
+                    status: .Completed,
+                }),
+            },
+        ),
+    )
+
+    let op_ref: temporal.nexus.OperationRef<str, str> = temporal.nexus.OperationRef.new("ReqSvc", "ReqOp")
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        // Invalid execute_nexus_operation rpc_options must fail before any Start RPC.
+        let bad_exec_rpc: Option<str> = try client.execute_nexus_operation(
+            op_ref,
+            "in",
+            StartNexusOperationOptions.new("op-bad-rpc", "ep"),
+            RpcOptions.default().with_timeout(std.time.Duration { ns: -1 }),
+        )
+        assert bad_exec_rpc.is_none()
+        assert control.recorded_rpc_calls().is_empty()
+
+        // Empty Start run_id rejected.
+        let empty_start = try client.start_nexus_operation(
+            op_ref,
+            "in",
+            StartNexusOperationOptions.new("op-empty-start", "ep"),
+        )
+        assert empty_start is .Err(ClientError.InvalidConfig { .. })
+
+        // Empty Poll run_id rejected.
+        let h_empty_poll = client.get_nexus_operation_handle<str>("op-empty-poll")?
+        let empty_poll: Option<str> = try h_empty_poll.result(client)
+        assert empty_poll.is_none()
+
+        // UseExisting with started == false must resolve original context via Describe.
+        let reused = client.start_nexus_operation(
+            op_ref,
+            "in",
+            StartNexusOperationOptions.new("op-reused", "requested-ep")
+                .with_id_conflict_policy(.UseExisting),
+        )?
+        assert reused.run_id() == "run-reused-7"
+        let val = reused.result(client)?
+        assert val == "reused-ok"
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 5
+    assert calls[2].rpc == "StartNexusOperationExecution"
+    assert calls[3].rpc == "PollNexusOperationExecution"
+    assert calls[4].rpc == "DescribeNexusOperationExecution"
+    let desc_req = temporal.proto.decode_describe_nexus_operation_execution_request(
+        calls[4].request_bytes.view_of(),
+    )?
+    assert desc_req.run_id == "run-reused-7"
+}

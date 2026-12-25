@@ -1,0 +1,267 @@
+/// Hermetic tests for optimistic concurrency conflict retry on `ScheduleHandle.update`.
+namespace temporal
+
+priv fn p3_3_describe_bytes(note: str, move conflict_token: Vec<u8>) -> Vec<u8> {
+    temporal.proto.encode_describe_schedule_response(temporal.proto.DescribeScheduleResponse {
+        schedule: .Some(temporal.proto.WireSchedule {
+            spec: .Some(ScheduleSpec {
+                intervals: [ScheduleIntervalSpec { interval: std.time.seconds(60) }],
+            }),
+            action: .Some(temporal.proto.WireScheduleAction {
+                start_workflow: .Some(temporal.proto.NewWorkflowExecutionInfo {
+                    workflow_id: "sched-wf",
+                    workflow_type: "SchedWf",
+                    task_queue: .Some(TaskQueue { name: "sched-tq", kind: .Normal }),
+                    memo: Map.new(),
+                    search_attributes: Map.new(),
+                    header: Map.new(),
+                }),
+            }),
+            state: .Some(ScheduleState { note: note.clone(), paused: false }),
+        }),
+        memo: Map.new(),
+        search_attributes: Map.new(),
+        conflict_token: move conflict_token,
+    })
+}
+
+test "p3_3 schedule retries failed precondition with fresh token" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(.Workflow, "DescribeSchedule", p3_3_describe_bytes("v1", [1u8]))
+    control.script_rpc_error(
+        .Workflow,
+        "UpdateSchedule",
+        CoreError.RpcFailed {
+            status_code: 9u32,
+            message: "conflict token mismatch",
+            details: [],
+        },
+    )
+    control.script_rpc_response(.Workflow, "DescribeSchedule", p3_3_describe_bytes("v2", [2u8]))
+    control.script_rpc_response(.Workflow, "UpdateSchedule", [])
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let handle = client.get_schedule_handle("sched-retry-1")?
+        handle.update(client, { desc =>
+            let updated = desc.schedule.clone()
+            updated.state.note = "${desc.schedule.state.note}-edited"
+            .Some(ScheduleUpdate { schedule: move updated })
+        })?
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 4
+    assert calls[0].rpc == "DescribeSchedule"
+    assert calls[1].rpc == "UpdateSchedule"
+    assert calls[2].rpc == "DescribeSchedule"
+    assert calls[3].rpc == "UpdateSchedule"
+
+    let req1 = temporal.proto.decode_update_schedule_request(calls[1].request_bytes.view_of())?
+    let req2 = temporal.proto.decode_update_schedule_request(calls[3].request_bytes.view_of())?
+    assert req1.conflict_token == [1u8]
+    assert req2.conflict_token == [2u8]
+    assert req1.schedule.get()?.state.get()?.note == "v1-edited"
+    assert req2.schedule.get()?.state.get()?.note == "v2-edited"
+}
+
+test "p3_3 schedule retry reexecutes updater" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(.Workflow, "DescribeSchedule", p3_3_describe_bytes("first", [10u8]))
+    control.script_rpc_error(
+        .Workflow,
+        "UpdateSchedule",
+        CoreError.RpcFailed { status_code: 9u32, message: "stale", details: [] },
+    )
+    control.script_rpc_response(.Workflow, "DescribeSchedule", p3_3_describe_bytes("second", [20u8]))
+    control.script_rpc_response(.Workflow, "UpdateSchedule", [])
+
+    let observed_notes: Vec<str> = []
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let handle = client.get_schedule_handle("sched-reexec")?
+        handle.update(client, { desc =>
+            observed_notes.push(desc.schedule.state.note.clone())
+            let updated = desc.schedule.clone()
+            updated.state.paused = true
+            .Some(ScheduleUpdate { schedule: move updated })
+        })?
+    }
+
+    assert observed_notes == ["first", "second"]
+}
+
+test "p3_3 schedule retry updater can abort" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(.Workflow, "DescribeSchedule", p3_3_describe_bytes("open", [1u8]))
+    control.script_rpc_error(
+        .Workflow,
+        "UpdateSchedule",
+        CoreError.RpcFailed { status_code: 9u32, message: "stale", details: [] },
+    )
+    control.script_rpc_response(.Workflow, "DescribeSchedule", p3_3_describe_bytes("already-done", [2u8]))
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let handle = client.get_schedule_handle("sched-abort")?
+        handle.update(client, { desc =>
+            if desc.schedule.state.note == "already-done" {
+                return .None
+            }
+            let updated = desc.schedule.clone()
+            updated.state.note = "already-done"
+            .Some(ScheduleUpdate { schedule: move updated })
+        })?
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 3
+    assert calls[0].rpc == "DescribeSchedule"
+    assert calls[1].rpc == "UpdateSchedule"
+    assert calls[2].rpc == "DescribeSchedule"
+}
+
+test "p3_3 schedule retry exhausted preserves server error" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    for i in 1..6 {
+        control.script_rpc_response(
+            .Workflow,
+            "DescribeSchedule",
+            p3_3_describe_bytes("v${i}", [i.to_u8()]),
+        )
+        control.script_rpc_error(
+            .Workflow,
+            "UpdateSchedule",
+            CoreError.RpcFailed {
+                status_code: 9u32,
+                message: "conflict-${i}",
+                details: [],
+            },
+        )
+    }
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let handle = client.get_schedule_handle("sched-exhaust")?
+        let res = try handle.update(client, { desc =>
+            .Some(ScheduleUpdate { schedule: desc.schedule.clone() })
+        })
+        assert match res {
+            .Err(ClientError.Core(CoreError.RpcFailed { status_code: 9u32, message, .. })) =>
+                message == "conflict-5",
+            _ => false,
+        }
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 10
+    let update_count: u64 = 0
+    for call in calls {
+        if call.rpc == "UpdateSchedule" {
+            update_count += 1
+        }
+    }
+    assert update_count == 5
+}
+
+priv fn assert_schedule_nonconflict_never_retries(code: u32) fails { ClientError } {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(.Workflow, "DescribeSchedule", p3_3_describe_bytes("v1", [1u8]))
+    control.script_rpc_error(
+        .Workflow,
+        "UpdateSchedule",
+        CoreError.RpcFailed {
+            status_code: code,
+            message: "non-conflict-${code}",
+            details: [],
+        },
+    )
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let handle = client.get_schedule_handle("sched-nonconflict-${code}")?
+        let res = try handle.update(client, { desc =>
+            .Some(ScheduleUpdate { schedule: desc.schedule.clone() })
+        })
+        assert match res {
+            .Err(ClientError.Core(CoreError.RpcFailed { status_code, .. })) =>
+                status_code == code,
+            _ => false,
+        }
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 2
+    assert calls[0].rpc == "DescribeSchedule"
+    assert calls[1].rpc == "UpdateSchedule"
+}
+
+test "p3_3 schedule nonconflict error never retries" {
+    assert_schedule_nonconflict_never_retries(3u32)?
+    assert_schedule_nonconflict_never_retries(7u32)?
+    assert_schedule_nonconflict_never_retries(14u32)?
+}
+
+test "p3_3 schedule preserves request id and rpc options" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(.Workflow, "DescribeSchedule", p3_3_describe_bytes("v1", [1u8]))
+    control.script_rpc_error(
+        .Workflow,
+        "UpdateSchedule",
+        CoreError.RpcFailed { status_code: 9u32, message: "conflict", details: [] },
+    )
+    control.script_rpc_response(.Workflow, "DescribeSchedule", p3_3_describe_bytes("v2", [2u8]))
+    control.script_rpc_response(.Workflow, "UpdateSchedule", [])
+
+    let rpc_opts = RpcOptions.default()
+        .with_header("x-tenant", "acme")
+        .with_timeout(std.time.seconds(7))
+        .with_retry(true)
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let handle = client.get_schedule_handle("sched-preserve")?
+        handle.update(
+            client,
+            { desc => .Some(ScheduleUpdate { schedule: desc.schedule.clone() }) },
+            "caller-req-42",
+            rpc_opts,
+        )?
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 4
+    for call in calls {
+        assert call.headers.get_cloned("x-tenant") == .Some("acme")
+        assert call.timeout_ms == .Some(7_000)
+        assert call.retry
+    }
+    let req1 = temporal.proto.decode_update_schedule_request(calls[1].request_bytes.view_of())?
+    let req2 = temporal.proto.decode_update_schedule_request(calls[3].request_bytes.view_of())?
+    assert req1.request_id == "caller-req-42"
+    assert req2.request_id == "caller-req-42"
+}

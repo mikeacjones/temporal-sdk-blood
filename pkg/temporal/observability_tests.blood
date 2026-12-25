@@ -1,0 +1,987 @@
+/// Hermetic tests for Temporal Metrics (`Meter`, `TelemetryConfig`, replay-quiet
+/// workflow metrics), Idiomatic Blood Interceptors (`ClientInterceptor`, `WorkflowInbound`,
+/// `ActivityDispatch` wrapping), Context Propagation (`ContextPropagator`), W3C
+/// `"_tracer-data"` Tracing (`Tracer.Memory`, replay-quiet workflow spans, end-to-end
+/// trace stitching), and Per-Header Payload Codecs (`HeaderCodec`).
+namespace temporal
+
+// ============================================================================
+// Test Stubs & Composable Wrapping Layers
+// ============================================================================
+
+priv layer StubReplayWorkflow(
+    is_replaying: bool,
+    wf_headers: Map<str, Payload>,
+): temporal.workflow.Workflow {
+    fn info() -> temporal.workflow.Info {
+        temporal.workflow.Info {
+            workflow_id: "wf-obs-1",
+            run_id: "run-obs-1",
+            workflow_type: "ObsWorkflow",
+            task_queue: "obs-tq",
+            namespace_name: "default",
+            attempt: 1,
+            is_replaying,
+            headers: wf_headers.clone(),
+            memo: Map.new(),
+            search_attributes: Map.new(),
+        }
+    }
+
+    fn now() -> std.time.Timestamp {
+        timestamp_from_ms(1_700_000_000_000)
+    }
+
+    fn sleep(_duration: std.time.Duration) fails { Failure } {}
+    fn random_u64() -> u64 { 1 }
+    fn patched(_patch_id: str) -> bool { false }
+
+    fn execute_activity_values(
+        _activity_type: str,
+        _input: Vec<PayloadValue>,
+        options: temporal.workflow.ActivityOptions,
+    ) -> PayloadValue fails { Failure, PayloadError } {
+        let count = options.headers.len().to_i64()
+        Data.to_payload_value<i64>(count)
+    }
+}
+
+priv layer TaggingClientInterceptor(
+    header_key: str,
+    header_val: str,
+): ClientInterceptor needs { ClientInterceptor } {
+    fn on_start_workflow(
+        move input: StartWorkflowInterceptInput,
+    ) -> StartWorkflowInterceptInput fails { ClientError } {
+        let next = ClientInterceptor.on_start_workflow(move input)?
+        let opts = next.options.with_header(header_key, Payload.from_json(header_val))
+        StartWorkflowInterceptInput {
+            workflow_type: move next.workflow_type,
+            options: move opts,
+        }
+    }
+
+    fn on_signal_workflow(
+        move input: SignalWorkflowInterceptInput,
+    ) -> SignalWorkflowInterceptInput fails { ClientError } {
+        let next = ClientInterceptor.on_signal_workflow(move input)?
+        let opts = next.options.with_header(header_key, Payload.from_json(header_val))
+        SignalWorkflowInterceptInput {
+            workflow_id: move next.workflow_id,
+            run_id: move next.run_id,
+            signal_name: move next.signal_name,
+            options: move opts,
+        }
+    }
+
+    fn on_query_workflow(
+        move input: QueryWorkflowInterceptInput,
+    ) -> QueryWorkflowInterceptInput fails { ClientError } {
+        let next = ClientInterceptor.on_query_workflow(move input)?
+        let opts = next.options.with_header(header_key, Payload.from_json(header_val))
+        QueryWorkflowInterceptInput {
+            workflow_id: move next.workflow_id,
+            run_id: move next.run_id,
+            query_type: move next.query_type,
+            options: move opts,
+        }
+    }
+
+    fn on_start_update(
+        move input: StartUpdateInterceptInput,
+    ) -> StartUpdateInterceptInput fails { ClientError } {
+        let next = ClientInterceptor.on_start_update(move input)?
+        let opts = next.options.with_header(header_key, Payload.from_json(header_val))
+        StartUpdateInterceptInput {
+            workflow_id: move next.workflow_id,
+            run_id: move next.run_id,
+            update_name: move next.update_name,
+            options: move opts,
+        }
+    }
+
+    fn on_cancel_workflow(
+        move input: CancelWorkflowInterceptInput,
+    ) -> CancelWorkflowInterceptInput fails { ClientError } {
+        let next = ClientInterceptor.on_cancel_workflow(move input)?
+        let rpc = next.rpc_options.with_header(header_key, header_val)
+        CancelWorkflowInterceptInput {
+            workflow_id: move next.workflow_id,
+            run_id: move next.run_id,
+            rpc_options: move rpc,
+        }
+    }
+
+    fn on_terminate_workflow(
+        move input: TerminateWorkflowInterceptInput,
+    ) -> TerminateWorkflowInterceptInput fails { ClientError } {
+        let next = ClientInterceptor.on_terminate_workflow(move input)?
+        let reason = "${next.reason}[${header_val}]"
+        TerminateWorkflowInterceptInput {
+            workflow_id: move next.workflow_id,
+            run_id: move next.run_id,
+            reason: move reason,
+            options: move next.options,
+        }
+    }
+
+    fn on_start_activity(
+        move input: StartActivityInterceptInput,
+    ) -> StartActivityInterceptInput fails { ClientError } {
+        let next = ClientInterceptor.on_start_activity(move input)?
+        let opts = next.options.with_header(header_key, Payload.from_json(header_val))
+        StartActivityInterceptInput {
+            activity_type: move next.activity_type,
+            options: move opts,
+        }
+    }
+
+    fn begin_client_call(
+        name: str,
+        attributes: Map<str, str>,
+    ) -> Option<temporal.tracing.TraceContext> {
+        ClientInterceptor.begin_client_call(name, attributes)
+    }
+
+    fn end_client_call(
+        span: Option<temporal.tracing.TraceContext>,
+        status: temporal.tracing.SpanStatus,
+    ) {
+        ClientInterceptor.end_client_call(span, status)
+    }
+}
+
+priv layer AuditWorkflowInbound(tag: str): WorkflowInbound needs { WorkflowInbound } {
+    fn on_execute(
+        move input: WorkflowExecuteInterceptInput,
+    ) -> WorkflowExecuteInterceptInput fails { Failure } {
+        let next = WorkflowInbound.on_execute(move input)?
+        let headers = next.headers.clone()
+        headers.insert("audit-${tag}", Payload.from_json(tag))
+        WorkflowExecuteInterceptInput {
+            workflow_type: move next.workflow_type,
+            workflow_id: move next.workflow_id,
+            run_id: move next.run_id,
+            headers: move headers,
+        }
+    }
+
+    fn on_signal(
+        move input: WorkflowSignalInterceptInput,
+    ) -> WorkflowSignalInterceptInput fails { Failure } {
+        let next = WorkflowInbound.on_signal(move input)?
+        let headers = next.headers.clone()
+        headers.insert("audit-${tag}", Payload.from_json(tag))
+        WorkflowSignalInterceptInput {
+            signal_name: move next.signal_name,
+            headers: move headers,
+        }
+    }
+
+    fn on_query(
+        move input: WorkflowQueryInterceptInput,
+    ) -> WorkflowQueryInterceptInput fails { Failure } {
+        WorkflowInbound.on_query(move input)?
+    }
+
+    fn on_update(
+        move input: WorkflowUpdateInterceptInput,
+    ) -> WorkflowUpdateInterceptInput fails { Failure } {
+        WorkflowInbound.on_update(move input)?
+    }
+}
+
+priv layer EchoActivityDispatch: ActivityDispatch {
+    fn dispatch(
+        activity_type: str,
+        _input: Vec<PayloadValue>,
+    ) -> PayloadValue fails { Failure, PayloadError } {
+        if activity_type == "fail_me" {
+            fail Failure.application("boom", "BoomError")
+        }
+        Data.to_payload_value<str>("ok:${activity_type}")
+    }
+}
+
+priv fn release_captured_str_map(move target: Shared<Mutex<Map<str, str>>>) {
+    Shared.release_mutex(move target)
+}
+
+priv layer CaptureNexusAndActivityWorkflow(
+    move captured_nexus_headers: Shared<Mutex<Map<str, str>>>,
+): temporal.workflow.Workflow {
+    defer release_captured_str_map(move captured_nexus_headers)
+
+    fn info() -> temporal.workflow.Info {
+        temporal.workflow.Info {
+            workflow_id: "wf-ga-1",
+            run_id: "run-ga-1",
+            workflow_type: "GaWorkflow",
+            task_queue: "ga-tq",
+            namespace_name: "default",
+            attempt: 1,
+            is_replaying: false,
+            headers: Map.new(),
+            memo: Map.new(),
+            search_attributes: Map.new(),
+        }
+    }
+
+    fn now() -> std.time.Timestamp {
+        timestamp_from_ms(1_700_000_000_000)
+    }
+
+    fn sleep(_duration: std.time.Duration) fails { Failure } {}
+    fn random_u64() -> u64 { 1 }
+    fn patched(_patch_id: str) -> bool { false }
+
+    fn execute_activity_values(
+        _activity_type: str,
+        _input: Vec<PayloadValue>,
+        options: temporal.workflow.ActivityOptions,
+    ) -> PayloadValue fails { Failure, PayloadError } {
+        Data.to_payload_value<i64>(options.start_to_close_timeout.ns)
+    }
+
+    fn start_activity_values(
+        _activity_type: str,
+        _input: Vec<PayloadValue>,
+        _options: temporal.workflow.ActivityOptions,
+    ) -> u32 fails { Failure, PayloadError } {
+        11
+    }
+
+    fn await_activity_values(_seq: u32) -> PayloadValue fails { Failure, PayloadError } {
+        Data.to_payload_value<i64>(11)
+    }
+
+    fn start_local_activity_values(
+        _activity_type: str,
+        _input: Vec<PayloadValue>,
+        _options: temporal.workflow.LocalActivityOptions,
+    ) -> u32 fails { Failure, PayloadError } {
+        22
+    }
+
+    fn await_local_activity_values(_seq: u32) -> PayloadValue fails { Failure, PayloadError } {
+        Data.to_payload_value<i64>(22)
+    }
+
+    fn start_nexus_operation_values(
+        spec: temporal.workflow.NexusOperationStartSpec,
+    ) -> temporal.workflow.NexusOperationStarted fails { Failure, PayloadError } {
+        Shared.with_mutex(captured_nexus_headers) { mut dst =>
+            dst = spec.headers.clone()
+        }
+        temporal.workflow.NexusOperationStarted { seq: 33, operation_token: .Some("tok-33") }
+    }
+}
+
+priv layer StubNexusDispatch: temporal.nexus.Dispatch {
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        _input: PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, Failure, PayloadError }
+    {
+        if operation_name == "fail_handler" {
+            fail temporal.nexus.HandlerError.bad_request("invalid nexus input")
+        }
+        .Sync {
+            value: Data.to_payload_value<str>("nexus:${service_name}/${operation_name}"),
+            links: [],
+        }
+    }
+
+    fn dispatch_cancel(
+        _service_name: str,
+        operation_name: str,
+        _operation_token: str,
+    ) fails { temporal.nexus.HandlerError, Failure } {
+        if operation_name == "fail_cancel" {
+            fail temporal.nexus.HandlerError.not_found("missing op")
+        }
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "temporal_observability TelemetryConfig validation Meter Memory WithGlobalTags and replay-quiet workflow metrics" {
+    // 1. TelemetryConfig & RuntimeConfig validation.
+    let prom_cfg = RuntimeConfig {}
+        .with_telemetry(
+            temporal.metrics.TelemetryConfig.default()
+                .with_metrics(temporal.metrics.Backend.prometheus("127.0.0.1:9464"))
+                .with_global_tag("env", "prod")
+                .with_metric_prefix("myapp_"),
+        )
+    prom_cfg.validate()?
+
+    let otel_cfg = RuntimeConfig {}
+        .with_telemetry(
+            temporal.metrics.TelemetryConfig.default()
+                .with_metrics(temporal.metrics.Backend.opentelemetry("http://127.0.0.1:4317")),
+        )
+    otel_cfg.validate()?
+
+    let bad_prom = temporal.metrics.TelemetryConfig.default()
+        .with_metrics(temporal.metrics.Backend.prometheus(""))
+    assert match try bad_prom.validate() {
+        .Err(CoreError.InvalidConfig { detail }) => detail.contains("bind_address"),
+        _ => false,
+    }
+
+    let bad_otel = temporal.metrics.TelemetryConfig.default()
+        .with_metrics(temporal.metrics.Backend.opentelemetry("http://127.0.0.1:4317", 0))
+    assert match try bad_otel.validate() {
+        .Err(CoreError.InvalidConfig { detail }) => detail.contains("periodicity_ms"),
+        _ => false,
+    }
+
+    let bad_tag = temporal.metrics.TelemetryConfig.default().with_global_tag("bad\nkey", "v")
+    assert match try bad_tag.validate() {
+        .Err(CoreError.InvalidConfig { detail }) => detail.contains("CR or LF"),
+        _ => false,
+    }
+
+    // 2. Meter.Memory + Meter.WithGlobalTags tag merge precedence across all 6 instruments.
+    let meter = temporal.metrics.MemoryMeter.new()
+    defer temporal.metrics.MemoryMeter.release(move meter)
+
+    let global_tags: Map<str, str> = Map.new()
+    global_tags.insert("service", "billing")
+    global_tags.insert("env", "default")
+
+    provide {
+        temporal.metrics.Meter.Memory(meter),
+        temporal.metrics.Meter.WithGlobalTags(global_tags),
+    } {
+        let override_tags: Map<str, str> = Map.new()
+        override_tags.insert("env", "prod")
+        temporal.metrics.counter_add("orders_total", 3, override_tags, "count", "1")
+        temporal.metrics.histogram_record_u64("batch_size", 42)
+        temporal.metrics.histogram_record_f64("score", 0.95)
+        temporal.metrics.histogram_record_duration("latency", std.time.millis(125))
+        temporal.metrics.gauge_set_i64("queue_depth", 7)
+        temporal.metrics.gauge_set_f64("cpu_ratio", 0.42)
+    }
+
+    let recorded = meter.events()
+    assert recorded.len() == 6
+    assert meter.counter_total("orders_total") == 3
+    assert recorded[0].tags.lookup("service") == .Some("billing")
+    assert recorded[0].tags.lookup("env") == .Some("prod")
+    assert recorded[3].value == .HistogramDuration(std.time.millis(125))
+    assert recorded[4].value == .GaugeI64(7)
+
+    // 3. Replay-quiet workflow metrics: suppressed when is_replaying == true!
+    meter.clear()
+    provide {
+        temporal.metrics.Meter.Memory(meter),
+        StubReplayWorkflow(false, Map.new()),
+    } {
+        temporal.workflow.metric_counter_add("wf_step", 1)
+        temporal.workflow.metric_histogram_record_u64("wf_items", 5)
+        temporal.workflow.metric_histogram_record_f64("wf_ratio", 0.5)
+        temporal.workflow.metric_histogram_record_duration("wf_dur", std.time.millis(50))
+        temporal.workflow.metric_gauge_set_i64("wf_active", 2)
+        temporal.workflow.metric_gauge_set_f64("wf_load", 1.25)
+    }
+    assert meter.events().len() == 6
+
+    provide {
+        temporal.metrics.Meter.Memory(meter),
+        StubReplayWorkflow(true, Map.new()),
+    } {
+        temporal.workflow.metric_counter_add("wf_step", 1)
+        temporal.workflow.metric_histogram_record_u64("wf_items", 5)
+        temporal.workflow.metric_histogram_record_f64("wf_ratio", 0.5)
+        temporal.workflow.metric_histogram_record_duration("wf_dur", std.time.millis(50))
+        temporal.workflow.metric_gauge_set_i64("wf_active", 2)
+        temporal.workflow.metric_gauge_set_f64("wf_load", 1.25)
+    }
+    // Still 6: zero events emitted during replay!
+    assert meter.events().len() == 6
+}
+
+test "temporal_observability ClientInterceptor and WorkflowInbound Blood wrapping layer composition" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        DataServices,
+        TaggingClientInterceptor("x-layer-a", "a"),
+        TaggingClientInterceptor("x-layer-b", "b"),
+        AuditWorkflowInbound("inner"),
+        AuditWorkflowInbound("outer"),
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        control.script_rpc_response(
+            .Workflow,
+            "StartWorkflowExecution",
+            temporal.proto.encode_start_workflow_execution_response(
+                temporal.proto.StartWorkflowExecutionResponse { run_id: "r-int-1", started: true },
+            ),
+        )
+        let handle = client.start_workflow_intercepted(
+            "OrderWorkflow",
+            (),
+            StartWorkflowOptions.new("wf-int-1", "tq-1"),
+        )?
+
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        handle.signal_intercepted(client, "approve", ())?
+
+        control.script_rpc_response(.Workflow, "RequestCancelWorkflowExecution", [])
+        handle.cancel_intercepted(client, "done")?
+
+        control.script_rpc_response(.Workflow, "TerminateWorkflowExecution", [])
+        handle.terminate_intercepted(client, "stop")?
+
+        control.script_rpc_response(
+            .Workflow,
+            "StartActivityExecution",
+            temporal.proto.encode_start_activity_execution_response(
+                temporal.proto.StartActivityExecutionResponse { run_id: "sa-int-1", started: true },
+            ),
+        )
+        let _ = client.start_activity_intercepted(
+            "BillingActivities.charge",
+            (),
+            StartActivityOptions.new("sa-int-1", "tq-1")
+                .with_start_to_close_timeout(std.time.seconds(10)),
+        )?
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 5
+
+        let start_req = temporal.proto.decode_start_workflow_execution_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        assert start_req.header.contains("x-layer-a")
+        assert start_req.header.contains("x-layer-b")
+
+        let sig_req = temporal.proto.decode_signal_workflow_execution_request(
+            calls[1].request_bytes.view_of(),
+        )?
+        assert sig_req.header.contains("x-layer-a")
+        assert sig_req.header.contains("x-layer-b")
+
+        assert calls[2].headers.lookup("x-layer-a") == .Some("a")
+        assert calls[2].headers.lookup("x-layer-b") == .Some("b")
+
+        let term_req = temporal.proto.decode_terminate_workflow_execution_request(
+            calls[3].request_bytes.view_of(),
+        )?
+        assert term_req.reason == "stop[a][b]"
+
+        let sa_req = temporal.proto.decode_start_activity_execution_request(
+            calls[4].request_bytes.view_of(),
+        )?
+        assert sa_req.header.contains("x-layer-a")
+        assert sa_req.header.contains("x-layer-b")
+
+        // WorkflowInbound stacked layers both execute in order.
+        let inbound_exec = WorkflowInbound.on_execute(WorkflowExecuteInterceptInput {
+            workflow_type: "OrderWorkflow",
+            workflow_id: "wf-int-1",
+            run_id: "r-int-1",
+            headers: Map.new(),
+        })?
+        assert inbound_exec.headers.contains("audit-inner")
+        assert inbound_exec.headers.contains("audit-outer")
+    }
+}
+
+test "temporal_observability HeaderCodec and ContextPropagator encrypt sensitive headers while keeping _tracer-data readable" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let prop_vals: Map<str, Payload> = Map.new()
+    prop_vals.insert("x-auth-token", Payload.from_json("secret-jwt"))
+    prop_vals.insert(
+        temporal.tracing.TRACER_HEADER_KEY.clone(),
+        temporal.tracing.TraceContext {
+            traceparent: "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+            tracestate: "vendor=1",
+        }.to_payload(),
+    )
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        FailureConverter.Default,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+        HeaderCodec.FromPayloadCodecDefault,
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys(
+            ["x-auth-token", temporal.tracing.TRACER_HEADER_KEY],
+            prop_vals,
+        ),
+        ClientInterceptor.Identity,
+        temporal.propagation.ClientPropagationLayer,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        control.script_rpc_response(
+            .Workflow,
+            "StartWorkflowExecution",
+            temporal.proto.encode_start_workflow_execution_response(
+                temporal.proto.StartWorkflowExecutionResponse { run_id: "r-prop-1", started: true },
+            ),
+        )
+        let _ = client.start_workflow_intercepted(
+            "SecureWorkflow",
+            (),
+            StartWorkflowOptions.new("wf-prop-1", "tq-1"),
+        )?
+
+        let calls = control.recorded_rpc_calls()
+        let start_req = temporal.proto.decode_start_workflow_execution_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        // Sensitive header compressed by PayloadCodec.Zlib via HeaderCodec.FromPayloadCodecDefault!
+        let enc_auth = start_req.header.get_view("x-auth-token").get()?.to_owned()
+        assert enc_auth.encoding()? == .Some("binary/zlib")
+        // "_tracer-data" stays plaintext JSON for Temporal Server / OTel collectors!
+        let raw_trace = start_req.header.get_view(temporal.tracing.TRACER_HEADER_KEY).get()?.to_owned()
+        assert raw_trace.encoding()? == .Some("json/plain")
+        let decoded_trace = temporal.tracing.extract_trace_header(start_req.header).get()?
+        assert decoded_trace.traceparent == "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+        assert decoded_trace.tracestate == "vendor=1"
+
+        // Decoding + extracting recovers the original plaintext auth payload.
+        let extracted = temporal.propagation.extract_decoded_headers(.Unspecified, start_req.header)?
+        let dec_auth = extracted.get_view("x-auth-token").get()?.to_owned()
+        assert dec_auth == Payload.from_json("secret-jwt")
+
+        // WorkflowOutboundPropagationLayer propagates headers onto outbound activities!
+        provide {
+            StubReplayWorkflow(false, Map.new()),
+            temporal.propagation.WorkflowOutboundPropagationLayer,
+        } {
+            let count_val = temporal.workflow.Workflow.execute_activity_values(
+                "Charge",
+                [],
+                temporal.workflow.ActivityOptions {
+                    start_to_close_timeout: std.time.seconds(5),
+                },
+            )?
+            let header_count = Data.from_payload_value<i64>(count_val)?
+            assert header_count == 2
+        }
+    }
+}
+
+@tag("conformance")
+test "nexus18_context workflow and activity start fresh traces for extended parents" {
+    let remote = temporal.tracing.TraceContext {
+        traceparent: "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-future",
+        tracestate: "vendor=42",
+    }
+    let headers = temporal.tracing.inject_trace_header(Map.new(), remote)
+    let tracer = temporal.tracing.MemoryTracer.new()
+    defer temporal.tracing.MemoryTracer.release(move tracer)
+    provide {
+        temporal.tracing.Tracer.Memory(tracer),
+        WorkflowInbound.Identity,
+        temporal.tracing.TracingWorkflowInboundLayer,
+        EchoActivityDispatch,
+        temporal.tracing.TracingActivityDispatchLayer(headers),
+    } {
+        let _ = WorkflowInbound.on_execute(WorkflowExecuteInterceptInput {
+            workflow_type: "OrderWorkflow",
+            workflow_id: "order",
+            run_id: "run",
+            headers: headers.clone(),
+        })?
+        let _ = ActivityDispatch.dispatch("charge_card", [])?
+    }
+    let spans = tracer.spans()
+    assert spans.len() == 2
+    assert spans[0].name == "RunWorkflow:OrderWorkflow"
+    assert spans[1].name == "RunActivity:charge_card"
+    assert spans[0].trace_id != spans[1].trace_id
+    for span in spans {
+        assert span.trace_id != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert span.parent_span_id == .None
+    }
+}
+
+@tag("conformance")
+test "nexus18_context MemoryTracer retains state for a supplied malformed parent" {
+    let tracer = temporal.tracing.MemoryTracer.new()
+    defer temporal.tracing.MemoryTracer.release(move tracer)
+    provide { temporal.tracing.Tracer.Memory(tracer) } {
+        let invalid = temporal.tracing.TraceContext {
+            traceparent: "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-0000000000000000-01-future",
+            tracestate: "vendor=42",
+        }
+        let root = temporal.tracing.Tracer.start_span("root", .Server, .Some(move invalid), Map.new())
+        temporal.tracing.Tracer.end_span(root, .Ok)
+        assert root.tracestate == "vendor=42"
+        assert tracer.spans()[0].parent_span_id == .None
+    }
+}
+
+test "temporal_observability Tracer Memory W3C _tracer-data end-to-end stitching and replay-quiet workflow spans" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let tracer = temporal.tracing.MemoryTracer.new()
+    defer temporal.tracing.MemoryTracer.release(move tracer)
+
+    provide {
+        Core.Memory(control),
+        DataServices,
+        temporal.tracing.Tracer.Memory(tracer),
+        temporal.tracing.TracingClientLayer,
+        temporal.tracing.TracingWorkflowInboundLayer,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        // 1. Client starts workflow -> emits Client span + injects "_tracer-data".
+        control.script_rpc_response(
+            .Workflow,
+            "StartWorkflowExecution",
+            temporal.proto.encode_start_workflow_execution_response(
+                temporal.proto.StartWorkflowExecutionResponse { run_id: "r-tr-1", started: true },
+            ),
+        )
+        let _ = client.start_workflow_intercepted(
+            "OrderWorkflow",
+            (),
+            StartWorkflowOptions.new("wf-tr-1", "tq-1"),
+        )?
+
+        let calls = control.recorded_rpc_calls()
+        let start_req = temporal.proto.decode_start_workflow_execution_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        let wire_headers = start_req.header.clone()
+        assert wire_headers.contains(temporal.tracing.TRACER_HEADER_KEY)
+
+        // 2. Workflow inbound extracts "_tracer-data" -> Server span stitched to Client trace_id!
+        let _ = WorkflowInbound.on_execute(WorkflowExecuteInterceptInput {
+            workflow_type: "OrderWorkflow",
+            workflow_id: "wf-tr-1",
+            run_id: "r-tr-1",
+            headers: wire_headers.clone(),
+        })?
+
+        // 3. Replay-quiet workflow span: emitted when is_replaying == false, suppressed when true!
+        provide { StubReplayWorkflow(false, wire_headers.clone()) } {
+            let wf_span = temporal.tracing.workflow_span_start("ValidateOrder")
+            assert wf_span.is_some()
+            temporal.tracing.workflow_span_end(wf_span, .Ok)
+        }
+        provide { StubReplayWorkflow(true, wire_headers.clone()) } {
+            let replay_span = temporal.tracing.workflow_span_start("ValidateOrder")
+            assert replay_span.is_none()
+            temporal.tracing.workflow_span_end(replay_span, .Ok)
+        }
+
+        // 4. Activity dispatch links to the same trace_id (both Ok and Error status).
+        provide {
+            EchoActivityDispatch,
+            temporal.tracing.TracingActivityDispatchLayer(wire_headers),
+        } {
+            let res = ActivityDispatch.dispatch("charge_card", [])?
+            assert Data.from_payload_value<str>(res)? == "ok:charge_card"
+
+            let failed: Option<PayloadValue> = try ActivityDispatch.dispatch("fail_me", [])
+            assert failed.is_none()
+        }
+    }
+
+    let spans = tracer.spans()
+    assert spans.len() == 5
+    // All 5 spans share the EXACT same W3C trace_id stitched via "_tracer-data"!
+    let root_trace_id = spans[0].trace_id.clone()
+    let client_span_id = spans[0].span_id.clone()
+    assert spans[0].name == "StartWorkflow:OrderWorkflow"
+    assert spans[0].kind == .Client
+    assert spans[0].ended
+    assert spans[0].status == .Ok
+
+    assert spans[1].name == "RunWorkflow:OrderWorkflow"
+    assert spans[1].kind == .Server
+    assert spans[1].trace_id == root_trace_id
+    assert spans[1].parent_span_id == .Some(client_span_id.clone())
+    assert spans[1].status == .Ok
+
+    assert spans[2].name == "ValidateOrder"
+    assert spans[2].kind == .Internal
+    assert spans[2].trace_id == root_trace_id
+    assert spans[2].parent_span_id == .Some(client_span_id.clone())
+    assert spans[2].status == .Ok
+
+    assert spans[3].name == "RunActivity:charge_card"
+    assert spans[3].trace_id == root_trace_id
+    assert spans[3].parent_span_id == .Some(client_span_id.clone())
+    assert spans[3].status == .Ok
+
+    assert spans[4].name == "RunActivity:fail_me"
+    assert spans[4].trace_id == root_trace_id
+    assert spans[4].status == .Error { message: "boom" }
+}
+
+test "temporal_observability GA closures: trailing-label activities, StartWorkflowOptions priority, and Nexus propagation/tracing" {
+    // 1. Trailing struct-label options on execute_activity / start_activity /
+    //    execute_local_activity / start_local_activity (and runtime is_valid() guard).
+    let captured_headers = Shared.new_mutex<Map<str, str>>(Map.new())
+    defer Shared.release_mutex(move captured_headers)
+
+    let charge_ref = ActivityRef.new<str, i64>("charge")
+    provide { CaptureNexusAndActivityWorkflow(captured_headers.share()) } {
+        let timeout_ns = temporal.workflow.execute_activity(
+            charge_ref,
+            "ord-1",
+            start_to_close_timeout: std.time.seconds(10),
+        )?
+        assert timeout_ns == std.time.seconds(10).ns
+
+        let act_h = temporal.workflow.start_activity(
+            charge_ref,
+            "ord-2",
+            start_to_close_timeout: std.time.seconds(5),
+        )?
+        assert act_h.result()? == 11
+
+        let local_val = temporal.workflow.execute_local_activity(
+            charge_ref,
+            "ord-3",
+            start_to_close_timeout: std.time.seconds(3),
+        )?
+        assert local_val == 22
+
+        let local_h = temporal.workflow.start_local_activity(
+            charge_ref,
+            "ord-4",
+            start_to_close_timeout: std.time.seconds(3),
+        )?
+        assert local_h.result()? == 22
+
+        // Explicit empty options still fail runtime validation with typed non-retryable errors.
+        let invalid_act = try {
+            let _ = temporal.workflow.execute_activity(
+                charge_ref,
+                "bad",
+                temporal.workflow.ActivityOptions {},
+            )?
+            false
+        } catch {
+            Failure {
+                info: .Application { error_type, non_retryable, .. },
+                ..
+            } => error_type == "InvalidActivityOptions" && non_retryable,
+            _ => ?,
+        }
+        assert invalid_act
+
+        let invalid_start_act = try {
+            let _ = temporal.workflow.start_activity(
+                charge_ref,
+                "bad",
+                temporal.workflow.ActivityOptions {},
+            )?
+            false
+        } catch {
+            Failure {
+                info: .Application { error_type, non_retryable, .. },
+                ..
+            } => error_type == "InvalidActivityOptions" && non_retryable,
+            _ => ?,
+        }
+        assert invalid_start_act
+
+        let invalid_local = try {
+            let _ = temporal.workflow.execute_local_activity(
+                charge_ref,
+                "bad",
+                temporal.workflow.LocalActivityOptions {},
+            )?
+            false
+        } catch {
+            Failure {
+                info: .Application { error_type, non_retryable, .. },
+                ..
+            } => error_type == "InvalidLocalActivityOptions" && non_retryable,
+            _ => ?,
+        }
+        assert invalid_local
+
+        let invalid_start_local = try {
+            let _ = temporal.workflow.start_local_activity(
+                charge_ref,
+                "bad",
+                temporal.workflow.LocalActivityOptions {},
+            )?
+            false
+        } catch {
+            Failure {
+                info: .Application { error_type, non_retryable, .. },
+                ..
+            } => error_type == "InvalidLocalActivityOptions" && non_retryable,
+            _ => ?,
+        }
+        assert invalid_start_local
+
+        // Positive schedule_to_close_timeout-only and negative-timeout validation checks.
+        let valid_activity_options = temporal.workflow.ActivityOptions {
+            schedule_to_close_timeout: std.time.seconds(10),
+        }
+        assert valid_activity_options.is_valid()
+        let negative_activity_options = temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(10),
+            heartbeat_timeout: std.time.Duration { ns: -1 },
+        }
+        assert !negative_activity_options.is_valid()
+
+        let valid_local_options = temporal.workflow.LocalActivityOptions {
+            schedule_to_close_timeout: std.time.seconds(10),
+        }
+        assert valid_local_options.is_valid()
+        let negative_local_options = temporal.workflow.LocalActivityOptions {
+            start_to_close_timeout: std.time.seconds(10),
+            local_retry_threshold: std.time.Duration { ns: -1 },
+        }
+        assert !negative_local_options.is_valid()
+    }
+
+    // 2. StartWorkflowOptions.priority -> StartWorkflowExecutionRequest field 27 wire round-trip.
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let expected_priority = temporal.workflow.Priority {
+        priority_key: 2,
+        fairness_key: "tenant-vip",
+        fairness_weight: 3.5,
+    }
+    provide {
+        Core.Memory(control),
+        DataServices,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        control.script_rpc_response(
+            .Workflow,
+            "StartWorkflowExecution",
+            temporal.proto.encode_start_workflow_execution_response(
+                temporal.proto.StartWorkflowExecutionResponse { run_id: "r-prio-1", started: true },
+            ),
+        )
+        let _ = client.start_workflow(
+            "PriorityWorkflow",
+            (),
+            StartWorkflowOptions.new("wf-prio-1", "tq-prio")
+                .with_priority(expected_priority.clone()),
+        )?
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 1
+        let decoded_req = temporal.proto.decode_start_workflow_execution_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        assert decoded_req.priority == expected_priority
+    }
+
+    // 3. Context propagation over Nexus calls + TracingNexusDispatchLayer trace stitching.
+    let root_trace = temporal.tracing.TraceContext {
+        traceparent: "00-000000000000000000000000000000aa-00000000000000bb-01",
+        tracestate: "vendor=1",
+    }
+    let prop_vals: Map<str, Payload> = Map.new()
+    prop_vals.insert("x-tenant", Payload.from_json("acme"))
+    prop_vals.insert(temporal.tracing.TRACER_HEADER_KEY.clone(), root_trace.to_payload())
+
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys(
+            ["x-tenant", temporal.tracing.TRACER_HEADER_KEY],
+            prop_vals,
+        ),
+        HeaderCodec.Identity,
+        CaptureNexusAndActivityWorkflow(captured_headers.share()),
+        temporal.propagation.WorkflowOutboundPropagationLayer,
+    } {
+        let _ = temporal.workflow.Workflow.start_nexus_operation_values(
+            temporal.workflow.NexusOperationStartSpec {
+                endpoint: "payments-ep",
+                service: "Payments",
+                operation: "charge",
+                input: Data.to_payload_value<str>("req"),
+            },
+        )?
+    }
+
+    let wire_nexus_headers = Shared.with_mutex(captured_headers) { mut m => m.clone() }
+    assert wire_nexus_headers.lookup("x-tenant") == .Some("acme")
+    assert wire_nexus_headers.lookup("traceparent") == .Some(root_trace.traceparent.clone())
+    assert wire_nexus_headers.lookup("tracestate") == .Some("vendor=1")
+
+    let tracer = temporal.tracing.MemoryTracer.new()
+    defer temporal.tracing.MemoryTracer.release(move tracer)
+
+    let op_context = temporal.nexus.OperationContext {
+        endpoint: "payments-ep",
+        namespace_name: "default",
+        task_queue: "payments-tq",
+        service: "Payments",
+        operation: "charge",
+        request_id: "req-nx-1",
+        headers: move wire_nexus_headers,
+        callback_url: "",
+        callback_headers: Map.new(),
+        links: [],
+    }
+    let cancel_token = temporal.nexus.WorkflowOperationToken.new("default", "o1").encode()?
+    provide {
+        temporal.tracing.Tracer.Memory(tracer),
+        temporal.nexus.Context.Static(op_context, false),
+        StubNexusDispatch,
+        temporal.tracing.TracingNexusDispatchLayer,
+    } {
+        let ok_out = temporal.nexus.Dispatch.dispatch_start("Payments", "charge", .Null)?
+        assert ok_out is .Sync { .. }
+
+        let err_out: Option<temporal.nexus.DispatchOutcome> = try temporal.nexus.Dispatch.dispatch_start(
+            "Payments",
+            "fail_handler",
+            .Null,
+        )
+        assert err_out.is_none()
+
+        temporal.nexus.Dispatch.dispatch_cancel("Payments", "charge", cancel_token)?
+    }
+
+    let spans = tracer.spans()
+    assert spans.len() == 3
+    assert spans[0].name == "StartNexusOperation:Payments/charge"
+    assert spans[0].kind == .Server
+    assert spans[0].trace_id == "000000000000000000000000000000aa"
+    assert spans[0].parent_span_id == .Some("00000000000000bb")
+    assert spans[0].attributes.lookup("temporalNexusEndpoint") == .Some("payments-ep")
+    assert spans[0].status == .Ok
+
+    assert spans[1].name == "StartNexusOperation:Payments/fail_handler"
+    assert spans[1].trace_id == "000000000000000000000000000000aa"
+    assert spans[1].status == .Error { message: "invalid nexus input" }
+
+    assert spans[2].name == "CancelNexusOperation:Payments/charge"
+    assert spans[2].trace_id == "000000000000000000000000000000aa"
+    assert spans[2].attributes.lookup("temporalNexusOperationToken") == .Some(cancel_token)
+    assert spans[2].status == .Ok
+}

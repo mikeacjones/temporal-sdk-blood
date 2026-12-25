@@ -1,0 +1,240 @@
+namespace temporal.nexus
+
+// Check both entry points against the error rendered on Workflow Task failure.
+priv fn check_rejected_injection(secret: str)
+    needs { temporal.propagation.ContextPropagator, temporal.HeaderCodec }
+{
+    let expected = temporal.PayloadError.CodecError {
+        codec: "HeaderCodec",
+        detail: "failed to encode Nexus header",
+    }
+    let direct = try temporal.propagation.inject_nexus_headers(
+        Map.new(), .Nexus { endpoint: "orders", service: "Orders", operation: "create" },
+    )
+    assert direct is .Err(error) && !std.text.show(error).contains(secret) && error == expected
+
+    let captured = Shared.new_mutex(CapturedOutbound {})
+    defer Shared.release_mutex(move captured)
+    provide {
+        CaptureOutboundWorkflow(captured),
+        temporal.propagation.WorkflowOutboundPropagationLayer,
+    } {
+        let client = temporal.workflow.create_nexus_client("orders")
+        let rejected = try {
+            let _ = client.start_operation(OperationRef.new<str, str>("Orders", "create"), "request")?
+            false
+        } catch {
+            temporal.Failure { message, .. } =>
+                !message.contains(secret) && message.contains(std.text.show(expected)),
+        }
+        assert rejected
+    }
+    assert Shared.with_mutex(captured) { state => state.nexus_calls == 0 && state.nexus_headers.is_empty() }
+}
+
+priv fn check_rejected_header(move key: str, secret: str) needs { temporal.HeaderCodec } {
+    let ambient: Map<str, temporal.Payload> = Map.new()
+    ambient.insert(key.clone(), temporal.Payload.from_json(secret))
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys([move key], ambient),
+    } {
+        check_rejected_injection(secret)
+    }
+}
+
+@tag("conformance")
+test "nexus18_context gzip output fails without exposing x-auth or dispatching the start" {
+    provide {
+        temporal.PayloadCodec.Identity,
+        temporal.PayloadCodec.Gzip(temporal.CompressionConfig.default()),
+        temporal.HeaderCodec.FromPayloadCodecDefault,
+    } {
+        check_rejected_header("x-auth", "private-credential")
+    }
+}
+
+priv layer EchoErrorHeaderCodec: temporal.HeaderCodec {
+    fn encode_header(
+        _context: temporal.SerializationContext,
+        _key: str,
+        move payload: temporal.Payload,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        let secret = payload.to_json<str>()?
+        fail temporal.PayloadError.CodecError {
+            codec: "echo-${secret}",
+            detail: "refused ${secret}",
+        }
+    }
+
+    fn decode_header(
+        _context: temporal.SerializationContext,
+        _key: str,
+        move payload: temporal.Payload,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        move payload
+    }
+}
+
+@tag("conformance")
+test "nexus18_context_probe codec failures omit plaintext echoed in either field" {
+    provide { EchoErrorHeaderCodec } {
+        check_rejected_header("x-secret", "super-secret-plaintext")
+    }
+}
+
+@derive(temporal.Data, Copy)
+priv enum AccessClass {
+    Public,
+    Internal,
+}
+
+// The codec just propagates the SDK enum decoder error, without formatting the value.
+priv layer AccessHeaderCodec: temporal.HeaderCodec needs { temporal.PayloadConverter } {
+    fn encode_header(
+        context: temporal.SerializationContext,
+        _key: str,
+        move payload: temporal.Payload,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        let value = temporal.PayloadConverter.from_payload(context, payload)?
+        let access = temporal.Data.from_payload_value<AccessClass>(value)?
+        match access {
+            .Public => temporal.Payload.from_json("P"),
+            .Internal => temporal.Payload.from_json("I"),
+        }
+    }
+
+    fn decode_header(
+        _context: temporal.SerializationContext,
+        _key: str,
+        move payload: temporal.Payload,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        move payload
+    }
+}
+
+@tag("conformance")
+test "nexus18_context_probe codec validation error omits propagated plaintext" {
+    provide { temporal.PayloadConverter.Default, AccessHeaderCodec } {
+        check_rejected_header("x-access", "private-marker-987")
+    }
+}
+
+// This producer owns its tenant codec. The outer Nexus call uses Identity.
+priv layer ProtectAmbientHeader: temporal.propagation.ContextPropagator
+    needs { temporal.propagation.ContextPropagator, temporal.HeaderCodec }
+{
+    fn inject(
+        move headers: Map<str, temporal.Payload>,
+    ) -> Map<str, temporal.Payload> fails { temporal.PayloadError } {
+        temporal.propagation.inject_encoded_headers(
+            .Nexus { endpoint: "orders", service: "Orders", operation: "create" },
+            move headers,
+        )?
+    }
+
+    fn extract(
+        headers: Map<str, temporal.Payload>,
+    ) -> Map<str, temporal.Payload> fails { temporal.PayloadError } {
+        temporal.propagation.ContextPropagator.extract(headers)?
+    }
+}
+
+priv fn check_protected_tenant(secret: str) needs { temporal.HeaderCodec } {
+    let values: Map<str, temporal.Payload> = Map.new()
+    values.insert("x-tenant", temporal.Payload.from_json(secret))
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys(["x-tenant"], values),
+        ProtectAmbientHeader,
+    } {
+        provide { temporal.HeaderCodec.Identity } {
+            check_rejected_injection(secret)
+        }
+    }
+}
+
+@tag("conformance")
+test "nexus18_context_stage2_propagator codec rejection is safe to render" {
+    provide { EchoErrorHeaderCodec } {
+        check_protected_tenant("private-marker-431")
+    }
+}
+
+@tag("conformance")
+test "nexus18_context_stage2_propagator validation error is safe to render" {
+    provide { temporal.PayloadConverter.Default, AccessHeaderCodec } {
+        check_protected_tenant("private-marker-987")
+    }
+}
+
+priv layer ProtectedAuthHeaderCodec: temporal.HeaderCodec {
+    fn encode_header(
+        context: temporal.SerializationContext,
+        key: str,
+        move payload: temporal.Payload,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        assert context == temporal.SerializationContext.Nexus {
+            endpoint: "orders",
+            service: "Orders",
+            operation: "create",
+            is_input: true,
+        }
+        assert key == "x-auth"
+        assert payload.to_json<str>()? == "PRIVATE_AUTH_91"
+
+        temporal.Payload.from_json("protected-token-91")
+    }
+
+    fn decode_header(
+        _context: temporal.SerializationContext,
+        _key: str,
+        move payload: temporal.Payload,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        move payload
+    }
+}
+
+@tag("conformance")
+test "nexus18_context_auth propagated credential is replaced before dispatch" {
+    let ambient: Map<str, temporal.Payload> = Map.new()
+    ambient.insert("x-auth", temporal.Payload.from_json("PRIVATE_AUTH_91"))
+
+    let explicit: Map<str, str> = Map.new()
+    explicit.insert("x-request-id", "request-91")
+
+    let expected = explicit.clone()
+    expected.insert("x-auth", "protected-token-91")
+
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys(["x-auth"], ambient),
+        ProtectedAuthHeaderCodec,
+    } {
+        check_nexus_headers(explicit, expected, .None)?
+    }
+}
+
+@tag("conformance")
+test "nexus18_context_auth rejecting codec prevents credential transmission" {
+    provide { EchoErrorHeaderCodec } {
+        check_rejected_header("x-auth", "PRIVATE_AUTH_92")
+    }
+}
+
+@tag("conformance")
+test "nexus18_context_auth explicit credential wins case insensitively" {
+    let ambient: Map<str, temporal.Payload> = Map.new()
+    ambient.insert("x-auth", temporal.Payload.from_json("PRIVATE_AUTH_93"))
+
+    let explicit: Map<str, str> = Map.new()
+    explicit.insert("X-Auth", "caller-protected-token")
+
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys(["x-auth"], ambient),
+        EchoErrorHeaderCodec,
+    } {
+        check_nexus_headers(explicit, explicit, .None)?
+    }
+}

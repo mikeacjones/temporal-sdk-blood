@@ -1,0 +1,528 @@
+/// History translation public output types, translator state machine, and
+/// workflow-task / activity / update correlation and validation helpers.
+namespace temporal.history
+
+/// One discrete workflow task turn translated from a Temporal event history.
+@derive(Eq, Show)
+pub struct HistoryTurn {
+    pub activation: temporal.activation.WorkflowActivation
+    pub expected_commands: Vec<temporal.activation.WorkflowCommand>
+}
+
+/// Metadata and ordered workflow activation turns translated from a Temporal History JSON document.
+@derive(Eq, Show)
+pub struct TranslatedHistory {
+    pub workflow_id: str
+    pub run_id: str
+    pub workflow_type: str
+    pub turns: Vec<HistoryTurn>
+}
+
+@derive(Copy)
+priv struct OpenWorkflowTask {
+    pub scheduled_event_id: Option<i64>
+    pub started_event_id: i64
+    pub timestamp_ms: u64
+    pub history_length: u32
+    pub history_size_bytes: u64
+    pub continue_as_new_suggested: bool
+}
+
+priv struct AdmittedUpdate {
+    pub event_id: i64
+    pub request: UpdateRequestInfo
+}
+
+priv struct ScheduledActivityMeta {
+    pub activity_id: str
+    pub activity_type: str
+}
+
+priv struct ResolvedUpdateIds {
+    pub update_id: str
+    pub protocol_instance_id: str
+}
+
+priv struct TranslationState {
+    pub workflow_id: str
+    pub run_id: str
+    pub workflow_type: str
+    pub turns: Vec<HistoryTurn>
+    pub pending_jobs: Vec<temporal.activation.ActivationJob>
+    pub scheduled_workflow_task_event_id: Option<i64>
+    pub pending_workflow_task: Option<OpenWorkflowTask>
+    pub current_turn_index: Option<u64>
+    pub wft_first_turn_index: Option<u64>
+    pub wft_current_activation_index: u64
+    pub last_completed_wft_started_event_id: i64
+    pub turn_index_by_completed_id: Map<i64, u64>
+    pub next_timer_seq: u32
+    pub timer_seq_by_event_id: Map<i64, u32>
+    pub next_activity_seq: u32
+    pub next_child_seq: u32
+    pub child_seq_by_event_id: Map<i64, u32>
+    pub next_nexus_seq: u32
+    pub nexus_seq_by_event_id: Map<i64, u32>
+    pub nexus_started_by_scheduled_id: Map<i64, i64>
+    pub nexus_resolved_by_scheduled_id: Set<i64>
+    pub nexus_cancel_type_by_scheduled_id: Map<i64, temporal.workflow.NexusOperationCancellationType>
+    pub nexus_cancel_ack_resolved_by_scheduled_id: Set<i64>
+    pub claimed_local_activity_seqs: Set<u32>
+    pub seen_local_activity_seqs: Set<u32>
+    pub activity_seq_by_event_id: Map<i64, u32>
+    pub activity_meta_by_event_id: Map<i64, ScheduledActivityMeta>
+    pub activity_started_by_scheduled_id: Map<i64, i64>
+    pub admitted_updates: Vec<AdmittedUpdate>
+    pub update_protocol_by_accepted_event_id: Map<i64, str>
+    pub update_protocol_by_update_id: Map<str, str>
+    pub accepted_update_protocols: Set<str>
+    pub workflow_closed: bool
+}
+
+priv fn new_translation_state() -> TranslationState {
+    TranslationState {
+        workflow_id: "",
+        run_id: "",
+        workflow_type: "",
+        turns: [],
+        pending_jobs: [],
+        scheduled_workflow_task_event_id: .None,
+        pending_workflow_task: .None,
+        current_turn_index: .None,
+        wft_first_turn_index: .None,
+        wft_current_activation_index: 0,
+        last_completed_wft_started_event_id: 0,
+        turn_index_by_completed_id: Map.new(),
+        next_timer_seq: 0,
+        timer_seq_by_event_id: Map.new(),
+        next_activity_seq: 0,
+        next_child_seq: 0,
+        child_seq_by_event_id: Map.new(),
+        next_nexus_seq: 0,
+        nexus_seq_by_event_id: Map.new(),
+        nexus_started_by_scheduled_id: Map.new(),
+        nexus_resolved_by_scheduled_id: Set.new(),
+        nexus_cancel_type_by_scheduled_id: Map.new(),
+        nexus_cancel_ack_resolved_by_scheduled_id: Set.new(),
+        claimed_local_activity_seqs: Set.new(),
+        seen_local_activity_seqs: Set.new(),
+        activity_seq_by_event_id: Map.new(),
+        activity_meta_by_event_id: Map.new(),
+        activity_started_by_scheduled_id: Map.new(),
+        admitted_updates: [],
+        update_protocol_by_accepted_event_id: Map.new(),
+        update_protocol_by_update_id: Map.new(),
+        accepted_update_protocols: Set.new(),
+        workflow_closed: false,
+    }
+}
+
+priv fn has_open_workflow_task(state: TranslationState) -> bool {
+    state.pending_workflow_task is .Some(_) || state.scheduled_workflow_task_event_id is .Some(_)
+}
+
+priv fn alloc_unclaimed_activity_seq(
+    mut state: TranslationState,
+) -> u32 fails { temporal.workflow.TaskFailure } {
+    loop {
+        if state.next_activity_seq == std.u32.MAX {
+            fail invalid_state("activity sequence number overflow beyond u32.MAX")
+        }
+        state.next_activity_seq += 1
+        let candidate = state.next_activity_seq
+        if !state.claimed_local_activity_seqs.contains(candidate) {
+            return candidate
+        }
+    }
+}
+
+priv fn lookup_event_seq(
+    attributes: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+    seqs: Map<i64, u32>,
+    event_name: str,
+) -> (i64, u32) fails { temporal.workflow.TaskFailure } {
+    let target_id = i64_or_zero(attributes, camel_key, snake_key)?
+    let .Some(seq) = seqs.lookup(target_id) else {
+        fail invalid_state("$event_name references unknown $camel_key $target_id")
+    }
+    (target_id, seq)
+}
+
+priv fn validate_optional_ref_id(
+    attributes: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+    expected: Option<i64>,
+    allow_zero_when_absent: bool,
+    event_name: str,
+    event_id: i64,
+) fails { temporal.workflow.TaskFailure } {
+    let .Some(ref_id) = opt_i64_alt(attributes, camel_key, snake_key)? else {
+        return
+    }
+    if ref_id < 0 {
+        fail invalid_state("$event_name at eventId $event_id has invalid $camel_key $ref_id")
+    }
+    if ref_id == 0 {
+        if allow_zero_when_absent && expected is .None {
+            return
+        }
+        fail invalid_state("$event_name at eventId $event_id references unknown $camel_key 0")
+    }
+    if expected != .Some(ref_id) {
+        fail invalid_state(
+            "$event_name at eventId $event_id references unknown or mismatched $camel_key $ref_id",
+        )
+    }
+}
+
+priv fn validate_wft_refs(
+    attributes_opt: Option<std.json.Cursor>,
+    expected_scheduled: Option<i64>,
+    expected_started: Option<i64>,
+    allow_zero_started: bool,
+    event_name: str,
+    event_id: i64,
+) fails { temporal.workflow.TaskFailure } {
+    let .Some(attributes) = attributes_opt else {
+        return
+    }
+    validate_optional_ref_id(
+        attributes,
+        "scheduledEventId",
+        "scheduled_event_id",
+        expected_scheduled,
+        false,
+        event_name,
+        event_id,
+    )?
+    validate_optional_ref_id(
+        attributes,
+        "startedEventId",
+        "started_event_id",
+        expected_started,
+        allow_zero_started,
+        event_name,
+        event_id,
+    )?
+}
+
+priv fn take_validated_open_workflow_task(
+    mut state: TranslationState,
+    event_cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+    event_name: str,
+    event_id: i64,
+) -> (OpenWorkflowTask, Option<std.json.Cursor>) fails { temporal.workflow.TaskFailure } {
+    let attributes_opt = opt_attrs(event_cursor, camel_key, snake_key, event_name)?
+    let .Some(open_task) = std.mem.take(mut state.pending_workflow_task) else {
+        fail invalid_state("$event_name at eventId $event_id without matching WorkflowTaskStarted")
+    }
+    validate_wft_refs(
+        attributes_opt,
+        open_task.scheduled_event_id,
+        .Some(open_task.started_event_id),
+        false,
+        event_name,
+        event_id,
+    )?
+    (open_task, attributes_opt)
+}
+
+priv fn require_no_started_workflow_task(
+    state: TranslationState,
+    event_name: str,
+    event_id: i64,
+) fails { temporal.workflow.TaskFailure } {
+    if state.pending_workflow_task is .Some(open_task) {
+        fail invalid_state(
+            "$event_name at eventId $event_id cannot occur while workflow task started at eventId ${open_task.started_event_id} is open",
+        )
+    }
+}
+
+priv fn resolve_activity_event(
+    state: TranslationState,
+    event_cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+    event_name: str,
+    event_id: i64,
+) -> (std.json.Cursor, i64, i64, u32) fails { temporal.workflow.TaskFailure } {
+    let attributes = require_attrs(event_cursor, camel_key, snake_key, event_name, event_id)?
+    require_no_started_workflow_task(state, event_name, event_id)?
+    let (scheduled_event_id, seq) = lookup_event_seq(
+        attributes,
+        "scheduledEventId",
+        "scheduled_event_id",
+        state.activity_seq_by_event_id,
+        event_name,
+    )?
+    let started_event_id = i64_or_zero(attributes, "startedEventId", "started_event_id")?
+    if started_event_id < 0 {
+        fail invalid_state(
+            "$event_name at eventId $event_id has invalid startedEventId $started_event_id",
+        )
+    }
+    if started_event_id > 0
+        && state.activity_started_by_scheduled_id.lookup(scheduled_event_id) != .Some(started_event_id)
+    {
+        fail invalid_state(
+            "$event_name at eventId $event_id references unknown or mismatched startedEventId $started_event_id",
+        )
+    }
+    (attributes, scheduled_event_id, started_event_id, seq)
+}
+
+priv fn resolve_command_turn_index(
+    state: TranslationState,
+    workflow_task_completed_event_id: i64,
+    event_name: str,
+    event_id: i64,
+) -> u64 fails { temporal.workflow.TaskFailure } {
+    if has_open_workflow_task(state) {
+        fail invalid_state(
+            "$event_name at eventId $event_id while a workflow task is still open",
+        )
+    }
+    if workflow_task_completed_event_id < 0 {
+        fail invalid_state(
+            "$event_name at eventId $event_id has invalid workflowTaskCompletedEventId $workflow_task_completed_event_id",
+        )
+    }
+    let .Some(active_turn) = state.current_turn_index else {
+        fail invalid_state(
+            "$event_name at eventId $event_id appeared without an active completed workflow task",
+        )
+    }
+    if workflow_task_completed_event_id > 0 {
+        let .Some(turn_index) = state.turn_index_by_completed_id.lookup(workflow_task_completed_event_id) else {
+            fail invalid_state(
+                "$event_name references unknown workflowTaskCompletedEventId $workflow_task_completed_event_id",
+            )
+        }
+        if turn_index != active_turn {
+            fail invalid_state(
+                "$event_name at eventId $event_id references stale workflowTaskCompletedEventId $workflow_task_completed_event_id",
+            )
+        }
+        return turn_index
+    }
+    active_turn
+}
+
+priv fn command_turn_from_attrs(
+    state: TranslationState,
+    attributes: std.json.Cursor,
+    event_name: str,
+    event_id: i64,
+) -> u64 fails { temporal.workflow.TaskFailure } {
+    let completed_id = i64_or_zero(
+        attributes,
+        "workflowTaskCompletedEventId",
+        "workflow_task_completed_event_id",
+    )?
+    resolve_command_turn_index(state, completed_id, event_name, event_id)?
+}
+
+priv fn wrap_activity_failure(
+    state: TranslationState,
+    scheduled_event_id: i64,
+    started_event_id: i64,
+    identity: str,
+    retry_state: temporal.RetryState,
+    message: str,
+    move cause: Option<Box<temporal.Failure>>,
+) -> temporal.Failure {
+    let (activity_id, activity_type) = match state.activity_meta_by_event_id.get_view(scheduled_event_id) {
+        .Some(meta) => (meta.activity_id.clone(), meta.activity_type.clone()),
+        .None => ("", ""),
+    }
+    temporal.Failure {
+        message: message.clone(),
+        cause: move cause,
+        info: .Activity {
+            scheduled_event_id,
+            started_event_id,
+            identity: identity.clone(),
+            activity_type: move activity_type,
+            activity_id: move activity_id,
+            retry_state,
+        },
+    }
+}
+
+priv fn prune_stale_admitted_updates(
+    mut admitted_updates: Vec<AdmittedUpdate>,
+    last_completed_wft_started_event_id: i64,
+) {
+    if last_completed_wft_started_event_id <= 0 || admitted_updates.is_empty() {
+        return
+    }
+    let existing = std.mem.take(mut admitted_updates)
+    existing.drain_with { move admitted =>
+        if admitted.event_id > last_completed_wft_started_event_id {
+            admitted_updates.push(move admitted)
+        }
+    }
+}
+
+priv fn find_admitted_update_by_id(
+    admitted_updates: Vec<AdmittedUpdate>,
+    max_event_id: i64,
+    target_id: str,
+) -> Option<u64> {
+    if target_id.is_empty() {
+        return .None
+    }
+    for i in 0..admitted_updates.len() {
+        if admitted_updates[i].event_id < max_event_id
+            && admitted_updates[i].request.update_id == target_id
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn take_admitted_update(
+    mut admitted_updates: Vec<AdmittedUpdate>,
+    max_event_id: i64,
+    sequencing_event_id: i64,
+    protocol_instance_id: str,
+    update_id: str,
+    strict_sequencing_id: bool,
+) -> Option<UpdateRequestInfo> {
+    let found_index: Option<u64> = .None
+    if sequencing_event_id > 0 {
+        for i in 0..admitted_updates.len() {
+            if admitted_updates[i].event_id < max_event_id
+                && admitted_updates[i].event_id == sequencing_event_id
+            {
+                found_index = .Some(i)
+                break
+            }
+        }
+    }
+    if !(strict_sequencing_id && sequencing_event_id > 0) {
+        if found_index is .None {
+            found_index = find_admitted_update_by_id(admitted_updates, max_event_id, update_id)
+        }
+        if found_index is .None {
+            found_index = find_admitted_update_by_id(
+                admitted_updates,
+                max_event_id,
+                protocol_instance_id,
+            )
+        }
+    }
+    found_index.and_then { move idx =>
+        admitted_updates.try_remove(idx).map { move removed => move removed.request }
+    }
+}
+
+priv fn resolve_update_event(
+    mut state: TranslationState,
+    event_cursor: std.json.Cursor,
+    accepted: bool,
+    event_id: i64,
+) -> (u64, str, UpdateRequestInfo, Option<temporal.Failure>) fails { temporal.workflow.TaskFailure } {
+    let (attr_camel, attr_snake, seq_camel, seq_snake, req_camel, req_snake, event_name) = if accepted {
+        (
+            "workflowExecutionUpdateAcceptedEventAttributes",
+            "workflow_execution_update_accepted_event_attributes",
+            "acceptedRequestSequencingEventId",
+            "accepted_request_sequencing_event_id",
+            "acceptedRequest",
+            "accepted_request",
+            "WorkflowExecutionUpdateAccepted",
+        )
+    } else {
+        (
+            "workflowExecutionUpdateRejectedEventAttributes",
+            "workflow_execution_update_rejected_event_attributes",
+            "rejectedRequestSequencingEventId",
+            "rejected_request_sequencing_event_id",
+            "rejectedRequest",
+            "rejected_request",
+            "WorkflowExecutionUpdateRejected",
+        )
+    }
+    let attributes = require_attrs(event_cursor, attr_camel, attr_snake, event_name, event_id)?
+    let turn_index = resolve_command_turn_index(state, 0, event_name, event_id)?
+    let protocol_instance_id = str_or_empty(attributes, "protocolInstanceId", "protocol_instance_id")?
+    let sequencing_event_id = i64_or_zero(attributes, seq_camel, seq_snake)?
+    if sequencing_event_id < 0 {
+        fail invalid_state(
+            "$event_name at eventId $event_id has invalid $seq_camel $sequencing_event_id",
+        )
+    }
+    let max_event_id = state.last_completed_wft_started_event_id
+    let request: UpdateRequestInfo = if opt_field_alt(attributes, req_camel, req_snake)? is .Some(request_cursor) {
+        let req = parse_update_request(request_cursor)?
+        let _ = take_admitted_update(
+            mut state.admitted_updates,
+            max_event_id,
+            sequencing_event_id,
+            protocol_instance_id,
+            req.update_id,
+            false,
+        )
+        move req
+    } else {
+        let .Some(admitted) = take_admitted_update(
+            mut state.admitted_updates,
+            max_event_id,
+            sequencing_event_id,
+            protocol_instance_id,
+            "",
+            true,
+        ) else {
+            if sequencing_event_id > 0 {
+                fail invalid_state(
+                    "$event_name at eventId $event_id references unknown or out-of-scope $seq_camel $sequencing_event_id",
+                )
+            }
+            fail invalid_state(
+                "$event_name at eventId $event_id missing request payload and matching admitted update",
+            )
+        }
+        move admitted
+    }
+    let failure: Option<temporal.Failure> = if accepted {
+        .None
+    } else {
+        opt_failure(attributes, "failure")?
+    }
+    (turn_index, move protocol_instance_id, move request, move failure)
+}
+
+priv fn resolve_update_ids(
+    move protocol_instance_id: str,
+    move update_id: str,
+    event_name: str,
+    event_id: i64,
+) -> ResolvedUpdateIds fails { temporal.workflow.TaskFailure } {
+    if protocol_instance_id.is_empty() && update_id.is_empty() {
+        fail invalid_state(
+            "$event_name at eventId $event_id missing both 'protocolInstanceId' and 'meta.updateId'",
+        )
+    }
+    let effective_protocol_id = if !protocol_instance_id.is_empty() {
+        move protocol_instance_id
+    } else {
+        update_id.clone()
+    }
+    let effective_update_id = if !update_id.is_empty() {
+        move update_id
+    } else {
+        effective_protocol_id.clone()
+    }
+    ResolvedUpdateIds {
+        update_id: move effective_update_id,
+        protocol_instance_id: move effective_protocol_id,
+    }
+}

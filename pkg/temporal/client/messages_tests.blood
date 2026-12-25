@@ -1,0 +1,830 @@
+/// Signal, signal-with-start, query, DataConverter integration, gRPC error detail
+/// decoding, client-side validation, and low-level `call_rpc` tests for `temporal.Client`.
+namespace temporal
+
+test "temporal_client signal signal_with_start and query including QueryRejected and QueryFailed" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        FailureConverter.WithEncodedAttributes,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-msg", "run-msg")?
+
+        // Typed SignalRef + dynamic str signal.
+        let approve_signal = SignalRef.new<OrderReceipt>("approve")
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        handle.signal(
+            client,
+            approve_signal,
+            OrderReceipt { order_id: "o1", status: "ok" },
+            SignalWorkflowOptions.default().with_header("h1", Payload.from_json("v1")),
+        )?
+
+        // Signal-with-start (typed refs).
+        control.script_rpc_response(
+            .Workflow,
+            "SignalWithStartWorkflowExecution",
+            temporal.proto.encode_signal_with_start_workflow_execution_response(
+                temporal.proto.SignalWithStartWorkflowExecutionResponse {
+                    run_id: "sws-run-1",
+                    started: true,
+                    first_execution_run_id: "sws-first-1",
+                },
+            ),
+        )
+        let wf_ref = WorkflowRef.new<OrderRequest, OrderReceipt>("OrderWf")
+        let sws_handle = client.signal_with_start(
+            wf_ref,
+            OrderRequest { order_id: "o2", cents: 200 },
+            approve_signal,
+            OrderReceipt { order_id: "o2", status: "pre-approved" },
+            StartWorkflowOptions.new("wf-sws", "tq-1"),
+        )?
+        assert sws_handle.run_id() == "sws-run-1"
+        assert sws_handle.first_execution_run_id() == "sws-first-1"
+
+        // Query success (with Zlib codec active).
+        let ctx = SerializationContext.Workflow {
+            namespace_name: "default",
+            workflow_id: "wf-msg",
+            workflow_type: "",
+        }
+        let encoded_answer = DataConverter.default().to_payload(
+            ctx,
+            OrderReceipt { order_id: "o1", status: "shipped" },
+        )?
+        control.script_rpc_response(
+            .Workflow,
+            "QueryWorkflow",
+            temporal.proto.encode_query_workflow_response(
+                temporal.proto.QueryWorkflowResponse {
+                    query_result: [move encoded_answer],
+                },
+            ),
+        )
+        let status_query = QueryRef.new<str, OrderReceipt>("status")
+        let queried = handle.query(
+            client,
+            status_query,
+            "full",
+            QueryWorkflowOptions.default().with_reject_condition(.NotOpen),
+        )?
+        assert queried == OrderReceipt { order_id: "o1", status: "shipped" }
+
+        // QueryRejected error mapping.
+        control.script_rpc_response(
+            .Workflow,
+            "QueryWorkflow",
+            temporal.proto.encode_query_workflow_response(
+                temporal.proto.QueryWorkflowResponse {
+                    query_rejected: .Some(temporal.proto.QueryRejected { status: .Completed }),
+                },
+            ),
+        )
+        let got_rejected = try {
+            let _: PayloadValue = handle.query<(), PayloadValue, str>(client, "status", ())?
+            false
+        } catch {
+            ClientError.QueryRejected { status: .Completed } => true,
+            _ => ?,
+        }
+        assert got_rejected
+
+        // QueryFailed error detail with FailureConverter.WithEncodedAttributes + Zlib!
+        let wire_query_failure = DataConverter.default().encode_failure(
+            ctx,
+            Failure.non_retryable("secret query bug", "QueryBug")
+                .with_stack_trace("frame-1"),
+        )?
+        assert wire_query_failure.message == ENCODED_FAILURE_MESSAGE
+        let qf_detail = temporal.proto.encode_query_failed_failure(
+            temporal.proto.QueryFailedFailure {
+                failure: .Some(move wire_query_failure),
+            },
+        )
+        control.script_rpc_error(
+            .Workflow,
+            "QueryWorkflow",
+            make_rpc_status_error(
+                3u32,
+                "query failed on worker",
+                temporal.proto.TYPE_URL_QUERY_FAILED,
+                move qf_detail,
+            ),
+        )
+        let got_query_failed = try {
+            let _: PayloadValue = handle.query<(), PayloadValue, str>(client, "status", ())?
+            false
+        } catch {
+            ClientError.QueryFailed { message, failure } => {
+                assert message == "query failed on worker"
+                match failure {
+                    .Some(f) => f.message == "secret query bug" && f.stack_trace == "frame-1",
+                    .None => false,
+                }
+            }
+            _ => ?,
+        }
+        assert got_query_failed
+    }
+}
+
+test "temporal_client DataConverter Raw Zlib WithEncodedAttributes and PayloadSizeLimits" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        FailureConverter.WithEncodedAttributes,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let tiny_limits = PayloadSizeLimits.default()
+            .with_warn_bytes(16)
+            .with_error_bytes(32)
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233")
+                .with_data_converter(DataConverter.default().with_limits(tiny_limits)),
+        )?
+        defer Client.close(move client)?
+
+        // Oversized payload is blocked client-side BEFORE invoking Core.rpc_call!
+        let oversized = std.bytes.Bytes.from_vec(Vec.filled<u8>(200, 0xABu8))
+        let blocked = try {
+            let _ = client.start_workflow(
+                "BigWf",
+                oversized,
+                StartWorkflowOptions.new("wf-big", "tq-1"),
+            )?
+            false
+        } catch {
+            ClientError.Payload(PayloadError.SizeLimitExceeded { .. }) => true,
+            _ => ?,
+        }
+        assert blocked
+        assert control.recorded_rpc_calls().is_empty()
+
+        // Payload / PayloadValue.Raw bypasses PayloadConverter while still applying PayloadCodec.Zlib!
+        let normal_client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move normal_client)?
+        let raw_custom = Payload {
+            metadata: {
+                let m: Map<str, Vec<u8>> = Map.new()
+                m.insert("encoding", std.bytes.of_str("custom/opaque"))
+                move m
+            },
+            data: std.bytes.of_str("opaque-payload-body-repeated-repeated-repeated"),
+        }
+        control.script_rpc_response(.Workflow, "StartWorkflowExecution", start_response_bytes("raw-run"))
+        let handle = normal_client.start_workflow(
+            "OpaqueWf",
+            raw_custom,
+            StartWorkflowOptions.new("wf-opaque", "tq-1")
+                .with_memo("secret-memo", "repeated-memo-payload-repeated-memo-payload"),
+        )?
+        let sent_req = temporal.proto.decode_start_workflow_execution_request(
+            control.recorded_rpc_calls()[0].request_bytes.view_of(),
+        )?
+        assert sent_req.input.len() == 1
+        assert sent_req.input[0].encoding()? == .Some("binary/zlib")
+        if sent_req.memo.get_view("secret-memo") is .Some(memo_p) {
+            assert memo_p.encoding()? == .Some("binary/zlib")
+        } else {
+            assert false
+        }
+
+        // WorkflowExecutionFailed with encoded attributes decoded back via WithEncodedAttributes.
+        let ctx = SerializationContext.Workflow {
+            namespace_name: "default",
+            workflow_id: "wf-opaque",
+            workflow_type: "OpaqueWf",
+        }
+        let encoded_fail = DataConverter.default().encode_failure(
+            ctx,
+            Failure.non_retryable("sensitive error", "SecretErr")
+                .with_stack_trace("secret-stack"),
+        )?
+        assert encoded_fail.message == ENCODED_FAILURE_MESSAGE
+        script_history_response(
+            control,
+            [
+                BinaryHistoryEvent {
+                    event_id: 20,
+                    event_type: 3,
+                    attributes: .WorkflowExecutionFailed {
+                        failure: .Some(move encoded_fail),
+                    },
+                },
+            ],
+        )
+        let decoded_fail_ok = try {
+            let _: PayloadValue = handle.result<PayloadValue>(normal_client)?
+            false
+        } catch {
+            Failure { message, stack_trace, info: .Application { error_type, .. }, .. } => {
+                message == "sensitive error"
+                    && stack_trace == "secret-stack"
+                    && error_type == "SecretErr"
+            }
+            _ => ?,
+        }
+        assert decoded_fail_ok
+    }
+}
+
+test "temporal_client gRPC error detail decoding and call_rpc service calls" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        // 1. WorkflowAlreadyStarted detail.
+        let already_bytes = temporal.proto.encode_workflow_execution_already_started_failure(
+            temporal.proto.WorkflowExecutionAlreadyStartedFailure {
+                start_request_id: "req-orig",
+                run_id: "existing-run",
+                first_execution_run_id: "first-run",
+            },
+        )
+        control.script_rpc_error(
+            .Workflow,
+            "StartWorkflowExecution",
+            make_rpc_status_error(
+                6u32,
+                "workflow already started",
+                temporal.proto.TYPE_URL_WORKFLOW_EXECUTION_ALREADY_STARTED,
+                move already_bytes,
+            ),
+        )
+        let got_already = try {
+            let _ = client.start_workflow("Wf", (), StartWorkflowOptions.new("wf-dup", "tq"))?
+            false
+        } catch {
+            ClientError.WorkflowAlreadyStarted {
+                workflow_id,
+                run_id,
+                start_request_id,
+                first_execution_run_id,
+            } => {
+                workflow_id == "wf-dup"
+                    && run_id == "existing-run"
+                    && start_request_id == "req-orig"
+                    && first_execution_run_id == "first-run"
+            }
+            _ => ?,
+        }
+        assert got_already
+
+        // 2. WorkflowNotFound detail vs NamespaceNotFound (must NOT misclassify as WorkflowNotFound).
+        let handle = client.get_workflow_handle("wf-missing", "run-missing")?
+        let nf_bytes = temporal.proto.encode_not_found_failure(
+            temporal.proto.NotFoundFailure { current_cluster: "active", active_cluster: "active" },
+        )
+        control.script_rpc_error(
+            .Workflow,
+            "DescribeWorkflowExecution",
+            make_rpc_status_error(
+                5u32,
+                "workflow execution not found",
+                temporal.proto.TYPE_URL_NOT_FOUND,
+                move nf_bytes,
+            ),
+        )
+        let got_nf = try {
+            let _ = handle.describe(client)?
+            false
+        } catch {
+            ClientError.WorkflowNotFound { workflow_id, run_id, message } => {
+                workflow_id == "wf-missing"
+                    && run_id == "run-missing"
+                    && message == "workflow execution not found"
+            }
+            _ => ?,
+        }
+        assert got_nf
+
+        let ns_nf_bytes = temporal.proto.encode_namespace_not_found_failure(
+            temporal.proto.NamespaceNotFoundFailure { namespace_name: "ghost-ns" },
+        )
+        control.script_rpc_error(
+            .Workflow,
+            "DescribeWorkflowExecution",
+            make_rpc_status_error(
+                5u32,
+                "namespace not found",
+                temporal.proto.TYPE_URL_NAMESPACE_NOT_FOUND,
+                move ns_nf_bytes,
+            ),
+        )
+        let kept_ns_core = try {
+            let _ = handle.describe(client)?
+            false
+        } catch {
+            ClientError.Core(CoreError.RpcFailed { status_code: 5u32, .. }) => true,
+            _ => ?,
+        }
+        assert kept_ns_core
+
+        // 3. MultiOperationExecutionFailure -> MultiOperationFailed.
+        let multi_bytes = temporal.proto.encode_multi_operation_execution_failure(
+            temporal.proto.MultiOperationExecutionFailure {
+                statuses: [
+                    temporal.proto.OperationStatus { code: 6, message: "already exists" },
+                    temporal.proto.OperationStatus { code: 10, message: "aborted" },
+                ],
+            },
+        )
+        control.script_rpc_error(
+            .Workflow,
+            "ExecuteMultiOperation",
+            make_rpc_status_error(
+                10u32,
+                "multi-op failed",
+                temporal.proto.TYPE_URL_MULTI_OPERATION_EXECUTION,
+                move multi_bytes,
+            ),
+        )
+        let got_multi = try {
+            let _ = client.start_update_with_start(
+                "Wf",
+                (),
+                "upd",
+                (),
+                StartWorkflowOptions.new("wf-m", "tq").with_id_conflict_policy(.Fail),
+            )?
+            false
+        } catch {
+            ClientError.MultiOperationFailed {
+                message,
+                start_status_code,
+                update_status_code,
+            } => {
+                message == "multi-op failed"
+                    && start_status_code == 6
+                    && update_status_code == 10
+            }
+            _ => ?,
+        }
+        assert got_multi
+
+        // 4. Low-level protobuf service calls across Workflow, Operator, Test, and Health services.
+        control.script_rpc_response(.Workflow, "RawWf", [1u8])
+        control.script_rpc_response(.Operator, "ListSearchAttributes", [2u8])
+        control.script_rpc_response(.Test, "GetCurrentTime", [3u8])
+        control.script_rpc_response(.Health, "Check", [4u8])
+        assert client.call_rpc(.Workflow, "RawWf", [])? == [1u8]
+        assert client.call_operator_service("ListSearchAttributes", [])? == [2u8]
+        assert client.call_test_service("GetCurrentTime", [])? == [3u8]
+        assert client.call_health_service("Check", [])? == [4u8]
+    }
+}
+
+test "temporal_client invalid options fail client-side before invoking Core.rpc_call" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.init(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-valid")?
+
+        // update_with_start rejects Unspecified conflict policy, cron_schedule, and start_delay.
+        let r1_ok = try {
+            let _ = client.start_update_with_start(
+                "Wf",
+                (),
+                "upd",
+                (),
+                StartWorkflowOptions.new("wf-1", "tq"),
+            )?
+            false
+        } catch {
+            ClientError.InvalidConfig { detail } => detail.contains("id_conflict_policy"),
+            _ => ?,
+        }
+        assert r1_ok
+
+        let r2_ok = try {
+            let _ = client.start_update_with_start(
+                "Wf",
+                (),
+                "upd",
+                (),
+                StartWorkflowOptions.new("wf-1", "tq")
+                    .with_id_conflict_policy(.UseExisting)
+                    .with_cron_schedule("* * * * *"),
+            )?
+            false
+        } catch {
+            ClientError.InvalidConfig { detail } => detail.contains("cron_schedule"),
+            _ => ?,
+        }
+        assert r2_ok
+
+        let r3_ok = try {
+            let _ = client.start_update_with_start(
+                "Wf",
+                (),
+                "upd",
+                (),
+                StartWorkflowOptions.new("wf-1", "tq")
+                    .with_id_conflict_policy(.UseExisting)
+                    .with_start_delay(std.time.seconds(5)),
+            )?
+            false
+        } catch {
+            ClientError.InvalidConfig { detail } => detail.contains("start_delay"),
+            _ => ?,
+        }
+        assert r3_ok
+
+        // Empty names, invalid timeouts, bad headers, negative page sizes, Unspecified stage.
+        expect_invalid_client_config(try {
+            let _ = client.start_workflow("", (), StartWorkflowOptions.new("wf-1", "tq"))?
+        }, "workflow_type")?
+        expect_invalid_client_config(try {
+            let _ = client.start_workflow(
+                "Wf",
+                (),
+                StartWorkflowOptions.new("wf-1", "tq").with_execution_timeout(ZERO_DURATION),
+            )?
+        }, "execution_timeout")?
+        expect_invalid_client_config(try handle.signal(client, "", ()), "signal_name")?
+        expect_invalid_client_config(try {
+            let _: PayloadValue = handle.query<(), PayloadValue, str>(client, "", ())?
+        }, "query_type")?
+        let stage_rejected = try {
+            let _ = handle.start_update(
+                client,
+                "upd",
+                (),
+                UpdateWorkflowOptions.default().with_wait_for_stage(.Unspecified),
+            )?
+            false
+        } catch {
+            ClientError.InvalidConfig { detail } => detail.contains("wait_for_stage"),
+            _ => ?,
+        }
+        assert stage_rejected
+        expect_invalid_client_config(try client.list_workflows("", -1), "page_size")?
+        expect_invalid_client_config(try handle.fetch_history(client, -5), "maximum_page_size")?
+        expect_invalid_client_config(
+            try client.call_workflow_service(
+                "GetSystemInfo",
+                [],
+                RpcOptions.default().with_header("bad-bin", "value"),
+            ),
+            "-bin",
+        )?
+        expect_invalid_client_config(
+            try client.call_workflow_service(
+                "GetSystemInfo",
+                [],
+                RpcOptions.default().with_timeout(ZERO_DURATION),
+            ),
+            "timeout",
+        )?
+
+        assert !client.is_connected()
+        assert control.allocated_client_count() == 0
+        assert control.recorded_rpc_calls().is_empty()
+    }
+}
+
+test "temporal_client raw non-workflow RPC NotFoundFailure preserves Core RpcFailed" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let nf_bytes_1 = temporal.proto.encode_not_found_failure(
+            temporal.proto.NotFoundFailure { current_cluster: "active", active_cluster: "active" },
+        )
+        control.script_rpc_error(
+            .Operator,
+            "RemoveSearchAttributes",
+            make_rpc_status_error(
+                5u32,
+                "search attribute not found",
+                temporal.proto.TYPE_URL_NOT_FOUND,
+                move nf_bytes_1,
+            ),
+        )
+        let kept_operator_core = try {
+            let _ = client.call_operator_service("RemoveSearchAttributes", [])?
+            false
+        } catch {
+            ClientError.Core(CoreError.RpcFailed { status_code: 5u32, message, .. }) => {
+                message == "search attribute not found"
+            }
+            _ => ?,
+        }
+        assert kept_operator_core
+
+        let nf_bytes_2 = temporal.proto.encode_not_found_failure(
+            temporal.proto.NotFoundFailure {},
+        )
+        control.script_rpc_error(
+            .Workflow,
+            "DescribeSchedule",
+            make_rpc_status_error(
+                5u32,
+                "schedule not found",
+                temporal.proto.TYPE_URL_NOT_FOUND,
+                move nf_bytes_2,
+            ),
+        )
+        let kept_workflow_raw_core = try {
+            let _ = client.call_workflow_service("DescribeSchedule", [])?
+            false
+        } catch {
+            ClientError.Core(CoreError.RpcFailed { status_code: 5u32, message, .. }) => {
+                message == "schedule not found"
+            }
+            _ => ?,
+        }
+        assert kept_workflow_raw_core
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+@tag("property")
+test "temporal_client property gRPC error detail decoding across error variants"(
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let variant = random.uint_span(0, 3)
+    let start_code = random.int_span(1, 16).to_i32()
+    let update_code = random.int_span(1, 16).to_i32()
+    let msg_len = random.uint_span(1, 20)
+    let msg_buf = std.bytes.Bytes.with_capacity(msg_len)
+    for _ in 0..msg_len {
+        msg_buf.push_byte(random.uint_span(97, 122).to_u8())
+    }
+    let msg_text = msg_buf.to_str()?
+
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        FailureConverter.WithEncodedAttributes,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("prop-wf", "prop-run")?
+
+        if variant == 0 {
+            let bytes = temporal.proto.encode_workflow_execution_already_started_failure(
+                temporal.proto.WorkflowExecutionAlreadyStartedFailure {
+                    start_request_id: "req-${msg_text}",
+                    run_id: "run-${msg_text}",
+                    first_execution_run_id: "first-${msg_text}",
+                },
+            )
+            control.script_rpc_error(
+                .Workflow,
+                "StartWorkflowExecution",
+                make_rpc_status_error(
+                    6u32,
+                    msg_text,
+                    temporal.proto.TYPE_URL_WORKFLOW_EXECUTION_ALREADY_STARTED,
+                    move bytes,
+                ),
+            )
+            let ok = try {
+                let _ = client.start_workflow("Wf", (), StartWorkflowOptions.new("prop-wf", "tq"))?
+                false
+            } catch {
+                ClientError.WorkflowAlreadyStarted { workflow_id, run_id, start_request_id, first_execution_run_id } => {
+                    workflow_id == "prop-wf"
+                        && run_id == "run-${msg_text}"
+                        && start_request_id == "req-${msg_text}"
+                        && first_execution_run_id == "first-${msg_text}"
+                }
+                _ => ?,
+            }
+            assert ok
+        } else if variant == 1 {
+            let bytes = temporal.proto.encode_not_found_failure(temporal.proto.NotFoundFailure {})
+            control.script_rpc_error(
+                .Workflow,
+                "DescribeWorkflowExecution",
+                make_rpc_status_error(
+                    5u32,
+                    msg_text,
+                    temporal.proto.TYPE_URL_NOT_FOUND,
+                    move bytes,
+                ),
+            )
+            let ok = try {
+                let _ = handle.describe(client)?
+                false
+            } catch {
+                ClientError.WorkflowNotFound { workflow_id, run_id, message } => {
+                    workflow_id == "prop-wf" && run_id == "prop-run" && message == msg_text
+                }
+                _ => ?,
+            }
+            assert ok
+        } else if variant == 2 {
+            let ctx = SerializationContext.Workflow {
+                namespace_name: "default",
+                workflow_id: "prop-wf",
+                workflow_type: "",
+            }
+            let wire_fail = DataConverter.default().encode_failure(
+                ctx,
+                Failure.application(msg_text, "PropQueryErr"),
+            )?
+            let bytes = temporal.proto.encode_query_failed_failure(
+                temporal.proto.QueryFailedFailure { failure: .Some(move wire_fail) },
+            )
+            control.script_rpc_error(
+                .Workflow,
+                "QueryWorkflow",
+                make_rpc_status_error(
+                    3u32,
+                    msg_text,
+                    temporal.proto.TYPE_URL_QUERY_FAILED,
+                    move bytes,
+                ),
+            )
+            let ok = try {
+                let _: PayloadValue = handle.query<(), PayloadValue, str>(client, "q", ())?
+                false
+            } catch {
+                ClientError.QueryFailed { message, failure } => {
+                    message == msg_text && match failure {
+                        .Some(f) => f.message == msg_text,
+                        .None => false,
+                    }
+                }
+                _ => ?,
+            }
+            assert ok
+        } else {
+            let bytes = temporal.proto.encode_multi_operation_execution_failure(
+                temporal.proto.MultiOperationExecutionFailure {
+                    statuses: [
+                        temporal.proto.OperationStatus { code: start_code, message: "s" },
+                        temporal.proto.OperationStatus { code: update_code, message: "u" },
+                    ],
+                },
+            )
+            control.script_rpc_error(
+                .Workflow,
+                "ExecuteMultiOperation",
+                make_rpc_status_error(
+                    10u32,
+                    msg_text,
+                    temporal.proto.TYPE_URL_MULTI_OPERATION_EXECUTION,
+                    move bytes,
+                ),
+            )
+            let ok = try {
+                let _ = client.start_update_with_start(
+                    "Wf",
+                    (),
+                    "upd",
+                    (),
+                    StartWorkflowOptions.new("prop-wf", "tq").with_id_conflict_policy(.Fail),
+                )?
+                false
+            } catch {
+                ClientError.MultiOperationFailed { message, start_status_code, update_status_code } => {
+                    message == msg_text
+                        && start_status_code == start_code
+                        && update_status_code == update_code
+                }
+                _ => ?,
+            }
+            assert ok
+        }
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "temporal_client immediate update rejection and proto messaging paths clean up handles" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        FailureConverter.WithEncodedAttributes,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-proto", "run-proto")?
+
+        let ctx = SerializationContext.Workflow {
+            namespace_name: "default",
+            workflow_id: "wf-proto",
+            workflow_type: "",
+        }
+        let ship = ShippingProto { tracking_id: "PKG-77", weight_grams: 910 }
+        let encoded_ship = DataConverter.default().to_payload(ctx, ProtoJson.new(ship.clone()))?
+
+        // ProtoJson signal + query + update round-trip via unified Data trait.
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        handle.signal(client, SignalRef.new<ProtoJson<ShippingProto>>("ship"), ProtoJson.new(ship.clone()))?
+
+        control.script_rpc_response(
+            .Workflow,
+            "QueryWorkflow",
+            temporal.proto.encode_query_workflow_response(
+                temporal.proto.QueryWorkflowResponse {
+                    query_result: [encoded_ship.clone()],
+                },
+            ),
+        )
+        let q_ship = handle.query(
+            client,
+            QueryRef.new<ProtoJson<ShippingProto>, ProtoJson<ShippingProto>>("get_ship"),
+            ProtoJson.new(ship.clone()),
+        )?
+        assert q_ship.value == ship
+
+        // Immediate update validator rejection with encoded attributes decoded via FailureConverter.
+        let wire_rej = DataConverter.default().encode_failure(
+            ctx,
+            Failure.non_retryable("invalid weight", "ValidationError"),
+        )?
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            temporal.proto.encode_update_workflow_execution_response(
+                temporal.proto.UpdateWorkflowExecutionResponse {
+                    stage: .Completed,
+                    outcome: .Some(.Failure { failure: move wire_rej }),
+                },
+            ),
+        )
+        let rejected = try {
+            let _ = handle.execute_update(
+                client,
+                UpdateRef.new<ProtoJson<ShippingProto>, ProtoJson<ShippingProto>>("set_ship"),
+                ProtoJson.new(ship.clone()),
+            )?
+            false
+        } catch {
+            Failure { message, info: .Application { error_type, non_retryable, .. }, .. } => {
+                message == "invalid weight" && error_type == "ValidationError" && non_retryable
+            }
+            _ => ?,
+        }
+        assert rejected
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}

@@ -1,0 +1,509 @@
+/// Unit and property tests for `WorkerTuner` (`FixedSize`, `ResourceBased`, `Custom`),
+/// `SlotSupplierHandler` / `MemorySlotSupplier`, `RuntimeConfig` worker heartbeats,
+/// `PluginInfo` / `ClientPlugin` / `WorkerPlugin` composition, and per-workflow
+/// `@temporal.Workflow(versioning_behavior: ...)` + Protobuf3 completion field 7.
+namespace temporal
+
+priv fn expect_tuner_invalid_config(result: Result<(), CoreError>) fails { CoreError } {
+    match result {
+        .Err(CoreError.InvalidConfig { detail }) => assert !detail.is_empty(),
+        .Err(other) => fail other.clone(),
+        .Ok(()) => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-workflow @Workflow(versioning_behavior: ...) & @WorkflowFn test fixtures
+// ---------------------------------------------------------------------------
+
+@derive(Workflow)
+@Workflow(versioning_behavior: .Pinned)
+priv service PinnedOrder {
+    fn run(order_id: str) -> str
+}
+
+@derive(Workflow)
+@Workflow(versioning_behavior: .AutoUpgrade)
+priv service AutoUpgradeOrder {
+    fn run(order_id: str) -> str
+}
+
+@derive(Workflow)
+priv service DefaultBehaviorOrder {
+    fn run(order_id: str) -> str
+}
+
+@derive(WorkflowFn)
+priv fn sample_fn_workflow(name: str) -> str {
+    "fn:${name}"
+}
+
+priv fn noop_carrier(move session: temporal.workflow.CarrierSession) {
+    temporal.workflow.CarrierSession.release(move session)
+}
+
+// ---------------------------------------------------------------------------
+// Plugin test hooks
+// ---------------------------------------------------------------------------
+
+priv fn client_plugin_set_identity(move config: ClientConfig) -> Result<ClientConfig, CoreError> {
+    .Ok(config.with_identity("plugin-a-id").with_header("x-plugin-order", "a"))
+}
+
+priv fn client_plugin_override_header(move config: ClientConfig) -> Result<ClientConfig, CoreError> {
+    let existing = config.headers.lookup("x-plugin-order") ?? ""
+    .Ok(config.with_header("x-plugin-order", "${existing}->b"))
+}
+
+priv fn client_plugin_fail(move _config: ClientConfig) -> Result<ClientConfig, CoreError> {
+    .Err(CoreError.InvalidConfig { detail: "client plugin rejected config" })
+}
+
+priv fn worker_plugin_enable_tuner(move config: WorkerConfig) -> Result<WorkerConfig, CoreError> {
+    let updated = config.with_tuner(WorkerTuner.resource_based(
+        ResourceBasedTunerConfig { target_memory_usage: 0.75, target_cpu_usage: 0.85 },
+    ))
+    .Ok(WorkerConfig { identity_override: "w-plug-a", ..updated })
+}
+
+priv fn worker_plugin_append_identity(move config: WorkerConfig) -> Result<WorkerConfig, CoreError> {
+    let next_id = "${config.identity_override}->b"
+    .Ok(WorkerConfig { identity_override: move next_id, ..config })
+}
+
+priv fn worker_plugin_fail(move _config: WorkerConfig) -> Result<WorkerConfig, CoreError> {
+    .Err(CoreError.InvalidConfig { detail: "worker plugin rejected config" })
+}
+
+// ---------------------------------------------------------------------------
+// 1. WorkerTuner & SlotSupplier validation + Eq/Show tests
+// ---------------------------------------------------------------------------
+
+test "WorkerTuner supports FixedSize, ResourceBased, Custom, and composite with Eq and Show" {
+    let default_cfg = WorkerConfig {
+        namespace_name: "default",
+        task_queue: "orders-tq",
+        max_outstanding_workflow_tasks: 40,
+        max_outstanding_activities: 80,
+        max_outstanding_local_activities: 25,
+    }
+    assert WorkerConfig.effective_tuner(default_cfg) == WorkerTuner.fixed_size(40, 80, 25, 100)
+    WorkerConfig.validate(default_cfg)?
+
+    let rb_tuner = WorkerTuner.resource_based(
+        ResourceBasedTunerConfig { target_memory_usage: 0.8, target_cpu_usage: 0.9 },
+    )
+    let rb_cfg = WorkerConfig { namespace_name: "default", task_queue: "rb-tq" }.with_tuner(rb_tuner.clone())
+    WorkerConfig.validate(rb_cfg)?
+    assert WorkerConfig.effective_tuner(rb_cfg) == rb_tuner
+    assert rb_cfg == rb_cfg.clone()
+    assert !std.text.show(rb_cfg).is_empty()
+
+    let comp_tuner = WorkerTuner.composite(
+        SlotSupplier.fixed_size(32),
+        SlotSupplier.resource_based(
+            ResourceBasedSlotOptions {
+                minimum_slots: 2,
+                maximum_slots: 120,
+                ramp_throttle: std.time.millis(25),
+            },
+            ResourceBasedTunerConfig { target_memory_usage: 0.7, target_cpu_usage: 0.8 },
+        ),
+        SlotSupplier.resource_based(
+            ResourceBasedSlotOptions {
+                minimum_slots: 1,
+                maximum_slots: 50,
+                ramp_throttle: std.time.millis(10),
+            },
+            ResourceBasedTunerConfig { target_memory_usage: 0.7, target_cpu_usage: 0.8 },
+        ),
+        SlotSupplier.custom(CustomSlotSupplier.new(
+            "nexus-burst",
+            16,
+            std.time.millis(5),
+            true,
+        )),
+    )
+    let comp_cfg = WorkerConfig { namespace_name: "default", task_queue: "comp-tq" }.with_tuner(comp_tuner.clone())
+    WorkerConfig.validate(comp_cfg)?
+    assert WorkerConfig.effective_tuner(comp_cfg) == comp_tuner
+}
+
+test "WorkerConfig.validate rejects invalid WorkerTuner bounds and mismatched ResourceBasedTunerConfig" {
+    // 1. FixedSize slots == 0
+    expect_tuner_invalid_config(try WorkerConfig.validate(
+        WorkerConfig { namespace_name: "default", task_queue: "q" }.with_tuner(WorkerTuner.fixed_size(0, 10, 10, 10)),
+    ))?
+
+    // 2. Non-finite or out-of-range target_memory_usage / target_cpu_usage
+    let nan: f64 = 0.0 / 0.0
+    let inf: f64 = 1.0 / 0.0
+    let bad_targets: Vec<(f64, f64)> = [
+        (0.0, 0.8),
+        (-0.1, 0.8),
+        (1.01, 0.8),
+        (nan, 0.8),
+        (inf, 0.8),
+        (0.8, 0.0),
+        (0.8, -0.5),
+        (0.8, 1.5),
+        (0.8, nan),
+        (0.8, inf),
+    ]
+    for pair in bad_targets {
+        let (mem, cpu) = pair
+        let bad = WorkerConfig { namespace_name: "default", task_queue: "q" }.with_tuner(
+            WorkerTuner.resource_based(ResourceBasedTunerConfig {
+                target_memory_usage: mem,
+                target_cpu_usage: cpu,
+            }),
+        )
+        expect_tuner_invalid_config(try WorkerConfig.validate(bad))?
+    }
+
+    // 3. minimum_slots == 0
+    expect_tuner_invalid_config(try WorkerConfig.validate(
+        WorkerConfig { namespace_name: "default", task_queue: "q" }.with_tuner(WorkerTuner.resource_based(
+            ResourceBasedTunerConfig {},
+            ResourceBasedSlotOptions { minimum_slots: 0, maximum_slots: 10 },
+        )),
+    ))?
+
+    // 4. maximum_slots < minimum_slots
+    expect_tuner_invalid_config(try WorkerConfig.validate(
+        WorkerConfig { namespace_name: "default", task_queue: "q" }.with_tuner(WorkerTuner.resource_based(
+            ResourceBasedTunerConfig {},
+            ResourceBasedSlotOptions { minimum_slots: 20, maximum_slots: 10 },
+        )),
+    ))?
+
+    // 5. negative ramp_throttle
+    expect_tuner_invalid_config(try WorkerConfig.validate(
+        WorkerConfig { namespace_name: "default", task_queue: "q" }.with_tuner(WorkerTuner.resource_based(
+            ResourceBasedTunerConfig {},
+            ResourceBasedSlotOptions {
+                minimum_slots: 1,
+                maximum_slots: 10,
+                ramp_throttle: std.time.millis(-1),
+            },
+        )),
+    ))?
+
+    // 6. mismatched ResourceBasedTunerConfig across slot suppliers
+    expect_tuner_invalid_config(try WorkerConfig.validate(
+        WorkerConfig { namespace_name: "default", task_queue: "q" }.with_tuner(WorkerTuner.composite(
+            SlotSupplier.resource_based(
+                ResourceBasedSlotOptions {},
+                ResourceBasedTunerConfig { target_memory_usage: 0.8, target_cpu_usage: 0.9 },
+            ),
+            SlotSupplier.resource_based(
+                ResourceBasedSlotOptions {},
+                ResourceBasedTunerConfig { target_memory_usage: 0.7, target_cpu_usage: 0.9 },
+            ),
+            SlotSupplier.fixed_size(10),
+        )),
+    ))?
+
+    // 7. invalid CustomSlotSupplier bounds
+    expect_tuner_invalid_config(try WorkerConfig.validate(
+        WorkerConfig { namespace_name: "default", task_queue: "q" }.with_tuner(WorkerTuner.composite(
+            SlotSupplier.custom(CustomSlotSupplier.new("", 10)),
+            SlotSupplier.fixed_size(10),
+            SlotSupplier.fixed_size(10),
+        )),
+    ))?
+    expect_tuner_invalid_config(try WorkerConfig.validate(
+        WorkerConfig { namespace_name: "default", task_queue: "q" }.with_tuner(WorkerTuner.composite(
+            SlotSupplier.custom(CustomSlotSupplier.new("bad-cap", 0)),
+            SlotSupplier.fixed_size(10),
+            SlotSupplier.fixed_size(10),
+        )),
+    ))?
+    expect_tuner_invalid_config(try WorkerConfig.validate(
+        WorkerConfig { namespace_name: "default", task_queue: "q" }.with_tuner(WorkerTuner.composite(
+            SlotSupplier.custom(CustomSlotSupplier.new("bad-delay", 4, std.time.millis(-5))),
+            SlotSupplier.fixed_size(10),
+            SlotSupplier.fixed_size(10),
+        )),
+    ))?
+}
+
+// ---------------------------------------------------------------------------
+// 2. MemorySlotSupplier & SlotSupplierHandler pure-Blood lifecycle tests
+// ---------------------------------------------------------------------------
+
+test "MemorySlotSupplier enforces capacity, non-zero permits, mark_used, release, and available_slots" {
+    let supplier = MemorySlotSupplier.new(2, true)
+    defer MemorySlotSupplier.release(move supplier)
+
+    provide { SlotSupplierHandler.Memory(supplier) } {
+        assert SlotSupplierHandler.available_slots() == .Some(2)
+        let ctx = SlotReserveContext {
+            slot_kind: .Activity,
+            task_queue: "orders-q",
+            worker_identity: "w-1",
+            worker_build_id: "v1",
+            is_sticky: false,
+        }
+        let .Some(p1) = SlotSupplierHandler.try_reserve(ctx) else {
+            assert false
+            return
+        }
+        let .Some(p2) = SlotSupplierHandler.try_reserve(ctx) else {
+            assert false
+            return
+        }
+        assert p1 > 0 && p2 > 0 && p1 != p2
+        assert SlotSupplierHandler.available_slots() == .Some(0)
+        // Capacity exhausted -> immediate try_reserve returns .None
+        assert SlotSupplierHandler.try_reserve(ctx) == .None
+
+        let info = SlotInfo.Activity { activity_type: "charge" }
+        SlotSupplierHandler.mark_used(SlotMarkUsedContext {
+            slot_info: info.clone(),
+            slot_permit: p1,
+        })
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_info: .Some(move info),
+            slot_permit: p1,
+        })
+        assert SlotSupplierHandler.available_slots() == .Some(1)
+
+        let .Some(p3) = SlotSupplierHandler.try_reserve(ctx) else {
+            assert false
+            return
+        }
+        assert p3 > 0 && p3 != p1 && p3 != p2
+        SlotSupplierHandler.release(SlotReleaseContext { slot_info: .None, slot_permit: p2 })
+        SlotSupplierHandler.release(SlotReleaseContext { slot_info: .None, slot_permit: p3 })
+        assert SlotSupplierHandler.available_slots() == .Some(2)
+    }
+
+    let snap = supplier.snapshot()
+    assert snap.max_slots == 2
+    assert snap.active_permits == 0
+    assert snap.reserved_total == 3
+    assert snap.marked_used.len() == 1
+    assert snap.released.len() == 3
+
+    let silent = MemorySlotSupplier.new(1, false)
+    defer MemorySlotSupplier.release(move silent)
+    provide { SlotSupplierHandler.Memory(silent) } {
+        assert SlotSupplierHandler.available_slots() == .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. RuntimeConfig worker heartbeats & environment info validation + Core.Memory
+// ---------------------------------------------------------------------------
+
+test "RuntimeConfig validates worker_heartbeat_interval, heartbeat_interval_ms, and disable_environment_info" {
+    let default_rt = RuntimeConfig {}
+    assert default_rt.effective_heartbeat_interval_ms() == 0
+    assert !default_rt.disable_environment_info
+    RuntimeConfig.validate(default_rt)?
+
+    let hb_dur = RuntimeConfig {}
+        .with_worker_heartbeat_interval(std.time.seconds(15))
+        .with_disable_environment_info(true)
+    assert hb_dur.effective_heartbeat_interval_ms() == 15_000
+    assert hb_dur.disable_environment_info
+    RuntimeConfig.validate(hb_dur)?
+
+    // Boundary values 1s and 60s and explicit 0s (disabled) are valid.
+    RuntimeConfig.validate(RuntimeConfig {}.with_worker_heartbeat_interval(std.time.seconds(1)))?
+    RuntimeConfig.validate(RuntimeConfig {}.with_worker_heartbeat_interval(std.time.seconds(60)))?
+    RuntimeConfig.validate(RuntimeConfig {}.with_worker_heartbeat_interval(ZERO_DURATION))?
+    RuntimeConfig.validate(RuntimeConfig { heartbeat_interval_ms: 5_000 })?
+
+    // Reject negative, < 1s, > 60s, and conflicting heartbeat_interval_ms vs worker_heartbeat_interval.
+    expect_tuner_invalid_config(try RuntimeConfig.validate(
+        RuntimeConfig {}.with_worker_heartbeat_interval(std.time.millis(-100)),
+    ))?
+    expect_tuner_invalid_config(try RuntimeConfig.validate(
+        RuntimeConfig {}.with_worker_heartbeat_interval(std.time.millis(500)),
+    ))?
+    expect_tuner_invalid_config(try RuntimeConfig.validate(
+        RuntimeConfig {}.with_worker_heartbeat_interval(std.time.seconds(61)),
+    ))?
+    expect_tuner_invalid_config(try RuntimeConfig.validate(
+        RuntimeConfig { heartbeat_interval_ms: 999 },
+    ))?
+    expect_tuner_invalid_config(try RuntimeConfig.validate(
+        RuntimeConfig { heartbeat_interval_ms: 60_001 },
+    ))?
+    expect_tuner_invalid_config(try RuntimeConfig.validate(RuntimeConfig {
+        heartbeat_interval_ms: 5_000,
+        worker_heartbeat_interval: .Some(std.time.seconds(10)),
+    }))?
+
+    // Core.Memory validates and records RuntimeConfig.
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    provide { Core.Memory(control) } {
+        expect_tuner_invalid_config(try {
+            let rt = Core.create_runtime(RuntimeConfig { heartbeat_interval_ms: 250 })?
+            Core.shutdown_runtime(move rt)?
+        })?
+        let rt = Core.create_runtime(hb_dur)?
+        let rt_id = rt.id()
+        assert control.runtime_config(rt_id) == .Some(hb_dur)
+        Core.shutdown_runtime(move rt)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. PluginInfo, ClientPlugin, and WorkerPlugin composition + Core.Memory
+// ---------------------------------------------------------------------------
+
+test "ClientPlugin and WorkerPlugin compose deterministically and pass PluginInfo through Core.Memory" {
+    let p_a = ClientPlugin.new(PluginInfo.new("acme.auth", "1.0.0"), client_plugin_set_identity)
+    let p_b = ClientPlugin.new(PluginInfo.new("acme.trace", "2.1.0"), client_plugin_override_header)
+    let p_c = ClientPlugin.metadata_only(PluginInfo.new("acme.meta"))
+
+    let client_cfg = ClientConfig.default().with_plugins([p_a.clone(), p_b.clone(), p_c.clone()])?
+    assert client_cfg.identity == "plugin-a-id"
+    assert client_cfg.headers.lookup("x-plugin-order") == .Some("a->b")
+    assert client_cfg.plugins == [
+        PluginInfo.new("acme.auth", "1.0.0"),
+        PluginInfo.new("acme.trace", "2.1.0"),
+        PluginInfo.new("acme.meta", ""),
+    ]
+    assert client_cfg == client_cfg.clone()
+    assert !std.text.show(client_cfg).is_empty()
+
+    // Failing client plugin propagates CoreError.InvalidConfig.
+    let bad_cp = ClientPlugin.new(PluginInfo.new("acme.bad", "0.1"), client_plugin_fail)
+    expect_tuner_invalid_config(try {
+        let _ = ClientConfig.default().with_plugin(bad_cp)?
+    })?
+
+    // Worker plugins apply in registration order and auto-record PluginInfo into WorkerConfig.plugins.
+    let wp_a = WorkerPlugin.new(PluginInfo.new("acme.tuner", "1.2.3"), worker_plugin_enable_tuner)
+    let wp_b = WorkerPlugin.new(PluginInfo.new("acme.id", "0.4.0"), worker_plugin_append_identity)
+    let wp_meta = WorkerPlugin.metadata_only(PluginInfo.new("acme.audit", "3.0.0"))
+    // Duplicate metadata plugin does not double-record the exact same PluginInfo.
+    let worker_cfg = WorkerConfig { namespace_name: "default", task_queue: "plugins-tq" }
+        .with_plugins([wp_a, wp_b, wp_meta.clone(), wp_meta])?
+    assert worker_cfg.identity_override == "w-plug-a->b"
+    assert worker_cfg.tuner.is_some()
+    assert worker_cfg.plugins == [
+        PluginInfo.new("acme.tuner", "1.2.3"),
+        PluginInfo.new("acme.id", "0.4.0"),
+        PluginInfo.new("acme.audit", "3.0.0"),
+    ]
+    WorkerConfig.validate(worker_cfg)?
+
+    // Reject empty plugin name and failing worker plugin.
+    expect_tuner_invalid_config(try {
+        let _ = WorkerConfig { task_queue: "q" }
+            .with_plugin(WorkerPlugin.metadata_only(PluginInfo.new("")))?
+    })?
+    expect_tuner_invalid_config(try {
+        let _ = WorkerConfig { task_queue: "q" }
+            .with_plugin(WorkerPlugin.new(PluginInfo.new("bad", "1"), worker_plugin_fail))?
+    })?
+
+    // Core.Memory records client plugins, worker plugins, and worker tuner.
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    provide { Core.Memory(control) } {
+        let rt = Core.create_runtime(RuntimeConfig {})?
+        defer Core.shutdown_runtime(move rt)?
+        let ch = Core.connect_client(rt, client_cfg)?
+        defer Core.close_client(move ch)?
+        let cid = ch.id()
+        assert control.client_plugins(cid) == .Some(client_cfg.plugins.clone())
+        let wh = Core.create_worker(ch, worker_cfg)?
+        defer Core.finalize_worker_shutdown(move wh)?
+        let wid = wh.id()
+        assert control.worker_plugins(wid) == .Some(worker_cfg.plugins.clone())
+        assert control.worker_tuner(wid) == .Some(WorkerConfig.effective_tuner(worker_cfg))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Per-workflow VersioningBehavior derive, registry & Protobuf3 field 7
+// ---------------------------------------------------------------------------
+
+test "per-workflow @Workflow versioning_behavior flows to WorkflowRegistry and proto field 7" {
+    assert PinnedOrderWorkflow.versioning_behavior == .Pinned
+    assert PinnedOrderWorkflow.run.versioning_behavior == .Pinned
+    assert AutoUpgradeOrderWorkflow.versioning_behavior == .AutoUpgrade
+    assert AutoUpgradeOrderWorkflow.run.versioning_behavior == .AutoUpgrade
+    assert DefaultBehaviorOrderWorkflow.versioning_behavior == .Unspecified
+    assert DefaultBehaviorOrderWorkflow.run.versioning_behavior == .Unspecified
+    assert sample_fn_workflow_workflow.versioning_behavior == .Unspecified
+    let pinned_fn_ref = sample_fn_workflow_workflow.with_versioning_behavior(.Pinned)
+    assert pinned_fn_ref.versioning_behavior == .Pinned
+
+    let reg = WorkflowRegistry.new()
+        .register_runner(PinnedOrderWorkflow.run, noop_carrier)
+        .register_runner(AutoUpgradeOrderWorkflow.run, noop_carrier)
+        .register_runner(DefaultBehaviorOrderWorkflow.run, noop_carrier)
+        .register_runner(pinned_fn_ref, sample_fn_workflow.serve)
+        .register_with_versioning_behavior<(), (), str>("DynamicOverrideWf", .Pinned, noop_carrier)
+        .register_dynamic_with_versioning_behavior(.AutoUpgrade, noop_carrier)
+
+    assert reg.versioning_behavior("PinnedOrder") == .Pinned
+    assert reg.versioning_behavior("AutoUpgradeOrder") == .AutoUpgrade
+    assert reg.versioning_behavior("DefaultBehaviorOrder") == .Unspecified
+    assert reg.versioning_behavior("sample_fn_workflow") == .Pinned
+    assert reg.versioning_behavior("DynamicOverrideWf") == .Pinned
+    assert reg.versioning_behavior("AnyUnregisteredWf") == .AutoUpgrade
+
+    // Protobuf3 wire round-trip of coresdk.workflow_completion.Success field 7.
+    let behaviors: Vec<VersioningBehavior> = [.Unspecified, .Pinned, .AutoUpgrade]
+    for vb in behaviors {
+        let comp = temporal.activation.WorkflowActivationCompletion.Successful {
+            run_id: "run-vb",
+            commands: [],
+            versioning_behavior: vb,
+        }
+        let wire = temporal.proto.encode_workflow_activation_completion(comp)
+        let decoded = temporal.proto.decode_workflow_activation_completion(wire.view_of())?
+        assert decoded == comp
+    }
+}
+
+@tag("property")
+test "property: ResourceBased WorkerTuner validation and completion versioning_behavior round-trip" (_seed: u64, mut random: std.Tape) {
+    let min_slots = random.pick(50) + 1
+    let extra = random.pick(201)
+    let max_slots = min_slots + extra
+    let throttle_ms = random.pick(501)
+    let mem_pct = (random.pick(100) + 1).to_f64() / 100.0
+    let cpu_pct = (random.pick(100) + 1).to_f64() / 100.0
+
+    let cfg = WorkerConfig { namespace_name: "default", task_queue: "prop-tq" }.with_tuner(
+        WorkerTuner.resource_based(
+            ResourceBasedTunerConfig {
+                target_memory_usage: mem_pct,
+                target_cpu_usage: cpu_pct,
+            },
+            ResourceBasedSlotOptions {
+                minimum_slots: min_slots,
+                maximum_slots: max_slots,
+                ramp_throttle: duration_from_ms(throttle_ms),
+            },
+        ),
+    )
+    WorkerConfig.validate(cfg)?
+
+    let vb_idx = random.pick(3)
+    let vb: VersioningBehavior = if vb_idx == 1 {
+        .Pinned
+    } else if vb_idx == 2 {
+        .AutoUpgrade
+    } else {
+        .Unspecified
+    }
+    let comp = temporal.activation.WorkflowActivationCompletion.Successful {
+        run_id: "run-prop",
+        commands: [],
+        versioning_behavior: vb,
+    }
+    let wire = temporal.proto.encode_workflow_activation_completion(comp)
+    let decoded = temporal.proto.decode_workflow_activation_completion(wire.view_of())?
+    assert decoded == comp
+}

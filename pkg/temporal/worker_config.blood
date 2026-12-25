@@ -1,0 +1,719 @@
+/// Pure-Blood worker deployment versioning, poller behavior, worker configuration,
+/// and ephemeral time-skipping test server configuration types (`caps: []`).
+namespace temporal
+
+/// Worker Deployment Version identifying a `(deployment_name, build_id)` pair for
+/// Temporal Worker Versioning.
+@derive(Eq, Show)
+pub struct WorkerDeploymentVersion {
+    pub deployment_name: str
+    pub build_id: str
+}
+
+/// Default versioning behavior for workflows executed on a versioned worker.
+@derive(Copy, Eq, Hash, Show)
+pub enum VersioningBehavior {
+    Unspecified,
+    Pinned,
+    AutoUpgrade,
+}
+
+/// Worker Deployment Versioning options (`TemporalCoreWorkerVersioningStrategy`).
+///
+/// When `use_worker_versioning == true`, `default_versioning_behavior` MUST NOT be
+/// `.Unspecified` (enforced by [[WorkerConfig.validate]], matching `sdk-rust`).
+@derive(Eq, Show)
+pub struct DeploymentOptions {
+    pub version: WorkerDeploymentVersion
+    pub use_worker_versioning: bool = true
+    pub default_versioning_behavior: VersioningBehavior = .Unspecified
+}
+
+/// Task poller scaling strategy (`TemporalCorePollerBehavior`).
+@derive(Copy, Eq, Show)
+pub enum PollerBehavior {
+    SimpleMaximum { maximum: u64 = 5 },
+    Autoscaling {
+        minimum: u64 = 1
+        maximum: u64 = 100
+        initial: u64 = 5
+    },
+}
+
+/// Target resource utilization thresholds shared across all `ResourceBased` slot
+/// suppliers on a single worker (`TemporalCoreResourceBasedTunerOptions`).
+@derive(Copy, Eq, Show)
+pub struct ResourceBasedTunerConfig {
+    pub target_memory_usage: f64 = 0.8
+    pub target_cpu_usage: f64 = 0.9
+}
+
+/// Per-slot-kind bounds and ramp throttle for a `ResourceBased` slot supplier
+/// (`TemporalCoreResourceBasedSlotSupplier`).
+@derive(Copy, Eq, Show)
+pub struct ResourceBasedSlotOptions {
+    pub minimum_slots: u64 = 1
+    pub maximum_slots: u64 = 500
+    pub ramp_throttle: std.time.Duration = std.time.millis(50)
+}
+
+/// Kind of Temporal worker execution slot (`TemporalCoreSlotKindType`).
+@derive(Copy, Eq, Hash, Show)
+pub enum SlotKind {
+    Workflow,
+    Activity,
+    LocalActivity,
+    Nexus,
+}
+
+/// Context passed to a custom slot supplier when reserving a worker slot
+/// (`TemporalCoreSlotReserveCtx`).
+@derive(Eq, Show)
+pub struct SlotReserveContext {
+    pub slot_kind: SlotKind
+    pub task_queue: str
+    pub worker_identity: str
+    pub worker_build_id: str = ""
+    pub is_sticky: bool = false
+}
+
+/// Information about the task assigned to a reserved slot (`TemporalCoreSlotInfo`).
+@derive(Eq, Show)
+pub enum SlotInfo {
+    Workflow { workflow_type: str, is_sticky: bool },
+    Activity { activity_type: str },
+    LocalActivity { activity_type: str },
+    Nexus { service: str, operation: str },
+}
+
+/// Context passed to a custom slot supplier when a reserved slot is marked used
+/// (`TemporalCoreSlotMarkUsedCtx`).
+@derive(Eq, Show)
+pub struct SlotMarkUsedContext {
+    pub slot_info: SlotInfo
+    pub slot_permit: u64
+}
+
+/// Context passed to a custom slot supplier when a reserved slot is released
+/// (`TemporalCoreSlotReleaseCtx`).
+@derive(Eq, Show)
+pub struct SlotReleaseContext {
+    pub slot_info: Option<SlotInfo> = .None
+    pub slot_permit: u64
+}
+
+/// Pure-data custom slot supplier configuration (`TemporalCoreCustomSlotSupplierCallbacks`).
+///
+/// Keeps `WorkerTuner` and `WorkerConfig` `Portable`, `Shareable`, `Eq`, and `Show`.
+/// When marshaled through `pkg/temporal.core`, the C bridge backs each custom slot
+/// supplier with an owned, refcounted permit pool supporting synchronous `try_reserve`,
+/// async `reserve`/`cancel_reserve` (with optional `reserve_delay`), `mark_used`,
+/// `release`, and optional `available_slots` reporting.
+///
+/// For pure-Blood deterministic simulation and custom policy layers, see
+/// [[SlotSupplierHandler]] and [[MemorySlotSupplier]].
+@derive(Eq, Show)
+pub struct CustomSlotSupplier {
+    pub name: str = "custom"
+    pub max_slots: u64 = 100
+    pub reserve_delay: std.time.Duration = ZERO_DURATION
+    pub report_available_slots: bool = true
+}
+
+/// Construct a [[CustomSlotSupplier]] with `name` and maximum concurrent `max_slots`.
+pub fn CustomSlotSupplier.new(
+    name: str,
+    max_slots: u64 = 100,
+    reserve_delay: std.time.Duration = ZERO_DURATION,
+    report_available_slots: bool = true,
+) -> CustomSlotSupplier {
+    CustomSlotSupplier {
+        name: name.clone(),
+        max_slots,
+        reserve_delay,
+        report_available_slots,
+    }
+}
+
+/// Pure-Blood (`caps: []`) service contract mirroring `TemporalCoreCustomSlotSupplierCallbacks`
+/// for composable, deterministic custom slot-supplier policies and testing.
+pub service SlotSupplierHandler {
+    fn try_reserve(context: SlotReserveContext) -> Option<u64>
+    fn mark_used(context: SlotMarkUsedContext)
+    fn release(context: SlotReleaseContext)
+    fn available_slots() -> Option<u64>
+}
+
+/// Recorded lifecycle snapshot of a [[MemorySlotSupplier]].
+@derive(Eq, Show)
+pub struct MemorySlotSupplierSnapshot {
+    pub max_slots: u64
+    pub active_permits: u64
+    pub reserved_total: u64
+    pub marked_used: Vec<SlotMarkUsedContext>
+    pub released: Vec<SlotReleaseContext>
+}
+
+priv struct MemorySlotSupplierState {
+    max_slots: u64
+    report_available_slots: bool
+    next_permit_id: u64
+    active: Set<u64>
+    reserved_total: u64
+    marked_used: Vec<SlotMarkUsedContext>
+    released: Vec<SlotReleaseContext>
+}
+
+/// Thread-safe pure-Blood custom slot supplier state backing `SlotSupplierHandler.Memory`.
+pub linear struct MemorySlotSupplier {
+    priv state: Shared<Mutex<MemorySlotSupplierState>>
+}
+
+/// Create a fresh [[MemorySlotSupplier]] with capacity `max_slots`.
+pub fn MemorySlotSupplier.new(
+    max_slots: u64,
+    report_available_slots: bool = true,
+) -> MemorySlotSupplier {
+    MemorySlotSupplier {
+        state: Shared.new_mutex(MemorySlotSupplierState {
+            max_slots,
+            report_available_slots,
+            next_permit_id: 1,
+            active: Set.new(),
+            reserved_total: 0,
+            marked_used: [],
+            released: [],
+        }),
+    }
+}
+
+/// Release a linear [[MemorySlotSupplier]] handle.
+pub fn MemorySlotSupplier.release(move supplier: MemorySlotSupplier) {
+    let MemorySlotSupplier { state } = move supplier
+    Shared.release_mutex(move state)
+}
+
+/// Return a snapshot of recorded slot reservations, marks, and releases.
+pub fn MemorySlotSupplier.snapshot(
+    supplier: view MemorySlotSupplier,
+) -> MemorySlotSupplierSnapshot {
+    Shared.with_mutex(supplier.state) { st =>
+        MemorySlotSupplierSnapshot {
+            max_slots: st.max_slots,
+            active_permits: st.active.len(),
+            reserved_total: st.reserved_total,
+            marked_used: st.marked_used.clone(),
+            released: st.released.clone(),
+        }
+    }
+}
+
+/// Deterministic in-memory [[SlotSupplierHandler]] layer backed by [[MemorySlotSupplier]].
+pub layer SlotSupplierHandler.Memory(
+    supplier: view MemorySlotSupplier,
+): SlotSupplierHandler {
+    fn try_reserve(_context: SlotReserveContext) -> Option<u64> {
+        Shared.with_mutex(supplier.state) { mut st =>
+            if st.active.len() >= st.max_slots {
+                return .None
+            }
+            let permit = st.next_permit_id
+            st.next_permit_id = if permit == std.u64.MAX { 1 } else { permit + 1 }
+            let _ = st.active.insert(permit)
+            st.reserved_total += 1
+            .Some(permit)
+        }
+    }
+
+    fn mark_used(context: SlotMarkUsedContext) {
+        Shared.with_mutex(supplier.state) { mut st =>
+            st.marked_used.push(context.clone())
+        }
+    }
+
+    fn release(context: SlotReleaseContext) {
+        Shared.with_mutex(supplier.state) { mut st =>
+            let _ = st.active.remove(context.slot_permit)
+            st.released.push(context.clone())
+        }
+    }
+
+    fn available_slots() -> Option<u64> {
+        Shared.with_mutex(supplier.state) { st =>
+            if !st.report_available_slots {
+                return .None
+            }
+            let used = st.active.len()
+            if st.max_slots > used {
+                .Some(st.max_slots - used)
+            } else {
+                .Some(0)
+            }
+        }
+    }
+}
+
+/// Slot reservation strategy for a single worker slot kind (`TemporalCoreSlotSupplier`).
+@derive(Eq, Show)
+pub enum SlotSupplier {
+    FixedSize { slots: u64 = 100 },
+    ResourceBased {
+        tuner_config: ResourceBasedTunerConfig = ResourceBasedTunerConfig {}
+        options: ResourceBasedSlotOptions = ResourceBasedSlotOptions {}
+    },
+    Custom { supplier: CustomSlotSupplier },
+}
+
+/// Construct a fixed-size [[SlotSupplier]] with `slots` concurrent slots.
+pub fn SlotSupplier.fixed_size(slots: u64) -> SlotSupplier {
+    .FixedSize { slots }
+}
+
+/// Construct a resource-based [[SlotSupplier]] using `options` and `tuner_config`.
+pub fn SlotSupplier.resource_based(
+    options: ResourceBasedSlotOptions = ResourceBasedSlotOptions {},
+    tuner_config: ResourceBasedTunerConfig = ResourceBasedTunerConfig {},
+) -> SlotSupplier {
+    .ResourceBased { tuner_config, options }
+}
+
+/// Construct a custom [[SlotSupplier]] backed by `supplier`.
+pub fn SlotSupplier.custom(move supplier: CustomSlotSupplier) -> SlotSupplier {
+    .Custom { supplier: move supplier }
+}
+
+/// Per-slot-kind tuner configuration (`TemporalCoreTunerHolder`) on [[WorkerConfig]].
+@derive(Eq, Show)
+pub struct WorkerTuner {
+    pub workflow_slot_supplier: SlotSupplier = .FixedSize { slots: 100 }
+    pub activity_slot_supplier: SlotSupplier = .FixedSize { slots: 100 }
+    pub local_activity_slot_supplier: SlotSupplier = .FixedSize { slots: 100 }
+    pub nexus_task_slot_supplier: SlotSupplier = .FixedSize { slots: 100 }
+}
+
+/// Construct a fixed-size [[WorkerTuner]] with explicit limits for each slot kind.
+pub fn WorkerTuner.fixed_size(
+    workflow_slots: u64 = 100,
+    activity_slots: u64 = 100,
+    local_activity_slots: u64 = 100,
+    nexus_slots: u64 = 100,
+) -> WorkerTuner {
+    WorkerTuner {
+        workflow_slot_supplier: .FixedSize { slots: workflow_slots },
+        activity_slot_supplier: .FixedSize { slots: activity_slots },
+        local_activity_slot_supplier: .FixedSize { slots: local_activity_slots },
+        nexus_task_slot_supplier: .FixedSize { slots: nexus_slots },
+    }
+}
+
+/// Construct a resource-based [[WorkerTuner]] sharing `config` across all four slot kinds.
+pub fn WorkerTuner.resource_based(
+    config: ResourceBasedTunerConfig = ResourceBasedTunerConfig {},
+    workflow_options: ResourceBasedSlotOptions = ResourceBasedSlotOptions {
+        minimum_slots: 5,
+        maximum_slots: 500,
+        ramp_throttle: std.time.millis(0),
+    },
+    activity_options: ResourceBasedSlotOptions = ResourceBasedSlotOptions {
+        minimum_slots: 1,
+        maximum_slots: 500,
+        ramp_throttle: std.time.millis(50),
+    },
+    local_activity_options: ResourceBasedSlotOptions = ResourceBasedSlotOptions {
+        minimum_slots: 1,
+        maximum_slots: 500,
+        ramp_throttle: std.time.millis(50),
+    },
+    nexus_options: ResourceBasedSlotOptions = ResourceBasedSlotOptions {
+        minimum_slots: 1,
+        maximum_slots: 500,
+        ramp_throttle: std.time.millis(50),
+    },
+) -> WorkerTuner {
+    WorkerTuner {
+        workflow_slot_supplier: .ResourceBased {
+            tuner_config: config,
+            options: workflow_options,
+        },
+        activity_slot_supplier: .ResourceBased {
+            tuner_config: config,
+            options: activity_options,
+        },
+        local_activity_slot_supplier: .ResourceBased {
+            tuner_config: config,
+            options: local_activity_options,
+        },
+        nexus_task_slot_supplier: .ResourceBased {
+            tuner_config: config,
+            options: nexus_options,
+        },
+    }
+}
+
+/// Construct a composite [[WorkerTuner]] combining arbitrary per-slot-kind suppliers.
+pub fn WorkerTuner.composite(
+    move workflow_slot_supplier: SlotSupplier,
+    move activity_slot_supplier: SlotSupplier,
+    move local_activity_slot_supplier: SlotSupplier,
+    move nexus_task_slot_supplier: SlotSupplier = .FixedSize { slots: 100 },
+) -> WorkerTuner {
+    WorkerTuner {
+        workflow_slot_supplier: move workflow_slot_supplier,
+        activity_slot_supplier: move activity_slot_supplier,
+        local_activity_slot_supplier: move local_activity_slot_supplier,
+        nexus_task_slot_supplier: move nexus_task_slot_supplier,
+    }
+}
+
+/// Configuration for starting a local time-skipping Temporal test server
+/// (`temporal_core_ephemeral_server_start_test_server`, supporting `TestService` RPCs).
+@derive(Eq, Show)
+pub struct TestServerConfig {
+    pub existing_path: str = ""
+    pub sdk_name: str = "temporal-blood"
+    pub sdk_version: str = "0.1.0"
+    pub download_version: str = "default"
+    pub download_dest_dir: str = ""
+    pub port: u16 = 0
+    pub extra_args: Vec<str> = []
+    pub download_ttl_seconds: u64 = 0
+    pub readiness_timeout: std.time.Duration = ZERO_DURATION
+}
+
+/// Full configuration for initializing a Temporal Core worker (`TemporalCoreWorkerOptions`).
+///
+/// Preserves all core defaults while exposing Worker Deployment Versioning,
+/// autoscaling poller behaviors, rate limits, eager activity controls, heartbeat
+/// throttling, deadlock detection, and graceful shutdown settings.
+@derive(Eq, Show)
+pub struct WorkerConfig {
+    /// Empty inherits the client namespace during Worker construction.
+    /// Direct Core callers must supply a non-empty namespace.
+    pub namespace_name: str = ""
+    pub task_queue: str
+    pub build_id: str = ""
+    pub identity_override: str = ""
+    pub max_cached_workflows: u64 = 1_000
+    pub max_outstanding_workflow_tasks: u64 = 100
+    pub max_outstanding_activities: u64 = 100
+    pub max_outstanding_local_activities: u64 = 100
+    pub sticky_queue_schedule_to_start_timeout: std.time.Duration = std.time.seconds(10)
+    pub graceful_shutdown_period: std.time.Duration = ZERO_DURATION
+    pub no_remote_activities: bool = false
+    pub max_activities_per_second: f64 = 0.0
+    pub max_task_queue_activities_per_second: f64 = 0.0
+    pub workflow_task_poller_behavior: PollerBehavior = .SimpleMaximum { maximum: 5 }
+    pub activity_task_poller_behavior: PollerBehavior = .SimpleMaximum { maximum: 5 }
+    pub nexus_task_poller_behavior: PollerBehavior = .SimpleMaximum { maximum: 2 }
+    pub nonsticky_to_sticky_poll_ratio: f64 = 0.2
+    pub disable_eager_activity_execution: bool = false
+    pub max_eager_activity_reservations_per_workflow_task: u32 = 3
+    pub enable_workflows: bool = true
+    pub enable_local_activities: bool = true
+    pub enable_remote_activities: bool = true
+    pub enable_nexus: bool = false
+    pub deployment_options: Option<DeploymentOptions> = .None
+    pub deadlock_timeout: std.time.Duration = std.time.seconds(2)
+    pub max_heartbeat_throttle_interval: std.time.Duration = std.time.seconds(60)
+    pub default_heartbeat_throttle_interval: std.time.Duration = std.time.seconds(30)
+    pub nondeterminism_as_workflow_fail: bool = false
+    pub nondeterminism_as_workflow_fail_for_types: Vec<str> = []
+    pub storage_drivers: Vec<str> = []
+    pub disable_payload_error_limit: bool = false
+    pub tuner: Option<WorkerTuner> = .None
+    pub plugins: Vec<PluginInfo> = []
+}
+
+/// Return the effective [[WorkerTuner]] for `config`, synthesizing a `FixedSize`
+/// tuner from `max_outstanding_*` limits when `config.tuner` is `.None`.
+pub fn WorkerConfig.effective_tuner(config: WorkerConfig) -> WorkerTuner {
+    match config.tuner {
+        .Some(tuner) => tuner.clone(),
+        .None => WorkerTuner.fixed_size(
+            config.max_outstanding_workflow_tasks,
+            config.max_outstanding_activities,
+            config.max_outstanding_local_activities,
+            100,
+        ),
+    }
+}
+
+/// Return `config` updated with `tuner`.
+pub fn WorkerConfig.with_tuner(
+    move config: WorkerConfig,
+    move tuner: WorkerTuner,
+) -> WorkerConfig {
+    WorkerConfig { tuner: .Some(move tuner), ..config }
+}
+
+/// Return `config` with `info` appended to `plugins` if not already present.
+pub fn WorkerConfig.with_plugin_info(
+    move config: WorkerConfig,
+    move info: PluginInfo,
+) -> WorkerConfig {
+    let updated = move config
+    if !updated.plugins.contains(info) {
+        updated.plugins.push(move info)
+    }
+    move updated
+}
+
+/// Apply `plugin` to `config`, running `plugin.configure_worker` and recording `plugin.info`.
+pub fn WorkerConfig.with_plugin(
+    move config: WorkerConfig,
+    plugin: WorkerPlugin,
+) -> WorkerConfig fails { CoreError } {
+    plugin.apply(move config)?
+}
+
+/// Apply `plugins` to `config` deterministically in registration order.
+pub fn WorkerConfig.with_plugins(
+    move config: WorkerConfig,
+    plugins: [WorkerPlugin],
+) -> WorkerConfig fails { CoreError } {
+    apply_worker_plugins(move config, plugins)?
+}
+
+/// Return the effective eager activity reservation limit (`0` when eager execution is disabled).
+pub fn WorkerConfig.effective_eager_activity_reservations(config: WorkerConfig) -> u32 {
+    if config.disable_eager_activity_execution {
+        0
+    } else {
+        config.max_eager_activity_reservations_per_workflow_task
+    }
+}
+
+/// Return whether remote activity polling is enabled on `config`.
+pub fn WorkerConfig.effective_remote_activities(config: WorkerConfig) -> bool {
+    config.enable_remote_activities && !config.no_remote_activities
+}
+
+priv fn validate_poller_behavior(label: str, behavior: PollerBehavior) fails { CoreError } {
+    match behavior {
+        .SimpleMaximum { maximum } => {
+            if maximum == 0 {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} SimpleMaximum.maximum must be > 0",
+                }
+            }
+        },
+        .Autoscaling { minimum, maximum, initial } => {
+            if minimum == 0 {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} Autoscaling.minimum must be > 0",
+                }
+            }
+            if maximum < minimum {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} Autoscaling.maximum must be >= minimum",
+                }
+            }
+            if initial < minimum || initial > maximum {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} Autoscaling.initial must be in [minimum, maximum]",
+                }
+            }
+        },
+    }
+}
+
+priv fn validate_slot_supplier(
+    label: str,
+    supplier: SlotSupplier,
+    mut shared_resource_config: Option<ResourceBasedTunerConfig>,
+) fails { CoreError } {
+    match supplier {
+        .FixedSize { slots } => {
+            if slots == 0 {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} FixedSize.slots must be > 0",
+                }
+            }
+        },
+        .ResourceBased { tuner_config, options } => {
+            if !std.f64.is_finite(tuner_config.target_memory_usage)
+                || tuner_config.target_memory_usage <= 0.0
+                || tuner_config.target_memory_usage > 1.0
+            {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} ResourceBased target_memory_usage must be finite and in (0.0, 1.0]",
+                }
+            }
+            if !std.f64.is_finite(tuner_config.target_cpu_usage)
+                || tuner_config.target_cpu_usage <= 0.0
+                || tuner_config.target_cpu_usage > 1.0
+            {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} ResourceBased target_cpu_usage must be finite and in (0.0, 1.0]",
+                }
+            }
+            if options.minimum_slots == 0 {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} ResourceBased minimum_slots must be > 0",
+                }
+            }
+            if options.maximum_slots < options.minimum_slots {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} ResourceBased maximum_slots (${options.maximum_slots}) must be >= minimum_slots (${options.minimum_slots})",
+                }
+            }
+            if duration_is_negative(options.ramp_throttle) {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} ResourceBased ramp_throttle must not be negative",
+                }
+            }
+            match shared_resource_config {
+                .None => shared_resource_config = .Some(tuner_config),
+                .Some(first) => {
+                    if first != tuner_config {
+                        fail CoreError.InvalidConfig {
+                            detail: "${label} ResourceBased tuner_config must match across all ResourceBased slot suppliers on the same worker",
+                        }
+                    }
+                },
+            }
+        },
+        .Custom { supplier: custom } => {
+            if custom.name.is_empty() {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} Custom supplier name must not be empty",
+                }
+            }
+            if custom.max_slots == 0 {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} Custom max_slots must be > 0",
+                }
+            }
+            if duration_is_negative(custom.reserve_delay) {
+                fail CoreError.InvalidConfig {
+                    detail: "${label} Custom reserve_delay must not be negative",
+                }
+            }
+        },
+    }
+}
+
+/// Validate `tuner` slot bounds and cross-supplier `ResourceBasedTunerConfig` consistency.
+pub fn WorkerTuner.validate(tuner: WorkerTuner) fails { CoreError } {
+    let shared_resource_config: Option<ResourceBasedTunerConfig> = .None
+    validate_slot_supplier(
+        "workflow_slot_supplier",
+        tuner.workflow_slot_supplier,
+        mut shared_resource_config,
+    )?
+    validate_slot_supplier(
+        "activity_slot_supplier",
+        tuner.activity_slot_supplier,
+        mut shared_resource_config,
+    )?
+    validate_slot_supplier(
+        "local_activity_slot_supplier",
+        tuner.local_activity_slot_supplier,
+        mut shared_resource_config,
+    )?
+    validate_slot_supplier(
+        "nexus_task_slot_supplier",
+        tuner.nexus_task_slot_supplier,
+        mut shared_resource_config,
+    )?
+}
+
+/// Validate that `config` satisfies all `TestServerConfig` duration invariants.
+pub fn TestServerConfig.validate(config: TestServerConfig) fails { CoreError } {
+    if duration_is_negative(config.readiness_timeout) {
+        fail CoreError.InvalidConfig {
+            detail: "test server readiness_timeout must not be negative",
+        }
+    }
+}
+
+/// Validate that `config` satisfies all `TemporalCoreWorkerOptions`, `WorkerTuner`,
+/// plugin metadata, and Worker Deployment Versioning invariants.
+pub fn WorkerConfig.validate(config: WorkerConfig) fails { CoreError } {
+    if config.namespace_name.is_empty() {
+        fail CoreError.InvalidConfig { detail: "worker namespace_name must not be empty" }
+    }
+    if config.task_queue.is_empty() {
+        fail CoreError.InvalidConfig { detail: "worker task_queue must not be empty" }
+    }
+    if duration_is_negative(config.sticky_queue_schedule_to_start_timeout) {
+        fail CoreError.InvalidConfig {
+            detail: "worker sticky_queue_schedule_to_start_timeout must not be negative",
+        }
+    }
+    if duration_is_negative(config.graceful_shutdown_period) {
+        fail CoreError.InvalidConfig {
+            detail: "worker graceful_shutdown_period must not be negative",
+        }
+    }
+    if duration_is_negative(config.deadlock_timeout) {
+        fail CoreError.InvalidConfig {
+            detail: "worker deadlock_timeout must not be negative",
+        }
+    }
+    if duration_is_negative(config.max_heartbeat_throttle_interval) {
+        fail CoreError.InvalidConfig {
+            detail: "worker max_heartbeat_throttle_interval must not be negative",
+        }
+    }
+    if duration_is_negative(config.default_heartbeat_throttle_interval) {
+        fail CoreError.InvalidConfig {
+            detail: "worker default_heartbeat_throttle_interval must not be negative",
+        }
+    }
+    if !std.f64.is_finite(config.max_activities_per_second)
+        || config.max_activities_per_second < 0.0
+    {
+        fail CoreError.InvalidConfig {
+            detail: "worker max_activities_per_second must be finite and >= 0.0",
+        }
+    }
+    if !std.f64.is_finite(config.max_task_queue_activities_per_second)
+        || config.max_task_queue_activities_per_second < 0.0
+    {
+        fail CoreError.InvalidConfig {
+            detail: "worker max_task_queue_activities_per_second must be finite and >= 0.0",
+        }
+    }
+    if !std.f64.is_finite(config.nonsticky_to_sticky_poll_ratio)
+        || config.nonsticky_to_sticky_poll_ratio <= 0.0
+        || config.nonsticky_to_sticky_poll_ratio > 1.0
+    {
+        fail CoreError.InvalidConfig {
+            detail: "worker nonsticky_to_sticky_poll_ratio must be in (0.0, 1.0]",
+        }
+    }
+    validate_poller_behavior("workflow_task_poller_behavior", config.workflow_task_poller_behavior)?
+    validate_poller_behavior("activity_task_poller_behavior", config.activity_task_poller_behavior)?
+    validate_poller_behavior("nexus_task_poller_behavior", config.nexus_task_poller_behavior)?
+    if config.tuner is .Some(tuner) {
+        WorkerTuner.validate(tuner)?
+    }
+    for plugin in config.plugins {
+        PluginInfo.validate(plugin)?
+    }
+    if config.deployment_options is .Some(dep) {
+        if dep.version.deployment_name.is_empty() {
+            fail CoreError.InvalidConfig {
+                detail: "deployment_options.version.deployment_name must not be empty",
+            }
+        }
+        if dep.version.build_id.is_empty() {
+            fail CoreError.InvalidConfig {
+                detail: "deployment_options.version.build_id must not be empty",
+            }
+        }
+        if dep.use_worker_versioning && dep.default_versioning_behavior == .Unspecified {
+            fail CoreError.InvalidConfig {
+                detail: "deployment_options.default_versioning_behavior must be Pinned or AutoUpgrade when use_worker_versioning is true",
+            }
+        }
+    }
+    for driver_name in config.storage_drivers {
+        if driver_name.is_empty() {
+            fail CoreError.InvalidConfig {
+                detail: "worker storage_drivers entries must not be empty",
+            }
+        }
+    }
+}

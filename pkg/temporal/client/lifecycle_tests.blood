@@ -1,0 +1,969 @@
+/// Deterministic lifecycle, ownership, lazy-connect, multi-namespace, env-config,
+/// and concurrent race tests for `temporal.Client`, `WorkflowHandle`, and `UpdateHandle`.
+namespace temporal
+
+// ============================================================================
+// Shared Client Test Types & Helpers
+// ============================================================================
+
+@derive(Data, Eq, Show)
+priv struct OrderRequest {
+    pub order_id: str
+    pub cents: i64
+}
+
+@derive(Data, Eq, Show)
+priv struct OrderReceipt {
+    pub order_id: str
+    pub status: str
+}
+
+@derive(Eq, Show)
+priv struct ShippingProto {
+    pub tracking_id: str
+    pub weight_grams: i64
+}
+
+impl ProtoMessage for ShippingProto {
+    fn message_type(_value: ShippingProto) -> str {
+        "temporal.test.v1.ShippingProto"
+    }
+
+    fn encode_proto(value: ShippingProto) -> Vec<u8> {
+        let writer = temporal.proto.ProtoWriter.new()
+        if !value.tracking_id.is_empty() {
+            writer.write_string_field(1, value.tracking_id)
+        }
+        if value.weight_grams != 0 {
+            writer.write_tag(2, .Varint)
+            writer.write_i64(value.weight_grams)
+        }
+        writer.finish()
+    }
+
+    fn decode_proto(bytes: [u8]) -> ShippingProto fails { PayloadError } {
+        let reader = temporal.proto.ProtoReader.new(bytes)
+        let tracking_id: str = ""
+        let weight_grams: i64 = 0
+        while !reader.is_eof() {
+            let (field_number, wire_type) = reader.read_tag()?
+            match field_number {
+                1 => {
+                    if wire_type != .LengthDelimited {
+                        fail PayloadError.InvalidProtobuf { detail: "field 1 must be length-delimited" }
+                    }
+                    tracking_id = reader.read_string()?
+                }
+                2 => {
+                    if wire_type != .Varint {
+                        fail PayloadError.InvalidProtobuf { detail: "field 2 must be varint" }
+                    }
+                    weight_grams = reader.read_i64()?
+                }
+                _ => reader.skip_field(wire_type)?,
+            }
+        }
+        ShippingProto { tracking_id: move tracking_id, weight_grams }
+    }
+
+    fn encode_proto_json(value: ShippingProto) -> str {
+        let id_json = std.json.encode(value.tracking_id)
+        let wt_json = std.json.encode(temporal.proto.encode_proto_i64_json(value.weight_grams))
+        "{\"tracking_id\":${id_json},\"weight_grams\":${wt_json}}"
+    }
+
+    fn decode_proto_json(json: str) -> ShippingProto fails { PayloadError } {
+        let parsed = try { std.json.Value.parse(json)? } catch {
+            bad => fail PayloadError.InvalidJson { detail: bad.format() },
+        }
+        let tracking_id: str = match parsed.get_view("tracking_id") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let weight_grams: i64 = match parsed.get_view("weight_grams") {
+            .Some(v) => temporal.proto.decode_proto_i64_json(v)?,
+            .None => 0,
+        }
+        ShippingProto { tracking_id: move tracking_id, weight_grams }
+    }
+}
+
+priv fn make_rpc_status_error(
+    status_code: u32,
+    message: str,
+    type_url: str,
+    move detail_bytes: Vec<u8>,
+) -> CoreError {
+    let details_bytes = temporal.proto.encode_rpc_status(temporal.proto.RpcStatus {
+        code: status_code.to_i32(),
+        message: message.clone(),
+        details: [
+            temporal.proto.ProtoAny {
+                type_url: type_url.clone(),
+                value: move detail_bytes,
+            },
+        ],
+    })
+    CoreError.RpcFailed {
+        status_code,
+        message: message.clone(),
+        details: move details_bytes,
+    }
+}
+
+priv fn script_history_response(
+    control: MemoryCoreControl,
+    move history: Vec<BinaryHistoryEvent>,
+    move next_page_token: Vec<u8> = [],
+) {
+    control.script_rpc_response(
+        .Workflow,
+        "GetWorkflowExecutionHistory",
+        temporal.proto.encode_get_workflow_execution_history_response(
+            temporal.proto.GetWorkflowExecutionHistoryResponse {
+                history: move history,
+                next_page_token: move next_page_token,
+            },
+        ),
+    )
+}
+
+priv fn completed_history_response(move payloads: Vec<Payload>) -> Vec<u8> {
+    temporal.proto.encode_get_workflow_execution_history_response(
+        temporal.proto.GetWorkflowExecutionHistoryResponse {
+            history: [
+                BinaryHistoryEvent {
+                    event_id: 10,
+                    event_type: 2,
+                    attributes: .WorkflowExecutionCompleted {
+                        result: move payloads,
+                        workflow_task_completed_event_id: 9,
+                        new_execution_run_id: "",
+                    },
+                },
+            ],
+        },
+    )
+}
+
+priv fn start_response_bytes(run_id: str, first_run_id: str = "") -> Vec<u8> {
+    temporal.proto.encode_start_workflow_execution_response(
+        temporal.proto.StartWorkflowExecutionResponse {
+            run_id: run_id.clone(),
+            started: true,
+            status: .Running,
+            first_execution_run_id: first_run_id.clone(),
+        },
+    )
+}
+
+priv fn expect_invalid_client_config<T>(
+    result: Result<T, ClientError>,
+    must_contain: str = "",
+) fails { ClientError } {
+    match result {
+        .Err(ClientError.InvalidConfig { detail }) => {
+            assert !detail.is_empty()
+            if !must_contain.is_empty() {
+                assert detail.contains(must_contain)
+            }
+        }
+        .Err(other) => fail other.clone(),
+        .Ok(_) => assert false,
+    }
+}
+
+priv linear struct RacedWorkerInput {
+    client: Client
+    control: MemoryCoreControl
+}
+
+priv fn drain_raced_inputs(
+    move channel: std.sync.Channel<RacedWorkerInput>,
+) fails { ClientError } {
+    let first_error: Option<ClientError> = .None
+    std.sync.Channel.close_drain(move channel) { move input =>
+        let RacedWorkerInput { client, control } = move input
+        provide { Core.Memory(control) } {
+            let res = try Client.close(move client)
+            if res is .Err(err) {
+                if first_error.is_none() {
+                    first_error = .Some(move err)
+                }
+            }
+        }
+        MemoryCoreControl.release(move control)
+    }
+    if first_error is .Some(err) {
+        fail move err
+    }
+}
+
+priv layer Core.ConnectRendezvous(
+    entered: std.sync.Channel<u64>,
+    release: std.sync.Channel<u64>,
+    connect_calls: Shared<std.sync.Atomic<u64>>,
+): Core needs { Core } {
+    fn create_runtime(config: RuntimeConfig) -> RuntimeHandle fails { CoreError } {
+        Core.create_runtime(config)?
+    }
+
+    fn share_runtime(runtime: RuntimeHandle) -> RuntimeHandle fails { CoreError } {
+        Core.share_runtime(runtime)?
+    }
+
+    fn shutdown_runtime(move runtime: RuntimeHandle) fails { CoreError } {
+        Core.shutdown_runtime(move runtime)?
+    }
+
+    fn connect_client(
+        runtime: RuntimeHandle,
+        config: ClientConfig,
+    ) -> ClientHandle fails { CoreError } {
+        let call_num = Shared.with(connect_calls) { atomic => atomic.fetch_add(1, .SeqCst) + 1 }
+        let _ = entered.try_send(call_num)
+        let _ = std.sync.Channel.recv(release) catch {
+            std.sync.ChannelClosed => 0u64,
+        }
+        Core.connect_client(runtime, config)?
+    }
+
+    fn share_client(client: ClientHandle) -> ClientHandle fails { CoreError } {
+        Core.share_client(client)?
+    }
+
+    fn rpc_call(client: ClientHandle, options: RpcCallOptions) -> Vec<u8> fails { CoreError } {
+        Core.rpc_call(client, options)?
+    }
+
+    fn update_headers(client: ClientHandle, headers: Map<str, str>) fails { CoreError } {
+        Core.update_headers(client, headers)?
+    }
+
+    fn update_binary_headers(
+        client: ClientHandle,
+        headers: Map<str, Vec<u8>>,
+    ) fails { CoreError } {
+        Core.update_binary_headers(client, headers)?
+    }
+
+    fn update_api_key(client: ClientHandle, api_key: str) fails { CoreError } {
+        Core.update_api_key(client, api_key)?
+    }
+
+    fn close_client(move client: ClientHandle) fails { CoreError } {
+        Core.close_client(move client)?
+    }
+
+    fn create_worker(client: ClientHandle, config: WorkerConfig) -> WorkerHandle fails { CoreError } {
+        Core.create_worker(client, config)?
+    }
+
+    fn share_worker(worker: WorkerHandle) -> WorkerHandle fails { CoreError } {
+        Core.share_worker(worker)?
+    }
+
+    fn validate_worker(worker: WorkerHandle) fails { CoreError } {
+        Core.validate_worker(worker)?
+    }
+
+    fn poll_workflow_activation(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        Core.poll_workflow_activation(worker)?
+    }
+
+    fn complete_workflow_activation(
+        worker: WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { CoreError } {
+        Core.complete_workflow_activation(worker, completion_bytes)?
+    }
+
+    fn poll_activity_task(worker: WorkerHandle) -> Vec<u8> fails { CoreError } {
+        Core.poll_activity_task(worker)?
+    }
+
+    fn complete_activity_task(
+        worker: WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { CoreError } {
+        Core.complete_activity_task(worker, completion_bytes)?
+    }
+
+    fn record_activity_heartbeat(
+        worker: WorkerHandle,
+        heartbeat_bytes: Vec<u8>,
+    ) fails { CoreError } {
+        Core.record_activity_heartbeat(worker, heartbeat_bytes)?
+    }
+
+    fn initiate_worker_shutdown(worker: WorkerHandle) fails { CoreError } {
+        Core.initiate_worker_shutdown(worker)?
+    }
+
+    fn finalize_worker_shutdown(move worker: WorkerHandle) fails { CoreError } {
+        Core.finalize_worker_shutdown(move worker)?
+    }
+
+    fn replace_client(worker: WorkerHandle, client: ClientHandle) fails { CoreError } {
+        Core.replace_client(worker, client)?
+    }
+
+    fn start_dev_server(
+        runtime: RuntimeHandle,
+        config: DevServerConfig,
+    ) -> (EphemeralServerHandle, EphemeralServerInfo) fails { CoreError } {
+        Core.start_dev_server(runtime, config)?
+    }
+
+    fn shutdown_ephemeral_server(move server: EphemeralServerHandle) fails { CoreError } {
+        Core.shutdown_ephemeral_server(move server)?
+    }
+}
+
+priv fn run_raced_system_info(
+    client: Client,
+    control: MemoryCoreControl,
+    entered: std.sync.Channel<u64>,
+    release: std.sync.Channel<u64>,
+    connect_calls: Shared<std.sync.Atomic<u64>>,
+) -> SystemInfo fails { ClientError } {
+    provide {
+        Core.Memory(control),
+        Core.ConnectRendezvous(entered, release, connect_calls),
+    } {
+        client.get_system_info()?
+    }
+}
+
+priv fn run_raced_task(
+    worker_channel: std.sync.Channel<RacedWorkerInput>,
+    entered: std.sync.Channel<u64>,
+    release: std.sync.Channel<u64>,
+    move connect_calls: Shared<std.sync.Atomic<u64>>,
+) -> SystemInfo fails { ClientError } {
+    defer Shared.release_atomic(move connect_calls)
+    let input = std.sync.Channel.recv(worker_channel) catch {
+        std.sync.ChannelClosed => fail ClientError.Core(CoreError.ChannelClosed),
+    }
+    let RacedWorkerInput { client, control: task_ctrl } = move input
+    let info_res = try run_raced_system_info(
+        client,
+        task_ctrl,
+        entered,
+        release,
+        connect_calls,
+    )
+    let close_res = try {
+        provide { Core.Memory(task_ctrl) } {
+            Client.close(move client)?
+        }
+    }
+    MemoryCoreControl.release(move task_ctrl)
+    close_res?
+    info_res?
+}
+
+// ============================================================================
+// Lifecycle, Ownership, Lazy Connect, Multi-Namespace & Env Config Tests
+// ============================================================================
+
+test "temporal_client connect lifecycle cleans up runtime on connect failure and close" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        control.fail_next_client_connect("connection refused")
+        let connect_failed = try {
+            let c = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+            Client.close(move c)?
+            false
+        } catch {
+            ClientError.Core(CoreError.ConnectionFailed { detail }) => {
+                detail == "connection refused"
+            }
+            _ => ?,
+        }
+        assert connect_failed
+        assert control.allocated_runtime_count() == 0
+        assert control.allocated_client_count() == 0
+
+        {
+            let client = Client.connect(
+                ClientConfig.from_target("127.0.0.1:7233")
+                    .with_namespace("billing")
+                    .with_identity("blood-test-client"),
+            )?
+            defer Client.close(move client)?
+            assert client.is_connected()
+            assert client.namespace_name() == "billing"
+            assert client.target_url() == "127.0.0.1:7233"
+            assert client.identity() == "blood-test-client"
+            assert control.allocated_runtime_count() == 1
+            assert control.allocated_client_count() == 1
+        }
+        assert control.allocated_runtime_count() == 0
+        assert control.allocated_client_count() == 0
+    }
+}
+
+test "temporal_client lazy init makes zero Core calls on close and connects on first RPC" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let bad_init = try {
+        let c = Client.init(ClientConfig.from_target(""))?
+        provide { Core.Memory(control) } {
+            Client.close(move c)?
+        }
+        false
+    } catch {
+        ClientError.InvalidConfig { detail } => detail.contains("target_url"),
+        _ => ?,
+    }
+    assert bad_init
+
+    provide { Core.Memory(control) } {
+        {
+            let lazy_unused = Client.init(ClientConfig.from_target("127.0.0.1:7233"))?
+            assert !lazy_unused.is_connected()
+            Client.close(move lazy_unused)?
+        }
+        assert control.allocated_runtime_count() == 0
+        assert control.allocated_client_count() == 0
+        assert control.recorded_rpc_calls().is_empty()
+
+        control.script_rpc_response(
+            .Workflow,
+            "GetSystemInfo",
+            temporal.proto.encode_get_system_info_response(SystemInfo {
+                server_version: "1.27.0",
+                capabilities: .Some(SystemCapabilities {
+                    supports_schedules: true,
+                    encoded_failure_attributes: true,
+                }),
+            }),
+        )
+        {
+            let client = Client.init(ClientConfig.from_target("127.0.0.1:7233"))?
+            defer Client.close(move client)?
+            let headers: Map<str, str> = Map.new()
+            headers.insert("x-env", "staging")
+            client.update_headers(headers)?
+            let bin_headers: Map<str, Vec<u8>> = Map.new()
+            bin_headers.insert("x-trace-bin", [1u8, 2u8, 3u8])
+            client.update_binary_headers(bin_headers)?
+            client.update_api_key("pre-connect-secret")?
+            assert !client.is_connected()
+            assert control.allocated_client_count() == 0
+
+            let info = client.get_system_info()?
+            assert client.is_connected()
+            assert info.server_version == "1.27.0"
+            assert control.allocated_runtime_count() == 1
+            assert control.allocated_client_count() == 1
+
+            let calls = control.recorded_rpc_calls()
+            assert calls.len() == 1
+            let cid = calls[0].client_id
+            assert control.client_headers(cid) == .Some(headers)
+            assert control.client_binary_headers(cid) == .Some(bin_headers)
+            assert control.client_api_key(cid) == .Some("pre-connect-secret")
+
+            let core_handle = client.share_core_handle()?
+            assert core_handle.id() == cid
+            Core.close_client(move core_handle)?
+        }
+        assert control.allocated_runtime_count() == 0
+        assert control.allocated_client_count() == 0
+    }
+}
+
+test "temporal_client connect_with_runtime and init_with_runtime share caller runtime safely" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        let runtime = Core.create_runtime(RuntimeConfig {})?
+        defer Core.shutdown_runtime(move runtime)?
+        let rt_id = runtime.id()
+
+        {
+            let eager = Client.connect_with_runtime(
+                runtime,
+                ClientConfig.from_target("127.0.0.1:7233"),
+            )?
+            defer Client.close(move eager)?
+            let lazy = Client.init_with_runtime(
+                runtime,
+                ClientConfig.from_target("127.0.0.1:7233"),
+            )?
+            defer Client.close(move lazy)?
+
+            assert control.allocated_runtime_count() == 1
+            assert control.allocated_client_count() == 1
+            let refs = control.runtime_refs(rt_id) ?? HandleRefCounts { external_refs: 0, internal_refs: 0 }
+            assert refs.external_refs == 3
+            assert refs.internal_refs == 1
+
+            control.script_rpc_response(.Workflow, "GetSystemInfo", [])
+            let _ = lazy.get_system_info()?
+            assert control.allocated_client_count() == 2
+        }
+
+        assert control.allocated_client_count() == 0
+        assert control.allocated_runtime_count() == 1
+        assert control.runtime_refs(rt_id) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+    }
+    assert control.allocated_runtime_count() == 0
+}
+
+test "temporal_client WorkflowHandle and UpdateHandle drop cleanly and work across shared sibling Client" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ExternalStorageDriver.None,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        let sibling = match try client.for_namespace("default") {
+            .Ok(c) => move c,
+            .Err(err) => {
+                Client.close(move client)?
+                fail move err
+            }
+        }
+        defer Client.close(move sibling)?
+
+        let (handle, upd) = {
+            defer Client.close(move client)?
+
+            // Droppable value handles require no close (fire-and-forget + Eq/Show).
+            let _ = client.get_workflow_handle("wf-fire-and-forget")?
+            let handle = client.get_workflow_handle("wf-outlive", "run-1", "run-0")?
+            assert handle == client.get_workflow_handle("wf-outlive", "run-1", "run-0")?
+            let _ = handle.get_update_handle("upd-fire-and-forget")?
+            let upd = handle.get_update_handle("upd-1")?
+            assert upd == handle.get_update_handle("upd-1")?
+            (move handle, move upd)
+        }
+
+        // Original client closed on inner block exit while sibling retains the Core connection.
+        assert control.allocated_client_count() == 1
+        assert control.allocated_runtime_count() == 1
+
+        control.script_rpc_response(
+            .Workflow,
+            "DescribeWorkflowExecution",
+            temporal.proto.encode_describe_workflow_execution_response(
+                WorkflowExecutionDescription {
+                    info: .Some(WorkflowExecutionInfo {
+                        workflow_type: "OrderWorkflow",
+                        status: .Running,
+                        memo: Map.new(),
+                        search_attributes: Map.new(),
+                    }),
+                },
+            ),
+        )
+        let desc = handle.describe(sibling)?
+        assert desc.info is .Some(_)
+        let client_id = control.recorded_rpc_calls()[0].client_id
+
+        control.script_rpc_response(
+            .Workflow,
+            "PollWorkflowExecutionUpdate",
+            temporal.proto.encode_poll_workflow_execution_update_response(
+                temporal.proto.PollWorkflowExecutionUpdateResponse {
+                    stage: .Completed,
+                    outcome: .Some(.Success { payloads: [Payload.from_json("done")] }),
+                },
+            ),
+        )
+        let res: str = upd.result<str>(sibling)?
+        assert res == "done"
+        assert control.recorded_rpc_calls()[1].client_id == client_id
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "temporal_client for_namespace shares one connection across namespaces" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        let primary = Client.init(
+            ClientConfig.from_target("127.0.0.1:7233").with_namespace("ns-alpha"),
+        )?
+        defer Client.close(move primary)?
+
+        match try primary.for_namespace("") {
+            .Err(ClientError.InvalidConfig { detail }) => assert detail.contains("namespace_name"),
+            .Err(other) => fail other.clone(),
+            .Ok(c) => {
+                Client.close(move c)?
+                assert false
+            }
+        }
+
+        let secondary = primary.for_namespace("ns-beta")?
+        defer Client.close(move secondary)?
+        assert secondary.namespace_name() == "ns-beta"
+
+        control.script_rpc_response(
+            .Workflow,
+            "CountWorkflowExecutions",
+            temporal.proto.encode_count_workflow_executions_response(WorkflowExecutionCount {
+                count: 11,
+            }),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "CountWorkflowExecutions",
+            temporal.proto.encode_count_workflow_executions_response(WorkflowExecutionCount {
+                count: 22,
+            }),
+        )
+
+        let alpha_count = primary.count_workflows("ExecutionStatus = 'Running'")?
+        let beta_count = secondary.count_workflows("ExecutionStatus = 'Completed'")?
+        assert alpha_count.count == 11
+        assert beta_count.count == 22
+        assert control.allocated_client_count() == 1
+        assert control.allocated_runtime_count() == 1
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 2
+        assert calls[0].client_id == calls[1].client_id
+        let req0 = temporal.proto.decode_count_workflow_executions_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        let req1 = temporal.proto.decode_count_workflow_executions_request(
+            calls[1].request_bytes.view_of(),
+        )?
+        assert req0.namespace_name == "ns-alpha"
+        assert req1.namespace_name == "ns-beta"
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "temporal_client connect_from_env and init_from_env bridge env_config hermetically" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let env: Map<str, str> = Map.new()
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert(
+        "/temporal.toml",
+        std.bytes.of_str(
+            """
+            [profile.prod]
+            address = "prod.temporal.local:7233"
+            namespace = "prod-ns"
+            api_key = "env-secret-token"
+            """,
+        ),
+    )
+
+    provide { EnvConfigHost.Memory(env, files), SecretResolver.None, Core.Memory(control) } {
+        let load_options = LoadClientConfigProfileOptions {
+            config_file_profile: .Some("prod"),
+            config_source: .Some(.Path { value: "/temporal.toml" }),
+            disable_env: true,
+        }
+        let lazy_client = Client.init_from_env(load_options)?
+        assert !lazy_client.is_connected()
+        assert lazy_client.namespace_name() == "prod-ns"
+        assert lazy_client.target_url() == "prod.temporal.local:7233"
+        Client.close(move lazy_client)?
+        assert control.allocated_client_count() == 0
+
+        let eager_client = Client.connect_from_env(load_options)?
+        assert eager_client.is_connected()
+        assert eager_client.namespace_name() == "prod-ns"
+        Client.close(move eager_client)?
+        assert control.allocated_client_count() == 0
+        assert control.allocated_runtime_count() == 0
+
+        let shared_runtime = Core.create_runtime(RuntimeConfig {})?
+        defer Core.shutdown_runtime(move shared_runtime)?
+        let lazy_with_rt = Client.init_from_env_with_runtime(shared_runtime, load_options)?
+        assert !lazy_with_rt.is_connected()
+        assert lazy_with_rt.namespace_name() == "prod-ns"
+        Client.close(move lazy_with_rt)?
+
+        let eager_with_rt = Client.connect_from_env_with_runtime(shared_runtime, load_options)?
+        assert eager_with_rt.is_connected()
+        assert eager_with_rt.target_url() == "prod.temporal.local:7233"
+        Client.close(move eager_with_rt)?
+
+        assert control.allocated_client_count() == 0
+        assert control.allocated_runtime_count() == 1
+
+        let bad_options = LoadClientConfigProfileOptions {
+            config_file_profile: .Some("nonexistent"),
+            config_source: .Some(.Path { value: "/temporal.toml" }),
+            disable_env: true,
+        }
+        let missing_profile = try {
+            let c = Client.init_from_env(bad_options)?
+            Client.close(move c)?
+            false
+        } catch {
+            ClientError.EnvConfig(EnvConfigError.ProfileNotFound { profile }) => {
+                profile == "nonexistent"
+            }
+            _ => ?,
+        }
+        assert missing_profile
+    }
+}
+
+priv layer Core.ConnectConfigCapture(
+    captured: Shared<Mutex<Vec<ClientConfig>>>,
+): Core needs { Core } {
+    fn create_runtime(config: RuntimeConfig) -> RuntimeHandle fails { CoreError } { Core.create_runtime(config)? }
+    fn share_runtime(runtime: RuntimeHandle) -> RuntimeHandle fails { CoreError } { Core.share_runtime(runtime)? }
+    fn shutdown_runtime(move runtime: RuntimeHandle) fails { CoreError } { Core.shutdown_runtime(move runtime)? }
+    fn connect_client(runtime: RuntimeHandle, config: ClientConfig) -> ClientHandle fails { CoreError } {
+        Shared.with_mutex(captured) { mut configs => configs.push(config.clone()) }
+        Core.connect_client(runtime, config)?
+    }
+    fn share_client(client: ClientHandle) -> ClientHandle fails { CoreError } { Core.share_client(client)? }
+    fn rpc_call(client: ClientHandle, options: RpcCallOptions) -> Vec<u8> fails { CoreError } { Core.rpc_call(client, options)? }
+    fn update_headers(client: ClientHandle, headers: Map<str, str>) fails { CoreError } { Core.update_headers(client, headers)? }
+    fn update_binary_headers(client: ClientHandle, headers: Map<str, Vec<u8>>) fails { CoreError } { Core.update_binary_headers(client, headers)? }
+    fn update_api_key(client: ClientHandle, api_key: str) fails { CoreError } { Core.update_api_key(client, api_key)? }
+    fn close_client(move client: ClientHandle) fails { CoreError } { Core.close_client(move client)? }
+    fn create_worker(client: ClientHandle, config: WorkerConfig) -> WorkerHandle fails { CoreError } { Core.create_worker(client, config)? }
+    fn share_worker(worker: WorkerHandle) -> WorkerHandle fails { CoreError } { Core.share_worker(worker)? }
+    fn validate_worker(worker: WorkerHandle) fails { CoreError } { Core.validate_worker(worker)? }
+    fn poll_workflow_activation(worker: WorkerHandle) -> Vec<u8> fails { CoreError } { Core.poll_workflow_activation(worker)? }
+    fn complete_workflow_activation(worker: WorkerHandle, completion_bytes: Vec<u8>) fails { CoreError } { Core.complete_workflow_activation(worker, completion_bytes)? }
+    fn poll_activity_task(worker: WorkerHandle) -> Vec<u8> fails { CoreError } { Core.poll_activity_task(worker)? }
+    fn complete_activity_task(worker: WorkerHandle, completion_bytes: Vec<u8>) fails { CoreError } { Core.complete_activity_task(worker, completion_bytes)? }
+    fn record_activity_heartbeat(worker: WorkerHandle, heartbeat_bytes: Vec<u8>) fails { CoreError } { Core.record_activity_heartbeat(worker, heartbeat_bytes)? }
+    fn initiate_worker_shutdown(worker: WorkerHandle) fails { CoreError } { Core.initiate_worker_shutdown(worker)? }
+    fn finalize_worker_shutdown(move worker: WorkerHandle) fails { CoreError } { Core.finalize_worker_shutdown(move worker)? }
+    fn replace_client(worker: WorkerHandle, client: ClientHandle) fails { CoreError } { Core.replace_client(worker, client)? }
+    fn start_dev_server(runtime: RuntimeHandle, config: DevServerConfig) -> (EphemeralServerHandle, EphemeralServerInfo) fails { CoreError } { Core.start_dev_server(runtime, config)? }
+    fn shutdown_ephemeral_server(move server: EphemeralServerHandle) fails { CoreError } { Core.shutdown_ephemeral_server(move server)? }
+}
+
+test "temporal_client connect_from_env and init_from_env forward disable_host_verification and preserve TLS-off" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    let captured = Shared.new_mutex<Vec<ClientConfig>>([])
+    defer Shared.release_mutex(move captured)
+
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert("/pki/ca.pem", std.bytes.of_str("CA-PEM"))
+    files.insert(
+        "/temporal.toml",
+        std.bytes.of_str(
+            "[profile.hv_toml]\naddress = \"https://127.0.0.1:7233\"\n[profile.hv_toml.tls]\nserver_ca_cert_path = \"/pki/ca.pem\"\nserver_name = \"mismatched.temporal.local\"\ndisable_host_verification = true\n[profile.hv_env]\naddress = \"https://127.0.0.1:7233\"\n[profile.hv_env.tls]\nserver_ca_cert_path = \"/pki/ca.pem\"\nserver_name = \"mismatched.temporal.local\"\n",
+        ),
+    )
+
+    let env: Map<str, str> = Map.new()
+    env.insert("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "true")
+    provide { EnvConfigHost.Memory(env, files), SecretResolver.None, Core.Memory(control), Core.ConnectConfigCapture(captured) } {
+        let eager = Client.connect_from_env(LoadClientConfigProfileOptions {
+            config_file_profile: .Some("hv_toml"),
+            config_source: .Some(.Path { value: "/temporal.toml" }),
+            disable_env: true,
+        })?
+        Client.close(move eager)?
+
+        control.script_rpc_response(.Workflow, "GetSystemInfo", [])
+        let lazy = Client.init_from_env(LoadClientConfigProfileOptions {
+            config_file_profile: .Some("hv_env"),
+            config_source: .Some(.Path { value: "/temporal.toml" }),
+        })?
+        defer Client.close(move lazy)?
+        assert !lazy.is_connected()
+        assert Shared.with_mutex(captured) { configs => configs.len() } == 1
+        let _ = lazy.get_system_info()?
+        assert lazy.is_connected()
+    }
+
+    let tls_off_env: Map<str, str> = Map.new()
+    tls_off_env.insert("TEMPORAL_TLS", "false")
+    tls_off_env.insert("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "true")
+    provide { EnvConfigHost.Memory(tls_off_env, files), SecretResolver.None, Core.Memory(control), Core.ConnectConfigCapture(captured) } {
+        let plain = Client.connect_from_env(LoadClientConfigProfileOptions {
+            config_file_profile: .Some("hv_toml"),
+            config_source: .Some(.Path { value: "/temporal.toml" }),
+        })?
+        Client.close(move plain)?
+    }
+
+    Shared.with_mutex(captured) { configs =>
+        assert configs.len() == 3
+        let expected_tls = TlsConfig {
+            server_root_ca_cert: std.bytes.of_str("CA-PEM"),
+            domain: "mismatched.temporal.local",
+            disable_host_verification: true,
+        }
+        assert configs[0].tls == .Some(expected_tls.clone())
+        assert configs[1].tls == .Some(expected_tls)
+        assert configs[2].tls.is_none()
+    }
+}
+
+test "temporal_client concurrent lazy init installs one winner closes duplicate and replays mutations" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let entered = std.sync.Channel.new<u64>(4)
+    defer std.sync.Channel.release(move entered)
+    let release = std.sync.Channel.new<u64>(4)
+    defer std.sync.Channel.release(move release)
+    let connect_calls = Shared.new_atomic<u64>(0)
+    defer Shared.release_atomic(move connect_calls)
+
+    control.script_rpc_response(.Workflow, "GetSystemInfo", [])
+    control.script_rpc_response(.Workflow, "GetSystemInfo", [])
+
+    provide { std.tasks.PoolTasks } {
+        let client_main = Client.init(ClientConfig.from_target("127.0.0.1:7233"))?
+        let worker_channel = std.sync.Channel.new<RacedWorkerInput>(2)
+
+        let enqueue_result: Result<(), ClientError> = try {
+            for _ in 0..2 {
+                let child = client_main.for_namespace("default")?
+                let item = RacedWorkerInput {
+                    client: move child,
+                    control: control.share(),
+                }
+                match worker_channel.try_send(move item) {
+                    .Ok(_) => {}
+                    .Err(.Full { item: rejected }) | .Err(.Closed { item: rejected }) => {
+                        let RacedWorkerInput { client: rejected_client, control: rejected_ctrl } = move rejected
+                        defer MemoryCoreControl.release(move rejected_ctrl)
+                        provide { Core.Memory(rejected_ctrl) } {
+                            Client.close(move rejected_client)?
+                        }
+                        assert false
+                    }
+                }
+            }
+        }
+
+        let mut_headers: Map<str, str> = Map.new()
+        mut_headers.insert("x-raced-header", "latest-value")
+        let mut_bin: Map<str, Vec<u8>> = Map.new()
+        mut_bin.insert("x-raced-bin", [9u8, 8u8, 7u8])
+
+        let scope_result: Result<(), ClientError> = if enqueue_result.is_ok() {
+            try {
+                scope {
+                    let task_a = fork {
+                        run_raced_task(worker_channel, entered, release, connect_calls.share())?
+                    }
+                    let task_b = fork {
+                        run_raced_task(worker_channel, entered, release, connect_calls.share())?
+                    }
+
+                    let _ = std.sync.Channel.recv(entered) catch { std.sync.ChannelClosed => 0u64 }
+                    let _ = std.sync.Channel.recv(entered) catch { std.sync.ChannelClosed => 0u64 }
+
+                    let mutate_res: Result<(), ClientError> = try {
+                        provide { Core.Memory(control) } {
+                            client_main.update_headers(mut_headers)?
+                            client_main.update_binary_headers(mut_bin)?
+                            client_main.update_api_key("raced-api-key")?
+                        }
+                    }
+
+                    let _ = release.try_send(1)
+                    let _ = release.try_send(2)
+
+                    let res_a = std.tasks.Task.join(move task_a)
+                    let res_b = std.tasks.Task.join(move task_b)
+                    mutate_res?
+                    let _ = res_a?
+                    let _ = res_b?
+                }
+            }
+        } else {
+            .Ok(())
+        }
+
+        let drain_result = try drain_raced_inputs(move worker_channel)
+
+        let winner_id: u64 = if enqueue_result.is_ok() && scope_result.is_ok() {
+            assert Shared.with(connect_calls) { atomic => atomic.load(.SeqCst) } == 2
+            assert control.allocated_client_count() == 1
+            assert control.allocated_runtime_count() == 1
+            let calls = control.recorded_rpc_calls()
+            assert calls.len() == 2
+            let wid = calls[0].client_id
+            assert calls[1].client_id == wid
+            assert control.client_headers(wid) == .Some(mut_headers)
+            assert control.client_binary_headers(wid) == .Some(mut_bin)
+            assert control.client_api_key(wid) == .Some("raced-api-key")
+            wid
+        } else {
+            0
+        }
+
+        let close_result: Result<(), ClientError> = try {
+            provide { Core.Memory(control) } {
+                Client.close(move client_main)?
+            }
+        }
+        enqueue_result?
+        scope_result?
+        drain_result?
+        close_result?
+        assert winner_id > 0
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "bare Client.connect and Client.init default to local 127.0.0.1:7233 and default namespace" {
+    let default_cfg = ClientConfig.default()
+    assert default_cfg.target_url == "http://127.0.0.1:7233"
+    assert default_cfg.namespace_name == "default"
+
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        let eager = Client.connect()?
+        defer Client.close(move eager)?
+        assert eager.is_connected()
+        assert eager.namespace_name() == "default"
+        assert control.allocated_client_count() == 1
+
+        let lazy = Client.init()?
+        defer Client.close(move lazy)?
+        assert !lazy.is_connected()
+        assert lazy.namespace_name() == "default"
+        assert control.allocated_client_count() == 1
+
+        let rt = Core.create_runtime(RuntimeConfig {})?
+        defer Core.shutdown_runtime(move rt)?
+
+        let shared_eager = Client.connect_with_runtime(rt)?
+        defer Client.close(move shared_eager)?
+        assert shared_eager.is_connected()
+        assert shared_eager.namespace_name() == "default"
+
+        let shared_lazy = Client.init_with_runtime(rt)?
+        defer Client.close(move shared_lazy)?
+        assert !shared_lazy.is_connected()
+        assert shared_lazy.namespace_name() == "default"
+    }
+
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}

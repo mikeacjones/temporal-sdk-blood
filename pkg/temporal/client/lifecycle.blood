@@ -1,0 +1,753 @@
+/// `Client`, `WorkflowHandle`, and `UpdateHandle` constructors, lock-free-I/O compare-and-install
+/// lazy connect, connection sharing, live metadata mutations, cleanup, raw gRPC service calls,
+/// and `get_system_info`.
+namespace temporal
+
+// ============================================================================
+// Lock-Free-I/O Compare-and-Install Lazy Connect
+// ============================================================================
+
+priv linear enum AcquirePhase {
+    Connected { handle: ClientHandle, snapshot: ClientSnapshot },
+    NeedConnect {
+        config: ClientConfig,
+        existing_runtime: Option<RuntimeHandle>,
+        headers_generation: u64,
+        binary_headers_generation: u64,
+        api_key_generation: u64,
+    },
+}
+
+priv linear enum InstallStep {
+    Installed {
+        handle: ClientHandle,
+        dup_client: Option<ClientHandle>,
+        dup_runtime: Option<RuntimeHandle>,
+        snapshot: ClientSnapshot,
+    },
+    NeedReplay {
+        candidate_client: Option<ClientHandle>,
+        candidate_runtime: Option<RuntimeHandle>,
+        replay_headers: Option<(u64, Map<str, str>)>,
+        replay_binary_headers: Option<(u64, Map<str, Vec<u8>>)>,
+        replay_api_key: Option<(u64, str)>,
+    },
+    ShareFailed {
+        dup_client: Option<ClientHandle>,
+        dup_runtime: Option<RuntimeHandle>,
+        error: CoreError,
+    },
+}
+
+priv fn acquire_connected_client(
+    state: view Shared<Mutex<ClientState>>,
+) -> (ClientHandle, ClientSnapshot) needs { Core } fails { ClientError } {
+    let phase: AcquirePhase = try {
+        Shared.with_mutex(state) { mut inner =>
+            if inner.client is .Some(ch) {
+                AcquirePhase.Connected {
+                    handle: Core.share_client(ch)?,
+                    snapshot: snapshot_state(inner),
+                }
+            } else {
+                let existing_runtime: Option<RuntimeHandle> = if inner.owned_runtime is .Some(rt) {
+                    .Some(Core.share_runtime(rt)?)
+                } else {
+                    .None
+                }
+                AcquirePhase.NeedConnect {
+                    config: inner.config.clone(),
+                    existing_runtime: move existing_runtime,
+                    headers_generation: inner.headers_generation,
+                    binary_headers_generation: inner.binary_headers_generation,
+                    api_key_generation: inner.api_key_generation,
+                }
+            }
+        }
+    } catch {
+        err => fail map_core_error(move err),
+    }
+
+    let (
+        config_copy,
+        existing_runtime,
+        snap_headers_gen,
+        snap_binary_headers_gen,
+        snap_api_key_gen,
+    ) = match move phase {
+        .Connected { handle, snapshot } => return (move handle, move snapshot),
+        .NeedConnect {
+            config,
+            existing_runtime,
+            headers_generation,
+            binary_headers_generation,
+            api_key_generation,
+        } => (
+            move config,
+            move existing_runtime,
+            headers_generation,
+            binary_headers_generation,
+            api_key_generation,
+        ),
+    }
+
+    // Perform runtime creation and gRPC client connection strictly outside the mutex.
+    let (connected_client, created_runtime): (ClientHandle, Option<RuntimeHandle>) = match move existing_runtime {
+        .Some(rt) => {
+            let connect_result = try Core.connect_client(rt, config_copy)
+            let shutdown_result = try Core.shutdown_runtime(move rt)
+            match move connect_result {
+                .Ok(ch) => {
+                    if shutdown_result is .Err(err) {
+                        cleanup_client_on_error(move ch)
+                        fail map_core_error(move err)
+                    }
+                    (move ch, .None)
+                }
+                .Err(err) => fail map_core_error(move err),
+            }
+        }
+        .None => {
+            let fresh_rt = try { Core.create_runtime(RuntimeConfig {})? } catch {
+                err => fail map_core_error(move err),
+            }
+            match try Core.connect_client(fresh_rt, config_copy) {
+                .Ok(ch) => (move ch, .Some(move fresh_rt)),
+                .Err(err) => {
+                    cleanup_runtime_on_error(move fresh_rt)
+                    fail map_core_error(move err)
+                }
+            }
+        }
+    }
+
+    // Replay any header/API-key mutations that occurred while connecting onto our private
+    // candidate handle BEFORE publishing it into `inner.client`, looping if generations advance
+    // during pre-install replay.
+    let applied_headers_gen = snap_headers_gen
+    let applied_binary_headers_gen = snap_binary_headers_gen
+    let applied_api_key_gen = snap_api_key_gen
+    let pending_client: Option<ClientHandle> = .Some(move connected_client)
+    let pending_runtime: Option<RuntimeHandle> = move created_runtime
+
+    loop {
+        let step: InstallStep = Shared.with_mutex(state) { mut inner =>
+            let candidate_client = std.mem.replace(mut pending_client, .None)
+            let candidate_runtime = std.mem.replace(mut pending_runtime, .None)
+            if inner.client is .Some(existing) {
+                match try Core.share_client(existing) {
+                    .Ok(ch) => InstallStep.Installed {
+                        handle: move ch,
+                        dup_client: move candidate_client,
+                        dup_runtime: move candidate_runtime,
+                        snapshot: snapshot_state(inner),
+                    },
+                    .Err(err) => InstallStep.ShareFailed {
+                        dup_client: move candidate_client,
+                        dup_runtime: move candidate_runtime,
+                        error: move err,
+                    },
+                }
+            } else {
+                let need_headers = inner.headers_generation != applied_headers_gen
+                let need_binary_headers = inner.binary_headers_generation != applied_binary_headers_gen
+                let need_api_key = inner.api_key_generation != applied_api_key_gen
+                if need_headers || need_binary_headers || need_api_key {
+                    let replay_headers: Option<(u64, Map<str, str>)> = if need_headers {
+                        .Some((inner.headers_generation, inner.config.headers.clone()))
+                    } else {
+                        .None
+                    }
+                    let replay_binary_headers: Option<(u64, Map<str, Vec<u8>>)> = if need_binary_headers {
+                        .Some((
+                            inner.binary_headers_generation,
+                            inner.config.binary_headers.clone(),
+                        ))
+                    } else {
+                        .None
+                    }
+                    let replay_api_key: Option<(u64, str)> = if need_api_key {
+                        .Some((inner.api_key_generation, inner.config.api_key.clone()))
+                    } else {
+                        .None
+                    }
+                    InstallStep.NeedReplay {
+                        candidate_client: move candidate_client,
+                        candidate_runtime: move candidate_runtime,
+                        replay_headers: move replay_headers,
+                        replay_binary_headers: move replay_binary_headers,
+                        replay_api_key: move replay_api_key,
+                    }
+                } else {
+                    match move candidate_client {
+                        .Some(cand) => match try Core.share_client(cand) {
+                            .Ok(ch) => {
+                                let prev_client = std.mem.replace(
+                                    mut inner.client,
+                                    .Some(move cand),
+                                )
+                                let dup_runtime: Option<RuntimeHandle> = match move candidate_runtime {
+                                    .Some(rt) => {
+                                        if inner.owned_runtime.is_none() {
+                                            std.mem.replace(
+                                                mut inner.owned_runtime,
+                                                .Some(move rt),
+                                            )
+                                        } else {
+                                            .Some(move rt)
+                                        }
+                                    }
+                                    .None => .None,
+                                }
+                                InstallStep.Installed {
+                                    handle: move ch,
+                                    dup_client: move prev_client,
+                                    dup_runtime: move dup_runtime,
+                                    snapshot: snapshot_state(inner),
+                                }
+                            }
+                            .Err(err) => InstallStep.ShareFailed {
+                                dup_client: .Some(move cand),
+                                dup_runtime: move candidate_runtime,
+                                error: move err,
+                            },
+                        },
+                        .None => InstallStep.ShareFailed {
+                            dup_client: .None,
+                            dup_runtime: move candidate_runtime,
+                            error: CoreError.InvalidConfig {
+                                detail: "missing candidate client handle during lazy connect",
+                            },
+                        },
+                    }
+                }
+            }
+        }
+
+        match move step {
+            .Installed { handle, dup_client, dup_runtime, snapshot } => {
+                let cleanup_pending = try close_handle_pair(
+                    move pending_client,
+                    move pending_runtime,
+                )
+                let cleanup_dup = try close_handle_pair(move dup_client, move dup_runtime)
+                let post_install: Result<(), ClientError> = try {
+                    cleanup_dup?
+                    cleanup_pending?
+                }
+                if post_install is .Err(err) {
+                    cleanup_client_on_error(move handle)
+                    fail move err
+                }
+                return (move handle, move snapshot)
+            }
+            .ShareFailed { dup_client, dup_runtime, error } => {
+                cleanup_handle_pair_on_error(move pending_client, move pending_runtime)
+                cleanup_handle_pair_on_error(move dup_client, move dup_runtime)
+                fail map_core_error(move error)
+            }
+            .NeedReplay {
+                candidate_client,
+                candidate_runtime,
+                replay_headers,
+                replay_binary_headers,
+                replay_api_key,
+            } => {
+                let cand = match move candidate_client {
+                    .Some(ch) => move ch,
+                    .None => {
+                        cleanup_handle_pair_on_error(move pending_client, move pending_runtime)
+                        cleanup_handle_pair_on_error(.None, move candidate_runtime)
+                        fail ClientError.InvalidConfig {
+                            detail: "missing candidate client handle during lazy connect replay",
+                        }
+                    }
+                }
+                let replay_res: Result<(), ClientError> = try {
+                    if replay_headers is .Some((gen, headers)) {
+                        try { Core.update_headers(cand, headers)? } catch {
+                            err => fail map_core_error(move err),
+                        }
+                        applied_headers_gen = gen
+                    }
+                    if replay_binary_headers is .Some((gen, binary_headers)) {
+                        try { Core.update_binary_headers(cand, binary_headers)? } catch {
+                            err => fail map_core_error(move err),
+                        }
+                        applied_binary_headers_gen = gen
+                    }
+                    if replay_api_key is .Some((gen, api_key)) {
+                        try { Core.update_api_key(cand, api_key)? } catch {
+                            err => fail map_core_error(move err),
+                        }
+                        applied_api_key_gen = gen
+                    }
+                }
+                if replay_res is .Err(err) {
+                    cleanup_handle_pair_on_error(.Some(move cand), move candidate_runtime)
+                    cleanup_handle_pair_on_error(move pending_client, move pending_runtime)
+                    fail move err
+                }
+                let leftover_client = std.mem.replace(mut pending_client, .Some(move cand))
+                let leftover_runtime = std.mem.replace(
+                    mut pending_runtime,
+                    move candidate_runtime,
+                )
+                if (try close_handle_pair(move leftover_client, move leftover_runtime)) is .Err(err) {
+                    cleanup_handle_pair_on_error(move pending_client, move pending_runtime)
+                    fail move err
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// `Client` Constructors, Connection Sharing, Mutation & Cleanup
+// ============================================================================
+
+priv fn new_client(
+    move config: ClientConfig,
+    move owned_runtime: Option<RuntimeHandle>,
+    move client: Option<ClientHandle>,
+) -> Client {
+    let namespace_name = config.namespace_name.clone()
+    Client {
+        state: Shared.new_mutex(ClientState {
+            refs: 1,
+            config: move config,
+            owned_runtime: move owned_runtime,
+            client: move client,
+            headers_generation: 0,
+            binary_headers_generation: 0,
+            api_key_generation: 0,
+        }),
+        namespace_name: move namespace_name,
+    }
+}
+
+priv fn connect_on_runtime(
+    move runtime: RuntimeHandle,
+    move config: ClientConfig,
+) -> Client needs { Core } fails { ClientError } {
+    let client_handle = match try Core.connect_client(runtime, config) {
+        .Ok(ch) => move ch,
+        .Err(err) => {
+            cleanup_runtime_on_error(move runtime)
+            fail map_core_error(move err)
+        }
+    }
+    new_client(move config, .Some(move runtime), .Some(move client_handle))
+}
+
+/// Eagerly create an owned Core runtime and connect a new `Client`.
+///
+/// Defaults to `ClientConfig.default()` (`"http://127.0.0.1:7233"`, namespace `"default"`).
+/// Shuts down the newly created runtime automatically if `Core.connect_client` fails.
+pub fn Client.connect(
+    move config: ClientConfig = ClientConfig.default(),
+) -> Client needs { Core } fails { ClientError } {
+    validate_client_config(config)?
+    let runtime = try { Core.create_runtime(RuntimeConfig {})? } catch {
+        err => fail map_core_error(move err),
+    }
+    connect_on_runtime(move runtime, move config)?
+}
+
+/// Eagerly connect a new `Client` sharing an existing `RuntimeHandle` via `Core.share_runtime`.
+///
+/// Defaults to `ClientConfig.default()` (`"http://127.0.0.1:7233"`, namespace `"default"`).
+pub fn Client.connect_with_runtime(
+    runtime: RuntimeHandle,
+    move config: ClientConfig = ClientConfig.default(),
+) -> Client needs { Core } fails { ClientError } {
+    validate_client_config(config)?
+    let shared_runtime = try { Core.share_runtime(runtime)? } catch {
+        err => fail map_core_error(move err),
+    }
+    connect_on_runtime(move shared_runtime, move config)?
+}
+
+/// Synchronously validate `config` and construct a lazy `Client` without touching `Core`.
+///
+/// Defaults to `ClientConfig.default()` (`"http://127.0.0.1:7233"`, namespace `"default"`).
+/// Connection is deferred until the first RPC or `Client.share_core_handle`. Closing an
+/// unconnected lazy `Client` makes zero `Core` calls.
+pub fn Client.init(
+    move config: ClientConfig = ClientConfig.default(),
+) -> Client fails { ClientError } {
+    validate_client_config(config)?
+    new_client(move config, .None, .None)
+}
+
+/// Validate `config`, share `runtime` via `Core.share_runtime`, and construct a lazy `Client`
+/// that defers `Core.connect_client` until the first RPC.
+///
+/// Defaults to `ClientConfig.default()` (`"http://127.0.0.1:7233"`, namespace `"default"`).
+pub fn Client.init_with_runtime(
+    runtime: RuntimeHandle,
+    move config: ClientConfig = ClientConfig.default(),
+) -> Client needs { Core } fails { ClientError } {
+    validate_client_config(config)?
+    let shared_runtime = try { Core.share_runtime(runtime)? } catch {
+        err => fail map_core_error(move err),
+    }
+    new_client(move config, .Some(move shared_runtime), .None)
+}
+
+priv fn load_env_config_for_client(
+    options: LoadClientConfigProfileOptions,
+    data_converter: DataConverter,
+) -> ClientConfig needs { EnvConfigHost, SecretResolver } fails { ClientError } {
+    let config = try { load_client_config_from_env(options)? } catch {
+        EnvConfigError.ProfileNotFound { profile } => fail ClientError.EnvConfig(
+            EnvConfigError.ProfileNotFound { profile: move profile },
+        ),
+        EnvConfigError.InvalidConfig { detail } => fail ClientError.EnvConfig(
+            EnvConfigError.InvalidConfig { detail: move detail },
+        ),
+        EnvConfigError.ParseError { line, detail } => fail ClientError.EnvConfig(
+            EnvConfigError.ParseError { line, detail: move detail },
+        ),
+        EnvConfigError.IoError { path, detail } => fail ClientError.EnvConfig(
+            EnvConfigError.IoError { path: move path, detail: move detail },
+        ),
+        core_err => fail map_core_error(move core_err),
+    }
+    config.with_data_converter(data_converter)
+}
+
+/// Load client configuration from Temporal environment files/variables via `EnvConfigHost`
+/// and eagerly connect.
+pub fn Client.connect_from_env(
+    options: LoadClientConfigProfileOptions = LoadClientConfigProfileOptions {},
+    data_converter: DataConverter = DataConverter.default(),
+) -> Client needs { Core, EnvConfigHost, SecretResolver } fails { ClientError } {
+    let config = load_env_config_for_client(options, data_converter)?
+    Client.connect(move config)?
+}
+
+/// Load client configuration from Temporal environment files/variables via `EnvConfigHost`
+/// and eagerly connect using a shared `RuntimeHandle`.
+pub fn Client.connect_from_env_with_runtime(
+    runtime: RuntimeHandle,
+    options: LoadClientConfigProfileOptions = LoadClientConfigProfileOptions {},
+    data_converter: DataConverter = DataConverter.default(),
+) -> Client needs { Core, EnvConfigHost, SecretResolver } fails { ClientError } {
+    let config = load_env_config_for_client(options, data_converter)?
+    Client.connect_with_runtime(runtime, move config)?
+}
+
+/// Load client configuration from Temporal environment files/variables via `EnvConfigHost`
+/// and construct a lazy `Client`.
+pub fn Client.init_from_env(
+    options: LoadClientConfigProfileOptions = LoadClientConfigProfileOptions {},
+    data_converter: DataConverter = DataConverter.default(),
+) -> Client needs { EnvConfigHost, SecretResolver } fails { ClientError } {
+    let config = load_env_config_for_client(options, data_converter)?
+    Client.init(move config)?
+}
+
+/// Load client configuration from Temporal environment files/variables via `EnvConfigHost`
+/// and construct a lazy `Client` bound to a shared `RuntimeHandle`.
+pub fn Client.init_from_env_with_runtime(
+    runtime: RuntimeHandle,
+    options: LoadClientConfigProfileOptions = LoadClientConfigProfileOptions {},
+    data_converter: DataConverter = DataConverter.default(),
+) -> Client needs { Core, EnvConfigHost, SecretResolver } fails { ClientError } {
+    let config = load_env_config_for_client(options, data_converter)?
+    Client.init_with_runtime(runtime, move config)?
+}
+
+/// Return the Temporal namespace targeted by this `Client`.
+pub fn Client.namespace_name(client: Client) -> str {
+    client.namespace_name.clone()
+}
+
+/// Return the target server URL configured on this `Client`.
+pub fn Client.target_url(client: Client) -> str {
+    Shared.with_mutex(client.state) { mut inner =>
+        inner.config.target_url.clone()
+    }
+}
+
+/// Return the client identity string configured on this `Client`.
+pub fn Client.identity(client: Client) -> str {
+    Shared.with_mutex(client.state) { mut inner =>
+        inner.config.identity.clone()
+    }
+}
+
+/// Return the `DataConverter` configured on this `Client`.
+pub fn Client.data_converter(client: Client) -> DataConverter {
+    Shared.with_mutex(client.state) { mut inner =>
+        inner.config.data_converter
+    }
+}
+
+/// Return whether this `Client` has established its underlying `Core` connection.
+pub fn Client.is_connected(client: Client) -> bool {
+    Shared.with_mutex(client.state) { mut inner =>
+        inner.client.is_some()
+    }
+}
+
+/// Create a new `Client` targeting `namespace_name` while sharing the same underlying
+/// connection and lifecycle reference count.
+pub fn Client.for_namespace(
+    client: Client,
+    namespace_name: str,
+) -> Client fails { ClientError } {
+    if namespace_name.is_empty() {
+        fail ClientError.InvalidConfig { detail: "client namespace_name must not be empty" }
+    }
+    Shared.with_mutex(client.state) { mut inner =>
+        inner.refs += 1
+    }
+    Client {
+        state: client.state.share(),
+        namespace_name: namespace_name.clone(),
+    }
+}
+
+/// Return a shared sibling [[Client]] handle pointing to the same underlying connection
+/// and namespace. Release the returned handle with [[Client.close]].
+pub fn Client.share(client: Client) -> Client {
+    Shared.with_mutex(client.state) { mut inner =>
+        inner.refs += 1
+    }
+    Client {
+        state: client.state.share(),
+        namespace_name: client.namespace_name.clone(),
+    }
+}
+
+/// Replace ASCII gRPC metadata headers on this client connection (and any shared clones).
+pub fn Client.update_headers(
+    client: Client,
+    headers: Map<str, str>,
+) needs { Core } fails { ClientError } {
+    try { validate_ascii_headers(headers)? } catch {
+        err => fail map_core_error(move err),
+    }
+    let connected_handle: Option<ClientHandle> = try {
+        Shared.with_mutex(client.state) { mut inner =>
+            inner.config.headers = headers.clone()
+            inner.headers_generation += 1
+            if inner.client is .Some(ch) {
+                .Some(Core.share_client(ch)?)
+            } else {
+                .None
+            }
+        }
+    } catch {
+        err => fail map_core_error(move err),
+    }
+    match move connected_handle {
+        .Some(ch) => {
+            let update_res = try Core.update_headers(ch, headers)
+            unwrap_core_and_close(move ch, move update_res)?
+        }
+        .None => {}
+    }
+}
+
+/// Replace binary (`-bin`) gRPC metadata headers on this client connection.
+pub fn Client.update_binary_headers(
+    client: Client,
+    headers: Map<str, Vec<u8>>,
+) needs { Core } fails { ClientError } {
+    try { validate_binary_headers(headers)? } catch {
+        err => fail map_core_error(move err),
+    }
+    let connected_handle: Option<ClientHandle> = try {
+        Shared.with_mutex(client.state) { mut inner =>
+            inner.config.binary_headers = headers.clone()
+            inner.binary_headers_generation += 1
+            if inner.client is .Some(ch) {
+                .Some(Core.share_client(ch)?)
+            } else {
+                .None
+            }
+        }
+    } catch {
+        err => fail map_core_error(move err),
+    }
+    match move connected_handle {
+        .Some(ch) => {
+            let update_res = try Core.update_binary_headers(ch, headers)
+            unwrap_core_and_close(move ch, move update_res)?
+        }
+        .None => {}
+    }
+}
+
+/// Replace the bearer API key on this client connection (empty string clears the key).
+pub fn Client.update_api_key(
+    client: Client,
+    api_key: str,
+) needs { Core } fails { ClientError } {
+    if api_key.contains("\n") || api_key.contains("\r") {
+        fail ClientError.InvalidConfig { detail: "api_key must not contain CR or LF" }
+    }
+    let connected_handle: Option<ClientHandle> = try {
+        Shared.with_mutex(client.state) { mut inner =>
+            inner.config.api_key = api_key.clone()
+            inner.api_key_generation += 1
+            if inner.client is .Some(ch) {
+                .Some(Core.share_client(ch)?)
+            } else {
+                .None
+            }
+        }
+    } catch {
+        err => fail map_core_error(move err),
+    }
+    match move connected_handle {
+        .Some(ch) => {
+            let update_res = try Core.update_api_key(ch, api_key)
+            unwrap_core_and_close(move ch, move update_res)?
+        }
+        .None => {}
+    }
+}
+
+/// Lazily connect if needed and return a shared `Core` `ClientHandle` (e.g. for workers).
+pub fn Client.share_core_handle(
+    client: Client,
+) -> ClientHandle needs { Core } fails { ClientError } {
+    let (handle, _) = acquire_connected_client(client.state)?
+    move handle
+}
+
+/// Consume and close this `Client`.
+///
+/// Only the final `Client` (including any `Client.for_namespace` siblings) reaching
+/// `refs == 0` closes the underlying `ClientHandle` and shuts down any owned
+/// `RuntimeHandle` outside the mutex. Closing an unconnected lazy `Client` makes zero
+/// `Core` calls.
+pub fn Client.close(move client: Client) needs { Core } fails { ClientError } {
+    let Client { state, .. } = move client
+    close_shared_state(move state)?
+}
+
+// ============================================================================
+// `WorkflowHandle` & `UpdateHandle` Accessors
+// ============================================================================
+
+/// Return the workflow ID targeted by this `WorkflowHandle`.
+pub fn WorkflowHandle.workflow_id(handle: WorkflowHandle) -> str {
+    handle.workflow_id.clone()
+}
+
+/// Return the run ID targeted by this `WorkflowHandle` (may be empty if unspecified).
+pub fn WorkflowHandle.run_id(handle: WorkflowHandle) -> str {
+    handle.run_id.clone()
+}
+
+/// Return the first execution run ID associated with this `WorkflowHandle`.
+pub fn WorkflowHandle.first_execution_run_id(handle: WorkflowHandle) -> str {
+    handle.first_execution_run_id.clone()
+}
+
+/// Return the namespace targeted by this `WorkflowHandle`.
+pub fn WorkflowHandle.namespace_name(handle: WorkflowHandle) -> str {
+    handle.namespace_name.clone()
+}
+
+/// Return the update ID targeted by this `UpdateHandle`.
+pub fn UpdateHandle.update_id(handle: UpdateHandle) -> str {
+    handle.update_id.clone()
+}
+
+/// Return the workflow ID targeted by this `UpdateHandle`.
+pub fn UpdateHandle.workflow_id(handle: UpdateHandle) -> str {
+    handle.workflow_id.clone()
+}
+
+/// Return the run ID targeted by this `UpdateHandle`.
+pub fn UpdateHandle.run_id(handle: UpdateHandle) -> str {
+    handle.run_id.clone()
+}
+
+/// Return the namespace targeted by this `UpdateHandle`.
+pub fn UpdateHandle.namespace_name(handle: UpdateHandle) -> str {
+    handle.namespace_name.clone()
+}
+
+// ============================================================================
+// Low-Level Protobuf RPC Calls & System Info
+// ============================================================================
+
+/// Invoke a protobuf RPC on `service` (`Workflow`, `Operator`, `Cloud`, `Test`, or `Health`).
+pub fn Client.call_rpc(
+    client: Client,
+    service: RpcService,
+    rpc: str,
+    move request_bytes: Vec<u8>,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Vec<u8> needs { Core } fails { ClientError } {
+    invoke_state_rpc(
+        client.state,
+        service,
+        rpc,
+        move request_bytes,
+        rpc_options,
+        "",
+        "",
+        false,
+    )?
+}
+
+/// Invoke a protobuf RPC on `temporal.api.workflowservice.v1.WorkflowService`.
+pub fn Client.call_workflow_service(
+    client: Client,
+    rpc: str,
+    move request_bytes: Vec<u8>,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Vec<u8> needs { Core } fails { ClientError } {
+    client.call_rpc(.Workflow, rpc, move request_bytes, rpc_options)?
+}
+
+/// Invoke a protobuf RPC on `temporal.api.operatorservice.v1.OperatorService`.
+pub fn Client.call_operator_service(
+    client: Client,
+    rpc: str,
+    move request_bytes: Vec<u8>,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Vec<u8> needs { Core } fails { ClientError } {
+    client.call_rpc(.Operator, rpc, move request_bytes, rpc_options)?
+}
+
+/// Invoke a protobuf RPC on `temporal.api.testservice.v1.TestService`.
+pub fn Client.call_test_service(
+    client: Client,
+    rpc: str,
+    move request_bytes: Vec<u8>,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Vec<u8> needs { Core } fails { ClientError } {
+    client.call_rpc(.Test, rpc, move request_bytes, rpc_options)?
+}
+
+/// Invoke a protobuf RPC on `grpc.health.v1.Health`.
+pub fn Client.call_health_service(
+    client: Client,
+    rpc: str,
+    move request_bytes: Vec<u8>,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Vec<u8> needs { Core } fails { ClientError } {
+    client.call_rpc(.Health, rpc, move request_bytes, rpc_options)?
+}
+
+/// Query Temporal server version and feature capability flags via `WorkflowService.GetSystemInfo`.
+pub fn Client.get_system_info(
+    client: Client,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> SystemInfo needs { Core } fails { ClientError } {
+    let response_bytes = client.call_workflow_service("GetSystemInfo", [], rpc_options)?
+    try {
+        temporal.proto.decode_get_system_info_response(response_bytes.view_of())?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+}

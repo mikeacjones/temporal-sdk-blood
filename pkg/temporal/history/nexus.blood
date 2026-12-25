@@ -1,0 +1,430 @@
+/// Nexus operation history event translation into `ScheduleNexusOperation`,
+/// `RequestCancelNexusOperation`, `ResolveNexusOperationStart`, and `ResolveNexusOperation`.
+namespace temporal.history
+
+priv fn parse_nexus_headers_or_empty(
+    attributes: std.json.Cursor,
+) -> Map<str, str> fails { temporal.workflow.TaskFailure } {
+    let out: Map<str, str> = Map.new()
+    let .Some(hdr_cursor) = opt_field_alt(attributes, "nexusHeader", "nexus_header")? else {
+        return move out
+    }
+    expect_object(hdr_cursor, "nexusHeader")?
+    let iter = hdr_cursor
+    loop {
+        let next = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail codec_error("malformed nexusHeader object"),
+        }
+        let .Some(field) = next else {
+            break
+        }
+        let key = try { std.text.from_utf8_slice(field.key_raw)? } catch {
+            _ => fail codec_error("invalid UTF-8 in nexusHeader key"),
+        }
+        let val = parse_json_str(field.value, "nexusHeader['$key']")?
+        out.insert(move key, move val)
+    }
+    move out
+}
+
+priv fn parse_optional_payload_field(
+    attributes: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+) -> temporal.Payload fails { temporal.workflow.TaskFailure } {
+    let .Some(payload_cursor) = opt_field_alt(attributes, camel_key, snake_key)? else {
+        return temporal.Payload { metadata: Map.new(), data: [] }
+    }
+    parse_payload(payload_cursor)?
+}
+
+priv fn parse_nexus_cancellation_type(
+    attributes: std.json.Cursor,
+) -> temporal.workflow.NexusOperationCancellationType fails { temporal.workflow.TaskFailure } {
+    let .Some(ct_cursor) = opt_field_alt(
+        attributes,
+        "cancellationType",
+        "cancellation_type",
+    )? else {
+        return .WaitCancellationCompleted
+    }
+    match cursor_kind(ct_cursor, "cancellationType")? {
+        .Str => match parse_json_str(ct_cursor, "cancellationType")? {
+            "NEXUS_OPERATION_CANCELLATION_TYPE_WAIT_CANCELLATION_COMPLETED"
+            | "WaitCancellationCompleted" => .WaitCancellationCompleted,
+            "NEXUS_OPERATION_CANCELLATION_TYPE_WAIT_CANCELLATION_REQUESTED"
+            | "WaitCancellationRequested" => .WaitCancellationRequested,
+            "NEXUS_OPERATION_CANCELLATION_TYPE_TRY_CANCEL"
+            | "TryCancel" => .TryCancel,
+            "NEXUS_OPERATION_CANCELLATION_TYPE_ABANDON"
+            | "Abandon" => .Abandon,
+            _ => .WaitCancellationCompleted,
+        },
+        .Number => match parse_json_i64(ct_cursor, "cancellationType")? {
+            1 => .WaitCancellationCompleted,
+            2 => .Abandon,
+            3 => .TryCancel,
+            4 => .WaitCancellationRequested,
+            _ => .WaitCancellationCompleted,
+        },
+        _ => .WaitCancellationCompleted,
+    }
+}
+
+priv fn alloc_nexus_seq(mut state: TranslationState) -> u32 fails { temporal.workflow.TaskFailure } {
+    if state.next_nexus_seq == std.u32.MAX {
+        fail invalid_state("nexus operation sequence number overflow beyond u32.MAX")
+    }
+    state.next_nexus_seq += 1
+    state.next_nexus_seq
+}
+
+priv fn resolve_nexus_terminal(
+    mut state: TranslationState,
+    scheduled_event_id: i64,
+    seq: u32,
+    event_id: i64,
+    pre_start_failure: temporal.Failure,
+    post_start_result: temporal.activation.NexusOperationResolution,
+) fails { temporal.workflow.TaskFailure } {
+    if state.nexus_resolved_by_scheduled_id.contains(scheduled_event_id) {
+        // When WaitCancellationRequested already resolved on event 56/57, a later
+        // terminal event (50/51/52/53) is ignored rather than treated as a duplicate error.
+        if state.nexus_cancel_ack_resolved_by_scheduled_id.contains(scheduled_event_id) {
+            return
+        }
+        fail invalid_state(
+            "duplicate Nexus resolution for scheduledEventId $scheduled_event_id at eventId $event_id",
+        )
+    }
+    state.nexus_resolved_by_scheduled_id.insert(scheduled_event_id)
+    if !state.nexus_started_by_scheduled_id.contains(scheduled_event_id) {
+        state.pending_jobs.push(
+            temporal.activation.ActivationJob.ResolveNexusOperationStart {
+                seq,
+                status: .Failed { failure: pre_start_failure.clone() },
+            },
+        )
+    } else {
+        state.pending_jobs.push(
+            temporal.activation.ActivationJob.ResolveNexusOperation {
+                seq,
+                result: post_start_result.clone(),
+            },
+        )
+    }
+}
+
+priv fn handle_nexus_event(
+    mut state: TranslationState,
+    event_type: HistoryEventType,
+    event_cursor: std.json.Cursor,
+    event_id: i64,
+) fails { temporal.workflow.TaskFailure } {
+    match event_type {
+        .NexusOperationScheduled => {
+            let attributes = require_attrs(
+                event_cursor,
+                "nexusOperationScheduledEventAttributes",
+                "nexus_operation_scheduled_event_attributes",
+                "NexusOperationScheduled",
+                event_id,
+            )?
+            let turn_index = command_turn_from_attrs(
+                state,
+                attributes,
+                "NexusOperationScheduled",
+                event_id,
+            )?
+            let endpoint = str_or_empty(attributes, "endpoint")?
+            let service = str_or_empty(attributes, "service")?
+            let operation = str_or_empty(attributes, "operation")?
+            let input = parse_optional_payload_field(attributes, "input", "input")?
+            let schedule_to_close_timeout_ms = duration_ms_or_zero(
+                attributes,
+                "scheduleToCloseTimeout",
+                "schedule_to_close_timeout",
+            )?
+            let nexus_header = parse_nexus_headers_or_empty(attributes)?
+            let cancellation_type = parse_nexus_cancellation_type(attributes)?
+
+            let seq = alloc_nexus_seq(mut state)?
+            state.nexus_seq_by_event_id.insert(event_id, seq)
+            state.nexus_cancel_type_by_scheduled_id.insert(event_id, cancellation_type)
+            state.turns[turn_index].expected_commands.push(
+                temporal.activation.WorkflowCommand.ScheduleNexusOperation {
+                    seq,
+                    endpoint: move endpoint,
+                    service: move service,
+                    operation: move operation,
+                    input: move input,
+                    schedule_to_close_timeout_ms,
+                    nexus_header: move nexus_header,
+                    cancellation_type,
+                },
+            )
+        },
+        .NexusOperationStarted => {
+            let attributes = require_attrs(
+                event_cursor,
+                "nexusOperationStartedEventAttributes",
+                "nexus_operation_started_event_attributes",
+                "NexusOperationStarted",
+                event_id,
+            )?
+            let (scheduled_event_id, seq) = lookup_event_seq(
+                attributes,
+                "scheduledEventId",
+                "scheduled_event_id",
+                state.nexus_seq_by_event_id,
+                "NexusOperationStarted",
+            )?
+            if state.nexus_started_by_scheduled_id.contains(scheduled_event_id) {
+                fail invalid_state(
+                    "duplicate NexusOperationStarted for scheduledEventId $scheduled_event_id at eventId $event_id",
+                )
+            }
+            if state.nexus_resolved_by_scheduled_id.contains(scheduled_event_id) {
+                fail invalid_state(
+                    "NexusOperationStarted after resolution for scheduledEventId $scheduled_event_id at eventId $event_id",
+                )
+            }
+            state.nexus_started_by_scheduled_id.insert(scheduled_event_id, event_id)
+            let token = str_or_empty(attributes, "operationToken", "operation_token")?
+            let resolved_token = if !token.is_empty() {
+                move token
+            } else {
+                str_or_empty(attributes, "operationId", "operation_id")?
+            }
+            state.pending_jobs.push(
+                temporal.activation.ActivationJob.ResolveNexusOperationStart {
+                    seq,
+                    status: .OperationToken { token: move resolved_token },
+                },
+            )
+        },
+        .NexusOperationCancelRequested => {
+            let attributes = require_attrs(
+                event_cursor,
+                "nexusOperationCancelRequestedEventAttributes",
+                "nexus_operation_cancel_requested_event_attributes",
+                "NexusOperationCancelRequested",
+                event_id,
+            )?
+            let turn_index = command_turn_from_attrs(
+                state,
+                attributes,
+                "NexusOperationCancelRequested",
+                event_id,
+            )?
+            let (_, seq) = lookup_event_seq(
+                attributes,
+                "scheduledEventId",
+                "scheduled_event_id",
+                state.nexus_seq_by_event_id,
+                "NexusOperationCancelRequested",
+            )?
+            state.turns[turn_index].expected_commands.push(
+                temporal.activation.WorkflowCommand.RequestCancelNexusOperation { seq },
+            )
+        },
+        .NexusOperationCancelRequestCompleted => {
+            let attributes = require_attrs(
+                event_cursor,
+                "nexusOperationCancelRequestCompletedEventAttributes",
+                "nexus_operation_cancel_request_completed_event_attributes",
+                "NexusOperationCancelRequestCompleted",
+                event_id,
+            )?
+            let (scheduled_event_id, seq) = lookup_event_seq(
+                attributes,
+                "scheduledEventId",
+                "scheduled_event_id",
+                state.nexus_seq_by_event_id,
+                "NexusOperationCancelRequestCompleted",
+            )?
+            let cancel_type = state.nexus_cancel_type_by_scheduled_id.lookup(scheduled_event_id)
+                ?? .WaitCancellationCompleted
+            if cancel_type == .WaitCancellationRequested
+                && !state.nexus_resolved_by_scheduled_id.contains(scheduled_event_id)
+            {
+                state.nexus_cancel_ack_resolved_by_scheduled_id.insert(scheduled_event_id)
+                let cancel_failure = temporal.Failure.canceled(
+                    "Nexus operation cancellation request completed",
+                )
+                resolve_nexus_terminal(
+                    mut state,
+                    scheduled_event_id,
+                    seq,
+                    event_id,
+                    cancel_failure.clone(),
+                    .Cancelled { failure: move cancel_failure },
+                )?
+            }
+        },
+        .NexusOperationCancelRequestFailed => {
+            let attributes = require_attrs(
+                event_cursor,
+                "nexusOperationCancelRequestFailedEventAttributes",
+                "nexus_operation_cancel_request_failed_event_attributes",
+                "NexusOperationCancelRequestFailed",
+                event_id,
+            )?
+            let (scheduled_event_id, seq) = lookup_event_seq(
+                attributes,
+                "scheduledEventId",
+                "scheduled_event_id",
+                state.nexus_seq_by_event_id,
+                "NexusOperationCancelRequestFailed",
+            )?
+            let cancel_type = state.nexus_cancel_type_by_scheduled_id.lookup(scheduled_event_id)
+                ?? .WaitCancellationCompleted
+            if cancel_type == .WaitCancellationRequested
+                && !state.nexus_resolved_by_scheduled_id.contains(scheduled_event_id)
+            {
+                state.nexus_cancel_ack_resolved_by_scheduled_id.insert(scheduled_event_id)
+                let cancel_failure = opt_failure(attributes, "failure")?
+                    ?? temporal.Failure.canceled("Nexus operation cancellation request failed")
+                resolve_nexus_terminal(
+                    mut state,
+                    scheduled_event_id,
+                    seq,
+                    event_id,
+                    cancel_failure.clone(),
+                    .Cancelled { failure: move cancel_failure },
+                )?
+            }
+        },
+        .NexusOperationCompleted => {
+            let attributes = require_attrs(
+                event_cursor,
+                "nexusOperationCompletedEventAttributes",
+                "nexus_operation_completed_event_attributes",
+                "NexusOperationCompleted",
+                event_id,
+            )?
+            let (scheduled_event_id, seq) = lookup_event_seq(
+                attributes,
+                "scheduledEventId",
+                "scheduled_event_id",
+                state.nexus_seq_by_event_id,
+                "NexusOperationCompleted",
+            )?
+            if state.nexus_resolved_by_scheduled_id.contains(scheduled_event_id) {
+                if state.nexus_cancel_ack_resolved_by_scheduled_id.contains(scheduled_event_id) {
+                    return
+                }
+                fail invalid_state(
+                    "duplicate Nexus resolution for scheduledEventId $scheduled_event_id at eventId $event_id",
+                )
+            }
+            state.nexus_resolved_by_scheduled_id.insert(scheduled_event_id)
+            if !state.nexus_started_by_scheduled_id.contains(scheduled_event_id) {
+                state.pending_jobs.push(
+                    temporal.activation.ActivationJob.ResolveNexusOperationStart {
+                        seq,
+                        status: .StartedSync,
+                    },
+                )
+            }
+            let result = parse_optional_payload_field(attributes, "result", "result")?
+            state.pending_jobs.push(
+                temporal.activation.ActivationJob.ResolveNexusOperation {
+                    seq,
+                    result: .Completed { result: move result },
+                },
+            )
+        },
+        .NexusOperationFailed => {
+            let attributes = require_attrs(
+                event_cursor,
+                "nexusOperationFailedEventAttributes",
+                "nexus_operation_failed_event_attributes",
+                "NexusOperationFailed",
+                event_id,
+            )?
+            let (scheduled_event_id, seq) = lookup_event_seq(
+                attributes,
+                "scheduledEventId",
+                "scheduled_event_id",
+                state.nexus_seq_by_event_id,
+                "NexusOperationFailed",
+            )?
+            let started = state.nexus_started_by_scheduled_id.contains(scheduled_event_id)
+            let failure = opt_failure(attributes, "failure")? ?? if started {
+                temporal.Failure.application("nexus operation failed", "NexusOperationFailure")
+            } else {
+                temporal.Failure.application("nexus operation failed to start", "NexusOperationStartFailure")
+            }
+            resolve_nexus_terminal(
+                mut state,
+                scheduled_event_id,
+                seq,
+                event_id,
+                failure.clone(),
+                .Failed { failure: move failure },
+            )?
+        },
+        .NexusOperationCanceled => {
+            let attributes = require_attrs(
+                event_cursor,
+                "nexusOperationCanceledEventAttributes",
+                "nexus_operation_canceled_event_attributes",
+                "NexusOperationCanceled",
+                event_id,
+            )?
+            let (scheduled_event_id, seq) = lookup_event_seq(
+                attributes,
+                "scheduledEventId",
+                "scheduled_event_id",
+                state.nexus_seq_by_event_id,
+                "NexusOperationCanceled",
+            )?
+            let started = state.nexus_started_by_scheduled_id.contains(scheduled_event_id)
+            let failure = opt_failure(attributes, "failure")? ?? if started {
+                temporal.Failure.canceled("nexus operation canceled")
+            } else {
+                temporal.Failure.canceled("nexus operation canceled before start")
+            }
+            resolve_nexus_terminal(
+                mut state,
+                scheduled_event_id,
+                seq,
+                event_id,
+                failure.clone(),
+                .Cancelled { failure: move failure },
+            )?
+        },
+        .NexusOperationTimedOut => {
+            let attributes = require_attrs(
+                event_cursor,
+                "nexusOperationTimedOutEventAttributes",
+                "nexus_operation_timed_out_event_attributes",
+                "NexusOperationTimedOut",
+                event_id,
+            )?
+            let (scheduled_event_id, seq) = lookup_event_seq(
+                attributes,
+                "scheduledEventId",
+                "scheduled_event_id",
+                state.nexus_seq_by_event_id,
+                "NexusOperationTimedOut",
+            )?
+            let started = state.nexus_started_by_scheduled_id.contains(scheduled_event_id)
+            let failure = opt_failure(attributes, "failure")? ?? if started {
+                temporal.Failure.timeout("nexus operation timed out", .ScheduleToClose)
+            } else {
+                temporal.Failure.timeout("nexus operation timed out before start", .ScheduleToClose)
+            }
+            resolve_nexus_terminal(
+                mut state,
+                scheduled_event_id,
+                seq,
+                event_id,
+                failure.clone(),
+                .TimedOut { failure: move failure },
+            )?
+        },
+        _ => {},
+    }
+}

@@ -1,0 +1,391 @@
+/// Shrinking `std.Tape` property tests for `Core.Memory` handle lifecycle and refcount conservation.
+namespace temporal
+
+// ---------------------------------------------------------------------------
+// Property test model and invariant checker
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ModelRef {
+    external_refs: u64
+    internal_refs: u64
+    parent_id: u64
+}
+
+priv fn model_release_runtime_internal(mut runtimes: Map<u64, ModelRef>, rt_id: u64) {
+    let remove = false
+    let _ = runtimes.modify(rt_id) { mut entry =>
+        entry.internal_refs -= 1
+        remove = entry.external_refs == 0 && entry.internal_refs == 0
+    }
+    if remove {
+        let _ = runtimes.remove(rt_id)
+    }
+}
+
+priv fn model_release_client_internal(
+    mut runtimes: Map<u64, ModelRef>,
+    mut clients: Map<u64, ModelRef>,
+    client_id: u64,
+) {
+    let remove = false
+    let rt_id: u64 = 0
+    let _ = clients.modify(client_id) { mut entry =>
+        entry.internal_refs -= 1
+        rt_id = entry.parent_id
+        remove = entry.external_refs == 0 && entry.internal_refs == 0
+    }
+    if remove {
+        let _ = clients.remove(client_id)
+        model_release_runtime_internal(mut runtimes, rt_id)
+    }
+}
+
+priv fn model_shutdown_runtime(
+    mut runtimes: Map<u64, ModelRef>,
+    id: u64,
+) -> bool {
+    let remove = false
+    let external_zero = false
+    let _ = runtimes.modify(id) { mut entry =>
+        entry.external_refs -= 1
+        external_zero = entry.external_refs == 0
+        remove = entry.external_refs == 0 && entry.internal_refs == 0
+    }
+    if remove {
+        let _ = runtimes.remove(id)
+    }
+    external_zero
+}
+
+priv fn model_close_client(
+    mut runtimes: Map<u64, ModelRef>,
+    mut clients: Map<u64, ModelRef>,
+    id: u64,
+) -> bool {
+    let remove = false
+    let external_zero = false
+    let rt_id: u64 = 0
+    let _ = clients.modify(id) { mut entry =>
+        entry.external_refs -= 1
+        rt_id = entry.parent_id
+        external_zero = entry.external_refs == 0
+        remove = entry.external_refs == 0 && entry.internal_refs == 0
+    }
+    if remove {
+        let _ = clients.remove(id)
+        model_release_runtime_internal(mut runtimes, rt_id)
+    }
+    external_zero
+}
+
+priv fn model_finalize_worker(
+    mut runtimes: Map<u64, ModelRef>,
+    mut clients: Map<u64, ModelRef>,
+    mut workers: Map<u64, ModelRef>,
+    id: u64,
+) -> bool {
+    let remove = false
+    let cid: u64 = 0
+    let _ = workers.modify(id) { mut entry =>
+        entry.external_refs -= 1
+        cid = entry.parent_id
+        remove = entry.external_refs == 0
+    }
+    if remove {
+        let _ = workers.remove(id)
+        model_release_client_internal(mut runtimes, mut clients, cid)
+    }
+    remove
+}
+
+priv fn model_shutdown_server(
+    mut runtimes: Map<u64, ModelRef>,
+    mut servers: Map<u64, ModelRef>,
+    id: u64,
+) {
+    if servers.remove(id) is .Some(entry) {
+        model_release_runtime_internal(mut runtimes, entry.parent_id)
+    }
+}
+
+priv fn assert_model_invariants(
+    control: view MemoryCoreControl,
+    runtimes: Map<u64, ModelRef>,
+    clients: Map<u64, ModelRef>,
+    workers: Map<u64, ModelRef>,
+    servers: Map<u64, ModelRef>,
+) {
+    assert control.allocated_runtime_count() == runtimes.len()
+    assert control.allocated_client_count() == clients.len()
+    assert control.allocated_worker_count() == workers.len()
+    assert control.allocated_ephemeral_server_count() == servers.len()
+
+    let runtime_internal_sum: u64 = 0
+    runtimes.for_each { id, expected =>
+        assert control.runtime_refs(id) == .Some(HandleRefCounts {
+            external_refs: expected.external_refs,
+            internal_refs: expected.internal_refs,
+        })
+        runtime_internal_sum += expected.internal_refs
+    }
+    assert runtime_internal_sum == clients.len() + servers.len()
+
+    let client_internal_sum: u64 = 0
+    clients.for_each { id, expected =>
+        assert control.client_refs(id) == .Some(HandleRefCounts {
+            external_refs: expected.external_refs,
+            internal_refs: expected.internal_refs,
+        })
+        client_internal_sum += expected.internal_refs
+    }
+    assert client_internal_sum == workers.len()
+
+    workers.for_each { id, expected =>
+        assert control.worker_refs(id) == .Some(HandleRefCounts {
+            external_refs: expected.external_refs,
+            internal_refs: 0,
+        })
+        assert control.worker_client_id(id) == .Some(expected.parent_id)
+    }
+
+    servers.for_each { id, expected =>
+        assert control.ephemeral_server_refs(id) == .Some(HandleRefCounts {
+            external_refs: expected.external_refs,
+            internal_refs: 0,
+        })
+    }
+}
+
+@tag("property")
+test "core memory property randomized handle lifecycle and refcount conservation" (seed: u64, mut random: std.Tape) {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    // Shadow model state: allocated entries + per-handle live external tokens + closed IDs.
+    let runtimes: Map<u64, ModelRef> = Map.new()
+    let clients: Map<u64, ModelRef> = Map.new()
+    let workers: Map<u64, ModelRef> = Map.new()
+    let servers: Map<u64, ModelRef> = Map.new()
+
+    let live_rt_handles: Vec<u64> = []
+    let live_client_handles: Vec<u64> = []
+    let live_worker_handles: Vec<u64> = []
+    let live_server_handles: Vec<u64> = []
+
+    let closed_rt_ids: Vec<u64> = []
+    let closed_client_ids: Vec<u64> = []
+    let closed_worker_ids: Vec<u64> = []
+    let closed_server_ids: Vec<u64> = []
+
+    let last_minted_id: u64 = 0
+    let steps = random.pick(35) + 5
+
+    provide { Core.Memory(control) } {
+        for _ in 0..steps {
+            let action = random.pick(13)
+            if action == 0 || (live_rt_handles.is_empty() && action < 4) {
+                // Create runtime
+                let rt = Core.create_runtime(RuntimeConfig {})?
+                let id = rt.into_raw()
+                assert id > last_minted_id
+                last_minted_id = id
+                runtimes.insert(id, ModelRef { external_refs: 1, internal_refs: 0, parent_id: 0 })
+                live_rt_handles.push(id)
+            } else if action == 1 && !live_rt_handles.is_empty() {
+                // Share live runtime
+                let id = live_rt_handles[random.pick(live_rt_handles.len())]
+                let borrowed = RuntimeHandle.from_raw(id)
+                defer drop_runtime(move borrowed)
+                let shared = Core.share_runtime(borrowed)?
+                assert shared.into_raw() == id
+                let _ = runtimes.modify(id) { mut entry => entry.external_refs += 1 }
+                live_rt_handles.push(id)
+            } else if action == 2 && !live_rt_handles.is_empty() {
+                // Shutdown one external runtime handle (even if children remain live!)
+                let id = live_rt_handles.swap_remove(random.pick(live_rt_handles.len()))?
+                Core.shutdown_runtime(RuntimeHandle.from_raw(id))?
+                if model_shutdown_runtime(mut runtimes, id) {
+                    closed_rt_ids.push(id)
+                }
+            } else if action == 3 && !live_rt_handles.is_empty() {
+                // Connect client under a live runtime
+                let rt_id = live_rt_handles[random.pick(live_rt_handles.len())]
+                let rt_ref = RuntimeHandle.from_raw(rt_id)
+                defer drop_runtime(move rt_ref)
+                let client = Core.connect_client(rt_ref, ClientConfig.from_target("127.0.0.1:7233"))?
+                let cid = client.into_raw()
+                assert cid > last_minted_id
+                last_minted_id = cid
+                let _ = runtimes.modify(rt_id) { mut entry => entry.internal_refs += 1 }
+                clients.insert(cid, ModelRef { external_refs: 1, internal_refs: 0, parent_id: rt_id })
+                live_client_handles.push(cid)
+            } else if action == 4 && !live_client_handles.is_empty() {
+                // Share live client
+                let cid = live_client_handles[random.pick(live_client_handles.len())]
+                let borrowed = ClientHandle.from_raw(cid)
+                defer drop_client(move borrowed)
+                let shared = Core.share_client(borrowed)?
+                assert shared.into_raw() == cid
+                let _ = clients.modify(cid) { mut entry => entry.external_refs += 1 }
+                live_client_handles.push(cid)
+            } else if action == 5 && !live_client_handles.is_empty() {
+                // Close one external client handle (even if workers remain live!)
+                let cid = live_client_handles.swap_remove(random.pick(live_client_handles.len()))?
+                Core.close_client(ClientHandle.from_raw(cid))?
+                if model_close_client(mut runtimes, mut clients, cid) {
+                    closed_client_ids.push(cid)
+                }
+            } else if action == 6 && !live_client_handles.is_empty() {
+                // Create worker on live client
+                let cid = live_client_handles[random.pick(live_client_handles.len())]
+                let c_ref = ClientHandle.from_raw(cid)
+                defer drop_client(move c_ref)
+                let worker = Core.create_worker(c_ref, WorkerConfig { namespace_name: "default", task_queue: "prop-q" })?
+                let wid = worker.into_raw()
+                assert wid > last_minted_id
+                last_minted_id = wid
+                let _ = clients.modify(cid) { mut entry => entry.internal_refs += 1 }
+                workers.insert(wid, ModelRef { external_refs: 1, internal_refs: 0, parent_id: cid })
+                live_worker_handles.push(wid)
+            } else if action == 7 && !live_worker_handles.is_empty() {
+                // Share live worker
+                let wid = live_worker_handles[random.pick(live_worker_handles.len())]
+                let borrowed = WorkerHandle.from_raw(wid)
+                defer drop_worker(move borrowed)
+                let shared = Core.share_worker(borrowed)?
+                assert shared.into_raw() == wid
+                let _ = workers.modify(wid) { mut entry => entry.external_refs += 1 }
+                live_worker_handles.push(wid)
+            } else if action == 8 && !live_worker_handles.is_empty() && !live_client_handles.is_empty() {
+                // Replace worker client with a live client
+                let wid = live_worker_handles[random.pick(live_worker_handles.len())]
+                let new_cid = live_client_handles[random.pick(live_client_handles.len())]
+                let w_ref = WorkerHandle.from_raw(wid)
+                defer drop_worker(move w_ref)
+                let c_ref = ClientHandle.from_raw(new_cid)
+                defer drop_client(move c_ref)
+                Core.replace_client(w_ref, c_ref)?
+                let old_cid: u64 = 0
+                let _ = workers.modify(wid) { mut entry =>
+                    old_cid = entry.parent_id
+                    entry.parent_id = new_cid
+                }
+                if new_cid != old_cid {
+                    let _ = clients.modify(new_cid) { mut entry => entry.internal_refs += 1 }
+                    model_release_client_internal(mut runtimes, mut clients, old_cid)
+                }
+            } else if action == 9 && !live_worker_handles.is_empty() {
+                // Finalize one external worker handle
+                let wid = live_worker_handles.swap_remove(random.pick(live_worker_handles.len()))?
+                Core.finalize_worker_shutdown(WorkerHandle.from_raw(wid))?
+                if model_finalize_worker(mut runtimes, mut clients, mut workers, wid) {
+                    closed_worker_ids.push(wid)
+                }
+            } else if action == 10 && !live_rt_handles.is_empty() {
+                // Start ephemeral dev server under live runtime
+                let rt_id = live_rt_handles[random.pick(live_rt_handles.len())]
+                let rt_ref = RuntimeHandle.from_raw(rt_id)
+                defer drop_runtime(move rt_ref)
+                let (server, info) = Core.start_dev_server(rt_ref, DevServerConfig {})?
+                assert !info.target.is_empty()
+                assert !info.has_test_service
+                let sid = server.into_raw()
+                assert sid > last_minted_id
+                last_minted_id = sid
+                let _ = runtimes.modify(rt_id) { mut entry => entry.internal_refs += 1 }
+                servers.insert(sid, ModelRef { external_refs: 1, internal_refs: 0, parent_id: rt_id })
+                live_server_handles.push(sid)
+            } else if action == 11 && !live_server_handles.is_empty() {
+                // Shutdown ephemeral dev server
+                let sid = live_server_handles.swap_remove(random.pick(live_server_handles.len()))?
+                Core.shutdown_ephemeral_server(EphemeralServerHandle.from_raw(sid))?
+                model_shutdown_server(mut runtimes, mut servers, sid)
+                closed_server_ids.push(sid)
+            } else {
+                // Probe closed handles (including parent-retained handles with external_refs == 0)
+                if !closed_rt_ids.is_empty() {
+                    let cid = closed_rt_ids[random.pick(closed_rt_ids.len())]
+                    let probe = RuntimeHandle.from_raw(cid)
+                    defer drop_runtime(move probe)
+                    expect_invalid_handle("runtime", cid, try {
+                        let dup = Core.share_runtime(probe)?
+                        Core.shutdown_runtime(move dup)?
+                    })?
+                }
+                if !closed_client_ids.is_empty() {
+                    let cid = closed_client_ids[random.pick(closed_client_ids.len())]
+                    let probe = ClientHandle.from_raw(cid)
+                    defer drop_client(move probe)
+                    expect_invalid_handle("client", cid, try {
+                        Core.update_api_key(probe, "stale")?
+                    })?
+                }
+                if !closed_worker_ids.is_empty() {
+                    let wid = closed_worker_ids[random.pick(closed_worker_ids.len())]
+                    let probe = WorkerHandle.from_raw(wid)
+                    defer drop_worker(move probe)
+                    expect_invalid_handle("worker", wid, try {
+                        Core.validate_worker(probe)?
+                    })?
+                }
+                if !closed_server_ids.is_empty() {
+                    let sid = closed_server_ids[random.pick(closed_server_ids.len())]
+                    expect_invalid_handle("ephemeral_server", sid, try {
+                        Core.shutdown_ephemeral_server(EphemeralServerHandle.from_raw(sid))?
+                    })?
+                }
+            }
+
+            assert_model_invariants(control, runtimes, clients, workers, servers)
+        }
+
+        // Teardown all remaining live handles in randomized order and verify zero leaks.
+        // Pick strictly among non-empty buckets so every iteration makes progress even
+        // on `zeros_only` or truncated `StrictReplay` shrink tapes.
+        let active_buckets: Vec<u64> = []
+        while !live_rt_handles.is_empty()
+            || !live_client_handles.is_empty()
+            || !live_worker_handles.is_empty()
+            || !live_server_handles.is_empty()
+        {
+            active_buckets.clear()
+            if !live_rt_handles.is_empty() {
+                active_buckets.push(0)
+            }
+            if !live_client_handles.is_empty() {
+                active_buckets.push(1)
+            }
+            if !live_worker_handles.is_empty() {
+                active_buckets.push(2)
+            }
+            if !live_server_handles.is_empty() {
+                active_buckets.push(3)
+            }
+            let bucket = active_buckets[random.pick(active_buckets.len())]
+            if bucket == 0 {
+                let id = live_rt_handles.swap_remove(random.pick(live_rt_handles.len()))?
+                Core.shutdown_runtime(RuntimeHandle.from_raw(id))?
+                let _ = model_shutdown_runtime(mut runtimes, id)
+            } else if bucket == 1 {
+                let id = live_client_handles.swap_remove(random.pick(live_client_handles.len()))?
+                Core.close_client(ClientHandle.from_raw(id))?
+                let _ = model_close_client(mut runtimes, mut clients, id)
+            } else if bucket == 2 {
+                let id = live_worker_handles.swap_remove(random.pick(live_worker_handles.len()))?
+                Core.finalize_worker_shutdown(WorkerHandle.from_raw(id))?
+                let _ = model_finalize_worker(mut runtimes, mut clients, mut workers, id)
+            } else {
+                let id = live_server_handles.swap_remove(random.pick(live_server_handles.len()))?
+                Core.shutdown_ephemeral_server(EphemeralServerHandle.from_raw(id))?
+                model_shutdown_server(mut runtimes, mut servers, id)
+            }
+            assert_model_invariants(control, runtimes, clients, workers, servers)
+        }
+
+        assert control.allocated_runtime_count() == 0
+        assert control.allocated_client_count() == 0
+        assert control.allocated_worker_count() == 0
+        assert control.allocated_ephemeral_server_count() == 0
+    }
+}

@@ -1,0 +1,802 @@
+/// Hermetic tests for local-activity marker arguments
+/// (`LocalActivityOptions.record_arguments_in_marker`), `ContinueAsNewVersioningBehavior`,
+/// and Child / Client workflow `VersioningOverride` (`Pinned`, `AutoUpgrade`, `OneTime`).
+namespace temporal
+
+priv fn ver_enc_b64(text: str) -> str {
+    std.enc.base64_str(text, std.enc.Base64.Standard)
+}
+
+priv fn ver_json_payload_fragment(json_body: str) -> str {
+    let enc = ver_enc_b64("json/plain")
+    let data = ver_enc_b64(json_body)
+    "{\"metadata\":{\"encoding\":\"$enc\"},\"data\":\"$data\"}"
+}
+
+priv fn ver_init_activation(run_id: str, workflow_type: str) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: 1_000,
+        is_replaying: false,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: workflow_type.clone(),
+                workflow_id: "wf-${run_id}",
+                arguments: [],
+                randomness_seed: 77,
+                headers: Map.new(),
+                namespace_name: "default",
+                task_queue: "admin-tests",
+            },
+        ],
+    }
+}
+
+priv fn ver_unwrap_commands(
+    completion: temporal.activation.WorkflowActivationCompletion,
+) -> Vec<temporal.activation.WorkflowCommand> {
+    match completion {
+        .Successful { commands, .. } => commands.clone(),
+        .Failed { .. } => {
+            assert false
+            []
+        },
+    }
+}
+
+priv fn ver_fail_outcome(
+    move message: str,
+    move source: str,
+    move stack_trace: str,
+    move encoded_attributes: Option<Payload>,
+    move cause: Option<Box<Failure>>,
+    move info: FailureInfo,
+) -> temporal.workflow.Outcome {
+    .Failed {
+        failure: Failure {
+            message: move message,
+            source: move source,
+            stack_trace: move stack_trace,
+            encoded_attributes: move encoded_attributes,
+            cause: move cause,
+            info: move info,
+        },
+    }
+}
+
+test "LocalActivityOptions.record_arguments_in_marker flows through Engine, coresdk codec, and history marker parser" {
+    let default_la = temporal.workflow.LocalActivityOptions {}
+    assert !default_la.record_arguments_in_marker
+
+    provide { DataServices, std.tasks.PoolTasks } {
+        let (engine, handoff) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move engine)
+        defer temporal.workflow.release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer temporal.workflow.CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide {
+                            temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                            temporal.workflow.View.Live(move view_state),
+                        } {
+                            try {
+                                let h1: temporal.workflow.LocalActivityHandle<str> = temporal.workflow.start_local_activity(
+                                    "audit_la",
+                                    "secret-input",
+                                    temporal.workflow.LocalActivityOptions {
+                                        start_to_close_timeout: std.time.seconds(5),
+                                        record_arguments_in_marker: true,
+                                    },
+                                )?
+                                let h2: temporal.workflow.LocalActivityHandle<str> = temporal.workflow.start_local_activity(
+                                    "plain_la",
+                                    "regular-input",
+                                    temporal.workflow.LocalActivityOptions {
+                                        start_to_close_timeout: std.time.seconds(5),
+                                    },
+                                )?
+                                let out = "${h1.result()?}:${h2.result()?}"
+                                temporal.workflow.Outcome.completed(out)
+                            } catch {
+                                Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    ver_fail_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            let c1 = ver_unwrap_commands(engine.activate(ver_init_activation("run-la-marker", "LaAuditWf")))
+            assert c1.len() == 2
+            match c1[0] {
+                .ScheduleLocalActivity { seq: 1, activity_type: "audit_la", arguments, record_arguments_in_marker, .. } => {
+                    assert record_arguments_in_marker
+                    assert arguments == [Payload.from_json("secret-input")]
+                },
+                _ => assert false,
+            }
+            match c1[1] {
+                .ScheduleLocalActivity { seq: 2, activity_type: "plain_la", arguments, record_arguments_in_marker, .. } => {
+                    assert !record_arguments_in_marker
+                    assert arguments == [Payload.from_json("regular-input")]
+                },
+                _ => assert false,
+            }
+
+            // Round-trip completion through coresdk wire codec (verified field 14 on ScheduleLocalActivity).
+            let wire = temporal.proto.encode_workflow_activation_completion(
+                .Successful { run_id: "run-la-marker", commands: c1.clone() },
+            )
+            let decoded = temporal.proto.decode_workflow_activation_completion(wire.view_of())?
+            assert decoded == .Successful { run_id: "run-la-marker", commands: c1 }
+
+            let _ = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-la-marker",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [
+                    .ResolveActivity { seq: 1, result: .Completed { result: Payload.from_json("a1") } },
+                    .ResolveActivity { seq: 2, result: .Completed { result: Payload.from_json("a2") } },
+                ],
+            })
+            assert engine.is_finished()
+        }
+    }
+
+    // History JSON parsing preserves recorded `input` marker payloads on `core_local_activity` markers.
+    let marker_data = ver_json_payload_fragment(
+        "{\"seq\":1,\"attempt\":1,\"activity_id\":\"1\",\"activity_type\":\"audit_la\"}",
+    )
+    let marker_input = ver_json_payload_fragment("\"audited-arg\"")
+    let marker_result = ver_json_payload_fragment("\"audited-res\"")
+    let wf_result = ver_json_payload_fragment("\"audited-res\"")
+    let history_json = """
+    {
+      "events": [
+        {
+          "eventId": "1",
+          "eventTime": "2025-02-01T10:00:00Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+          "workflowExecutionStartedEventAttributes": {
+            "workflowType": { "name": "LaAuditWf" },
+            "workflowId": "wf-la-audit",
+            "originalExecutionRunId": "run-la-audit"
+          }
+        },
+        { "eventId": "2", "eventTime": "2025-02-01T10:00:00Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED" },
+        { "eventId": "3", "eventTime": "2025-02-01T10:00:01Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED" },
+        { "eventId": "4", "eventTime": "2025-02-01T10:00:02Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED" },
+        {
+          "eventId": "5",
+          "eventTime": "2025-02-01T10:00:02Z",
+          "eventType": "EVENT_TYPE_MARKER_RECORDED",
+          "markerRecordedEventAttributes": {
+            "markerName": "core_local_activity",
+            "details": {
+              "data": { "payloads": [$marker_data] },
+              "input": { "payloads": [$marker_input] },
+              "result": { "payloads": [$marker_result] }
+            },
+            "workflowTaskCompletedEventId": "4"
+          }
+        },
+        {
+          "eventId": "6",
+          "eventTime": "2025-02-01T10:00:02Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED",
+          "workflowExecutionCompletedEventAttributes": {
+            "result": { "payloads": [$wf_result] },
+            "workflowTaskCompletedEventId": "4"
+          }
+        }
+      ]
+    }
+    """
+    let translated = temporal.history.parse_history_json(history_json)?
+    assert translated.turns.len() == 2
+    match translated.turns[0].expected_commands[0] {
+        .ScheduleLocalActivity { seq: 1, activity_type: "audit_la", arguments, record_arguments_in_marker, .. } => {
+            assert record_arguments_in_marker
+            assert arguments == [Payload.json_raw("\"audited-arg\"")]
+        },
+        _ => assert false,
+    }
+    assert translated.turns[1].activation.jobs == [
+        temporal.activation.ActivationJob.ResolveActivity {
+            seq: 1,
+            result: .Completed { result: Payload.json_raw("\"audited-res\"") },
+        },
+    ]
+    assert translated.turns[1].expected_commands == [
+        temporal.activation.WorkflowCommand.CompleteWorkflowExecution {
+            result: Payload.json_raw("\"audited-res\""),
+        },
+    ]
+}
+
+test "ContinueAsNewVersioningBehavior and ChildWorkflowOptions.versioning_override propagate and validate" {
+    // 1. ChildWorkflowOptions rejects empty deployment_name or build_id on Pinned and OneTime overrides.
+    assert !temporal.workflow.ChildWorkflowOptions {
+        versioning_override: .Some(.Pinned {
+            version: WorkerDeploymentVersion { deployment_name: "", build_id: "v1" },
+        }),
+    }.is_valid()
+    assert !temporal.workflow.ChildWorkflowOptions {
+        versioning_override: .Some(.Pinned {
+            version: WorkerDeploymentVersion { deployment_name: "dep", build_id: "" },
+        }),
+    }.is_valid()
+    assert !temporal.workflow.ChildWorkflowOptions {
+        versioning_override: .Some(.OneTime {
+            version: WorkerDeploymentVersion { deployment_name: "", build_id: "v2" },
+        }),
+    }.is_valid()
+    assert temporal.workflow.ChildWorkflowOptions {
+        versioning_override: .Some(.AutoUpgrade),
+    }.is_valid()
+
+    let pinned_ver = WorkerDeploymentVersion { deployment_name: "billing-dep", build_id: "2026.1" }
+    let one_time_ver = WorkerDeploymentVersion { deployment_name: "billing-dep", build_id: "2026.2" }
+
+    provide { DataServices, std.tasks.PoolTasks } {
+        // 2. Child workflows with Pinned, AutoUpgrade, and OneTime overrides + ContinueAsNew AutoUpgrade.
+        let (engine, handoff) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move engine)
+        defer temporal.workflow.release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer temporal.workflow.CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let outcome = provide {
+                            temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                            temporal.workflow.View.Live(move view_state),
+                        } {
+                            try {
+                                // Invalid pinned override rejected before scheduling command.
+                                let bad_pinned = try {
+                                    let _: temporal.workflow.ChildWorkflowHandle<str> = temporal.workflow.start_child_workflow(
+                                        "ChildWf",
+                                        "x",
+                                        temporal.workflow.ChildWorkflowOptions {
+                                            workflow_id: "bad-child",
+                                            versioning_override: .Some(.Pinned {
+                                                version: WorkerDeploymentVersion { deployment_name: "dep", build_id: "" },
+                                            }),
+                                        },
+                                    )?
+                                    false
+                                } catch {
+                                    Failure { info: .Application { error_type: "InvalidChildWorkflowOptions", .. }, .. } => true,
+                                    _ => ?,
+                                }
+                                assert bad_pinned
+
+                                let c1: temporal.workflow.ChildWorkflowHandle<str> = temporal.workflow.start_child_workflow(
+                                    "PinnedChildWf",
+                                    "p-in",
+                                    temporal.workflow.ChildWorkflowOptions {
+                                        workflow_id: "child-pinned",
+                                        versioning_override: .Some(.Pinned { version: pinned_ver.clone() }),
+                                    },
+                                )?
+                                let _ = c1.result()?
+
+                                let c2: temporal.workflow.ChildWorkflowHandle<str> = temporal.workflow.start_child_workflow(
+                                    "OneTimeChildWf",
+                                    "ot-in",
+                                    temporal.workflow.ChildWorkflowOptions {
+                                        workflow_id: "child-onetime",
+                                        versioning_override: .Some(.OneTime { version: one_time_ver.clone() }),
+                                    },
+                                )?
+                                let _ = c2.result()?
+
+                                let res: str = temporal.workflow.continue_as_new(
+                                    "next-run-arg",
+                                    temporal.workflow.ContinueAsNewOptions {
+                                        initial_versioning_behavior: .AutoUpgrade,
+                                    },
+                                )?
+                                temporal.workflow.Outcome.completed(res)
+                            } catch {
+                                Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                    ver_fail_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move carrier)
+
+            // Turn 1: StartChildWorkflowExecution with Pinned override.
+            let t1 = ver_unwrap_commands(engine.activate(ver_init_activation("run-ver", "ParentVerWf")))
+            assert t1.len() == 1
+            match t1[0] {
+                .StartChildWorkflowExecution { seq: 1, workflow_id: "child-pinned", versioning_override, .. } => {
+                    assert versioning_override == .Some(.Pinned { version: pinned_ver.clone() })
+                },
+                _ => assert false,
+            }
+            let w1 = temporal.proto.encode_workflow_activation_completion(
+                .Successful { run_id: "run-ver", commands: t1.clone() },
+            )
+            assert temporal.proto.decode_workflow_activation_completion(w1.view_of())?
+                == .Successful { run_id: "run-ver", commands: t1 }
+
+            // Turn 2: Resolve child 1 -> starts child 2 with OneTime override.
+            let t2 = ver_unwrap_commands(engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-ver",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [
+                    .ResolveChildWorkflowExecutionStart { seq: 1, status: .Succeeded { run_id: "c1-run" } },
+                    .ResolveChildWorkflowExecution { seq: 1, result: .Completed { result: Payload.from_json("ok1") } },
+                ],
+            }))
+            assert t2.len() == 1
+            match t2[0] {
+                .StartChildWorkflowExecution { seq: 2, workflow_id: "child-onetime", versioning_override, .. } => {
+                    assert versioning_override == .Some(.OneTime { version: one_time_ver.clone() })
+                },
+                _ => assert false,
+            }
+            let w2 = temporal.proto.encode_workflow_activation_completion(
+                .Successful { run_id: "run-ver", commands: t2.clone() },
+            )
+            assert temporal.proto.decode_workflow_activation_completion(w2.view_of())?
+                == .Successful { run_id: "run-ver", commands: t2 }
+
+            // Turn 3: Resolve child 2 -> emits ContinueAsNewWorkflowExecution with AutoUpgrade.
+            let t3 = ver_unwrap_commands(engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-ver",
+                timestamp_ms: 3_000,
+                is_replaying: false,
+                jobs: [
+                    .ResolveChildWorkflowExecutionStart { seq: 2, status: .Succeeded { run_id: "c2-run" } },
+                    .ResolveChildWorkflowExecution { seq: 2, result: .Completed { result: Payload.from_json("ok2") } },
+                ],
+            }))
+            assert engine.is_finished()
+            assert t3.len() == 1
+            match t3[0] {
+                .ContinueAsNewWorkflowExecution { workflow_type: "ParentVerWf", initial_versioning_behavior, .. } => {
+                    assert initial_versioning_behavior == .AutoUpgrade
+                },
+                _ => assert false,
+            }
+            let w3 = temporal.proto.encode_workflow_activation_completion(
+                .Successful { run_id: "run-ver", commands: t3.clone() },
+            )
+            assert temporal.proto.decode_workflow_activation_completion(w3.view_of())?
+                == .Successful { run_id: "run-ver", commands: t3 }
+        }
+    }
+
+    // 3. Canonical VersioningOverride wire encoding (strictly tags 3, 4, 5; never corrupt tag 2)
+    //    plus StartWorkflowOptions.with_versioning_override (field 25) and WorkflowHandle.update_options.
+    let pinned_wire = temporal.proto.encode_versioning_override(.Pinned { version: pinned_ver.clone() })
+    assert !pinned_wire.is_empty() && pinned_wire[0] == ((3u8 << 3) | 2u8)
+    let auto_wire = temporal.proto.encode_versioning_override(.AutoUpgrade)
+    assert auto_wire == [((4u8 << 3) | 0u8), 1u8]
+    let one_time_wire = temporal.proto.encode_versioning_override(.OneTime { version: one_time_ver.clone() })
+    assert !one_time_wire.is_empty() && one_time_wire[0] == ((5u8 << 3) | 2u8)
+
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    control.script_rpc_response(
+        .Workflow,
+        "UpdateWorkflowExecutionOptions",
+        temporal.proto.encode_update_workflow_execution_options_response(
+            temporal.proto.UpdateWorkflowExecutionOptionsResponse {
+                versioning_override: .Some(.OneTime { version: one_time_ver.clone() }),
+            },
+        ),
+    )
+    control.script_rpc_response(.Workflow, "StartWorkflowExecution", admin_start_response_bytes("r-ot"))
+    control.script_rpc_response(
+        .Workflow,
+        "SignalWithStartWorkflowExecution",
+        temporal.proto.encode_signal_with_start_workflow_execution_response(
+            temporal.proto.SignalWithStartWorkflowExecutionResponse {
+                run_id: "r-sws-ot",
+                started: true,
+                first_execution_run_id: "r-sws-ot",
+            },
+        ),
+    )
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect()?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-onetime-1", "run-1")?
+        let got = handle.update_options(client, .Some(.OneTime { version: one_time_ver.clone() }))?
+        assert got == .Some(.OneTime { version: one_time_ver.clone() })
+
+        let bad_one_time = try {
+            let _ = handle.update_options(
+                client,
+                .Some(.OneTime { version: WorkerDeploymentVersion { deployment_name: "d", build_id: "" } }),
+            )?
+            false
+        } catch {
+            ClientError.InvalidConfig { .. } => true,
+            _ => ?,
+        }
+        assert bad_one_time
+
+        let _ = client.start_workflow(
+            "OneTimeStartWf",
+            "in",
+            StartWorkflowOptions.new("wf-start-ot", "tq-1")
+                .with_versioning_override(.OneTime { version: one_time_ver.clone() }),
+        )?
+        let _ = client.signal_with_start(
+            "OneTimeStartWf",
+            "in",
+            "ping",
+            "sig",
+            StartWorkflowOptions.new("wf-sws-ot", "tq-1")
+                .with_versioning_override(.Pinned { version: pinned_ver.clone() }),
+        )?
+    }
+    let ver_calls = control.recorded_rpc_calls()
+    assert ver_calls.len() == 3
+    let start_ot_req = temporal.proto.decode_start_workflow_execution_request(
+        ver_calls[1].request_bytes.view_of(),
+    )?
+    assert start_ot_req.versioning_override == .Some(.OneTime { version: one_time_ver })
+    let sws_ot_req = temporal.proto.decode_signal_with_start_workflow_execution_request(
+        ver_calls[2].request_bytes.view_of(),
+    )?
+    assert sws_ot_req.versioning_override == .Some(.Pinned { version: pinned_ver })
+}
+
+test "WorkerDeploymentVersion encodes build_id=1 (0x0A) and deployment_name=2 (0x12) and VersioningOverride enforces Proto3 oneof last-wins" {
+    let wire_ver = WorkerDeploymentVersion {
+        deployment_name: "dep",
+        build_id: "b1",
+    }
+    // temporal.api.deployment.v1.WorkerDeploymentVersion:
+    // field 1 (0x0A): build_id = "b1" (0x02, 0x62, 0x31)
+    // field 2 (0x12): deployment_name = "dep" (0x03, 0x64, 0x65, 0x70)
+    let expected_ver_bytes: Vec<u8> = [
+        0x0Au8, 0x02u8, 0x62u8, 0x31u8,
+        0x12u8, 0x03u8, 0x64u8, 0x65u8, 0x70u8,
+    ]
+    let actual_ver_bytes = temporal.proto.encode_worker_deployment_version(wire_ver)
+    assert actual_ver_bytes == expected_ver_bytes
+    assert temporal.proto.decode_worker_deployment_version(actual_ver_bytes.view_of())? == wire_ver
+
+    // PinnedOverride (field 3 = 0x1A): behavior=1 (0x08, 0x01), version=2 (0x12, len=9, ver_bytes).
+    let expected_pinned_wire: Vec<u8> = [
+        0x1Au8, 0x0Du8,
+        0x08u8, 0x01u8,
+        0x12u8, 0x09u8,
+        0x0Au8, 0x02u8, 0x62u8, 0x31u8,
+        0x12u8, 0x03u8, 0x64u8, 0x65u8, 0x70u8,
+    ]
+    let pinned_bytes = temporal.proto.encode_versioning_override(.Pinned { version: wire_ver.clone() })
+    assert pinned_bytes == expected_pinned_wire
+    assert temporal.proto.decode_versioning_override(pinned_bytes.view_of())?
+        == .Some(.Pinned { version: wire_ver.clone() })
+
+    // OneTimeOverride (field 5 = 0x2A): target_deployment_version=1 (0x0A, len=9, ver_bytes).
+    let expected_one_time_wire: Vec<u8> = [
+        0x2Au8, 0x0Bu8,
+        0x0Au8, 0x09u8,
+        0x0Au8, 0x02u8, 0x62u8, 0x31u8,
+        0x12u8, 0x03u8, 0x64u8, 0x65u8, 0x70u8,
+    ]
+    let one_time_bytes = temporal.proto.encode_versioning_override(.OneTime { version: wire_ver.clone() })
+    assert one_time_bytes == expected_one_time_wire
+    assert temporal.proto.decode_versioning_override(one_time_bytes.view_of())?
+        == .Some(.OneTime { version: wire_ver.clone() })
+
+    let auto_bytes = temporal.proto.encode_versioning_override(.AutoUpgrade)
+    assert auto_bytes == [0x20u8, 0x01u8]
+
+    // Proto3 oneof override (tags 3, 4, 5) last-seen-on-wire wins across every ordering.
+    let wire_ver2 = WorkerDeploymentVersion {
+        deployment_name: "dep2",
+        build_id: "b2",
+    }
+    let one_time_v2_bytes = temporal.proto.encode_versioning_override(.OneTime { version: wire_ver2.clone() })
+
+    let pinned_then_auto: Vec<u8> = []
+    for b in pinned_bytes { pinned_then_auto.push(b) }
+    for b in auto_bytes { pinned_then_auto.push(b) }
+    assert temporal.proto.decode_versioning_override(pinned_then_auto.view_of())? == .Some(.AutoUpgrade)
+
+    let auto_then_pinned: Vec<u8> = []
+    for b in auto_bytes { auto_then_pinned.push(b) }
+    for b in pinned_bytes { auto_then_pinned.push(b) }
+    assert temporal.proto.decode_versioning_override(auto_then_pinned.view_of())?
+        == .Some(.Pinned { version: wire_ver.clone() })
+
+    let pinned_then_one_time: Vec<u8> = []
+    for b in pinned_bytes { pinned_then_one_time.push(b) }
+    for b in one_time_v2_bytes { pinned_then_one_time.push(b) }
+    assert temporal.proto.decode_versioning_override(pinned_then_one_time.view_of())?
+        == .Some(.OneTime { version: wire_ver2.clone() })
+
+    let one_time_then_pinned: Vec<u8> = []
+    for b in one_time_v2_bytes { one_time_then_pinned.push(b) }
+    for b in pinned_bytes { one_time_then_pinned.push(b) }
+    assert temporal.proto.decode_versioning_override(one_time_then_pinned.view_of())?
+        == .Some(.Pinned { version: wire_ver.clone() })
+
+    let one_time_then_auto: Vec<u8> = []
+    for b in one_time_v2_bytes { one_time_then_auto.push(b) }
+    for b in auto_bytes { one_time_then_auto.push(b) }
+    assert temporal.proto.decode_versioning_override(one_time_then_auto.view_of())? == .Some(.AutoUpgrade)
+
+    let auto_then_one_time: Vec<u8> = []
+    for b in auto_bytes { auto_then_one_time.push(b) }
+    for b in one_time_v2_bytes { auto_then_one_time.push(b) }
+    assert temporal.proto.decode_versioning_override(auto_then_one_time.view_of())?
+        == .Some(.OneTime { version: wire_ver2 })
+
+    // Trailing auto_upgrade = false (0x20, 0x00) in oneof clears a prior Pinned oneof field.
+    let pinned_then_auto_false: Vec<u8> = []
+    for b in pinned_bytes { pinned_then_auto_false.push(b) }
+    pinned_then_auto_false.push(0x20u8)
+    pinned_then_auto_false.push(0x00u8)
+    assert temporal.proto.decode_versioning_override(pinned_then_auto_false.view_of())? == .None
+
+    // Deprecated field 2 uses temporal.api.deployment.v1.Deployment (series_name=1, build_id=2),
+    // which is opposite to WorkerDeploymentVersion (build_id=1, deployment_name=2).
+    // Deployment { series_name: "ser" (0x0A, 0x03, "ser"), build_id: "v9" (0x12, 0x02, "v9") }.
+    let legacy_deployment_wire: Vec<u8> = [
+        0x12u8, 0x09u8,
+        0x0Au8, 0x03u8, 0x73u8, 0x65u8, 0x72u8,
+        0x12u8, 0x02u8, 0x76u8, 0x39u8,
+    ]
+    assert temporal.proto.decode_versioning_override(legacy_deployment_wire.view_of())?
+        == .Some(.Pinned {
+            version: WorkerDeploymentVersion {
+                deployment_name: "ser",
+                build_id: "v9",
+            },
+        })
+}
+
+test "Engine.activate_with_storage preserves record_arguments_in_marker, child versioning_override, and CAN initial_versioning_behavior with UserMetadata" {
+    let store = MemoryExternalStore.new()
+    defer MemoryExternalStore.release(move store)
+
+    let storage_converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default().with_payload_size_threshold(16),
+    )
+    let pinned_ver = WorkerDeploymentVersion { deployment_name: "billing-dep", build_id: "2026.1" }
+    let one_time_ver = WorkerDeploymentVersion { deployment_name: "billing-dep", build_id: "2026.2" }
+
+    provide { DataServices, std.tasks.PoolTasks } {
+        provide { ExternalStorageDriver.WithMemoryStore(store) } {
+            let (engine, handoff) = temporal.workflow.Engine.new(
+                temporal.workflow.EngineConfig { data_converter: storage_converter },
+            )
+            defer temporal.workflow.Engine.close(move engine)
+            defer temporal.workflow.release_carrier_handoff(move handoff)
+
+            scope {
+                let carrier = fork {
+                    if try { temporal.workflow.take_carrier(handoff)? } is .Ok(session) {
+                        let (state, wake_rx, turn_tx, driver) = session.split()
+                        defer temporal.workflow.CarrierDriver.release(move driver)
+                        if driver.await_initialize() {
+                            let view_state = driver.share_state()
+                            let outcome = provide {
+                                temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+                                temporal.workflow.View.Live(move view_state),
+                            } {
+                                try {
+                                    let la: temporal.workflow.LocalActivityHandle<str> = temporal.workflow.start_local_activity(
+                                        "audit_la",
+                                        "large-local-activity-argument-for-storage",
+                                        temporal.workflow.LocalActivityOptions {
+                                            start_to_close_timeout: std.time.seconds(5),
+                                            record_arguments_in_marker: true,
+                                            summary: "la-audit-summary",
+                                            details: "la-audit-details",
+                                        },
+                                    )?
+                                    let _ = la.result()?
+
+                                    let child: temporal.workflow.ChildWorkflowHandle<str> = temporal.workflow.start_child_workflow(
+                                        "PinnedChildWf",
+                                        "large-child-workflow-argument-for-storage",
+                                        temporal.workflow.ChildWorkflowOptions {
+                                            workflow_id: "child-pinned-storage",
+                                            versioning_override: .Some(.Pinned { version: pinned_ver.clone() }),
+                                            summary: "child-pinned-summary",
+                                            details: "child-pinned-details",
+                                        },
+                                    )?
+                                    let _ = child.result()?
+
+                                    let res: str = temporal.workflow.continue_as_new(
+                                        "large-continue-as-new-argument-for-storage",
+                                        temporal.workflow.ContinueAsNewOptions {
+                                            initial_versioning_behavior: .AutoUpgrade,
+                                        },
+                                    )?
+                                    temporal.workflow.Outcome.completed(res)
+                                } catch {
+                                    Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                        ver_fail_outcome(move message, move source, move stack_trace, move encoded_attributes, move cause, move info),
+                                }
+                            }
+                            driver.finish(move outcome)
+                        } else {
+                            temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+                        }
+                    }
+                }
+                defer std.tasks.Task.join_ok(move carrier)
+
+                let wf_ctx = SerializationContext.Workflow {
+                    namespace_name: "default",
+                    workflow_id: "wf-run-ext-ver",
+                    workflow_type: "ExtVerWf",
+                }
+                let child_ctx = SerializationContext.Workflow {
+                    namespace_name: "default",
+                    workflow_id: "child-pinned-storage",
+                    workflow_type: "PinnedChildWf",
+                }
+
+                // Turn 1: ScheduleLocalActivity offloads arguments AND preserves both
+                // record_arguments_in_marker = true and UserMetadata across completion wire round-trip.
+                let comp1 = engine.activate_with_storage(ver_init_activation("run-ext-ver", "ExtVerWf"))
+                let t1 = ver_unwrap_commands(comp1)
+                assert t1.len() == 1
+                match t1[0].clone() {
+                    .ScheduleLocalActivity {
+                        seq: 1,
+                        activity_type: "audit_la",
+                        arguments,
+                        record_arguments_in_marker,
+                        user_metadata: .Some(la_meta),
+                        ..
+                    } => {
+                        assert record_arguments_in_marker
+                        assert arguments.len() == 1 && is_external_storage_reference(arguments[0])
+                        assert storage_converter.from_payload<str>(wf_ctx, la_meta.summary ?? Payload.null())? == "la-audit-summary"
+                        assert storage_converter.from_payload<str>(wf_ctx, la_meta.details ?? Payload.null())? == "la-audit-details"
+                    },
+                    _ => assert false,
+                }
+                let wire1 = temporal.proto.encode_workflow_activation_completion(comp1)
+                assert temporal.proto.decode_workflow_activation_completion(wire1.view_of())? == comp1
+
+                // Turn 2: StartChildWorkflowExecution offloads input AND preserves both
+                // versioning_override = .Some(.Pinned { .. }) and UserMetadata across wire round-trip.
+                let comp2 = engine.activate_with_storage(temporal.activation.WorkflowActivation {
+                    run_id: "run-ext-ver",
+                    timestamp_ms: 2_000,
+                    is_replaying: false,
+                    jobs: [
+                        .ResolveActivity { seq: 1, result: .Completed { result: Payload.from_json("ok-la") } },
+                    ],
+                })
+                let t2 = ver_unwrap_commands(comp2)
+                assert t2.len() == 1
+                match t2[0].clone() {
+                    .StartChildWorkflowExecution {
+                        seq: 1,
+                        workflow_id: "child-pinned-storage",
+                        input,
+                        versioning_override,
+                        user_metadata: .Some(child_meta),
+                        ..
+                    } => {
+                        assert versioning_override == .Some(.Pinned { version: pinned_ver.clone() })
+                        assert input.len() == 1 && is_external_storage_reference(input[0])
+                        assert storage_converter.from_payload<str>(child_ctx, child_meta.summary ?? Payload.null())? == "child-pinned-summary"
+                        assert storage_converter.from_payload<str>(child_ctx, child_meta.details ?? Payload.null())? == "child-pinned-details"
+                    },
+                    _ => assert false,
+                }
+                let wire2 = temporal.proto.encode_workflow_activation_completion(comp2)
+                assert temporal.proto.decode_workflow_activation_completion(wire2.view_of())? == comp2
+
+                // Turn 3: ContinueAsNewWorkflowExecution offloads arguments AND preserves
+                // initial_versioning_behavior = .AutoUpgrade across wire round-trip.
+                let comp3 = engine.activate_with_storage(temporal.activation.WorkflowActivation {
+                    run_id: "run-ext-ver",
+                    timestamp_ms: 3_000,
+                    is_replaying: false,
+                    jobs: [
+                        .ResolveChildWorkflowExecutionStart { seq: 1, status: .Succeeded { run_id: "child-ext-run" } },
+                        .ResolveChildWorkflowExecution { seq: 1, result: .Completed { result: Payload.from_json("ok-child") } },
+                    ],
+                })
+                assert engine.is_finished()
+                let t3 = ver_unwrap_commands(comp3)
+                assert t3.len() == 1
+                match t3[0].clone() {
+                    .ContinueAsNewWorkflowExecution {
+                        workflow_type: "ExtVerWf",
+                        arguments,
+                        initial_versioning_behavior,
+                        ..
+                    } => {
+                        assert initial_versioning_behavior == .AutoUpgrade
+                        assert arguments.len() == 1 && is_external_storage_reference(arguments[0])
+                    },
+                    _ => assert false,
+                }
+                let wire3 = temporal.proto.encode_workflow_activation_completion(comp3)
+                assert temporal.proto.decode_workflow_activation_completion(wire3.view_of())? == comp3
+            }
+        }
+    }
+
+    // Client StartWorkflowExecution & SignalWithStartWorkflowExecution preserve eager start (17),
+    // UserMetadata (23), and VersioningOverride (25) together on the same request.
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    control.script_rpc_response(.Workflow, "StartWorkflowExecution", admin_start_response_bytes("r-joint"))
+    control.script_rpc_response(
+        .Workflow,
+        "SignalWithStartWorkflowExecution",
+        temporal.proto.encode_signal_with_start_workflow_execution_response(
+            temporal.proto.SignalWithStartWorkflowExecutionResponse {
+                run_id: "r-sws-joint",
+                started: true,
+                first_execution_run_id: "r-sws-joint",
+            },
+        ),
+    )
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect()?
+        defer Client.close(move client)?
+        let _ = client.start_workflow(
+            "JointStartWf",
+            "in",
+            StartWorkflowOptions.new("wf-joint-start", "tq-joint")
+                .with_eager_execution(true)
+                .with_static_summary("start-sum")
+                .with_static_details("start-det")
+                .with_versioning_override(.OneTime { version: one_time_ver.clone() }),
+        )?
+        let _ = client.signal_with_start(
+            "JointStartWf",
+            "in",
+            "ping",
+            "sig",
+            StartWorkflowOptions.new("wf-joint-sws", "tq-joint")
+                .with_static_summary("sws-sum")
+                .with_static_details("sws-det")
+                .with_versioning_override(.Pinned { version: pinned_ver.clone() }),
+        )?
+    }
+    let joint_calls = control.recorded_rpc_calls()
+    assert joint_calls.len() == 2
+    let joint_start = temporal.proto.decode_start_workflow_execution_request(
+        joint_calls[0].request_bytes.view_of(),
+    )?
+    assert joint_start.request_eager_execution
+    assert joint_start.versioning_override == .Some(.OneTime { version: one_time_ver })
+    assert joint_start.user_metadata.is_some()
+    let joint_sws = temporal.proto.decode_signal_with_start_workflow_execution_request(
+        joint_calls[1].request_bytes.view_of(),
+    )?
+    assert joint_sws.versioning_override == .Some(.Pinned { version: pinned_ver })
+    assert joint_sws.user_metadata.is_some()
+}

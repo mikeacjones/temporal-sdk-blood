@@ -1,0 +1,870 @@
+/// Hermetic unit and wire-codec tests for Temporal Schedules (`ScheduleHandle`),
+/// Async Activity Completion (`AsyncActivityHandle`), and Standalone Activities
+/// (`StandaloneActivityHandle`) over `Core.Memory`.
+namespace temporal
+
+@derive(Eq, Show, Data)
+priv struct SchedOrderReq {
+    pub order_id: str
+    pub cents: i64
+}
+
+@derive(Eq, Show, Data)
+priv struct SchedOrderResp {
+    pub receipt_id: str
+}
+
+@derive(Eq, Show, Data)
+priv struct ChargeInput {
+    pub account_id: str
+    pub cents: i64
+}
+
+@derive(Eq, Show, Data)
+priv struct ChargeReceipt {
+    pub charge_id: str
+    pub ok: bool
+}
+
+test "temporal_client schedules create describe optimistic update patch list delete and validation" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        DataServices,
+    } {
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233")
+                .with_namespace("billing")
+                .with_identity("sched-client"),
+        )?
+        defer Client.close(move client)?
+
+        let wf_ref = WorkflowRef.new<SchedOrderReq, SchedOrderResp>("ProcessScheduledOrder")
+        let wf_opts = StartWorkflowOptions.new("scheduled-order", "orders-tq")
+            .with_execution_timeout(std.time.seconds(120))
+            .with_run_timeout(std.time.seconds(60))
+            .with_task_timeout(std.time.seconds(10))
+            .with_memo("tier", "gold")
+        let action = ScheduleAction.start_workflow(
+            wf_ref,
+            SchedOrderReq { order_id: "ord-sched-1", cents: 4200 },
+            wf_opts,
+        )?
+        let schedule = Schedule {
+            action: move action,
+            spec: ScheduleSpec {
+                intervals: [
+                    ScheduleIntervalSpec {
+                        interval: std.time.seconds(300),
+                        phase: std.time.seconds(30),
+                    },
+                ],
+                cron_expressions: ["0 9 * * 1-5"],
+                calendars: [
+                    ScheduleCalendarSpec {
+                        hour: "9",
+                        minute: "0",
+                        comment: "daily open",
+                    },
+                ],
+                skip: [
+                    ScheduleStructuredCalendarSpec {
+                        month: [ScheduleRange { start: 12, end: 12, step: 1 }],
+                        day_of_month: [ScheduleRange { start: 25, end: 25, step: 1 }],
+                        comment: "holiday",
+                    },
+                ],
+                start_at: .Some(timestamp_from_ms(1_700_000_000_000)),
+                end_at: .Some(timestamp_from_ms(1_800_000_000_000)),
+                jitter: .Some(std.time.seconds(15)),
+                time_zone_name: "UTC",
+            },
+            policy: SchedulePolicy {
+                overlap: .BufferOne,
+                catchup_window: .Some(std.time.seconds(600)),
+                pause_on_failure: true,
+                keep_original_workflow_id: true,
+            },
+            state: ScheduleState {
+                note: "initial schedule",
+                paused: false,
+                limited_actions: true,
+                remaining_actions: 10,
+            },
+        }
+
+        // 1. CreateSchedule with initial trigger + backfill + memo + search attributes.
+        control.script_rpc_response(
+            .Workflow,
+            "CreateSchedule",
+            temporal.proto.encode_create_schedule_response(
+                temporal.proto.CreateScheduleResponse { conflict_token: [7u8, 8u8] },
+            ),
+        )
+        let create_opts = CreateScheduleOptions.default()
+            .with_trigger_immediately(true)
+            .with_backfill(ScheduleBackfill {
+                start_at: timestamp_from_ms(1_700_000_100_000),
+                end_at: timestamp_from_ms(1_700_000_900_000),
+                overlap: .Some(.AllowAll),
+            })
+            .with_memo("owner", "ops")
+            .with_search_attribute(SearchAttributeKey.for_keyword("Env").value_set("prod"))
+        let handle = client.create_schedule("daily-orders", schedule, create_opts)?
+        assert handle.id() == "daily-orders"
+        assert handle.namespace_name() == "billing"
+
+        let calls_after_create = control.recorded_rpc_calls()
+        assert calls_after_create.len() == 1
+        assert calls_after_create[0].rpc == "CreateSchedule"
+        let created_req = temporal.proto.decode_create_schedule_request(
+            calls_after_create[0].request_bytes.view_of(),
+        )?
+        assert created_req.namespace_name == "billing"
+        assert created_req.schedule_id == "daily-orders"
+        assert created_req.identity == "sched-client"
+        assert created_req.memo.contains("owner")
+        assert created_req.search_attributes.contains("Env")
+        let patch = created_req.initial_patch.get()?
+        assert patch.trigger_immediately.is_some()
+        assert patch.backfill_request.len() == 1
+        let wire_sched = created_req.schedule.get()?
+        let wire_sched_copy = wire_sched.clone()
+        let wire_spec = wire_sched.spec.get()?
+        assert wire_spec.intervals.len() == 1
+        assert wire_spec.cron_expressions == ["0 9 * * 1-5"]
+        assert wire_spec.calendars.len() == 1
+        assert wire_spec.skip.len() == 1
+        assert wire_spec.time_zone_name == "UTC"
+        let wire_wf = wire_sched.action.get()?.start_workflow.get()?
+        assert wire_wf.workflow_type == "ProcessScheduledOrder"
+        assert wire_wf.workflow_id == "scheduled-order"
+        assert wire_wf.input.len() == 1
+        assert wire_wf.memo.contains("tier")
+
+        // 2. DescribeSchedule + optimistic ScheduleHandle.update passing conflict_token.
+        let desc_resp_bytes = temporal.proto.encode_describe_schedule_response(
+            temporal.proto.DescribeScheduleResponse {
+                schedule: .Some(move wire_sched_copy),
+                info: .Some(ScheduleInfo {
+                    num_actions: 3,
+                    num_actions_skipped_overlap: 1,
+                    running_workflows: [
+                        WorkflowExecution { workflow_id: "scheduled-order-1", run_id: "r-1" },
+                    ],
+                    recent_actions: [
+                        ScheduleActionResult {
+                            schedule_time: .Some(timestamp_from_ms(1_700_000_300_000)),
+                            actual_time: .Some(timestamp_from_ms(1_700_000_301_000)),
+                            start_workflow_result: .Some(WorkflowExecution {
+                                workflow_id: "scheduled-order-1",
+                                run_id: "r-1",
+                            }),
+                            start_workflow_status: .Running,
+                        },
+                    ],
+                    next_action_times: [timestamp_from_ms(1_700_000_600_000)],
+                    created_at: .Some(timestamp_from_ms(1_700_000_000_000)),
+                }),
+                memo: Map.new(),
+                search_attributes: Map.new(),
+                conflict_token: [9u8, 10u8, 11u8],
+            },
+        )
+        control.script_rpc_response(.Workflow, "DescribeSchedule", desc_resp_bytes.clone())
+        control.script_rpc_response(.Workflow, "UpdateSchedule", [])
+        handle.update(client, { desc =>
+            assert desc.id == "daily-orders"
+            assert desc.info.num_actions == 3
+            assert desc.info.running_workflows.len() == 1
+            assert desc.conflict_token == [9u8, 10u8, 11u8]
+            let updated = desc.schedule.clone()
+            updated.state.note = "updated note"
+            .Some(ScheduleUpdate { schedule: move updated })
+        })?
+
+        // Updater returning .None skips UpdateSchedule RPC cleanly.
+        control.script_rpc_response(.Workflow, "DescribeSchedule", desc_resp_bytes)
+        handle.update(client, { _ => .None })?
+
+        let calls_after_update = control.recorded_rpc_calls()
+        assert calls_after_update.len() == 4
+        assert calls_after_update[2].rpc == "UpdateSchedule"
+        let upd_req = temporal.proto.decode_update_schedule_request(
+            calls_after_update[2].request_bytes.view_of(),
+        )?
+        assert upd_req.conflict_token == [9u8, 10u8, 11u8]
+        let upd_wire = upd_req.schedule.get()?
+        assert upd_wire.state.get()?.note == "updated note"
+        // Preserved original raw_input + raw_memo across describe -> update!
+        let upd_wf = upd_wire.action.get()?.start_workflow.get()?
+        assert upd_wf.input.len() == 1
+        assert upd_wf.memo.contains("tier")
+
+        // 3. Patch RPCs: pause, unpause, trigger, backfill.
+        control.script_rpc_response(.Workflow, "PatchSchedule", [])
+        handle.pause(client, "maintenance window")?
+        control.script_rpc_response(.Workflow, "PatchSchedule", [])
+        handle.unpause(client, "resumed")?
+        control.script_rpc_response(.Workflow, "PatchSchedule", [])
+        handle.trigger(client, .Some(.TerminateOther))?
+        control.script_rpc_response(.Workflow, "PatchSchedule", [])
+        handle.backfill(client, [
+            ScheduleBackfill {
+                start_at: timestamp_from_ms(1_700_001_000_000),
+                end_at: timestamp_from_ms(1_700_002_000_000),
+                overlap: .Some(.BufferAll),
+            },
+        ])?
+
+        let calls_after_patches = control.recorded_rpc_calls()
+        assert calls_after_patches.len() == 8
+        let p_pause = temporal.proto.decode_patch_schedule_request(calls_after_patches[4].request_bytes.view_of())?
+        assert p_pause.patch.get()?.pause == "maintenance window"
+        let p_unpause = temporal.proto.decode_patch_schedule_request(calls_after_patches[5].request_bytes.view_of())?
+        assert p_unpause.patch.get()?.unpause == "resumed"
+        let p_trig = temporal.proto.decode_patch_schedule_request(calls_after_patches[6].request_bytes.view_of())?
+        assert p_trig.patch.get()?.trigger_immediately.get()?.overlap_policy == .TerminateOther
+        let p_bf = temporal.proto.decode_patch_schedule_request(calls_after_patches[7].request_bytes.view_of())?
+        let bf_patch = p_bf.patch.get()?
+        assert bf_patch.backfill_request.len() == 1
+        assert bf_patch.backfill_request[0].overlap == .Some(.BufferAll)
+
+        // 4. Paginated ListSchedules across 2 pages + DeleteSchedule.
+        control.script_rpc_response(
+            .Workflow,
+            "ListSchedules",
+            temporal.proto.encode_list_schedules_response(temporal.proto.ListSchedulesResponse {
+                schedules: [
+                    ScheduleListEntry {
+                        id: "daily-orders",
+                        memo: Map.new(),
+                        search_attributes: Map.new(),
+                        info: ScheduleListInfo {
+                            spec: ScheduleSpec {},
+                            workflow_type: "ProcessScheduledOrder",
+                            note: "resumed",
+                            paused: false,
+                        },
+                    },
+                ],
+                next_page_token: [1u8, 2u8],
+            }),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "ListSchedules",
+            temporal.proto.encode_list_schedules_response(temporal.proto.ListSchedulesResponse {
+                schedules: [
+                    ScheduleListEntry {
+                        id: "weekly-billing",
+                        memo: Map.new(),
+                        search_attributes: Map.new(),
+                        info: ScheduleListInfo {
+                            spec: ScheduleSpec {},
+                            workflow_type: "WeeklyBilling",
+                            note: "paused",
+                            paused: true,
+                        },
+                    },
+                ],
+                next_page_token: [],
+            }),
+        )
+        let listed = client.list_schedules("TemporalSchedulePaused = false", 1)?
+        assert listed.len() == 2
+        assert listed[0].id == "daily-orders"
+        assert listed[1].id == "weekly-billing"
+        assert listed[1].info.paused
+
+        control.script_rpc_response(.Workflow, "DeleteSchedule", [])
+        handle.delete(client)?
+
+        // 5. Multi-arg tuple (2 positional payloads) & void `()` (0 payloads) schedule inputs.
+        let void_wf = WorkflowRef.new<(), ()>("HeartbeatWorkflow")
+        let void_action = ScheduleAction.start_workflow(
+            void_wf,
+            (),
+            StartWorkflowOptions.new("hb-wf", "orders-tq"),
+        )?
+        control.script_rpc_response(
+            .Workflow,
+            "CreateSchedule",
+            temporal.proto.encode_create_schedule_response(temporal.proto.CreateScheduleResponse {}),
+        )
+        let _ = client.create_schedule(
+            "void-sched",
+            Schedule { action: move void_action, spec: ScheduleSpec {} },
+        )?
+        let tuple_wf = WorkflowRef.new<(str, i64), ()>("TupleWorkflow")
+        let tuple_action = ScheduleAction.start_workflow(
+            tuple_wf,
+            ("tenant-a", 7i64),
+            StartWorkflowOptions.new("tuple-wf", "orders-tq"),
+        )?
+        control.script_rpc_response(
+            .Workflow,
+            "CreateSchedule",
+            temporal.proto.encode_create_schedule_response(temporal.proto.CreateScheduleResponse {}),
+        )
+        let _ = client.create_schedule(
+            "tuple-sched",
+            Schedule { action: move tuple_action, spec: ScheduleSpec {} },
+        )?
+        let all_sched_calls = control.recorded_rpc_calls()
+        let void_req = temporal.proto.decode_create_schedule_request(
+            all_sched_calls[all_sched_calls.len() - 2].request_bytes.view_of(),
+        )?
+        assert void_req.schedule.get()?.action.get()?.start_workflow.get()?.input.is_empty()
+        let tuple_req = temporal.proto.decode_create_schedule_request(
+            all_sched_calls[all_sched_calls.len() - 1].request_bytes.view_of(),
+        )?
+        assert tuple_req.schedule.get()?.action.get()?.start_workflow.get()?.input.len() == 2
+
+        // 6. Validation guards.
+        let empty_id_err = try client.get_schedule_handle("")
+        assert match empty_id_err {
+            .Err(ClientError.InvalidConfig { .. }) => true,
+            _ => false,
+        }
+        let empty_bf_err = try handle.backfill(client, [])
+        assert match empty_bf_err {
+            .Err(ClientError.InvalidConfig { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+test "temporal_client ScheduleAction.start_workflow preserves StartWorkflowOptions.priority through wire create and describe/update" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        DataServices,
+    } {
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233").with_namespace("billing"),
+        )?
+        defer Client.close(move client)?
+
+        let expected_priority = temporal.workflow.Priority {
+            priority_key: 2,
+            fairness_key: "vip-tenant",
+            fairness_weight: 3.5,
+        }
+        let wf_ref = WorkflowRef.new<SchedOrderReq, SchedOrderResp>("PriorityScheduledOrder")
+        let wf_options = StartWorkflowOptions {
+            workflow_id: "priority-order",
+            task_queue: "orders-tq",
+            priority: expected_priority.clone(),
+        }
+        let action = ScheduleAction.start_workflow(
+            wf_ref,
+            SchedOrderReq { order_id: "ord-prio-1", cents: 9900 },
+            wf_options,
+        )?
+        let schedule = Schedule {
+            action: move action,
+            spec: ScheduleSpec {
+                intervals: [
+                    ScheduleIntervalSpec {
+                        interval: std.time.seconds(60),
+                    },
+                ],
+            },
+        }
+
+        control.script_rpc_response(
+            .Workflow,
+            "CreateSchedule",
+            temporal.proto.encode_create_schedule_response(
+                temporal.proto.CreateScheduleResponse { conflict_token: [1u8] },
+            ),
+        )
+        let handle = client.create_schedule("priority-sched", schedule)?
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 1
+        assert calls[0].rpc == "CreateSchedule"
+        let created_req = temporal.proto.decode_create_schedule_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        let wire_sched = created_req.schedule.get()?
+        let wire_sched_copy = wire_sched.clone()
+        let wire_wf = wire_sched.action.get()?.start_workflow.get()?
+        assert wire_wf.priority == expected_priority
+
+        // Describe -> update round-trip preserves priority in options and reflects updated options.priority on wire.
+        let desc_resp_bytes = temporal.proto.encode_describe_schedule_response(
+            temporal.proto.DescribeScheduleResponse {
+                schedule: .Some(move wire_sched_copy),
+                info: .Some(ScheduleInfo {}),
+                memo: Map.new(),
+                search_attributes: Map.new(),
+                conflict_token: [2u8],
+            },
+        )
+        control.script_rpc_response(.Workflow, "DescribeSchedule", move desc_resp_bytes)
+        control.script_rpc_response(.Workflow, "UpdateSchedule", [])
+
+        let updated_priority = temporal.workflow.Priority {
+            priority_key: 1,
+            fairness_key: "urgent-tenant",
+            fairness_weight: 5.0,
+        }
+        handle.update(client, { desc =>
+            let next_sched = desc.schedule.clone()
+            match next_sched.action {
+                .StartWorkflow {
+                    workflow_type,
+                    options,
+                    input_values,
+                    raw_input,
+                    raw_memo,
+                    ..
+                } => {
+                    assert options.priority == expected_priority
+                    let next_options = options.clone()
+                    next_options.priority = updated_priority.clone()
+                    next_sched.action = ScheduleAction.StartWorkflow {
+                        workflow_type: workflow_type.clone(),
+                        options: move next_options,
+                        input_values: input_values.clone(),
+                        raw_input: raw_input.clone(),
+                        raw_memo: raw_memo.clone(),
+                    }
+                },
+            }
+            .Some(ScheduleUpdate { schedule: move next_sched })
+        })?
+
+        let calls_after = control.recorded_rpc_calls()
+        assert calls_after.len() == 3
+        assert calls_after[2].rpc == "UpdateSchedule"
+        let upd_req = temporal.proto.decode_update_schedule_request(
+            calls_after[2].request_bytes.view_of(),
+        )?
+        let upd_wf = upd_req.schedule.get()?.action.get()?.start_workflow.get()?
+        assert upd_wf.priority == updated_priority
+    }
+}
+
+test "temporal_client async activity completion task_token by_id standalone and AsyncActivityCanceled" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        DataServices,
+    } {
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233")
+                .with_namespace("payments")
+                .with_identity("async-worker"),
+        )?
+        defer Client.close(move client)?
+
+        // 1. TaskToken handle: complete, fail, heartbeat (ok + cancel_requested), report_cancellation.
+        let by_token = client.get_async_activity_handle([10u8, 20u8, 30u8])?
+        assert by_token.namespace_name() == "payments"
+
+        control.script_rpc_response(.Workflow, "RespondActivityTaskCompleted", [])
+        by_token.complete(client, ChargeReceipt { charge_id: "chg-1", ok: true })?
+
+        control.script_rpc_response(.Workflow, "RespondActivityTaskFailed", [])
+        by_token.fail(
+            client,
+            Failure.application("gateway declined", "DeclinedError"),
+            "step-2",
+        )?
+
+        control.script_rpc_response(
+            .Workflow,
+            "RecordActivityTaskHeartbeat",
+            temporal.proto.encode_record_activity_task_heartbeat_response(
+                temporal.proto.RecordActivityTaskHeartbeatResponse { cancel_requested: false },
+            ),
+        )
+        by_token.heartbeat(client, "progress-50%")?
+
+        control.script_rpc_response(
+            .Workflow,
+            "RecordActivityTaskHeartbeat",
+            temporal.proto.encode_record_activity_task_heartbeat_response(
+                temporal.proto.RecordActivityTaskHeartbeatResponse { cancel_requested: true },
+            ),
+        )
+        let canceled_hb = try by_token.heartbeat(client, "progress-75%")
+        assert match canceled_hb {
+            .Err(ClientError.AsyncActivityCanceled) => true,
+            _ => false,
+        }
+
+        control.script_rpc_response(.Workflow, "RespondActivityTaskCanceled", [])
+        by_token.report_cancellation(client, "acknowledged cancel")?
+
+        // 2. ById handle for workflow activity AND for standalone activity (workflow_id: .None).
+        let by_wf_id = client.get_async_activity_handle_by_id("act-42", .Some("wf-9"), "run-9")?
+        control.script_rpc_response(.Workflow, "RespondActivityTaskCompletedById", [])
+        by_wf_id.complete(client, ())?
+
+        control.script_rpc_response(.Workflow, "RespondActivityTaskFailedById", [])
+        by_wf_id.fail(client, Failure.application("boom", "Err"), ())?
+
+        control.script_rpc_response(.Workflow, "RespondActivityTaskCanceledById", [])
+        by_wf_id.report_cancellation(client, ())?
+
+        let by_standalone_id = client.get_async_activity_handle_by_id("sa-7", .None, "sa-run-1")?
+        control.script_rpc_response(
+            .Workflow,
+            "RecordActivityTaskHeartbeatById",
+            temporal.proto.encode_record_activity_task_heartbeat_response(
+                temporal.proto.RecordActivityTaskHeartbeatResponse { cancel_requested: true },
+            ),
+        )
+        let sa_cancel = try by_standalone_id.heartbeat(client, 99i64)
+        assert match sa_cancel {
+            .Err(ClientError.AsyncActivityCanceled) => true,
+            _ => false,
+        }
+
+        // Verify wire encoding of recorded calls.
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 9
+        let c0 = temporal.proto.decode_respond_activity_task_completed_request(calls[0].request_bytes.view_of())?
+        assert c0.task_token == [10u8, 20u8, 30u8]
+        assert c0.namespace_name == "payments"
+        assert c0.identity == "async-worker"
+        assert c0.result.len() == 1
+
+        let c1 = temporal.proto.decode_respond_activity_task_failed_request(calls[1].request_bytes.view_of())?
+        assert c1.failure.get()?.message == "gateway declined"
+        assert c1.last_heartbeat_details.len() == 1
+
+        let c5 = temporal.proto.decode_respond_activity_task_completed_by_id_request(calls[5].request_bytes.view_of())?
+        assert c5.workflow_id == "wf-9"
+        assert c5.run_id == "run-9"
+        assert c5.activity_id == "act-42"
+
+        let c8 = temporal.proto.decode_record_activity_task_heartbeat_by_id_request(calls[8].request_bytes.view_of())?
+        assert c8.workflow_id == ""
+        assert c8.run_id == "sa-run-1"
+        assert c8.activity_id == "sa-7"
+        assert c8.details.len() == 1
+
+        // 3. Validation guards.
+        assert match try client.get_async_activity_handle([]) {
+            .Err(ClientError.InvalidConfig { .. }) => true,
+            _ => false,
+        }
+        assert match try client.get_async_activity_handle_by_id("") {
+            .Err(ClientError.InvalidConfig { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+test "temporal_client standalone activities start execute poll describe cancel terminate delete list count and conflict policy guard" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        DataServices,
+    } {
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233")
+                .with_namespace("billing")
+                .with_identity("sa-client"),
+        )?
+        defer Client.close(move client)?
+
+        let charge_ref = ActivityRef.new<ChargeInput, ChargeReceipt>("BillingActivities.charge")
+        let opts = StartActivityOptions.new("charge-101", "billing-tq")
+            .with_start_to_close_timeout(std.time.seconds(30))
+            .with_schedule_to_close_timeout(std.time.seconds(120))
+            .with_heartbeat_timeout(std.time.seconds(10))
+            .with_retry_policy(RetryPolicy.default().with_maximum_attempts(3))
+            .with_id_reuse_policy(.AllowDuplicateFailedOnly)
+            .with_id_conflict_policy(.UseExisting)
+            .with_start_delay(std.time.seconds(2))
+            .with_priority(temporal.workflow.Priority {
+                priority_key: 2,
+                fairness_key: "vip",
+                fairness_weight: 2.5,
+            })
+            .with_header("trace", Payload.from_json("tr-1"))
+            .with_search_attribute(SearchAttributeKey.for_keyword("Customer").value_set("acme"))
+
+        // 1. start_activity + long-poll result across an empty poll followed by Result.
+        control.script_rpc_response(
+            .Workflow,
+            "StartActivityExecution",
+            temporal.proto.encode_start_activity_execution_response(
+                temporal.proto.StartActivityExecutionResponse { run_id: "sa-run-1", started: true },
+            ),
+        )
+        let handle = client.start_activity(
+            charge_ref,
+            ChargeInput { account_id: "acct-1", cents: 2500 },
+            opts.clone(),
+        )?
+        assert handle.activity_id() == "charge-101"
+        assert handle.run_id() == "sa-run-1"
+        assert handle.activity_type() == "BillingActivities.charge"
+
+        let receipt_payload = DataConverter.default().to_payload(
+            .Unspecified,
+            ChargeReceipt { charge_id: "chg-101", ok: true },
+        )?
+        control.script_rpc_response(
+            .Workflow,
+            "PollActivityExecution",
+            temporal.proto.encode_poll_activity_execution_response(
+                temporal.proto.PollActivityExecutionResponse { run_id: "sa-run-1", outcome: .None },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "PollActivityExecution",
+            temporal.proto.encode_poll_activity_execution_response(
+                temporal.proto.PollActivityExecutionResponse {
+                    run_id: "sa-run-1",
+                    outcome: .Some(.Result { payloads: [receipt_payload.clone()] }),
+                },
+            ),
+        )
+        let receipt = handle.result<ChargeReceipt>(client)?
+        assert receipt == ChargeReceipt { charge_id: "chg-101", ok: true }
+
+        // 2. execute_activity with typed ActivityRef (zero turbofish!).
+        control.script_rpc_response(
+            .Workflow,
+            "StartActivityExecution",
+            temporal.proto.encode_start_activity_execution_response(
+                temporal.proto.StartActivityExecutionResponse { run_id: "sa-run-2", started: true },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "PollActivityExecution",
+            temporal.proto.encode_poll_activity_execution_response(
+                temporal.proto.PollActivityExecutionResponse {
+                    run_id: "sa-run-2",
+                    outcome: .Some(.Result { payloads: [receipt_payload] }),
+                },
+            ),
+        )
+        let direct_receipt = client.execute_activity(
+            charge_ref,
+            ChargeInput { account_id: "acct-2", cents: 500 },
+            StartActivityOptions.new("charge-102", "billing-tq")
+                .with_start_to_close_timeout(std.time.seconds(15)),
+        )?
+        assert direct_receipt == ChargeReceipt { charge_id: "chg-101", ok: true }
+
+        // 3. Failure outcome decoding on result.
+        let existing = client.get_activity_handle("charge-103", "sa-run-3")?
+        control.script_rpc_response(
+            .Workflow,
+            "PollActivityExecution",
+            temporal.proto.encode_poll_activity_execution_response(
+                temporal.proto.PollActivityExecutionResponse {
+                    run_id: "sa-run-3",
+                    outcome: .Some(.Failure {
+                        failure: Failure.application("card expired", "CardExpired"),
+                    }),
+                },
+            ),
+        )
+        let got_card_expired = try {
+            let _: ChargeReceipt = existing.result<ChargeReceipt>(client)?
+            false
+        } catch {
+            Failure { message, .. } => message == "card expired",
+            _ => ?,
+        }
+        assert got_card_expired
+
+        // 4. describe, cancel, terminate, delete, paginated list_activities, count_activities.
+        let info = ActivityExecutionInfo {
+            activity_id: "charge-101",
+            run_id: "sa-run-1",
+            activity_type: "BillingActivities.charge",
+            status: .Completed,
+            task_queue: "billing-tq",
+            attempt: 2,
+            total_heartbeat_count: 5,
+            priority: temporal.workflow.Priority {
+                priority_key: 2,
+                fairness_key: "vip",
+                fairness_weight: 2.5,
+            },
+            search_attributes: Map.new(),
+            header: Map.new(),
+        }
+        control.script_rpc_response(
+            .Workflow,
+            "DescribeActivityExecution",
+            temporal.proto.encode_describe_activity_execution_response(
+                temporal.proto.DescribeActivityExecutionResponse {
+                    run_id: "sa-run-1",
+                    info: .Some(move info),
+                    long_poll_token: [4u8, 5u8],
+                },
+            ),
+        )
+        let desc = handle.describe(client)?
+        assert desc.run_id == "sa-run-1"
+        let desc_info = desc.info.get()?
+        assert desc_info.attempt == 2
+        assert desc_info.total_heartbeat_count == 5
+
+        control.script_rpc_response(.Workflow, "RequestCancelActivityExecution", [])
+        handle.cancel(client, "user canceled")?
+        control.script_rpc_response(.Workflow, "TerminateActivityExecution", [])
+        handle.terminate(client, "admin stop")?
+        control.script_rpc_response(.Workflow, "DeleteActivityExecution", [])
+        handle.delete(client)?
+
+        control.script_rpc_response(
+            .Workflow,
+            "ListActivityExecutions",
+            temporal.proto.encode_list_activity_executions_response(
+                temporal.proto.ListActivityExecutionsResponse {
+                    executions: [
+                        ActivityExecutionListInfo {
+                            activity_id: "charge-101",
+                            run_id: "sa-run-1",
+                            activity_type: "BillingActivities.charge",
+                            status: .Completed,
+                            search_attributes: Map.new(),
+                            task_queue: "billing-tq",
+                        },
+                    ],
+                    next_page_token: [99u8],
+                },
+            ),
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "ListActivityExecutions",
+            temporal.proto.encode_list_activity_executions_response(
+                temporal.proto.ListActivityExecutionsResponse {
+                    executions: [
+                        ActivityExecutionListInfo {
+                            activity_id: "charge-102",
+                            run_id: "sa-run-2",
+                            activity_type: "BillingActivities.charge",
+                            status: .Running,
+                            search_attributes: Map.new(),
+                            task_queue: "billing-tq",
+                        },
+                    ],
+                    next_page_token: [],
+                },
+            ),
+        )
+        let activities = client.list_activities("ExecutionStatus = 'Completed'", 1)?
+        assert activities.len() == 2
+        assert activities[0].activity_id == "charge-101"
+        assert activities[1].activity_id == "charge-102"
+
+        control.script_rpc_response(
+            .Workflow,
+            "CountActivityExecutions",
+            temporal.proto.encode_count_activity_executions_response(ActivityExecutionCount {
+                count: 2,
+                groups: [
+                    WorkflowCountGroup {
+                        group_values: [Payload.from_json("Completed")],
+                        count: 2,
+                    },
+                ],
+            }),
+        )
+        let count = client.count_activities("ExecutionStatus = 'Completed'")?
+        assert count.count == 2
+        assert count.groups.len() == 1
+
+        // Verify StartActivityExecutionRequest wire fields.
+        let calls = control.recorded_rpc_calls()
+        let start_req = temporal.proto.decode_start_activity_execution_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        assert start_req.namespace_name == "billing"
+        assert start_req.activity_id == "charge-101"
+        assert start_req.activity_type == "BillingActivities.charge"
+        assert start_req.id_reuse_policy == .AllowDuplicateFailedOnly
+        assert start_req.id_conflict_policy == .UseExisting
+        assert start_req.priority.priority_key == 2
+        assert start_req.priority.fairness_key == "vip"
+        assert start_req.priority.fairness_weight == 2.5
+        assert start_req.start_delay_ms == .Some(2_000)
+
+        // 5. Client-side validation guards (TerminateExisting + missing timeouts).
+        let bad_conflict = try client.start_activity(
+            charge_ref,
+            ChargeInput { account_id: "acct-x", cents: 10 },
+            StartActivityOptions.new("charge-bad", "billing-tq")
+                .with_start_to_close_timeout(std.time.seconds(10))
+                .with_id_conflict_policy(.TerminateExisting),
+        )
+        assert match bad_conflict {
+            .Err(ClientError.InvalidConfig { detail }) => detail.contains("TerminateExisting"),
+            _ => false,
+        }
+
+        let no_timeout = try client.start_activity(
+            charge_ref,
+            ChargeInput { account_id: "acct-x", cents: 10 },
+            StartActivityOptions.new("charge-notimeout", "billing-tq"),
+        )
+        assert match no_timeout {
+            .Err(ClientError.InvalidConfig { detail }) => detail.contains("timeout"),
+            _ => false,
+        }
+    }
+}
+
+@derive(Eq, Show)
+priv struct PlainScheduledDto {
+    pub job_name: str
+    pub batch_size: i64
+}
+
+priv fn encode_plain_scheduled_dto(input: PlainScheduledDto) -> Vec<PayloadValue> {
+    [
+        Data.to_payload_value(input.job_name.clone()),
+        Data.to_payload_value(input.batch_size),
+    ]
+}
+
+priv fn decode_plain_scheduled_resp(move value: PayloadValue) -> Result<str, PayloadError> {
+    try Data.from_payload_value<str>(value)
+}
+
+test "ScheduleAction.start_workflow encodes plain zero-derive DTOs via CodedWorkflow target" {
+    let target = CodedWorkflow<PlainScheduledDto, str> {
+        name: "PlainScheduledJob",
+        versioning_behavior: .Unspecified,
+        codec: StructuralCodec {
+            encode: encode_plain_scheduled_dto,
+            decode: decode_plain_scheduled_resp,
+        },
+    }
+    let action = ScheduleAction.start_workflow(
+        target,
+        PlainScheduledDto { job_name: "nightly", batch_size: 250 },
+        StartWorkflowOptions.new("nightly-job", "jobs-tq"),
+    )?
+    match action {
+        .StartWorkflow { workflow_type, input_values, .. } => {
+            assert workflow_type == "PlainScheduledJob"
+            assert input_values.len() == 2
+        },
+    }
+}

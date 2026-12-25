@@ -1,0 +1,795 @@
+/// Hermetic `Core.Memory` and `Core.MemoryDefault` lifecycle, RPC, worker, refcount,
+/// eviction, Nexus task, and ephemeral server tests for `temporal.Core`.
+namespace temporal
+
+test "core runtime lifecycle sharing monotonic ids and init failure" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        control.fail_next_runtime_init("telemetry init failed")
+        let init_failed = try {
+            let rt = Core.create_runtime(RuntimeConfig {})?
+            Core.shutdown_runtime(move rt)?
+            false
+        } catch {
+            CoreError.InitFailed { detail } => detail == "telemetry init failed",
+            _ => ?,
+        }
+        assert init_failed
+        assert control.allocated_runtime_count() == 0
+
+        let rt1_id: u64 = 0
+        {
+            let rt1_copy_id: u64 = 0
+            {
+                let rt1 = Core.create_runtime(RuntimeConfig { telemetry_log_level: "info" })?
+                defer Core.shutdown_runtime(move rt1)?
+                rt1_id = rt1.id()
+                assert rt1_id > 0
+                assert control.runtime_refs(rt1_id) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+
+                let copy = Core.share_runtime(rt1)?
+                rt1_copy_id = copy.into_raw()
+                assert rt1_copy_id == rt1_id
+                assert control.runtime_refs(rt1_id) == .Some(HandleRefCounts { external_refs: 2, internal_refs: 0 })
+            }
+            let rt1_copy = RuntimeHandle.from_raw(rt1_copy_id)
+            defer Core.shutdown_runtime(move rt1_copy)?
+
+            // rt1 was closed when the inner scope exited, leaving refcount 1 on rt1_copy.
+            assert control.runtime_refs(rt1_id) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+
+            let rt1_third = Core.share_runtime(rt1_copy)?
+            defer Core.shutdown_runtime(move rt1_third)?
+            assert control.runtime_refs(rt1_id) == .Some(HandleRefCounts { external_refs: 2, internal_refs: 0 })
+        }
+        assert control.runtime_refs(rt1_id) == .None
+        assert control.allocated_runtime_count() == 0
+
+        // Handle IDs are strictly monotonic and never reused after teardown.
+        {
+            let rt2 = Core.create_runtime(RuntimeConfig {})?
+            defer Core.shutdown_runtime(move rt2)?
+            assert rt2.id() > rt1_id
+        }
+
+        // Closed runtime handle is rejected on share and shutdown.
+        let stale = RuntimeHandle.from_raw(rt1_id)
+        defer drop_runtime(move stale)
+        expect_invalid_handle("runtime", rt1_id, try {
+            let dup = Core.share_runtime(stale)?
+            Core.shutdown_runtime(move dup)?
+        })?
+        expect_invalid_handle("runtime", rt1_id, try {
+            Core.shutdown_runtime(RuntimeHandle.from_raw(rt1_id))?
+        })?
+    }
+}
+
+test "core client rpc scripting headers api key and connect failure" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let shared_view = control.share()
+    defer MemoryCoreControl.release(move shared_view)
+
+    provide { Core.Memory(control) } {
+        {
+            let rt = Core.create_runtime(RuntimeConfig {})?
+            defer Core.shutdown_runtime(move rt)?
+
+            control.fail_next_client_connect("tls handshake failed")
+            let connect_failed = try {
+                let c = Core.connect_client(rt, ClientConfig.from_target("127.0.0.1:7233"))?
+                Core.close_client(move c)?
+                false
+            } catch {
+                CoreError.ConnectionFailed { detail } => detail == "tls handshake failed",
+                _ => ?,
+            }
+            assert connect_failed
+            assert control.allocated_client_count() == 0
+            assert control.runtime_refs(rt.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+
+            let init_headers: Map<str, str> = Map.new()
+            init_headers.insert("x-initial", "v1")
+            let client_config = ClientConfig {
+                target_url: "127.0.0.1:7233",
+                api_key: "secret-1",
+                headers: move init_headers,
+                binary_headers: Map.new(),
+            }
+            let client = Core.connect_client(rt, client_config)?
+            defer Core.close_client(move client)?
+            let client_id = client.id()
+            assert shared_view.client_api_key(client_id) == .Some("secret-1")
+
+            {
+                let client_copy = Core.share_client(client)?
+                defer Core.close_client(move client_copy)?
+                assert control.client_refs(client_id) == .Some(HandleRefCounts { external_refs: 2, internal_refs: 0 })
+
+                // Update headers and API key, observable via control.
+                let new_headers: Map<str, str> = Map.new()
+                new_headers.insert("x-tenant", "acme")
+                Core.update_headers(client, new_headers)?
+                Core.update_api_key(client_copy, "secret-2")?
+                assert control.client_headers(client_id) == .Some(new_headers)
+                assert control.client_api_key(client_id) == .Some("secret-2")
+
+                // Script FIFO success and error RPC outcomes across services.
+                control.script_rpc_response(.Workflow, "StartWorkflowExecution", [10u8, 20u8, 30u8])
+                control.script_rpc_error(
+                    .Workflow,
+                    "StartWorkflowExecution",
+                    CoreError.RpcFailed {
+                        status_code: 6,
+                        message: "already started",
+                        details: [0xdeu8, 0xadu8],
+                    },
+                )
+                control.script_rpc_response(.Operator, "ListNamespaces", [99u8])
+                control.script_rpc_response(.Test, "GetCurrentTime", [7u8])
+                control.script_rpc_response(.Health, "Check", [1u8])
+
+                let call_headers: Map<str, str> = Map.new()
+                call_headers.insert("x-call", "1")
+                let resp1 = Core.rpc_call(
+                    client,
+                    RpcCallOptions {
+                        service: .Workflow,
+                        rpc: "StartWorkflowExecution",
+                        request_bytes: [1u8, 2u8],
+                        headers: call_headers.clone(),
+                        binary_headers: Map.new(),
+                        retry: true,
+                        timeout_ms: .Some(5_000),
+                    },
+                )?
+                assert resp1 == [10u8, 20u8, 30u8]
+
+                let rpc_err_matched = try {
+                    let _ = Core.rpc_call(
+                        client_copy,
+                        RpcCallOptions.new(.Workflow, "StartWorkflowExecution", [3u8]),
+                    )?
+                    false
+                } catch {
+                    CoreError.RpcFailed { status_code, message, details } =>
+                        status_code == 6 && message == "already started" && details == [0xdeu8, 0xadu8],
+                    _ => ?,
+                }
+                assert rpc_err_matched
+
+                assert Core.rpc_call(client, RpcCallOptions.new(.Operator, "ListNamespaces", []))? == [99u8]
+                assert Core.rpc_call(client, RpcCallOptions.new(.Test, "GetCurrentTime", []))? == [7u8]
+                assert Core.rpc_call(client, RpcCallOptions.new(.Health, "Check", []))? == [1u8]
+
+                // Unscripted RPC fails with status_code 12 (UNIMPLEMENTED) and still records the call.
+                let unscripted_failed = try {
+                    let _ = Core.rpc_call(client, RpcCallOptions.new(.Workflow, "UnknownMethod", []))?
+                    false
+                } catch {
+                    CoreError.RpcFailed { status_code, .. } => status_code == 12,
+                    _ => ?,
+                }
+                assert unscripted_failed
+
+                let calls = control.recorded_rpc_calls()
+                assert calls.len() == 6
+                assert calls[0].client_id == client_id
+                assert calls[0].service == .Workflow
+                assert calls[0].rpc == "StartWorkflowExecution"
+                assert calls[0].request_bytes == [1u8, 2u8]
+                assert calls[0].headers == call_headers
+                assert calls[0].retry
+                assert calls[0].timeout_ms == .Some(5_000)
+            }
+
+            // client_copy closed on inner block exit, leaving external_refs == 1.
+            assert control.client_refs(client_id) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+        }
+        assert control.allocated_client_count() == 0
+        assert control.allocated_runtime_count() == 0
+    }
+}
+
+test "core worker polling completions heartbeats validation shutdown and replace client" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        {
+            let rt = Core.create_runtime(RuntimeConfig {})?
+            defer Core.shutdown_runtime(move rt)?
+            let c1 = Core.connect_client(rt, ClientConfig.from_target("127.0.0.1:7233"))?
+            defer Core.close_client(move c1)?
+            let c2 = Core.connect_client(rt, ClientConfig.from_target("127.0.0.1:7234"))?
+            defer Core.close_client(move c2)?
+
+            let worker_id: u64 = 0
+            {
+                let worker = Core.create_worker(c1, WorkerConfig { namespace_name: "default", task_queue: "payments" })?
+                defer Core.finalize_worker_shutdown(move worker)?
+                worker_id = worker.id()
+                assert control.worker_client_id(worker_id) == .Some(c1.id())
+                assert control.client_refs(c1.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 1 })
+                assert control.client_refs(c2.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+
+                // Validate worker succeeds by default and propagates injected failures.
+                Core.validate_worker(worker)?
+                control.fail_next_worker_validate(CoreError.RpcFailed {
+                    status_code: 7,
+                    message: "permission denied",
+                    details: [],
+                })
+                let validate_failed = try {
+                    Core.validate_worker(worker)?
+                    false
+                } catch {
+                    CoreError.RpcFailed { status_code, message, .. } =>
+                        status_code == 7 && message == "permission denied",
+                    _ => ?,
+                }
+                assert validate_failed
+
+                // Empty non-shutting-down poll fails with ChannelClosed.
+                let wf_empty = try {
+                    let _ = Core.poll_workflow_activation(worker)?
+                    false
+                } catch {
+                    CoreError.ChannelClosed => true,
+                    _ => ?,
+                }
+                assert wf_empty
+                let act_empty = try {
+                    let _ = Core.poll_activity_task(worker)?
+                    false
+                } catch {
+                    CoreError.ChannelClosed => true,
+                    _ => ?,
+                }
+                assert act_empty
+
+                // Enqueue activations and activity tasks, poll in FIFO order, record completions and heartbeats.
+                control.enqueue_workflow_activation(worker_id, [1u8, 1u8])?
+                control.enqueue_workflow_activation(worker_id, [2u8, 2u8])?
+                control.enqueue_activity_task(worker_id, [3u8, 3u8])?
+                control.enqueue_activity_task(worker_id, [4u8, 4u8])?
+
+                assert Core.poll_workflow_activation(worker)? == [1u8, 1u8]
+                Core.complete_workflow_activation(worker, [10u8])?
+                assert Core.poll_activity_task(worker)? == [3u8, 3u8]
+                Core.record_activity_heartbeat(worker, [55u8])?
+                Core.complete_activity_task(worker, [20u8])?
+
+                assert control.workflow_completions(worker_id) == [[10u8]]
+                assert control.activity_completions(worker_id) == [[20u8]]
+                assert control.activity_heartbeats(worker_id) == [[55u8]]
+
+                // Replacing with the same client keeps refcounts steady.
+                Core.replace_client(worker, c1)?
+                assert control.client_refs(c1.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 1 })
+
+                // Replacing with c2 transfers internal ref from c1 to c2.
+                Core.replace_client(worker, c2)?
+                assert control.worker_client_id(worker_id) == .Some(c2.id())
+                assert control.client_refs(c1.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+                assert control.client_refs(c2.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 1 })
+
+                // Share worker, initiate shutdown, drain queued items, then observe PollShutdown.
+                {
+                    let worker_copy = Core.share_worker(worker)?
+                    defer Core.finalize_worker_shutdown(move worker_copy)?
+                    assert control.worker_refs(worker_id) == .Some(HandleRefCounts { external_refs: 2, internal_refs: 0 })
+                    assert control.worker_is_shutting_down(worker_id) == .Some(false)
+
+                    Core.initiate_worker_shutdown(worker)?
+                    assert control.worker_is_shutting_down(worker_id) == .Some(true)
+
+                    // Remaining queued items drain BEFORE PollShutdown.
+                    assert Core.poll_workflow_activation(worker_copy)? == [2u8, 2u8]
+                    assert Core.poll_activity_task(worker_copy)? == [4u8, 4u8]
+
+                    let wf_shutdown = try {
+                        let _ = Core.poll_workflow_activation(worker)?
+                        false
+                    } catch {
+                        CoreError.PollShutdown => true,
+                        _ => ?,
+                    }
+                    assert wf_shutdown
+
+                    let act_shutdown = try {
+                        let _ = Core.poll_activity_task(worker_copy)?
+                        false
+                    } catch {
+                        CoreError.PollShutdown => true,
+                        _ => ?,
+                    }
+                    assert act_shutdown
+                }
+
+                // Partial finalize decrements external refcount without removing the worker.
+                assert control.worker_refs(worker_id) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+                assert control.client_refs(c2.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 1 })
+            }
+
+            assert control.worker_refs(worker_id) == .None
+            assert control.client_refs(c2.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+        }
+
+        assert control.allocated_worker_count() == 0
+        assert control.allocated_client_count() == 0
+        assert control.allocated_runtime_count() == 0
+    }
+}
+
+test "core early parent close retains internal refs and rejects external ops" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let rt_id: u64 = 0
+    let client_id: u64 = 0
+    let worker_id: u64 = 0
+    let server_id: u64 = 0
+
+    provide { Core.Memory(control) } {
+        // Create runtime -> client + dev server -> worker, then close runtime early.
+        {
+            let rt = Core.create_runtime(RuntimeConfig {})?
+            defer Core.shutdown_runtime(move rt)?
+            rt_id = rt.id()
+
+            let client = Core.connect_client(rt, ClientConfig.from_target("127.0.0.1:7233"))?
+            defer drop_client(move client)
+            client_id = client.id()
+            let (server, server_info) = Core.start_dev_server(rt, DevServerConfig {})?
+            server_id = server.into_raw()
+            assert server_info.target == "127.0.0.1:7233"
+            assert !server_info.has_test_service
+
+            let worker = Core.create_worker(client, WorkerConfig { namespace_name: "default", task_queue: "q" })?
+            worker_id = worker.into_raw()
+            assert control.runtime_refs(rt_id) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 2 })
+            assert control.client_refs(client_id) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 1 })
+        }
+
+        // Runtime is now externally closed (external_refs == 0) but retained by client + dev server.
+        assert control.runtime_refs(rt_id) == .Some(HandleRefCounts { external_refs: 0, internal_refs: 2 })
+        assert control.allocated_runtime_count() == 1
+
+        let worker = WorkerHandle.from_raw(worker_id)
+        defer Core.finalize_worker_shutdown(move worker)?
+
+        {
+            let server = EphemeralServerHandle.from_raw(server_id)
+            defer Core.shutdown_ephemeral_server(move server)?
+
+            // External operations on the closed-but-retained runtime must fail with InvalidHandle.
+            {
+                let closed_rt = RuntimeHandle.from_raw(rt_id)
+                defer drop_runtime(move closed_rt)
+                expect_invalid_handle("runtime", rt_id, try {
+                    let dup = Core.share_runtime(closed_rt)?
+                    Core.shutdown_runtime(move dup)?
+                })?
+                expect_invalid_handle("runtime", rt_id, try {
+                    let c = Core.connect_client(closed_rt, ClientConfig.from_target("127.0.0.1:7233"))?
+                    Core.close_client(move c)?
+                })?
+                expect_invalid_handle("runtime", rt_id, try {
+                    let (s, _) = Core.start_dev_server(closed_rt, DevServerConfig {})?
+                    Core.shutdown_ephemeral_server(move s)?
+                })?
+            }
+            expect_invalid_handle("runtime", rt_id, try {
+                Core.shutdown_runtime(RuntimeHandle.from_raw(rt_id))?
+            })?
+
+            // Close client while worker is still live.
+            Core.close_client(ClientHandle.from_raw(client_id))?
+            assert control.client_refs(client_id) == .Some(HandleRefCounts { external_refs: 0, internal_refs: 1 })
+            assert control.allocated_client_count() == 1
+            assert control.runtime_refs(rt_id) == .Some(HandleRefCounts { external_refs: 0, internal_refs: 2 })
+
+            // External operations on the closed-but-retained client must fail with InvalidHandle.
+            {
+                let closed_client = ClientHandle.from_raw(client_id)
+                defer drop_client(move closed_client)
+                expect_invalid_handle("client", client_id, try {
+                    let dup = Core.share_client(closed_client)?
+                    Core.close_client(move dup)?
+                })?
+                expect_invalid_handle("client", client_id, try {
+                    let _ = Core.rpc_call(closed_client, RpcCallOptions.new(.Workflow, "Ping", []))?
+                })?
+                expect_invalid_handle("client", client_id, try {
+                    Core.update_headers(closed_client, Map.new())?
+                })?
+                expect_invalid_handle("client", client_id, try {
+                    Core.update_binary_headers(closed_client, Map.new())?
+                })?
+                expect_invalid_handle("client", client_id, try {
+                    Core.update_api_key(closed_client, "new-key")?
+                })?
+                expect_invalid_handle("client", client_id, try {
+                    let w = Core.create_worker(closed_client, WorkerConfig { namespace_name: "default", task_queue: "q2" })?
+                    Core.finalize_worker_shutdown(move w)?
+                })?
+                expect_invalid_handle("client", client_id, try {
+                    Core.replace_client(worker, closed_client)?
+                })?
+            }
+            expect_invalid_handle("client", client_id, try {
+                Core.close_client(ClientHandle.from_raw(client_id))?
+            })?
+
+            // Worker itself remains operational until finalized.
+            Core.validate_worker(worker)?
+        }
+
+        // Ephemeral server shut down on inner block exit -> runtime still retained by client.
+        assert control.allocated_ephemeral_server_count() == 0
+        assert control.runtime_refs(rt_id) == .Some(HandleRefCounts { external_refs: 0, internal_refs: 1 })
+    }
+
+    // Worker finalized on block exit -> cascades cleanup of retained client and retained runtime.
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+    assert control.client_refs(client_id) == .None
+    assert control.runtime_refs(rt_id) == .None
+}
+
+test "core replace_client frees retained old client and cascades to retained runtime" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        let rt1_id: u64 = 0
+        let c1_id: u64 = 0
+        let worker_id: u64 = 0
+
+        // Create rt1 -> c1 -> worker, then close both rt1 and c1 early.
+        {
+            let rt1 = Core.create_runtime(RuntimeConfig {})?
+            defer Core.shutdown_runtime(move rt1)?
+            rt1_id = rt1.id()
+
+            let c1 = Core.connect_client(rt1, ClientConfig.from_target("127.0.0.1:7233"))?
+            defer Core.close_client(move c1)?
+            c1_id = c1.id()
+
+            let worker = Core.create_worker(c1, WorkerConfig { namespace_name: "default", task_queue: "swap" })?
+            worker_id = worker.into_raw()
+        }
+
+        assert control.runtime_refs(rt1_id) == .Some(HandleRefCounts { external_refs: 0, internal_refs: 1 })
+        assert control.client_refs(c1_id) == .Some(HandleRefCounts { external_refs: 0, internal_refs: 1 })
+
+        // Create a fresh runtime + client and move worker onto c2.
+        {
+            let rt2 = Core.create_runtime(RuntimeConfig {})?
+            defer Core.shutdown_runtime(move rt2)?
+            let c2 = Core.connect_client(rt2, ClientConfig.from_target("127.0.0.1:7234"))?
+            defer Core.close_client(move c2)?
+            let worker = WorkerHandle.from_raw(worker_id)
+            defer Core.finalize_worker_shutdown(move worker)?
+
+            Core.replace_client(worker, c2)?
+
+            // Old client and old runtime must both be released immediately.
+            assert control.client_refs(c1_id) == .None
+            assert control.runtime_refs(rt1_id) == .None
+            assert control.allocated_client_count() == 1
+            assert control.allocated_runtime_count() == 1
+            assert control.client_refs(c2.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 1 })
+        }
+
+        assert control.allocated_worker_count() == 0
+        assert control.allocated_client_count() == 0
+        assert control.allocated_runtime_count() == 0
+    }
+}
+
+test "core invalid config errors do not mutate adapter state" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        let rt = Core.create_runtime(RuntimeConfig {})?
+        defer Core.shutdown_runtime(move rt)?
+        let client = Core.connect_client(rt, ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Core.close_client(move client)?
+
+        // Empty target_url rejected before mutating runtime internal refs or client table.
+        expect_invalid_config(try {
+            let bad = Core.connect_client(rt, ClientConfig.from_target(""))?
+            Core.close_client(move bad)?
+        })?
+        assert control.allocated_client_count() == 1
+        assert control.runtime_refs(rt.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 1 })
+
+        // Empty rpc method rejected before recording any RPC call.
+        expect_invalid_config(try {
+            let _ = Core.rpc_call(client, RpcCallOptions.new(.Workflow, "", [1u8]))?
+        })?
+        assert control.recorded_rpc_calls().is_empty()
+
+        // Omitted namespace_name, empty namespace_name, and empty task_queue rejected before mutating client internal refs or worker table.
+        expect_invalid_config(try {
+            let bad = Core.create_worker(
+                client,
+                WorkerConfig { task_queue: "q" },
+            )?
+            Core.finalize_worker_shutdown(move bad)?
+        })?
+        expect_invalid_config(try {
+            let bad = Core.create_worker(client, WorkerConfig { namespace_name: "", task_queue: "q" })?
+            Core.finalize_worker_shutdown(move bad)?
+        })?
+        expect_invalid_config(try {
+            let bad = Core.create_worker(client, WorkerConfig { namespace_name: "default", task_queue: "" })?
+            Core.finalize_worker_shutdown(move bad)?
+        })?
+        assert control.allocated_worker_count() == 0
+        assert control.client_refs(client.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+    }
+}
+
+test "core unknown handle ids fail with InvalidHandle across all resources" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        {
+            let bad_rt = RuntimeHandle.from_raw(999)
+            defer drop_runtime(move bad_rt)
+            expect_invalid_handle("runtime", 999, try {
+                let dup = Core.share_runtime(bad_rt)?
+                Core.shutdown_runtime(move dup)?
+            })?
+            expect_invalid_handle("runtime", 999, try {
+                let c = Core.connect_client(bad_rt, ClientConfig.from_target("127.0.0.1:7233"))?
+                Core.close_client(move c)?
+            })?
+            expect_invalid_handle("runtime", 999, try {
+                let (s, _) = Core.start_dev_server(bad_rt, DevServerConfig {})?
+                Core.shutdown_ephemeral_server(move s)?
+            })?
+        }
+        expect_invalid_handle("runtime", 999, try {
+            Core.shutdown_runtime(RuntimeHandle.from_raw(999))?
+        })?
+
+        {
+            let bad_client = ClientHandle.from_raw(999)
+            defer drop_client(move bad_client)
+            expect_invalid_handle("client", 999, try {
+                let dup = Core.share_client(bad_client)?
+                Core.close_client(move dup)?
+            })?
+            expect_invalid_handle("client", 999, try {
+                let _ = Core.rpc_call(bad_client, RpcCallOptions.new(.Health, "Check", []))?
+            })?
+            expect_invalid_handle("client", 999, try {
+                Core.update_headers(bad_client, Map.new())?
+            })?
+            expect_invalid_handle("client", 999, try {
+                Core.update_binary_headers(bad_client, Map.new())?
+            })?
+            expect_invalid_handle("client", 999, try {
+                Core.update_api_key(bad_client, "k")?
+            })?
+            expect_invalid_handle("client", 999, try {
+                let w = Core.create_worker(bad_client, WorkerConfig { namespace_name: "default", task_queue: "q" })?
+                Core.finalize_worker_shutdown(move w)?
+            })?
+        }
+        expect_invalid_handle("client", 999, try {
+            Core.close_client(ClientHandle.from_raw(999))?
+        })?
+
+        {
+            let bad_worker = WorkerHandle.from_raw(999)
+            defer drop_worker(move bad_worker)
+            expect_invalid_handle("worker", 999, try {
+                let dup = Core.share_worker(bad_worker)?
+                Core.finalize_worker_shutdown(move dup)?
+            })?
+            expect_invalid_handle("worker", 999, try {
+                Core.validate_worker(bad_worker)?
+            })?
+            expect_invalid_handle("worker", 999, try {
+                let _ = Core.poll_workflow_activation(bad_worker)?
+            })?
+            expect_invalid_handle("worker", 999, try {
+                Core.complete_workflow_activation(bad_worker, [])?
+            })?
+            expect_invalid_handle("worker", 999, try {
+                let _ = Core.poll_activity_task(bad_worker)?
+            })?
+            expect_invalid_handle("worker", 999, try {
+                Core.complete_activity_task(bad_worker, [])?
+            })?
+            expect_invalid_handle("worker", 999, try {
+                Core.record_activity_heartbeat(bad_worker, [])?
+            })?
+            expect_invalid_handle("worker", 999, try {
+                Core.initiate_worker_shutdown(bad_worker)?
+            })?
+            expect_invalid_handle("worker", 999, try {
+                let rt = Core.create_runtime(RuntimeConfig {})?
+                defer Core.shutdown_runtime(move rt)?
+                let c = Core.connect_client(rt, ClientConfig.from_target("127.0.0.1:7233"))?
+                defer Core.close_client(move c)?
+                Core.replace_client(bad_worker, c)?
+            })?
+        }
+        expect_invalid_handle("worker", 999, try {
+            Core.finalize_worker_shutdown(WorkerHandle.from_raw(999))?
+        })?
+
+        expect_invalid_handle("ephemeral_server", 999, try {
+            Core.shutdown_ephemeral_server(EphemeralServerHandle.from_raw(999))?
+        })?
+
+        expect_invalid_handle("worker", 999, try {
+            control.enqueue_workflow_activation(999, [1u8])?
+        })?
+        expect_invalid_handle("worker", 999, try {
+            control.enqueue_activity_task(999, [1u8])?
+        })?
+    }
+}
+
+test "core dev server ports explicit config and startup failure" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        {
+            let rt = Core.create_runtime(RuntimeConfig {})?
+            defer Core.shutdown_runtime(move rt)?
+
+            control.fail_next_dev_server_start("binary not found")
+            let start_failed = try {
+                let (s, _) = Core.start_dev_server(rt, DevServerConfig {})?
+                Core.shutdown_ephemeral_server(move s)?
+                false
+            } catch {
+                CoreError.EphemeralServerFailed { detail } => detail == "binary not found",
+                _ => ?,
+            }
+            assert start_failed
+            assert control.allocated_ephemeral_server_count() == 0
+            assert control.runtime_refs(rt.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+
+            let s1_id: u64 = 0
+            {
+                let (s1, info1) = Core.start_dev_server(rt, DevServerConfig {})?
+                defer Core.shutdown_ephemeral_server(move s1)?
+                s1_id = s1.id()
+                let (s2, info2) = Core.start_dev_server(rt, DevServerConfig { ip: "", port: 0 })?
+                defer Core.shutdown_ephemeral_server(move s2)?
+                let (s3, info3) = Core.start_dev_server(rt, DevServerConfig { ip: "0.0.0.0", port: 19_233 })?
+                defer Core.shutdown_ephemeral_server(move s3)?
+
+                assert info1 == EphemeralServerInfo { target: "127.0.0.1:7233", has_test_service: false }
+                assert info2 == EphemeralServerInfo { target: "127.0.0.1:7234", has_test_service: false }
+                assert info3 == EphemeralServerInfo { target: "0.0.0.0:19233", has_test_service: false }
+                assert control.ephemeral_server_refs(s1_id) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+                assert control.runtime_refs(rt.id()) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 3 })
+            }
+
+            assert control.ephemeral_server_refs(s1_id) == .None
+            expect_invalid_handle("ephemeral_server", s1_id, try {
+                Core.shutdown_ephemeral_server(EphemeralServerHandle.from_raw(s1_id))?
+            })?
+        }
+
+        assert control.allocated_ephemeral_server_count() == 0
+        assert control.allocated_runtime_count() == 0
+    }
+}
+
+test "core MemoryDefault layer runs end to end with automatic cleanup" {
+    provide { Core.MemoryDefault } {
+        let rt = Core.create_runtime(RuntimeConfig {})?
+        defer Core.shutdown_runtime(move rt)?
+        let (server, info) = Core.start_dev_server(rt, DevServerConfig {})?
+        defer Core.shutdown_ephemeral_server(move server)?
+        assert info.target == "127.0.0.1:7233"
+
+        let client = Core.connect_client(rt, ClientConfig.from_target(info.target))?
+        defer Core.close_client(move client)?
+        let bin_headers: Map<str, Vec<u8>> = Map.new()
+        bin_headers.insert("x-trace-bin", [0x00u8, 0x0au8, 0xffu8])
+        Core.update_binary_headers(client, bin_headers)?
+        Core.update_api_key(client, "default-key")?
+        let worker = Core.create_worker(client, WorkerConfig { namespace_name: "default", task_queue: "default-tq" })?
+        defer Core.finalize_worker_shutdown(move worker)?
+        Core.validate_worker(worker)?
+        Core.initiate_worker_shutdown(worker)?
+
+        let poll_done = try {
+            let _ = Core.poll_workflow_activation(worker)?
+            false
+        } catch {
+            CoreError.PollShutdown => true,
+            _ => ?,
+        }
+        assert poll_done
+    }
+}
+
+test "Core.Memory records worker config, workflow evictions, nexus tasks, and start_test_server" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control) } {
+        let rt = Core.create_runtime(RuntimeConfig {})?
+        defer Core.shutdown_runtime(move rt)?
+        let rt_id = rt.id()
+
+        // Test server failure injection + successful start with has_test_service == true.
+        control.fail_next_test_server_start("download failed")
+        let failed_start = try {
+            let (s, _) = Core.start_test_server(rt, TestServerConfig {})?
+            Core.shutdown_ephemeral_server(move s)?
+            false
+        } catch {
+            CoreError.EphemeralServerFailed { detail } => detail == "download failed",
+            _ => ?,
+        }
+        assert failed_start
+
+        let (ts, ts_info) = Core.start_test_server(rt, TestServerConfig { port: 7890u16 })?
+        assert ts_info.target == "127.0.0.1:7890"
+        assert ts_info.has_test_service
+        assert control.runtime_refs(rt_id) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 1 })
+        Core.shutdown_ephemeral_server(move ts)?
+        assert control.runtime_refs(rt_id) == .Some(HandleRefCounts { external_refs: 1, internal_refs: 0 })
+
+        let client = Core.connect_client(rt, ClientConfig.default())?
+        defer Core.close_client(move client)?
+        let cfg = WorkerConfig {
+            namespace_name: "default",
+            task_queue: "nexus-q",
+            enable_nexus: true,
+            max_activities_per_second: 15.0,
+            deadlock_timeout: std.time.millis(1_500),
+        }
+        let worker = Core.create_worker(client, cfg.clone())?
+        defer Core.finalize_worker_shutdown(move worker)?
+        let wid = worker.id()
+        assert control.worker_config(wid) == .Some(cfg)
+
+        // Request workflow evictions and verify recorded run IDs.
+        Core.request_workflow_eviction(worker, "run-stuck-1")?
+        Core.request_workflow_eviction(worker, "run-stuck-2")?
+        assert control.workflow_eviction_requests(wid) == ["run-stuck-1", "run-stuck-2"]
+
+        // Enqueue, poll, and complete Nexus tasks, then observe PollShutdown after shutdown.
+        control.enqueue_nexus_task(wid, [0x0au8, 0x0bu8])?
+        assert Core.poll_nexus_task(worker)? == [0x0au8, 0x0bu8]
+        Core.complete_nexus_task(worker, [0x0cu8])?
+        assert control.nexus_completions(wid) == [[0x0cu8]]
+
+        Core.initiate_worker_shutdown(worker)?
+        let nexus_shutdown = try {
+            let _ = Core.poll_nexus_task(worker)?
+            false
+        } catch {
+            CoreError.PollShutdown => true,
+            _ => ?,
+        }
+        assert nexus_shutdown
+    }
+    assert control.allocated_runtime_count() == 0
+    assert control.allocated_client_count() == 0
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_ephemeral_server_count() == 0
+}

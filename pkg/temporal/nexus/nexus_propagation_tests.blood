@@ -1,0 +1,218 @@
+namespace temporal.nexus
+
+@derive(Eq, Show)
+priv struct HeaderCodecRecord {
+    pub key: str
+    pub context_tag: str
+}
+
+/// Recording + transforming `HeaderCodec` that stamps the `SerializationContext` tag into
+/// JSON string payloads before string conversion.
+priv layer RecordingHeaderCodec(
+    records: Shared<Mutex<Vec<HeaderCodecRecord>>>,
+): temporal.HeaderCodec {
+    fn encode_header(
+        context: temporal.SerializationContext,
+        key: str,
+        move payload: temporal.Payload,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        let tag = format_nexus_probe_tag(context)
+        Shared.with_mutex(records) { mut list =>
+            list.push(HeaderCodecRecord { key: key.clone(), context_tag: tag.clone() })
+        }
+        let plain = match try { payload.to_json<str>()? } {
+            .Ok(text) => move text,
+            .Err(_) => "raw",
+        }
+        temporal.Payload.from_json("enc[${tag}]:${plain}")
+    }
+
+    fn decode_header(
+        _context: temporal.SerializationContext,
+        _key: str,
+        move payload: temporal.Payload,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        move payload
+    }
+}
+
+@derive(Eq, Show)
+priv struct CapturedOutbound {
+    pub nexus_calls: u64 = 0
+    pub nexus_headers: Map<str, str> = Map.new()
+    pub activity_headers: Map<str, temporal.Payload> = Map.new()
+    pub child_headers: Map<str, temporal.Payload> = Map.new()
+}
+
+priv layer CaptureOutboundWorkflow(
+    captured: Shared<Mutex<CapturedOutbound>>,
+): temporal.workflow.Workflow {
+    fn info() -> temporal.workflow.Info {
+        temporal.workflow.Info {
+            namespace_name: "prod",
+            workflow_id: "wf-nexus-18",
+            run_id: "run-nexus-18",
+            workflow_type: "OrderWorkflow",
+            task_queue: "orders-tq",
+        }
+    }
+
+    fn now() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0 }
+    }
+
+    fn sleep(_duration: std.time.Duration) fails { temporal.Failure } {}
+    fn random_u64() -> u64 { 0 }
+    fn patched(_patch_id: str) -> bool { true }
+
+    fn execute_activity_values(
+        _activity_type: str,
+        _input: Vec<temporal.PayloadValue>,
+        options: temporal.workflow.ActivityOptions,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        Shared.with_mutex(captured) { mut state =>
+            state.activity_headers = options.headers.clone()
+        }
+        .Null
+    }
+
+    fn start_child_workflow_values(
+        spec: temporal.workflow.ChildWorkflowStartSpec,
+    ) -> temporal.workflow.ChildWorkflowStarted fails { temporal.Failure, temporal.PayloadError } {
+        Shared.with_mutex(captured) { mut state =>
+            state.child_headers = spec.headers.clone()
+        }
+        temporal.workflow.ChildWorkflowStarted {
+            seq: 1u32,
+            workflow_id: spec.workflow_id.clone(),
+            run_id: "child-run-1",
+        }
+    }
+
+    fn start_nexus_operation_values(
+        spec: temporal.workflow.NexusOperationStartSpec,
+    ) -> temporal.workflow.NexusOperationStarted fails { temporal.Failure, temporal.PayloadError } {
+        Shared.with_mutex(captured) { mut state =>
+            state.nexus_calls += 1
+            state.nexus_headers = spec.headers.clone()
+        }
+        temporal.workflow.NexusOperationStarted { seq: 1u32, operation_token: .None }
+    }
+}
+
+@tag("conformance")
+test "nexus18_context inject_nexus_headers encodes only propagated entries and preserves explicit headers and W3C tracing" {
+    let records = Shared.new_mutex<Vec<HeaderCodecRecord>>([])
+    defer Shared.release_mutex(move records)
+
+    let captured = Shared.new_mutex(CapturedOutbound {})
+    defer Shared.release_mutex(move captured)
+
+    let root_trace = temporal.tracing.TraceContext {
+        traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+        tracestate: "vendor=42",
+    }
+    let prop_values: Map<str, temporal.Payload> = Map.new()
+    prop_values.insert("x-tenant", temporal.Payload.from_json("acme"))
+    prop_values.insert(temporal.tracing.TRACER_HEADER_KEY.clone(), root_trace.to_payload())
+
+    let explicit_headers: Map<str, str> = Map.new()
+    explicit_headers.insert("x-explicit", "plain-explicit")
+    explicit_headers.insert("x-mode", "sync")
+
+    let standalone_context = temporal.SerializationContext.Nexus {
+        endpoint: "standalone-ep",
+        service: "Catalog",
+        operation: "lookup",
+        is_input: true,
+    }
+
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys(
+            ["x-tenant", temporal.tracing.TRACER_HEADER_KEY],
+            prop_values,
+        ),
+        RecordingHeaderCodec(records),
+        CaptureOutboundWorkflow(captured),
+        temporal.propagation.WorkflowOutboundPropagationLayer,
+    } {
+        // 1. Standalone start with explicit Nexus SerializationContext.
+        let standalone_out = temporal.propagation.inject_nexus_headers(
+            explicit_headers.clone(),
+            standalone_context,
+        )?
+        assert standalone_out.lookup("x-explicit") == .Some("plain-explicit")
+        assert standalone_out.lookup("x-mode") == .Some("sync")
+        assert standalone_out.lookup("x-tenant")
+            == .Some("enc[nexus:standalone-ep:Catalog:lookup:true]:acme")
+        assert standalone_out.lookup("traceparent") == .Some(root_trace.traceparent.clone())
+        assert standalone_out.lookup("tracestate") == .Some("vendor=42")
+
+        // 2. Trailing defaulted context uses .Unspecified.
+        let default_out = temporal.propagation.inject_nexus_headers(explicit_headers.clone())?
+        assert default_out.lookup("x-explicit") == .Some("plain-explicit")
+        assert default_out.lookup("x-tenant") == .Some("enc[unspecified]:acme")
+        assert default_out.lookup("traceparent") == .Some(root_trace.traceparent.clone())
+
+        // 3. WorkflowOutboundPropagationLayer passes Nexus context for Nexus starts
+        //    without changing Activity or Child Workflow contexts.
+        let _ = temporal.workflow.Workflow.start_nexus_operation_values(
+            temporal.workflow.NexusOperationStartSpec {
+                endpoint: "payments-ep",
+                service: "Payments",
+                operation: "charge",
+                input: temporal.Data.to_payload_value<str>("req"),
+                headers: move explicit_headers,
+            },
+        )?
+        let _ = temporal.workflow.Workflow.execute_activity_values(
+            "ChargeCard",
+            [],
+            temporal.workflow.ActivityOptions {
+                activity_id: "act-1",
+                task_queue: "orders-tq",
+            },
+        )?
+        let _ = temporal.workflow.Workflow.start_child_workflow_values(
+            temporal.workflow.ChildWorkflowStartSpec {
+                workflow_id: "child-1",
+                workflow_type: "ChildWf",
+            },
+        )?
+    }
+
+    let seen_records = Shared.with_mutex(records) { list => list.clone() }
+    // Explicit string headers never crossed HeaderCodec!
+    for rec in seen_records {
+        assert rec.key != "x-explicit"
+        assert rec.key != "x-mode"
+    }
+    assert seen_records[0] == HeaderCodecRecord {
+        key: "x-tenant",
+        context_tag: "nexus:standalone-ep:Catalog:lookup:true",
+    }
+    assert seen_records[1] == HeaderCodecRecord {
+        key: "x-tenant",
+        context_tag: "unspecified",
+    }
+    assert seen_records[2] == HeaderCodecRecord {
+        key: "x-tenant",
+        context_tag: "nexus:payments-ep:Payments:charge:true",
+    }
+
+    let outbound = Shared.with_mutex(captured) { state => state.clone() }
+    assert outbound.nexus_calls == 1
+    assert outbound.nexus_headers.lookup("x-explicit") == .Some("plain-explicit")
+    assert outbound.nexus_headers.lookup("x-tenant")
+        == .Some("enc[nexus:payments-ep:Payments:charge:true]:acme")
+    assert outbound.nexus_headers.lookup("traceparent") == .Some(root_trace.traceparent.clone())
+    assert outbound.nexus_headers.lookup("tracestate") == .Some("vendor=42")
+
+    // Activity & Child Workflow headers still receive their own non-Nexus contexts.
+    let act_tenant = outbound.activity_headers.get_view("x-tenant").get()?.to_owned()
+    assert act_tenant.to_json<str>()?
+        == "enc[activity:prod:wf-nexus-18:OrderWorkflow:act-1:ChargeCard:orders-tq:false]:acme"
+    let child_tenant = outbound.child_headers.get_view("x-tenant").get()?.to_owned()
+    assert child_tenant.to_json<str>()? == "enc[workflow:prod:child-1:ChildWf]:acme"
+}

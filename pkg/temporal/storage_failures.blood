@@ -1,0 +1,214 @@
+/// Recursive external storage traversal for `temporal.Failure` trees, shared across
+/// `DataConverter`, `Client`, `Worker`, and the workflow `Engine`.
+///
+/// Pure Blood (`caps: []`, zero FFI).
+namespace temporal
+
+priv fn failure_payloads_have_external_storage_reference(payloads: Vec<Payload>) -> bool {
+    for payload in payloads {
+        if is_external_storage_reference(payload) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn failure_has_external_storage_reference_at_depth(
+    failure: Failure,
+    depth: u32,
+) -> bool {
+    if depth > temporal.proto.DEFAULT_MAX_DEPTH {
+        return false
+    }
+    if failure.encoded_attributes is .Some(attrs) {
+        if is_external_storage_reference(attrs) {
+            return true
+        }
+    }
+    let info_has = match failure.info {
+        .Application { details, .. } => failure_payloads_have_external_storage_reference(details),
+        .Timeout { last_heartbeat_details, .. } => {
+            failure_payloads_have_external_storage_reference(last_heartbeat_details)
+        },
+        .Canceled { details } => failure_payloads_have_external_storage_reference(details),
+        .ResetWorkflow { last_heartbeat_details } => {
+            failure_payloads_have_external_storage_reference(last_heartbeat_details)
+        },
+        _ => false,
+    }
+    if info_has {
+        return true
+    }
+    if failure.cause is .Some(inner) {
+        return failure_has_external_storage_reference_at_depth(inner.view(), depth + 1)
+    }
+    false
+}
+
+/// Return whether any payload-bearing field in `failure` (or its nested `cause` chain)
+/// contains a plain or codec-marked external storage reference.
+pub fn failure_has_external_storage_reference(failure: Failure) -> bool {
+    failure_has_external_storage_reference_at_depth(failure, 0)
+}
+
+priv fn store_single_failure_payload(
+    converter: DataConverter,
+    context: SerializationContext,
+    move payload: Payload,
+) -> Payload
+    needs { PayloadCodec, ExternalStorageDriver }
+    fails { ExternalStorageError }
+{
+    let list = converter.store_external_payloads(context, [move payload])?
+    let .Some(only) = list.try_pop() else {
+        fail ExternalStorageError.StoreFailed {
+            driver: ExternalStorageDriver.driver_name(),
+            detail: "store_external_payloads returned empty list for 1 payload",
+        }
+    }
+    move only
+}
+
+priv fn retrieve_single_failure_payload(
+    converter: DataConverter,
+    context: SerializationContext,
+    move payload: Payload,
+) -> Payload
+    needs { PayloadCodec, ExternalStorageDriver }
+    fails { ExternalStorageError }
+{
+    let list = converter.retrieve_external_payloads(context, [move payload])?
+    let .Some(only) = list.try_pop() else {
+        fail ExternalStorageError.RetrieveFailed {
+            driver: ExternalStorageDriver.driver_name(),
+            detail: "retrieve_external_payloads returned empty list for 1 payload",
+        }
+    }
+    move only
+}
+
+priv fn transform_failure_external_at_depth(
+    converter: DataConverter,
+    context: SerializationContext,
+    failure: Failure,
+    store_mode: bool,
+    depth: u32,
+) -> Failure
+    needs { PayloadCodec, ExternalStorageDriver }
+    fails { ExternalStorageError }
+{
+    if depth > temporal.proto.DEFAULT_MAX_DEPTH {
+        if store_mode {
+            fail ExternalStorageError.StoreFailed {
+                driver: ExternalStorageDriver.driver_name(),
+                detail: "failure cause nesting exceeded maximum depth (${temporal.proto.DEFAULT_MAX_DEPTH})",
+            }
+        }
+        fail ExternalStorageError.RetrieveFailed {
+            driver: ExternalStorageDriver.driver_name(),
+            detail: "failure cause nesting exceeded maximum depth (${temporal.proto.DEFAULT_MAX_DEPTH})",
+        }
+    }
+    let encoded_attributes: Option<Payload> = match failure.encoded_attributes {
+        .Some(attrs) => .Some(if store_mode {
+            store_single_failure_payload(converter, context, attrs.clone())?
+        } else {
+            retrieve_single_failure_payload(converter, context, attrs.clone())?
+        }),
+        .None => .None,
+    }
+    let info: FailureInfo = match failure.info {
+        .Application {
+            error_type,
+            non_retryable,
+            details,
+            next_retry_delay_ms,
+            category,
+        } => {
+            let next_details = if store_mode {
+                converter.store_external_payloads(context, details.clone())?
+            } else {
+                converter.retrieve_external_payloads(context, details.clone())?
+            }
+            .Application {
+                error_type: error_type.clone(),
+                non_retryable,
+                details: move next_details,
+                next_retry_delay_ms,
+                category,
+            }
+        },
+        .Timeout { timeout_type, last_heartbeat_details } => {
+            let next_details = if store_mode {
+                converter.store_external_payloads(context, last_heartbeat_details.clone())?
+            } else {
+                converter.retrieve_external_payloads(context, last_heartbeat_details.clone())?
+            }
+            .Timeout { timeout_type, last_heartbeat_details: move next_details }
+        },
+        .Canceled { details } => {
+            let next_details = if store_mode {
+                converter.store_external_payloads(context, details.clone())?
+            } else {
+                converter.retrieve_external_payloads(context, details.clone())?
+            }
+            .Canceled { details: move next_details }
+        },
+        .ResetWorkflow { last_heartbeat_details } => {
+            let next_details = if store_mode {
+                converter.store_external_payloads(context, last_heartbeat_details.clone())?
+            } else {
+                converter.retrieve_external_payloads(context, last_heartbeat_details.clone())?
+            }
+            .ResetWorkflow { last_heartbeat_details: move next_details }
+        },
+        other => other.clone(),
+    }
+    let cause: Option<Box<Failure>> = match failure.cause {
+        .Some(inner) => .Some(Box.new(transform_failure_external_at_depth(
+            converter,
+            context,
+            inner.view(),
+            store_mode,
+            depth + 1,
+        )?)),
+        .None => .None,
+    }
+    Failure {
+        message: failure.message.clone(),
+        source: failure.source.clone(),
+        stack_trace: failure.stack_trace.clone(),
+        encoded_attributes: move encoded_attributes,
+        cause: move cause,
+        info: move info,
+    }
+}
+
+/// Offload eligible nested wire payloads across `failure` and its `cause` chain using
+/// `converter`'s external storage configuration.
+pub fn store_failure_external_payloads(
+    converter: DataConverter,
+    context: SerializationContext,
+    failure: Failure,
+) -> Failure
+    needs { PayloadCodec, ExternalStorageDriver }
+    fails { ExternalStorageError }
+{
+    if converter.external_storage.is_none() {
+        return failure.clone()
+    }
+    transform_failure_external_at_depth(converter, context, failure, true, 0)?
+}
+
+/// Retrieve any plain or codec-marked external storage references across `failure`
+/// and its `cause` chain.
+pub fn retrieve_failure_external_payloads(
+    converter: DataConverter,
+    context: SerializationContext,
+    failure: Failure,
+) -> Failure
+    needs { PayloadCodec, ExternalStorageDriver }
+    fails { ExternalStorageError }
+{
+    transform_failure_external_at_depth(converter, context, failure, false, 0)?
+}

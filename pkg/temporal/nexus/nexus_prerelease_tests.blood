@@ -1,0 +1,511 @@
+/// Hermetic conformance tests for Nexus `SerializationContext.Nexus` identity and direction
+/// across `DataConverter`, `FailureConverter`, `HeaderCodec`, `PayloadSizeLimits` warnings
+/// and `PayloadCodec.Remote`.
+namespace temporal.nexus
+
+priv fn format_nexus_probe_tag(context: temporal.SerializationContext) -> str {
+    match context {
+        .Unspecified => "unspecified",
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            "workflow:${namespace_name}:${workflow_id}:${workflow_type}"
+        }
+        .Activity {
+            namespace_name,
+            workflow_id,
+            workflow_type,
+            activity_id,
+            activity_type,
+            task_queue,
+            is_local,
+        } => {
+            "activity:${namespace_name}:${workflow_id}:${workflow_type}:${activity_id}:${activity_type}:${task_queue}:${is_local}"
+        }
+        .Nexus { endpoint, service, operation, is_input } => {
+            "nexus:${endpoint}:${service}:${operation}:${is_input}"
+        }
+    }
+}
+
+priv fn metadata_str(payload: temporal.Payload, key: str) -> str fails { temporal.PayloadError } {
+    let .Some(raw) = payload.metadata.get_view(key) else {
+        return ""
+    }
+    try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => fail temporal.PayloadError.InvalidUtf8,
+    }
+}
+
+/// Direction-sensitive `PayloadConverter` wrapping `PayloadConverter.Default` that stamps
+/// `x-conv-ctx` on encode and enforces an exact context match on decode.
+priv layer DirectionProbingConverter: temporal.PayloadConverter needs { temporal.PayloadConverter } {
+    fn to_payload(
+        context: temporal.SerializationContext,
+        move value: temporal.PayloadValue,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        let payload = temporal.PayloadConverter.to_payload(context, move value)?
+        payload.metadata.insert("x-conv-ctx", std.bytes.of_str(format_nexus_probe_tag(context)))
+        move payload
+    }
+
+    fn from_payload(
+        context: temporal.SerializationContext,
+        payload: temporal.Payload,
+    ) -> temporal.PayloadValue fails { temporal.PayloadError } {
+        let actual = metadata_str(payload, "x-conv-ctx")?
+        let expected = format_nexus_probe_tag(context)
+        if !actual.is_empty() && actual != expected {
+            fail temporal.PayloadError.CodecError {
+                codec: "DirectionProbingConverter",
+                detail: "converter context mismatch: expected '${expected}', got '${actual}'",
+            }
+        }
+        temporal.PayloadConverter.from_payload(context, payload)?
+    }
+}
+
+/// Direction-sensitive `PayloadCodec` that wraps each payload in protobuf bytes, stamps
+/// `x-codec-ctx`, and fails decode if any `SerializationContext` field or `is_input` differs.
+priv layer DirectionBindingCodec: temporal.PayloadCodec {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let tag = format_nexus_probe_tag(context)
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let meta: Map<str, Vec<u8>> = Map.new()
+            meta.insert("encoding", std.bytes.of_str("binary/nexus-ctx-bound"))
+            meta.insert("x-codec-ctx", std.bytes.of_str(tag))
+            out.push(temporal.Payload {
+                metadata: move meta,
+                data: temporal.proto.encode_payload(payload),
+            })
+        }
+        move out
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let expected = format_nexus_probe_tag(context)
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            if payload.encoding()? == .Some("binary/nexus-ctx-bound") {
+                let actual = metadata_str(payload, "x-codec-ctx")?
+                if actual != expected {
+                    fail temporal.PayloadError.CodecError {
+                        codec: "DirectionBindingCodec",
+                        detail: "codec context mismatch: expected '${expected}', got '${actual}'",
+                    }
+                }
+                out.push(temporal.proto.decode_payload(payload.data.view_of())?)
+            } else {
+                out.push(move payload)
+            }
+        }
+        move out
+    }
+}
+
+@derive(Eq, Show)
+priv struct RecordedWarning {
+    pub context_kind: str
+    pub endpoint: str
+    pub service: str
+    pub operation: str
+    pub is_input: Option<bool>
+    pub actual_bytes: u64
+    pub warn_bytes: u64
+    pub error_bytes: u64
+    pub payload_count: u64
+}
+
+priv layer WarningCaptureLog(
+    recorded: Shared<Mutex<Vec<RecordedWarning>>>,
+): std.Log {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        level == .Warn
+    }
+
+    fn emit(
+        level: std.log.Level,
+        _target: str,
+        _span_context: Option<std.log.SpanContext>,
+        _message: str,
+        fields: [std.log.Field],
+    ) {
+        if level != .Warn {
+            return
+        }
+        let entry = RecordedWarning {
+            context_kind: "",
+            endpoint: "",
+            service: "",
+            operation: "",
+            is_input: .None,
+            actual_bytes: 0,
+            warn_bytes: 0,
+            error_bytes: 0,
+            payload_count: 0,
+        }
+        for field in fields {
+            match field {
+                .Str("context", val) => entry.context_kind = val.to_owned(),
+                .Str("endpoint", val) => entry.endpoint = val.to_owned(),
+                .Str("service", val) => entry.service = val.to_owned(),
+                .Str("operation", val) => entry.operation = val.to_owned(),
+                .Bool("is_input", val) => entry.is_input = .Some(val),
+                .Uint("actual_bytes", val) => entry.actual_bytes = val,
+                .Uint("warn_bytes", val) => entry.warn_bytes = val,
+                .Uint("error_bytes", val) => entry.error_bytes = val,
+                .Uint("payload_count", val) => entry.payload_count = val,
+                _ => (),
+            }
+        }
+        Shared.with_mutex(recorded) { mut list =>
+            list.push(move entry)
+        }
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(
+        move open: std.log.SpanOpen,
+        _status: std.log.SpanStatus,
+        _fields: [std.log.Field],
+    ) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv layer CapturingRemoteTransport(
+    requests: Shared<Mutex<Vec<temporal.CodecHttpRequest>>>,
+    config: temporal.CodecServerConfig,
+): temporal.RemoteCodecTransport needs { temporal.PayloadCodec } {
+    fn post_json(
+        _endpoint: str,
+        path: str,
+        headers: Map<str, str>,
+        body: Vec<u8>,
+    ) -> temporal.CodecHttpResponse fails { temporal.PayloadError } {
+        let request = temporal.CodecHttpRequest {
+            method: "POST",
+            path: path.clone(),
+            headers: headers.clone(),
+            body: body.clone(),
+        }
+        let response = temporal.CodecServerHandler.new(config).handle_request(request)
+        Shared.with_mutex(requests) { mut list => list.push(move request) }
+        move response
+    }
+}
+
+@tag("conformance")
+test "nexus18_context DataConverter encode and decode preserve direction-sensitive Nexus context" {
+    let default_input_context = temporal.SerializationContext.Nexus {
+        endpoint: "billing-ep",
+        service: "Billing",
+        operation: "charge",
+    }
+    assert default_input_context == temporal.SerializationContext.Nexus {
+        endpoint: "billing-ep",
+        service: "Billing",
+        operation: "charge",
+        is_input: true,
+    }
+
+    let output_context = temporal.SerializationContext.Nexus {
+        endpoint: "billing-ep",
+        service: "Billing",
+        operation: "charge",
+        is_input: false,
+    }
+    let other_operation_context = temporal.SerializationContext.Nexus {
+        endpoint: "billing-ep",
+        service: "Billing",
+        operation: "refund",
+        is_input: true,
+    }
+
+    provide {
+        temporal.PayloadConverter.Default,
+        DirectionProbingConverter,
+        DirectionBindingCodec,
+        temporal.FailureConverter.Default,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let converter = temporal.DataConverter.default()
+
+        // Single payload round-trip for input and output directions.
+        let encoded_input = converter.to_payload(default_input_context, "charge-request")?
+        assert metadata_str(encoded_input, "x-codec-ctx")? == "nexus:billing-ep:Billing:charge:true"
+        assert converter.from_payload<str>(default_input_context, encoded_input.clone())? == "charge-request"
+
+        let encoded_output = converter.to_payload(output_context, "charge-receipt")?
+        assert metadata_str(encoded_output, "x-codec-ctx")? == "nexus:billing-ep:Billing:charge:false"
+        assert converter.from_payload<str>(output_context, move encoded_output)? == "charge-receipt"
+
+        // Multi-payload wire round-trip with direction sensitivity.
+        let wire_bytes = converter.to_wire_payloads(default_input_context, ("acct-1", 4200i64))?
+        assert converter.from_wire_payloads<(str, i64)>(default_input_context, wire_bytes.view_of())?
+            == ("acct-1", 4200i64)
+
+        // Direction flip (is_input true -> false) must be rejected.
+        let dir_mismatch = try {
+            let _ = converter.from_payload<str>(output_context, encoded_input.clone())?
+            false
+        } catch {
+            temporal.PayloadError.CodecError { .. } => true,
+            _ => ?,
+        }
+        assert dir_mismatch
+
+        // Operation mismatch must also be rejected.
+        let op_mismatch = try {
+            let _ = converter.from_payload<str>(other_operation_context, encoded_input)?
+            false
+        } catch {
+            temporal.PayloadError.CodecError { .. } => true,
+            _ => ?,
+        }
+        assert op_mismatch
+    }
+}
+
+@tag("conformance")
+test "nexus18_context FailureConverter encode and decode preserve direction-sensitive Nexus context" {
+    let output_context = temporal.SerializationContext.Nexus {
+        endpoint: "payments-ep",
+        service: "Payments",
+        operation: "settle",
+        is_input: false,
+    }
+    let input_context = temporal.SerializationContext.Nexus {
+        endpoint: "payments-ep",
+        service: "Payments",
+        operation: "settle",
+        is_input: true,
+    }
+
+    let root_cause = temporal.Failure.application("downstream declined", "DeclinedError")
+        .with_details([temporal.Payload.from_json("code-402")])
+    let domain_failure = temporal.Failure.application("settlement failed", "SettlementError")
+        .with_details([temporal.Payload.from_json("order-99")])
+        .with_stack_trace("at settle.blood:42")
+        .with_cause(move root_cause)
+
+    provide {
+        temporal.PayloadConverter.Default,
+        DirectionProbingConverter,
+        DirectionBindingCodec,
+        temporal.FailureConverter.WithEncodedAttributes,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let converter = temporal.DataConverter.default()
+        let wire_failure = converter.encode_failure(output_context, domain_failure)?
+        assert wire_failure.message == temporal.ENCODED_FAILURE_MESSAGE
+        assert wire_failure.stack_trace == ""
+        assert wire_failure.encoded_attributes.is_some()
+
+        let decoded = converter.decode_failure(output_context, wire_failure)?
+        assert decoded == domain_failure
+
+        // Wire bytes round-trip under matching direction.
+        let wire_bytes = converter.encode_wire_failure(output_context, domain_failure)?
+        assert converter.decode_wire_failure(output_context, wire_bytes.view_of())? == domain_failure
+
+        // Decoding with flipped direction must fail cleanly.
+        let flipped_failed = try {
+            let _ = converter.decode_failure(input_context, wire_failure)?
+            false
+        } catch {
+            temporal.PayloadError.CodecError { .. } => true,
+            _ => ?,
+        }
+        assert flipped_failed
+    }
+}
+
+@tag("conformance")
+test "nexus18_context HeaderCodec encode and decode preserve direction-sensitive Nexus context" {
+    let input_context = temporal.SerializationContext.Nexus {
+        endpoint: "ledger-ep",
+        service: "Ledger",
+        operation: "post",
+        is_input: true,
+    }
+    let output_context = temporal.SerializationContext.Nexus {
+        endpoint: "ledger-ep",
+        service: "Ledger",
+        operation: "post",
+        is_input: false,
+    }
+
+    let trace = temporal.tracing.TraceContext {
+        traceparent: "00-11111111111111111111111111111111-2222222222222222-01",
+        tracestate: "vendor=a",
+    }
+    let raw_headers: Map<str, temporal.Payload> = Map.new()
+    raw_headers.insert("x-auth", temporal.Payload.from_json("token-123"))
+    raw_headers.insert(temporal.tracing.TRACER_HEADER_KEY.clone(), trace.to_payload())
+
+    provide {
+        temporal.PayloadConverter.Default,
+        DirectionBindingCodec,
+        temporal.FailureConverter.Default,
+        temporal.HeaderCodec.FromPayloadCodecDefault,
+        std.Log.Null,
+    } {
+        let encoded = temporal.encode_headers(input_context, raw_headers)?
+        let enc_auth = encoded.get_view("x-auth").get()?.to_owned()
+        assert metadata_str(enc_auth, "x-codec-ctx")? == "nexus:ledger-ep:Ledger:post:true"
+
+        // "_tracer-data" stays plaintext JSON under FromPayloadCodecDefault.
+        let enc_trace = encoded.get_view(temporal.tracing.TRACER_HEADER_KEY).get()?.to_owned()
+        assert enc_trace.encoding()? == .Some("json/plain")
+
+        let decoded = temporal.decode_headers(input_context, encoded)?
+        assert decoded.get_view("x-auth").get()?.to_owned() == temporal.Payload.from_json("token-123")
+
+        // Opposite direction must fail decode.
+        let wrong_dir = try {
+            let _ = temporal.decode_headers(output_context, encoded)?
+            false
+        } catch {
+            temporal.PayloadError.CodecError { .. } => true,
+            _ => ?,
+        }
+        assert wrong_dir
+    }
+}
+
+@tag("conformance")
+test "nexus18_context size warnings identify Nexus and all four fields" {
+    let warnings = Shared.new_mutex<Vec<RecordedWarning>>([])
+    defer Shared.release_mutex(move warnings)
+
+    let input_context = temporal.SerializationContext.Nexus {
+        endpoint: "payments-ep",
+        service: "Payments",
+        operation: "authorize",
+        is_input: true,
+    }
+    let output_context = temporal.SerializationContext.Nexus {
+        endpoint: "payments-ep",
+        service: "Payments",
+        operation: "authorize",
+        is_input: false,
+    }
+
+    let tight_limits = temporal.PayloadSizeLimits {
+        warn_bytes: 8,
+        error_bytes: 65_536,
+    }
+    let converter = temporal.DataConverter.default().with_limits(tight_limits)
+
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.ExternalStorageDriver.None,
+        WarningCaptureLog(warnings),
+    } {
+        let _ = converter.to_payload(input_context, "payload-exceeding-eight-bytes")?
+        let _ = converter.encode_failure(
+            output_context,
+            temporal.Failure.application("nexus failure exceeding eight bytes", "NexusErr"),
+        )?
+    }
+
+    let captured = Shared.with_mutex(warnings) { list => list.clone() }
+    assert captured.len() == 2
+
+    for warning in captured {
+        assert warning.context_kind == "nexus"
+        assert warning.endpoint == "payments-ep"
+        assert warning.service == "Payments"
+        assert warning.operation == "authorize"
+        assert warning.actual_bytes > 8
+        assert warning.warn_bytes == 8
+        assert warning.error_bytes == 65_536
+    }
+    assert captured[0].payload_count == 1
+    assert captured[0].is_input == .Some(true)
+    assert captured[1].is_input == .Some(false)
+}
+
+@tag("conformance")
+test "nexus18_context remote codec omits fabricated namespace for Nexus" {
+    let requests = Shared.new_mutex<Vec<temporal.CodecHttpRequest>>([])
+    defer Shared.release_mutex(move requests)
+
+    let server_config = temporal.CodecServerConfig {
+        auth_token: .Some("secret-tok"),
+    }
+
+    let nexus_context = temporal.SerializationContext.Nexus {
+        endpoint: "payments-ep",
+        service: "Payments",
+        operation: "charge",
+        is_input: true,
+    }
+    let workflow_context = temporal.SerializationContext.Workflow {
+        namespace_name: "prod-ns",
+        workflow_id: "wf-1",
+        workflow_type: "OrderWf",
+    }
+    let activity_context = temporal.SerializationContext.Activity {
+        namespace_name: "ops-ns",
+        workflow_id: "wf-1",
+        workflow_type: "OrderWf",
+        activity_id: "act-1",
+        activity_type: "Charge",
+        task_queue: "tq",
+    }
+
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        CapturingRemoteTransport(requests, server_config),
+        temporal.FailureConverter.Default,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        provide {
+            temporal.PayloadCodec.Remote(temporal.RemoteCodecConfig {
+                endpoint: "http://codec.local",
+                auth: "secret-tok",
+            }),
+        } {
+            let converter = temporal.DataConverter.default()
+            let encoded = converter.to_payload(nexus_context, "nexus-body")?
+            assert converter.from_payload<str>(nexus_context, move encoded)? == "nexus-body"
+
+            let _ = converter.to_payload(workflow_context, "wf-body")?
+            let _ = converter.to_payload(activity_context, "act-body")?
+        }
+    }
+
+    let recorded = Shared.with_mutex(requests) { list => list.clone() }
+    assert recorded.len() == 4
+    // Nexus encode & decode MUST omit X-Namespace (no fabricated namespace).
+    assert recorded[0].path == "/encode"
+    assert recorded[0].headers.lookup("X-Namespace") == .None
+    assert recorded[0].headers.lookup("Authorization") == .Some("Bearer secret-tok")
+    assert recorded[1].path == "/decode"
+    assert recorded[1].headers.lookup("X-Namespace") == .None
+    // Workflow & Activity contexts continue to send their real namespace.
+    assert recorded[2].headers.lookup("X-Namespace") == .Some("prod-ns")
+    assert recorded[3].headers.lookup("X-Namespace") == .Some("ops-ns")
+}

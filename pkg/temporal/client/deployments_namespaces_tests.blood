@@ -1,0 +1,346 @@
+/// Hermetic tests over `Core.Memory` for Worker Deployments, `WorkflowHandle.update_options`,
+/// `WorkflowHandle.reset`, Namespace Management, and `DnsLoadBalancingConfig` / `GrpcCompression`.
+namespace temporal
+
+test "Client Worker Deployment CRUD, routing current/ramping versions, and pagination" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let ver_v1 = WorkerDeploymentVersion { deployment_name: "orders-dep", build_id: "v1" }
+    let ver_v2 = WorkerDeploymentVersion { deployment_name: "orders-dep", build_id: "v2" }
+
+    // 1. Paginated ListWorkerDeployments (2 pages).
+    control.script_rpc_response(
+        .Workflow,
+        "ListWorkerDeployments",
+        temporal.proto.encode_list_worker_deployments_response(
+            temporal.proto.ListWorkerDeploymentsResponse {
+                next_page_token: [0x01u8],
+                worker_deployments: [
+                    temporal.proto.WorkerDeploymentSummary {
+                        name: "orders-dep",
+                        routing_config: .Some(temporal.proto.WorkerDeploymentRoutingConfig {
+                            current_deployment_version: .Some(ver_v1.clone()),
+                        }),
+                    },
+                ],
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "ListWorkerDeployments",
+        temporal.proto.encode_list_worker_deployments_response(
+            temporal.proto.ListWorkerDeploymentsResponse {
+                next_page_token: [],
+                worker_deployments: [
+                    temporal.proto.WorkerDeploymentSummary { name: "billing-dep" },
+                ],
+            },
+        ),
+    )
+
+    // 2. DescribeWorkerDeployment & DescribeWorkerDeploymentVersion.
+    control.script_rpc_response(
+        .Workflow,
+        "DescribeWorkerDeployment",
+        temporal.proto.encode_describe_worker_deployment_response(
+            temporal.proto.DescribeWorkerDeploymentResponse {
+                conflict_token: [0xAAu8, 0xBBu8],
+                worker_deployment_info: .Some(temporal.proto.WorkerDeploymentInfo {
+                    name: "orders-dep",
+                    routing_config: .Some(temporal.proto.WorkerDeploymentRoutingConfig {
+                        current_deployment_version: .Some(ver_v1.clone()),
+                        ramping_deployment_version: .Some(ver_v2.clone()),
+                        ramping_version_percentage: 25.0,
+                    }),
+                }),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "DescribeWorkerDeploymentVersion",
+        temporal.proto.encode_describe_worker_deployment_version_response(
+            temporal.proto.DescribeWorkerDeploymentVersionResponse {
+                worker_deployment_version_info: .Some(temporal.proto.WorkerDeploymentVersionInfo {
+                    version: "orders-dep.v2",
+                    deployment_name: "orders-dep",
+                    deployment_version: .Some(ver_v2.clone()),
+                    ramp_percentage: 25.0,
+                    task_queue_infos: [
+                        temporal.proto.VersionTaskQueueInfo { name: "orders-q", task_queue_type: 1 },
+                    ],
+                }),
+            },
+        ),
+    )
+
+    // 3. SetCurrent, SetRamping, DeleteVersion, DeleteDeployment.
+    control.script_rpc_response(
+        .Workflow,
+        "SetWorkerDeploymentCurrentVersion",
+        temporal.proto.encode_set_worker_deployment_current_version_response(
+            temporal.proto.SetWorkerDeploymentCurrentVersionResponse {
+                conflict_token: [0xCCu8],
+                previous_version: "orders-dep.v1",
+                previous_build_id: "v1",
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "SetWorkerDeploymentRampingVersion",
+        temporal.proto.encode_set_worker_deployment_ramping_version_response(
+            temporal.proto.SetWorkerDeploymentRampingVersionResponse {
+                conflict_token: [0xDDu8],
+                previous_version: "orders-dep.v2",
+                previous_percentage: 25.0,
+                previous_build_id: "v2",
+            },
+        ),
+    )
+    control.script_rpc_response(.Workflow, "DeleteWorkerDeploymentVersion", [])
+    control.script_rpc_response(.Workflow, "DeleteWorkerDeployment", [])
+
+    provide { Core.Memory(control) } {
+        let client = Client.connect()?
+        defer Client.close(move client)?
+
+        let list = client.list_worker_deployments()?
+        assert list.len() == 2
+        assert list[0].name == "orders-dep"
+        assert list[1].name == "billing-dep"
+
+        let desc = client.describe_worker_deployment("orders-dep")?
+        assert desc.conflict_token == [0xAAu8, 0xBBu8]
+        assert desc.info.is_some()
+
+        let vinfo = client.describe_worker_deployment_version(ver_v2, true)?
+        match vinfo {
+            .Some(vi) => {
+                assert vi.deployment_version == .Some(ver_v2.clone())
+                assert vi.ramp_percentage == 25.0
+                assert vi.task_queue_infos.len() == 1
+            },
+            .None => assert false,
+        }
+
+        let cur = client.set_worker_deployment_current_version(
+            ver_v2,
+            SetDeploymentVersionOptions { conflict_token: desc.conflict_token.clone() },
+        )?
+        assert cur.conflict_token == [0xCCu8]
+        assert cur.previous_build_id == "v1"
+
+        let ramp = client.set_worker_deployment_ramping_version(
+            ver_v2,
+            50.0,
+            SetDeploymentVersionOptions { conflict_token: cur.conflict_token.clone() },
+        )?
+        assert ramp.conflict_token == [0xDDu8]
+        assert ramp.previous_percentage == 25.0
+
+        // Invalid ramp percentage is rejected client-side.
+        let bad_pct = try {
+            let _ = client.set_worker_deployment_ramping_version(ver_v2, 120.0)?
+            false
+        } catch {
+            ClientError.InvalidConfig { .. } => true,
+            _ => ?,
+        }
+        assert bad_pct
+
+        client.delete_worker_deployment_version(ver_v1, true)?
+        client.delete_worker_deployment("orders-dep")?
+    }
+
+    assert control.recorded_rpc_calls().len() == 8
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "WorkflowHandle.update_options and WorkflowHandle.reset round-trip cleanly" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let pinned_ver = WorkerDeploymentVersion { deployment_name: "orders-dep", build_id: "v3" }
+    control.script_rpc_response(
+        .Workflow,
+        "UpdateWorkflowExecutionOptions",
+        temporal.proto.encode_update_workflow_execution_options_response(
+            temporal.proto.UpdateWorkflowExecutionOptionsResponse {
+                versioning_override: .Some(.Pinned { version: pinned_ver.clone() }),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "UpdateWorkflowExecutionOptions",
+        temporal.proto.encode_update_workflow_execution_options_response(
+            temporal.proto.UpdateWorkflowExecutionOptionsResponse {
+                versioning_override: .Some(.AutoUpgrade),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "ResetWorkflowExecution",
+        temporal.proto.encode_reset_workflow_execution_response(
+            temporal.proto.ResetWorkflowExecutionResponse { run_id: "run-reset-2" },
+        ),
+    )
+
+    provide { Core.Memory(control) } {
+        let client = Client.connect()?
+        defer Client.close(move client)?
+
+        let handle = client.get_workflow_handle("wf-opts-1", "run-1")?
+        let pinned = handle.update_options(client, .Some(.Pinned { version: pinned_ver.clone() }))?
+        assert pinned == .Some(.Pinned { version: pinned_ver })
+
+        let upgraded = handle.update_options(client, .Some(.AutoUpgrade))?
+        assert upgraded == .Some(.AutoUpgrade)
+
+        // Reset with invalid event ID is rejected client-side.
+        let bad_reset = try {
+            let _ = handle.reset(client, 0)?
+            false
+        } catch {
+            ClientError.InvalidConfig { .. } => true,
+            _ => ?,
+        }
+        assert bad_reset
+
+        let reset_handle = handle.reset(client, 14, "replay after bugfix", .Signal, "req-reset-1")?
+        assert reset_handle.workflow_id() == "wf-opts-1"
+        assert reset_handle.run_id() == "run-reset-2"
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 3
+    assert calls[0].rpc == "UpdateWorkflowExecutionOptions"
+    assert calls[2].rpc == "ResetWorkflowExecution"
+}
+
+test "Client Namespace management (register, describe, update, list) and connection option validation" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(.Workflow, "RegisterNamespace", [])
+    control.script_rpc_response(
+        .Workflow,
+        "DescribeNamespace",
+        temporal.proto.encode_describe_namespace_response(
+            temporal.proto.DescribeNamespaceResponse {
+                namespace_info: .Some(temporal.proto.NamespaceInfo {
+                    name: "analytics",
+                    state: .Registered,
+                    description: "Analytics workloads",
+                    owner_email: "ops@example.com",
+                    id: "ns-id-99",
+                    supports_schedules: true,
+                }),
+                config: .Some(temporal.proto.NamespaceConfig {
+                    workflow_execution_retention_ttl_ms: .Some(86_400_000),
+                    history_archival_state: .Disabled,
+                }),
+                failover_version: 1,
+                is_global_namespace: false,
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "UpdateNamespace",
+        temporal.proto.encode_describe_namespace_response(
+            temporal.proto.DescribeNamespaceResponse {
+                namespace_info: .Some(temporal.proto.NamespaceInfo {
+                    name: "analytics",
+                    state: .Registered,
+                    description: "Updated description",
+                    owner_email: "ops@example.com",
+                    id: "ns-id-99",
+                }),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "ListNamespaces",
+        temporal.proto.encode_list_namespaces_response(
+            temporal.proto.ListNamespacesResponse {
+                namespaces: [
+                    temporal.proto.DescribeNamespaceResponse {
+                        namespace_info: .Some(temporal.proto.NamespaceInfo {
+                            name: "default",
+                            state: .Registered,
+                        }),
+                    },
+                    temporal.proto.DescribeNamespaceResponse {
+                        namespace_info: .Some(temporal.proto.NamespaceInfo {
+                            name: "analytics",
+                            state: .Registered,
+                        }),
+                    },
+                ],
+                next_page_token: [],
+            },
+        ),
+    )
+
+    // Verify DnsLoadBalancingConfig & GrpcCompression validation.
+    let valid_conn_cfg = ClientConfig.default()
+        .with_dns_load_balancing(DnsLoadBalancingConfig { resolution_interval_ms: 30_000 })
+        .with_grpc_compression(.None)
+    ClientConfig.validate(valid_conn_cfg)?
+
+    let bad_dns = try {
+        ClientConfig.validate(ClientConfig.default().with_dns_load_balancing(
+            DnsLoadBalancingConfig { resolution_interval_ms: 0 },
+        ))?
+        false
+    } catch {
+        CoreError.InvalidConfig { .. } => true,
+        _ => ?,
+    }
+    assert bad_dns
+
+    provide { Core.Memory(control) } {
+        let client = Client.connect(move valid_conn_cfg)?
+        defer Client.close(move client)?
+
+        client.register_namespace(RegisterNamespaceOptions {
+            namespace_name: "analytics",
+            description: "Analytics workloads",
+            owner_email: "ops@example.com",
+            workflow_execution_retention_period: .Some(std.time.seconds(86_400)),
+        })?
+
+        let desc = client.describe_namespace("analytics")?
+        match desc.info {
+            .Some(info) => {
+                assert info.name == "analytics"
+                assert info.state == .Registered
+                assert info.supports_schedules
+            },
+            .None => assert false,
+        }
+
+        let updated = client.update_namespace(UpdateNamespaceOptions {
+            namespace_name: "analytics",
+            description: "Updated description",
+        })?
+        match updated.info {
+            .Some(info) => assert info.description == "Updated description",
+            .None => assert false,
+        }
+
+        let all_ns = client.list_namespaces()?
+        assert all_ns.len() == 2
+    }
+
+    assert control.recorded_rpc_calls().len() == 4
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}

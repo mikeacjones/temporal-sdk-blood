@@ -1,0 +1,695 @@
+/// JSON cursor helpers, base64/payload decoders, retry policy parser, and
+/// nested `temporal.Failure` JSON decoding for Temporal History JSON translation.
+namespace temporal.history
+
+priv const MAX_FAILURE_DEPTH: u32 = 64
+
+priv fn codec_error(message: str) -> temporal.workflow.TaskFailure {
+    temporal.workflow.TaskFailure.codec_error(message)
+}
+
+priv fn invalid_state(message: str) -> temporal.workflow.TaskFailure {
+    temporal.workflow.TaskFailure.invalid_state(message)
+}
+
+priv fn cursor_kind(cursor: std.json.Cursor, context_name: str) -> std.json.Kind fails { temporal.workflow.TaskFailure } {
+    try { cursor.kind()? } catch {
+        std.json.Bad { .. } => fail codec_error("malformed JSON in $context_name"),
+    }
+}
+
+priv fn opt_field(
+    cursor: std.json.Cursor,
+    key: str,
+) -> Option<std.json.Cursor> fails { temporal.workflow.TaskFailure } {
+    try { cursor.opt_field(key)? } catch {
+        std.json.Bad { .. } => fail codec_error("malformed JSON while reading field '$key'"),
+    }
+}
+
+priv fn opt_field_alt(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str = "",
+) -> Option<std.json.Cursor> fails { temporal.workflow.TaskFailure } {
+    if opt_field(cursor, camel_key)? is .Some(found) {
+        if cursor_kind(found, camel_key)? != .Null {
+            return .Some(found)
+        }
+    }
+    if snake_key.is_empty() || camel_key == snake_key {
+        return .None
+    }
+    if opt_field(cursor, snake_key)? is .Some(found) {
+        if cursor_kind(found, snake_key)? != .Null {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn expect_object(cursor: std.json.Cursor, context_name: str) fails { temporal.workflow.TaskFailure } {
+    if cursor_kind(cursor, context_name)? != .Object {
+        fail codec_error("expected JSON object for $context_name")
+    }
+}
+
+priv fn opt_nested_attr(
+    event_cursor: std.json.Cursor,
+    move pascal_key: str,
+) -> Option<std.json.Cursor> fails { temporal.workflow.TaskFailure } {
+    if opt_field(event_cursor, "attributes")? is .Some(wrapper) {
+        if cursor_kind(wrapper, "attributes")? == .Object {
+            if opt_field(wrapper, pascal_key)? is .Some(attributes) {
+                if cursor_kind(attributes, pascal_key)? != .Null {
+                    expect_object(attributes, pascal_key)?
+                    return .Some(attributes)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn opt_attrs(
+    event_cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+    event_name: str,
+) -> Option<std.json.Cursor> fails { temporal.workflow.TaskFailure } {
+    if opt_field_alt(event_cursor, camel_key, snake_key)? is .Some(attributes) {
+        expect_object(attributes, "${event_name}EventAttributes")?
+        return .Some(attributes)
+    }
+    let pascal_key = "${event_name}EventAttributes"
+    opt_nested_attr(event_cursor, move pascal_key)?
+}
+
+priv fn require_attrs(
+    event_cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+    event_name: str,
+    event_id: i64,
+) -> std.json.Cursor fails { temporal.workflow.TaskFailure } {
+    let .Some(attributes) = opt_attrs(event_cursor, camel_key, snake_key, event_name)? else {
+        fail invalid_state("$event_name event at eventId $event_id missing attributes")
+    }
+    attributes
+}
+
+priv fn next_object_field(
+    mut iter: std.json.Cursor,
+    context_name: str,
+) -> Option<(str, std.json.Cursor)> fails { temporal.workflow.TaskFailure } {
+    let next = try { iter.next_field()? } catch {
+        std.json.Bad { .. } => fail codec_error("malformed JSON in $context_name"),
+    }
+    let .Some(field) = next else {
+        return .None
+    }
+    let key = try { field.key_str()? } catch {
+        std.json.Bad { .. } => fail codec_error("malformed key in $context_name"),
+    }
+    .Some((move key, field.value))
+}
+
+priv fn next_array_elem(
+    mut iter: std.json.Cursor,
+    context_name: str,
+) -> Option<std.json.Cursor> fails { temporal.workflow.TaskFailure } {
+    try { iter.next_elem()? } catch {
+        std.json.Bad { .. } => fail codec_error("malformed JSON array in '$context_name'"),
+    }
+}
+
+priv fn parse_json_str(cursor: std.json.Cursor, field_name: str) -> str fails { temporal.workflow.TaskFailure } {
+    try { cursor.as_str()? } catch {
+        std.json.Bad { .. } => fail codec_error("expected JSON string for '$field_name'"),
+    }
+}
+
+priv fn str_or_empty(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str = "",
+) -> str fails { temporal.workflow.TaskFailure } {
+    let .Some(field_cursor) = opt_field_alt(cursor, camel_key, snake_key)? else {
+        return ""
+    }
+    if cursor_kind(field_cursor, camel_key)? == .Null {
+        return ""
+    }
+    parse_json_str(field_cursor, camel_key)?
+}
+
+priv fn bool_or_false(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str = "",
+) -> bool fails { temporal.workflow.TaskFailure } {
+    let .Some(field_cursor) = opt_field_alt(cursor, camel_key, snake_key)? else {
+        return false
+    }
+    try { field_cursor.as_bool()? } catch {
+        std.json.Bad { .. } => fail codec_error("expected JSON boolean for '$camel_key'"),
+    }
+}
+
+priv fn parse_json_i64(cursor: std.json.Cursor, field_name: str) -> i64 fails { temporal.workflow.TaskFailure } {
+    match cursor_kind(cursor, field_name)? {
+        .Number => try { cursor.as_i64()? } catch {
+            std.json.Bad { .. } => fail codec_error("invalid int64 number in '$field_name'"),
+        },
+        .Str => {
+            let text = parse_json_str(cursor, field_name)?
+            let raw: [u8] = text
+            if raw.len() > 0 && raw[0] == '+' {
+                fail codec_error("invalid int64 string in '$field_name'")
+            }
+            try { std.num.parse_i64(text)? } catch {
+                std.Malformed { .. } | std.Overflow => fail codec_error("invalid or out-of-range int64 string in '$field_name'"),
+            }
+        },
+        _ => fail codec_error("expected JSON string or integer for '$field_name'"),
+    }
+}
+
+priv fn opt_i64_alt(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str = "",
+) -> Option<i64> fails { temporal.workflow.TaskFailure } {
+    let .Some(field_cursor) = opt_field_alt(cursor, camel_key, snake_key)? else {
+        return .None
+    }
+    .Some(parse_json_i64(field_cursor, camel_key)?)
+}
+
+priv fn i64_or_zero(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str = "",
+) -> i64 fails { temporal.workflow.TaskFailure } {
+    opt_i64_alt(cursor, camel_key, snake_key)? ?? 0
+}
+
+priv fn u32_or_default(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+    fallback: u32,
+) -> u32 fails { temporal.workflow.TaskFailure } {
+    let .Some(field_cursor) = opt_field_alt(cursor, camel_key, snake_key)? else {
+        return fallback
+    }
+    if cursor_kind(field_cursor, camel_key)? == .Null {
+        return fallback
+    }
+    let value = parse_json_i64(field_cursor, camel_key)?
+    if value < 0 || value > std.u32.MAX.to_i64() {
+        fail codec_error("out-of-range u32 value in '$camel_key'")
+    }
+    value.to_u32()
+}
+
+priv fn parse_seconds_nanos_ms(
+    cursor: std.json.Cursor,
+    field_name: str,
+) -> u64 fails { temporal.workflow.TaskFailure } {
+    expect_object(cursor, field_name)?
+    let seconds: i64 = if opt_field(cursor, "seconds")? is .Some(sec_cursor) {
+        if cursor_kind(sec_cursor, "${field_name}.seconds")? == .Null {
+            0
+        } else {
+            parse_json_i64(sec_cursor, "${field_name}.seconds")?
+        }
+    } else {
+        0
+    }
+    let nanos: i64 = if opt_field(cursor, "nanos")? is .Some(nanos_cursor) {
+        if cursor_kind(nanos_cursor, "${field_name}.nanos")? == .Null {
+            0
+        } else {
+            parse_json_i64(nanos_cursor, "${field_name}.nanos")?
+        }
+    } else {
+        0
+    }
+    if seconds < 0 || nanos < 0 || nanos >= 1_000_000_000 {
+        fail codec_error("invalid seconds/nanos in '$field_name'")
+    }
+    if seconds.to_u64() > (std.u64.MAX - 999) / 1_000 {
+        fail codec_error("seconds overflow in '$field_name'")
+    }
+    (seconds.to_u64() * 1_000) + (nanos.to_u64() / 1_000_000)
+}
+
+priv fn opt_duration_ms(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+) -> Option<u64> fails { temporal.workflow.TaskFailure } {
+    let .Some(field_cursor) = opt_field_alt(cursor, camel_key, snake_key)? else {
+        return .None
+    }
+    match cursor_kind(field_cursor, camel_key)? {
+        .Null => .None,
+        .Str => {
+            let text = parse_json_str(field_cursor, camel_key)?
+            let duration_ms = try { temporal.proto.decode_proto_duration_json(text)? } catch {
+                temporal.PayloadError.InvalidJson { detail } => fail codec_error("invalid duration in '$camel_key': $detail"),
+                _ => fail codec_error("invalid duration in '$camel_key'"),
+            }
+            .Some(duration_ms)
+        },
+        .Object => .Some(parse_seconds_nanos_ms(field_cursor, camel_key)?),
+        _ => fail codec_error("expected JSON string, seconds/nanos object, or null for '$camel_key'"),
+    }
+}
+
+priv fn duration_ms_or_zero(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+) -> u64 fails { temporal.workflow.TaskFailure } {
+    opt_duration_ms(cursor, camel_key, snake_key)? ?? 0
+}
+
+priv fn parse_named_object(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+) -> str fails { temporal.workflow.TaskFailure } {
+    let .Some(nested) = opt_field_alt(cursor, camel_key, snake_key)? else {
+        return ""
+    }
+    str_or_empty(nested, "name")?
+}
+
+priv fn decode_base64_str(text: str, field_name: str) -> Vec<u8> fails { temporal.workflow.TaskFailure } {
+    if text.is_empty() {
+        return []
+    }
+    let raw: [u8] = text
+    try { std.enc.base64_decode_vec(raw, std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => fail codec_error("invalid base64 payload bytes in '$field_name'"),
+    }
+}
+
+priv fn parse_payload(cursor: std.json.Cursor) -> temporal.Payload fails { temporal.workflow.TaskFailure } {
+    let metadata: Map<str, Vec<u8>> = Map.new()
+    if opt_field(cursor, "metadata")? is .Some(meta_cursor) {
+        if cursor_kind(meta_cursor, "Payload.metadata")? != .Null {
+            let iter = meta_cursor
+            loop {
+                let .Some((key, val_cursor)) = next_object_field(mut iter, "Payload.metadata")? else {
+                    break
+                }
+                let encoded_val = parse_json_str(val_cursor, "Payload.metadata.$key")?
+                let decoded_val = decode_base64_str(encoded_val, "Payload.metadata.$key")?
+                metadata.insert(move key, move decoded_val)
+            }
+        }
+    }
+    let data: Vec<u8> = if opt_field(cursor, "data")? is .Some(data_cursor) {
+        if cursor_kind(data_cursor, "Payload.data")? == .Null {
+            []
+        } else {
+            let encoded_data = parse_json_str(data_cursor, "Payload.data")?
+            decode_base64_str(encoded_data, "Payload.data")?
+        }
+    } else {
+        []
+    }
+    temporal.Payload { metadata: move metadata, data: move data }
+}
+
+priv fn parse_payloads(cursor: std.json.Cursor) -> Vec<temporal.Payload> fails { temporal.workflow.TaskFailure } {
+    let result: Vec<temporal.Payload> = []
+    let .Some(array_cursor) = opt_field(cursor, "payloads")? else {
+        return move result
+    }
+    if cursor_kind(array_cursor, "Payloads.payloads")? == .Null {
+        return move result
+    }
+    let iter = array_cursor
+    loop {
+        let .Some(elem_cursor) = next_array_elem(mut iter, "Payloads.payloads")? else {
+            break
+        }
+        result.push(parse_payload(elem_cursor)?)
+    }
+    move result
+}
+
+priv fn opt_payloads(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+) -> Option<Vec<temporal.Payload>> fails { temporal.workflow.TaskFailure } {
+    let .Some(field_cursor) = opt_field_alt(cursor, camel_key, snake_key)? else {
+        return .None
+    }
+    .Some(parse_payloads(field_cursor)?)
+}
+
+priv fn payloads_or_empty(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str = "",
+) -> Vec<temporal.Payload> fails { temporal.workflow.TaskFailure } {
+    opt_payloads(cursor, camel_key, snake_key)? ?? []
+}
+
+priv fn first_payload_or_null(payloads: Vec<temporal.Payload>) -> temporal.Payload {
+    payloads.get_cloned(0) ?? temporal.Payload.null()
+}
+
+priv fn headers_or_empty(cursor: std.json.Cursor) -> Map<str, temporal.Payload> fails { temporal.workflow.TaskFailure } {
+    let .Some(header_cursor) = opt_field(cursor, "header")? else {
+        return Map.new()
+    }
+    if cursor_kind(header_cursor, "header")? == .Null {
+        return Map.new()
+    }
+    let headers: Map<str, temporal.Payload> = Map.new()
+    let .Some(fields_cursor) = opt_field(header_cursor, "fields")? else {
+        return move headers
+    }
+    if cursor_kind(fields_cursor, "Header.fields")? == .Null {
+        return move headers
+    }
+    let iter = fields_cursor
+    loop {
+        let .Some((key, val_cursor)) = next_object_field(mut iter, "Header.fields")? else {
+            break
+        }
+        headers.insert(move key, parse_payload(val_cursor)?)
+    }
+    move headers
+}
+
+priv fn parse_retry_policy(cursor: std.json.Cursor) -> temporal.RetryPolicy fails { temporal.workflow.TaskFailure } {
+    let initial_interval = temporal.duration_from_ms(
+        opt_duration_ms(cursor, "initialInterval", "initial_interval")? ?? 1_000,
+    )
+    let backoff_coefficient: f64 = if opt_field_alt(
+        cursor,
+        "backoffCoefficient",
+        "backoff_coefficient",
+    )? is .Some(field_cursor) {
+        try { field_cursor.as_f64()? } catch {
+            std.json.Bad { .. } => fail codec_error("expected JSON number for 'backoffCoefficient'"),
+        }
+    } else {
+        2.0
+    }
+    let maximum_interval = temporal.duration_from_ms(
+        duration_ms_or_zero(cursor, "maximumInterval", "maximum_interval")?,
+    )
+    let maximum_attempts = u32_or_default(cursor, "maximumAttempts", "maximum_attempts", 0)?
+    let non_retryable_error_types: Vec<str> = []
+    if opt_field_alt(
+        cursor,
+        "nonRetryableErrorTypes",
+        "non_retryable_error_types",
+    )? is .Some(arr_cursor) {
+        let iter = arr_cursor
+        loop {
+            let .Some(elem_cursor) = next_array_elem(mut iter, "nonRetryableErrorTypes")? else {
+                break
+            }
+            non_retryable_error_types.push(parse_json_str(elem_cursor, "nonRetryableErrorTypes")?)
+        }
+    }
+    temporal.RetryPolicy {
+        initial_interval,
+        backoff_coefficient,
+        maximum_interval,
+        maximum_attempts,
+        non_retryable_error_types: move non_retryable_error_types,
+    }
+}
+
+priv fn parse_failure_category(cursor: std.json.Cursor) -> temporal.FailureCategory fails { temporal.workflow.TaskFailure } {
+    match cursor_kind(cursor, "category")? {
+        .Str => match parse_json_str(cursor, "category")? {
+            "APPLICATION_ERROR_CATEGORY_BENIGN" | "Benign" => .Benign,
+            "APPLICATION_ERROR_CATEGORY_UNSPECIFIED" | "Unspecified" | "" => .Unspecified,
+            other => fail codec_error("unknown ApplicationErrorCategory '$other'"),
+        },
+        .Number => match parse_json_i64(cursor, "category")? {
+            1 => .Benign,
+            0 => .Unspecified,
+            other => fail codec_error("unknown ApplicationErrorCategory code $other"),
+        },
+        _ => fail codec_error("expected string or integer for ApplicationErrorCategory"),
+    }
+}
+
+priv fn parse_timeout_type(cursor: std.json.Cursor) -> temporal.TimeoutType fails { temporal.workflow.TaskFailure } {
+    match cursor_kind(cursor, "timeoutType")? {
+        .Str => match parse_json_str(cursor, "timeoutType")? {
+            "TIMEOUT_TYPE_START_TO_CLOSE" | "StartToClose" => .StartToClose,
+            "TIMEOUT_TYPE_SCHEDULE_TO_START" | "ScheduleToStart" => .ScheduleToStart,
+            "TIMEOUT_TYPE_SCHEDULE_TO_CLOSE" | "ScheduleToClose" => .ScheduleToClose,
+            "TIMEOUT_TYPE_HEARTBEAT" | "Heartbeat" => .Heartbeat,
+            "TIMEOUT_TYPE_UNSPECIFIED" | "Unspecified" | "" => .Unspecified,
+            other => fail codec_error("unknown TimeoutType '$other'"),
+        },
+        .Number => match parse_json_i64(cursor, "timeoutType")? {
+            1 => .StartToClose,
+            2 => .ScheduleToStart,
+            3 => .ScheduleToClose,
+            4 => .Heartbeat,
+            0 => .Unspecified,
+            other => fail codec_error("unknown TimeoutType code $other"),
+        },
+        _ => fail codec_error("expected string or integer for TimeoutType"),
+    }
+}
+
+priv fn retry_state_or_unspecified(cursor: std.json.Cursor) -> temporal.RetryState fails { temporal.workflow.TaskFailure } {
+    let .Some(field_cursor) = opt_field_alt(cursor, "retryState", "retry_state")? else {
+        return .Unspecified
+    }
+    match cursor_kind(field_cursor, "retryState")? {
+        .Str => match parse_json_str(field_cursor, "retryState")? {
+            "RETRY_STATE_IN_PROGRESS" | "InProgress" => .InProgress,
+            "RETRY_STATE_NON_RETRYABLE_FAILURE" | "NonRetryableFailure" => .NonRetryableFailure,
+            "RETRY_STATE_TIMEOUT" | "Timeout" => .Timeout,
+            "RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED" | "MaximumAttemptsReached" => .MaximumAttemptsReached,
+            "RETRY_STATE_RETRY_POLICY_NOT_SET" | "RetryPolicyNotSet" => .RetryPolicyNotSet,
+            "RETRY_STATE_INTERNAL_SERVER_ERROR" | "InternalServerError" => .InternalServerError,
+            "RETRY_STATE_CANCEL_REQUESTED" | "CancelRequested" => .CancelRequested,
+            "RETRY_STATE_UNSPECIFIED" | "Unspecified" | "" => .Unspecified,
+            other => fail codec_error("unknown RetryState '$other'"),
+        },
+        .Number => match parse_json_i64(field_cursor, "retryState")? {
+            1 => .InProgress,
+            2 => .NonRetryableFailure,
+            3 => .Timeout,
+            4 => .MaximumAttemptsReached,
+            5 => .RetryPolicyNotSet,
+            6 => .InternalServerError,
+            7 => .CancelRequested,
+            0 => .Unspecified,
+            other => fail codec_error("unknown RetryState code $other"),
+        },
+        _ => fail codec_error("expected string or integer for RetryState"),
+    }
+}
+
+priv fn parse_failure(cursor: std.json.Cursor, depth: u32) -> temporal.Failure fails { temporal.workflow.TaskFailure } {
+    if depth > MAX_FAILURE_DEPTH {
+        fail codec_error("Temporal Failure cause chain exceeds maximum depth $MAX_FAILURE_DEPTH")
+    }
+    let message = str_or_empty(cursor, "message")?
+    let source = str_or_empty(cursor, "source")?
+    let stack_trace = str_or_empty(cursor, "stackTrace", "stack_trace")?
+    let encoded_attributes: Option<temporal.Payload> = if opt_field_alt(
+        cursor,
+        "encodedAttributes",
+        "encoded_attributes",
+    )? is .Some(attrs_cursor) {
+        .Some(parse_payload(attrs_cursor)?)
+    } else {
+        .None
+    }
+    let cause: Option<Box<temporal.Failure>> = if opt_field(cursor, "cause")? is .Some(cause_cursor) {
+        if cursor_kind(cause_cursor, "Failure.cause")? == .Null {
+            .None
+        } else {
+            .Some(Box.new(parse_failure(cause_cursor, depth + 1)?))
+        }
+    } else {
+        .None
+    }
+
+    let info: temporal.FailureInfo = if opt_field_alt(
+        cursor,
+        "applicationFailureInfo",
+        "application_failure_info",
+    )? is .Some(app_cursor) {
+        let error_type = str_or_empty(app_cursor, "type")?
+        let non_retryable = bool_or_false(app_cursor, "nonRetryable", "non_retryable")?
+        let details = payloads_or_empty(app_cursor, "details")?
+        let next_retry_delay_ms = opt_duration_ms(app_cursor, "nextRetryDelay", "next_retry_delay")?
+        let category: temporal.FailureCategory = if opt_field(app_cursor, "category")? is .Some(cat_cursor) {
+            parse_failure_category(cat_cursor)?
+        } else {
+            .Unspecified
+        }
+        .Application {
+            error_type: move error_type,
+            non_retryable,
+            details: move details,
+            next_retry_delay_ms,
+            category,
+        }
+    } else if opt_field_alt(
+        cursor,
+        "timeoutFailureInfo",
+        "timeout_failure_info",
+    )? is .Some(timeout_cursor) {
+        let timeout_type: temporal.TimeoutType = if opt_field_alt(
+            timeout_cursor,
+            "timeoutType",
+            "timeout_type",
+        )? is .Some(type_cursor) {
+            parse_timeout_type(type_cursor)?
+        } else {
+            .Unspecified
+        }
+        let last_heartbeat_details = payloads_or_empty(
+            timeout_cursor,
+            "lastHeartbeatDetails",
+            "last_heartbeat_details",
+        )?
+        .Timeout {
+            timeout_type,
+            last_heartbeat_details: move last_heartbeat_details,
+        }
+    } else if opt_field_alt(
+        cursor,
+        "canceledFailureInfo",
+        "canceled_failure_info",
+    )? is .Some(canceled_cursor) {
+        let details = payloads_or_empty(canceled_cursor, "details")?
+        .Canceled { details: move details }
+    } else if opt_field_alt(
+        cursor,
+        "terminatedFailureInfo",
+        "terminated_failure_info",
+    )? is .Some(terminated_cursor) {
+        expect_object(terminated_cursor, "TerminatedFailureInfo")?
+        .Terminated
+    } else if opt_field_alt(
+        cursor,
+        "serverFailureInfo",
+        "server_failure_info",
+    )? is .Some(server_cursor) {
+        let non_retryable = bool_or_false(server_cursor, "nonRetryable", "non_retryable")?
+        .Server { non_retryable }
+    } else if opt_field_alt(
+        cursor,
+        "resetWorkflowFailureInfo",
+        "reset_workflow_failure_info",
+    )? is .Some(reset_cursor) {
+        let last_heartbeat_details = payloads_or_empty(
+            reset_cursor,
+            "lastHeartbeatDetails",
+            "last_heartbeat_details",
+        )?
+        .ResetWorkflow { last_heartbeat_details: move last_heartbeat_details }
+    } else if opt_field_alt(
+        cursor,
+        "activityFailureInfo",
+        "activity_failure_info",
+    )? is .Some(activity_cursor) {
+        let scheduled_event_id = i64_or_zero(activity_cursor, "scheduledEventId", "scheduled_event_id")?
+        let started_event_id = i64_or_zero(activity_cursor, "startedEventId", "started_event_id")?
+        let identity = str_or_empty(activity_cursor, "identity")?
+        let activity_type = parse_named_object(activity_cursor, "activityType", "activity_type")?
+        let activity_id = str_or_empty(activity_cursor, "activityId", "activity_id")?
+        let retry_state = retry_state_or_unspecified(activity_cursor)?
+        .Activity {
+            scheduled_event_id,
+            started_event_id,
+            identity: move identity,
+            activity_type: move activity_type,
+            activity_id: move activity_id,
+            retry_state,
+        }
+    } else if opt_field_alt(
+        cursor,
+        "childWorkflowExecutionFailureInfo",
+        "child_workflow_execution_failure_info",
+    )? is .Some(child_cursor) {
+        let namespace_name = str_or_empty(child_cursor, "namespace")?
+        let workflow_id: str = ""
+        let run_id: str = ""
+        if opt_field_alt(child_cursor, "workflowExecution", "workflow_execution")? is .Some(exec_cursor) {
+            workflow_id = str_or_empty(exec_cursor, "workflowId", "workflow_id")?
+            run_id = str_or_empty(exec_cursor, "runId", "run_id")?
+        }
+        let workflow_type = parse_named_object(child_cursor, "workflowType", "workflow_type")?
+        let initiated_event_id = i64_or_zero(child_cursor, "initiatedEventId", "initiated_event_id")?
+        let started_event_id = i64_or_zero(child_cursor, "startedEventId", "started_event_id")?
+        let retry_state = retry_state_or_unspecified(child_cursor)?
+        .ChildWorkflowExecution {
+            namespace_name: move namespace_name,
+            workflow_id: move workflow_id,
+            run_id: move run_id,
+            workflow_type: move workflow_type,
+            initiated_event_id,
+            started_event_id,
+            retry_state,
+        }
+    } else if opt_field_alt(
+        cursor,
+        "nexusOperationExecutionFailureInfo",
+        "nexus_operation_execution_failure_info",
+    )? is .Some(nexus_cursor) {
+        let scheduled_event_id = i64_or_zero(nexus_cursor, "scheduledEventId", "scheduled_event_id")?
+        let endpoint = str_or_empty(nexus_cursor, "endpoint")?
+        let service = str_or_empty(nexus_cursor, "service")?
+        let operation = str_or_empty(nexus_cursor, "operation")?
+        let token = str_or_empty(nexus_cursor, "operationToken", "operation_token")?
+        let resolved_token = if !token.is_empty() {
+            move token
+        } else {
+            str_or_empty(nexus_cursor, "operationId", "operation_id")?
+        }
+        .NexusOperation {
+            scheduled_event_id,
+            endpoint: move endpoint,
+            service: move service,
+            operation: move operation,
+            operation_token: move resolved_token,
+        }
+    } else {
+        .Unspecified
+    }
+
+    temporal.Failure {
+        message: move message,
+        source: move source,
+        stack_trace: move stack_trace,
+        encoded_attributes: move encoded_attributes,
+        cause: move cause,
+        info: move info,
+    }
+}
+
+priv fn opt_failure(
+    cursor: std.json.Cursor,
+    camel_key: str,
+    snake_key: str = "",
+) -> Option<temporal.Failure> fails { temporal.workflow.TaskFailure } {
+    let .Some(failure_cursor) = opt_field_alt(cursor, camel_key, snake_key)? else {
+        return .None
+    }
+    .Some(parse_failure(failure_cursor, 0)?)
+}

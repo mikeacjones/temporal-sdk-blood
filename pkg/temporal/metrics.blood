@@ -1,0 +1,501 @@
+/// Pure-Blood Temporal metrics capability (`temporal.metrics.Meter`),
+/// telemetry backend configuration (`TelemetryConfig`, `MetricsBackend`, `OtelProtocol`),
+/// wrapping global-tag composition (`Meter.WithGlobalTags`), and deterministic
+/// in-memory recording (`MemoryMeter` / `Meter.Memory` / `Meter.MemoryShared`).
+namespace temporal.metrics
+
+// ============================================================================
+// Telemetry Configuration (marshaled into `sdk-core` `TemporalCoreRuntimeOptions`)
+// ============================================================================
+
+/// Wire transport protocol for OpenTelemetry metrics export.
+@derive(Copy, Eq, Show)
+pub enum OtelProtocol {
+    Grpc,
+    Http,
+}
+
+/// Aggregation temporality for OpenTelemetry metrics export.
+@derive(Copy, Eq, Show)
+pub enum OtelTemporality {
+    Cumulative,
+    Delta,
+}
+
+/// Metrics exporter backend configured on [[TelemetryConfig]].
+@derive(Eq, Show)
+pub enum Backend {
+    Prometheus {
+        bind_address: str
+        counters_total_suffix: bool = false
+        unit_suffix: bool = false
+        durations_as_seconds: bool = false
+    },
+    OpenTelemetry {
+        url: str
+        headers: Map<str, str>
+        periodicity_ms: u64 = 1_000
+        protocol: OtelProtocol = .Grpc
+        temporality: OtelTemporality = .Cumulative
+        durations_as_seconds: bool = false
+    },
+}
+
+/// Construct a Prometheus `Backend` bound to `bind_address` (e.g. `"127.0.0.1:9464"`).
+pub fn Backend.prometheus(bind_address: str) -> Backend {
+    .Prometheus { bind_address: bind_address.clone() }
+}
+
+/// Construct an OpenTelemetry `Backend` exporting to `url`.
+pub fn Backend.opentelemetry(
+    url: str,
+    periodicity_ms: u64 = 1_000,
+    protocol: OtelProtocol = .Grpc,
+    temporality: OtelTemporality = .Cumulative,
+    durations_as_seconds: bool = false,
+) -> Backend {
+    .OpenTelemetry {
+        url: url.clone(),
+        headers: Map.new(),
+        periodicity_ms,
+        protocol,
+        temporality,
+        durations_as_seconds,
+    }
+}
+
+/// Runtime telemetry & metrics configuration attached to [[temporal.RuntimeConfig]].
+@derive(Eq, Show)
+pub struct TelemetryConfig {
+    pub metrics: Option<Backend> = .None
+    pub global_tags: Map<str, str>
+    pub metric_prefix: str = "temporal_"
+    pub attach_service_name: bool = true
+}
+
+/// Construct a default `TelemetryConfig` with no exporter backend and `"temporal_"` prefix.
+pub fn TelemetryConfig.default() -> TelemetryConfig {
+    TelemetryConfig { global_tags: Map.new() }
+}
+
+/// Return `config` updated with `metrics`.
+pub fn TelemetryConfig.with_metrics(
+    move config: TelemetryConfig,
+    move metrics: Backend,
+) -> TelemetryConfig {
+    TelemetryConfig { metrics: .Some(move metrics), ..config }
+}
+
+/// Return `config` with global tag `(key, value)` inserted.
+pub fn TelemetryConfig.with_global_tag(
+    move config: TelemetryConfig,
+    key: str,
+    value: str,
+) -> TelemetryConfig {
+    let updated = move config
+    updated.global_tags.insert(key.clone(), value.clone())
+    move updated
+}
+
+/// Return `config` updated with `metric_prefix`.
+pub fn TelemetryConfig.with_metric_prefix(
+    move config: TelemetryConfig,
+    metric_prefix: str,
+) -> TelemetryConfig {
+    TelemetryConfig { metric_prefix: metric_prefix.clone(), ..config }
+}
+
+/// Return `config` updated with `attach_service_name`.
+pub fn TelemetryConfig.with_attach_service_name(
+    move config: TelemetryConfig,
+    attach_service_name: bool,
+) -> TelemetryConfig {
+    TelemetryConfig { attach_service_name, ..config }
+}
+
+priv fn validate_newline_free_map(label: str, entries: Map<str, str>) fails { temporal.CoreError } {
+    for key in entries.keys_view() {
+        if key.is_empty() {
+            fail temporal.CoreError.InvalidConfig { detail: "${label} key must not be empty" }
+        }
+        if key.contains("\n") || key.contains("\r") {
+            fail temporal.CoreError.InvalidConfig {
+                detail: "${label} key '${key}' must not contain CR or LF",
+            }
+        }
+        if entries.get_view(key) is .Some(val) {
+            if val.contains("\n") || val.contains("\r") {
+                fail temporal.CoreError.InvalidConfig {
+                    detail: "${label} value for '${key}' must not contain CR or LF",
+                }
+            }
+        }
+    }
+}
+
+/// Validate `TelemetryConfig` invariants prior to initializing `sdk-core` runtime telemetry.
+pub fn TelemetryConfig.validate(config: TelemetryConfig) fails { temporal.CoreError } {
+    validate_newline_free_map("telemetry global_tags", config.global_tags)?
+    if config.metric_prefix.contains("\n") || config.metric_prefix.contains("\r") {
+        fail temporal.CoreError.InvalidConfig {
+            detail: "telemetry metric_prefix must not contain CR or LF",
+        }
+    }
+    if config.metrics is .Some(backend) {
+        match backend {
+            .Prometheus { bind_address, .. } => {
+                if bind_address.is_empty() {
+                    fail temporal.CoreError.InvalidConfig {
+                        detail: "prometheus bind_address must not be empty",
+                    }
+                }
+            }
+            .OpenTelemetry { url, headers, periodicity_ms, .. } => {
+                if url.is_empty() {
+                    fail temporal.CoreError.InvalidConfig {
+                        detail: "opentelemetry url must not be empty",
+                    }
+                }
+                if periodicity_ms == 0 {
+                    fail temporal.CoreError.InvalidConfig {
+                        detail: "opentelemetry periodicity_ms must be > 0",
+                    }
+                }
+                validate_newline_free_map("opentelemetry headers", headers)?
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pure `Meter` Service, `Meter.Null`, and `Meter.WithGlobalTags`
+// ============================================================================
+
+/// Pure-Blood metrics recording capability (`caps: []`, default [[Meter.Null]]).
+///
+/// Implementations include [[Meter.Null]], [[Meter.Memory]] / [[Meter.MemoryShared]],
+/// wrapping layers such as [[Meter.WithGlobalTags]], and the live `sdk-core` bridge
+/// `temporal.core.CoreMeter`.
+pub service Meter default Meter.Null {
+    /// Increment a monotonic counter `name` by `value`.
+    fn counter_add(name: str, value: u64, tags: Map<str, str>, description: str, unit: str)
+
+    /// Record an unsigned 64-bit observation into histogram `name`.
+    fn histogram_record_u64(name: str, value: u64, tags: Map<str, str>, description: str, unit: str)
+
+    /// Record a 64-bit floating-point observation into histogram `name`.
+    fn histogram_record_f64(name: str, value: f64, tags: Map<str, str>, description: str, unit: str)
+
+    /// Record a duration observation into histogram `name`.
+    fn histogram_record_duration(
+        name: str,
+        value: std.time.Duration,
+        tags: Map<str, str>,
+        description: str,
+        unit: str,
+    )
+
+    /// Set a signed 64-bit gauge `name` to `value`.
+    fn gauge_set_i64(name: str, value: i64, tags: Map<str, str>, description: str, unit: str)
+
+    /// Set a 64-bit floating-point gauge `name` to `value`.
+    fn gauge_set_f64(name: str, value: f64, tags: Map<str, str>, description: str, unit: str)
+}
+
+/// Default no-op [[Meter]] layer (zero allocations, zero I/O).
+pub layer Meter.Null: Meter {
+    fn counter_add(_name: str, _value: u64, _tags: Map<str, str>, _description: str, _unit: str) {}
+    fn histogram_record_u64(_name: str, _value: u64, _tags: Map<str, str>, _description: str, _unit: str) {}
+    fn histogram_record_f64(_name: str, _value: f64, _tags: Map<str, str>, _description: str, _unit: str) {}
+    fn histogram_record_duration(_name: str, _value: std.time.Duration, _tags: Map<str, str>, _description: str, _unit: str) {}
+    fn gauge_set_i64(_name: str, _value: i64, _tags: Map<str, str>, _description: str, _unit: str) {}
+    fn gauge_set_f64(_name: str, _value: f64, _tags: Map<str, str>, _description: str, _unit: str) {}
+}
+
+priv fn merge_metric_tags(base: Map<str, str>, overlay: Map<str, str>) -> Map<str, str> {
+    let merged = base.clone()
+    for key in overlay.keys_view() {
+        if overlay.get_view(key) is .Some(val) {
+            merged.insert(key.clone(), val.to_owned())
+        }
+    }
+    move merged
+}
+
+/// Wrapping [[Meter]] layer that attaches `global_tags` to every recorded metric
+/// (per-call tags override keys in `global_tags`).
+pub layer Meter.WithGlobalTags(global_tags: Map<str, str>): Meter needs { Meter } {
+    fn counter_add(name: str, value: u64, tags: Map<str, str>, description: str, unit: str) {
+        Meter.counter_add(name, value, merge_metric_tags(global_tags, tags), description, unit)
+    }
+
+    fn histogram_record_u64(name: str, value: u64, tags: Map<str, str>, description: str, unit: str) {
+        Meter.histogram_record_u64(name, value, merge_metric_tags(global_tags, tags), description, unit)
+    }
+
+    fn histogram_record_f64(name: str, value: f64, tags: Map<str, str>, description: str, unit: str) {
+        Meter.histogram_record_f64(name, value, merge_metric_tags(global_tags, tags), description, unit)
+    }
+
+    fn histogram_record_duration(
+        name: str,
+        value: std.time.Duration,
+        tags: Map<str, str>,
+        description: str,
+        unit: str,
+    ) {
+        Meter.histogram_record_duration(
+            name,
+            value,
+            merge_metric_tags(global_tags, tags),
+            description,
+            unit,
+        )
+    }
+
+    fn gauge_set_i64(name: str, value: i64, tags: Map<str, str>, description: str, unit: str) {
+        Meter.gauge_set_i64(name, value, merge_metric_tags(global_tags, tags), description, unit)
+    }
+
+    fn gauge_set_f64(name: str, value: f64, tags: Map<str, str>, description: str, unit: str) {
+        Meter.gauge_set_f64(name, value, merge_metric_tags(global_tags, tags), description, unit)
+    }
+}
+
+/// Ergonomic counter helper with defaulted `tags`, `description`, and `unit`.
+pub fn counter_add(
+    name: str,
+    value: u64,
+    tags: Map<str, str> = Map.new(),
+    description: str = "",
+    unit: str = "",
+) needs { Meter } {
+    Meter.counter_add(name, value, tags, description, unit)
+}
+
+/// Ergonomic `u64` histogram helper with defaulted `tags`, `description`, and `unit`.
+pub fn histogram_record_u64(
+    name: str,
+    value: u64,
+    tags: Map<str, str> = Map.new(),
+    description: str = "",
+    unit: str = "",
+) needs { Meter } {
+    Meter.histogram_record_u64(name, value, tags, description, unit)
+}
+
+/// Ergonomic `f64` histogram helper with defaulted `tags`, `description`, and `unit`.
+pub fn histogram_record_f64(
+    name: str,
+    value: f64,
+    tags: Map<str, str> = Map.new(),
+    description: str = "",
+    unit: str = "",
+) needs { Meter } {
+    Meter.histogram_record_f64(name, value, tags, description, unit)
+}
+
+/// Ergonomic `Duration` histogram helper with defaulted `tags`, `description`, and `unit`.
+pub fn histogram_record_duration(
+    name: str,
+    value: std.time.Duration,
+    tags: Map<str, str> = Map.new(),
+    description: str = "",
+    unit: str = "",
+) needs { Meter } {
+    Meter.histogram_record_duration(name, value, tags, description, unit)
+}
+
+/// Ergonomic `i64` gauge helper with defaulted `tags`, `description`, and `unit`.
+pub fn gauge_set_i64(
+    name: str,
+    value: i64,
+    tags: Map<str, str> = Map.new(),
+    description: str = "",
+    unit: str = "",
+) needs { Meter } {
+    Meter.gauge_set_i64(name, value, tags, description, unit)
+}
+
+/// Ergonomic `f64` gauge helper with defaulted `tags`, `description`, and `unit`.
+pub fn gauge_set_f64(
+    name: str,
+    value: f64,
+    tags: Map<str, str> = Map.new(),
+    description: str = "",
+    unit: str = "",
+) needs { Meter } {
+    Meter.gauge_set_f64(name, value, tags, description, unit)
+}
+
+// ============================================================================
+// In-Memory Recording Meter (`MemoryMeter` / `Meter.Memory` / `Meter.MemoryShared`)
+// ============================================================================
+
+/// Kind and observed value of a metric recorded by [[MemoryMeter]].
+@derive(Copy, Eq, Show)
+pub enum MetricValue {
+    Counter(u64),
+    HistogramU64(u64),
+    HistogramF64(f64),
+    HistogramDuration(std.time.Duration),
+    GaugeI64(i64),
+    GaugeF64(f64),
+}
+
+/// Single recorded metric observation captured by [[MemoryMeter]].
+@derive(Eq, Show)
+pub struct MetricEvent {
+    pub name: str
+    pub value: MetricValue
+    pub tags: Map<str, str>
+    pub description: str
+    pub unit: str
+}
+
+/// Shared mutex-protected backing store for [[Meter.Memory]] and [[Meter.MemoryShared]].
+pub struct MemoryMeterState {
+    priv events: Vec<MetricEvent> = []
+}
+
+/// Linear handle to an in-memory recording [[Meter]] for deterministic unit testing.
+pub linear struct MemoryMeter {
+    priv state: Shared<Mutex<MemoryMeterState>>
+}
+
+/// Construct an empty [[MemoryMeter]]. Release with `MemoryMeter.release(move meter)`.
+pub fn MemoryMeter.new() -> MemoryMeter {
+    MemoryMeter {
+        state: Shared.new_mutex(MemoryMeterState {}),
+    }
+}
+
+/// Share the underlying mutex state for cross-task `provide { Meter.MemoryShared(...) }`.
+pub fn MemoryMeter.share_state(meter: MemoryMeter) -> Shared<Mutex<MemoryMeterState>> {
+    meter.state.share()
+}
+
+/// Release a shared [[MemoryMeterState]] obtained from [[MemoryMeter.share_state]].
+pub fn release_memory_meter_state(move state: Shared<Mutex<MemoryMeterState>>) {
+    Shared.release_mutex(move state)
+}
+
+/// Release `meter` and its underlying shared state.
+pub fn MemoryMeter.release(move meter: MemoryMeter) {
+    let MemoryMeter { state } = move meter
+    Shared.release_mutex(move state)
+}
+
+/// Return a snapshot of all recorded [[MetricEvent]] observations.
+pub fn MemoryMeter.events(meter: MemoryMeter) -> Vec<MetricEvent> {
+    Shared.with_mutex(meter.state) { mut inner =>
+        inner.events.clone()
+    }
+}
+
+/// Return the summed value of all counter increments recorded under `name`.
+pub fn MemoryMeter.counter_total(meter: MemoryMeter, name: str) -> u64 {
+    Shared.with_mutex(meter.state) { mut inner =>
+        let total: u64 = 0
+        for ev in inner.events {
+            if ev.name == name {
+                if ev.value is .Counter(v) {
+                    total += v
+                }
+            }
+        }
+        total
+    }
+}
+
+/// Clear all recorded events in `meter`.
+pub fn MemoryMeter.clear(meter: MemoryMeter) {
+    Shared.with_mutex(meter.state) { mut inner =>
+        inner.events = []
+    }
+}
+
+priv fn push_metric_event(
+    state: view Shared<Mutex<MemoryMeterState>>,
+    name: str,
+    value: MetricValue,
+    tags: Map<str, str>,
+    description: str,
+    unit: str,
+) {
+    Shared.with_mutex(state) { mut inner =>
+        inner.events.push(MetricEvent {
+            name: name.clone(),
+            value,
+            tags: tags.clone(),
+            description: description.clone(),
+            unit: unit.clone(),
+        })
+    }
+}
+
+/// In-memory [[Meter]] layer borrowing a [[MemoryMeter]] for single-task tests.
+pub layer Meter.Memory(meter: MemoryMeter): Meter {
+    fn counter_add(name: str, value: u64, tags: Map<str, str>, description: str, unit: str) {
+        push_metric_event(meter.state, name, .Counter(value), tags, description, unit)
+    }
+
+    fn histogram_record_u64(name: str, value: u64, tags: Map<str, str>, description: str, unit: str) {
+        push_metric_event(meter.state, name, .HistogramU64(value), tags, description, unit)
+    }
+
+    fn histogram_record_f64(name: str, value: f64, tags: Map<str, str>, description: str, unit: str) {
+        push_metric_event(meter.state, name, .HistogramF64(value), tags, description, unit)
+    }
+
+    fn histogram_record_duration(
+        name: str,
+        value: std.time.Duration,
+        tags: Map<str, str>,
+        description: str,
+        unit: str,
+    ) {
+        push_metric_event(meter.state, name, .HistogramDuration(value), tags, description, unit)
+    }
+
+    fn gauge_set_i64(name: str, value: i64, tags: Map<str, str>, description: str, unit: str) {
+        push_metric_event(meter.state, name, .GaugeI64(value), tags, description, unit)
+    }
+
+    fn gauge_set_f64(name: str, value: f64, tags: Map<str, str>, description: str, unit: str) {
+        push_metric_event(meter.state, name, .GaugeF64(value), tags, description, unit)
+    }
+}
+
+/// Cross-task shareable in-memory [[Meter]] layer taking a shared [[MemoryMeterState]].
+pub layer Meter.MemoryShared(state: Shared<Mutex<MemoryMeterState>>): Meter {
+    fn counter_add(name: str, value: u64, tags: Map<str, str>, description: str, unit: str) {
+        push_metric_event(state, name, .Counter(value), tags, description, unit)
+    }
+
+    fn histogram_record_u64(name: str, value: u64, tags: Map<str, str>, description: str, unit: str) {
+        push_metric_event(state, name, .HistogramU64(value), tags, description, unit)
+    }
+
+    fn histogram_record_f64(name: str, value: f64, tags: Map<str, str>, description: str, unit: str) {
+        push_metric_event(state, name, .HistogramF64(value), tags, description, unit)
+    }
+
+    fn histogram_record_duration(
+        name: str,
+        value: std.time.Duration,
+        tags: Map<str, str>,
+        description: str,
+        unit: str,
+    ) {
+        push_metric_event(state, name, .HistogramDuration(value), tags, description, unit)
+    }
+
+    fn gauge_set_i64(name: str, value: i64, tags: Map<str, str>, description: str, unit: str) {
+        push_metric_event(state, name, .GaugeI64(value), tags, description, unit)
+    }
+
+    fn gauge_set_f64(name: str, value: f64, tags: Map<str, str>, description: str, unit: str) {
+        push_metric_event(state, name, .GaugeF64(value), tags, description, unit)
+    }
+}

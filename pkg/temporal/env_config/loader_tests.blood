@@ -1,0 +1,752 @@
+/// Unit and negative-path tests for file/env precedence, `TEMPORAL_*` overrides, and `to_client_config`.
+///
+/// All tests run hermetically over pure `EnvConfigHost` layers (`EnvConfigHost.Memory`
+/// and a mutable in-memory `TestEnvHost` test double) with zero host capabilities.
+namespace temporal
+
+priv struct TestEnvHostState {
+    env: Map<str, str>
+    files: Map<str, Vec<u8>>
+    io_errors: Map<str, str>
+}
+
+priv linear struct TestEnvHostControl {
+    state: Shared<Mutex<TestEnvHostState>>
+}
+
+priv fn TestEnvHostControl.new() -> TestEnvHostControl {
+    TestEnvHostControl {
+        state: Shared.new_mutex(TestEnvHostState {
+            env: Map.new(),
+            files: Map.new(),
+            io_errors: Map.new(),
+        }),
+    }
+}
+
+priv fn TestEnvHostControl.release(move control: TestEnvHostControl) {
+    let TestEnvHostControl { state } = move control
+    Shared.release_mutex(move state)
+}
+
+priv fn TestEnvHostControl.set_env(control: TestEnvHostControl, name: str, value: str) {
+    Shared.with_mutex(control.state) { mut state =>
+        state.env.insert(name.clone(), value.clone())
+    }
+}
+
+priv fn TestEnvHostControl.unset_env(control: TestEnvHostControl, name: str) {
+    Shared.with_mutex(control.state) { mut state =>
+        let _ = state.env.remove(name)
+    }
+}
+
+priv fn TestEnvHostControl.write_file(control: TestEnvHostControl, path: str, text: str) {
+    Shared.with_mutex(control.state) { mut state =>
+        let _ = state.io_errors.remove(path)
+        state.files.insert(path.clone(), std.bytes.of_str(text))
+    }
+}
+
+priv fn TestEnvHostControl.set_io_error(control: TestEnvHostControl, path: str, detail: str) {
+    Shared.with_mutex(control.state) { mut state =>
+        let _ = state.files.remove(path)
+        state.io_errors.insert(path.clone(), detail.clone())
+    }
+}
+
+priv fn TestEnvHostControl.lookup_file(
+    control: TestEnvHostControl,
+    path: str,
+) -> Option<Vec<u8>> fails { EnvConfigError } {
+    let lookup: Result<Option<Vec<u8>>, str> = Shared.with_mutex(control.state) { mut state =>
+        if state.io_errors.get_cloned(path) is .Some(detail) {
+            .Err(move detail)
+        } else {
+            .Ok(state.files.get_cloned(path))
+        }
+    }
+    match move lookup {
+        .Ok(bytes) => move bytes,
+        .Err(detail) => fail EnvConfigError.IoError { path: path.clone(), detail: move detail },
+    }
+}
+
+priv layer TestEnvHost(control: TestEnvHostControl): EnvConfigHost {
+    fn var(name: str) -> Option<str> {
+        Shared.with_mutex(control.state) { mut state =>
+            state.env.get_cloned(name)
+        }
+    }
+
+    fn var_bytes(name: str) -> Option<Vec<u8>> {
+        Shared.with_mutex(control.state) { mut state =>
+            match state.env.get_view(name) {
+                .Some(value) => .Some(std.bytes.of_str(value)),
+                .None => .None,
+            }
+        }
+    }
+
+    fn vars_bytes() -> Vec<EnvVarEntry> {
+        Shared.with_mutex(control.state) { mut state =>
+            let out: Vec<EnvVarEntry> = Vec.with_capacity(state.env.len())
+            for key in state.env.keys_view() {
+                if state.env.get_view(key) is .Some(value) {
+                    out.push(EnvVarEntry {
+                        key: std.bytes.of_str(key),
+                        value: std.bytes.of_str(value),
+                    })
+                }
+            }
+            move out
+        }
+    }
+
+    fn read_file(path: str) -> Vec<u8> fails { EnvConfigError } {
+        match TestEnvHostControl.lookup_file(control, path)? {
+            .Some(bytes) => move bytes,
+            .None => fail EnvConfigError.IoError { path: path.clone(), detail: "not found" },
+        }
+    }
+
+    fn read_optional_file(path: str) -> Option<Vec<u8>> fails { EnvConfigError } {
+        TestEnvHostControl.lookup_file(control, path)?
+    }
+}
+
+
+// ============================================================================
+// 3. File Resolution, Precedence, Env Overrides, and Disable Flags
+// ============================================================================
+
+test "env_config file resolution precedence: explicit source > TEMPORAL_CONFIG_FILE > XDG > HOME > empty" {
+    let host = TestEnvHostControl.new()
+    defer TestEnvHostControl.release(move host)
+
+    provide { TestEnvHost(host) } {
+        // 1. No env vars, no files -> empty config (not an error)
+        let empty = load_client_config()?
+        assert empty.profiles.is_empty()
+
+        // 2. HOME default file missing -> empty config (not an error)
+        host.set_env("HOME", "/home/alice")
+        let missing_home = load_client_config()?
+        assert missing_home.profiles.is_empty()
+
+        // 3. HOME default file present
+        host.write_file(
+            "/home/alice/.config/temporalio/temporal.toml",
+            "[profile.default]\naddress = \"from-home:7233\"\n",
+        )
+        let from_home = load_client_config_profile()?
+        assert from_home.address == .Some("from-home:7233")
+
+        // 4. XDG_CONFIG_HOME overrides HOME
+        host.set_env("XDG_CONFIG_HOME", "/xdg/cfg")
+        // XDG file doesn't exist yet -> treated as missing default -> empty
+        let missing_xdg = load_client_config()?
+        assert missing_xdg.profiles.is_empty()
+
+        host.write_file(
+            "/xdg/cfg/temporalio/temporal.toml",
+            "[profile.default]\naddress = \"from-xdg:7233\"\n",
+        )
+        let from_xdg = load_client_config_profile()?
+        assert from_xdg.address == .Some("from-xdg:7233")
+
+        // 5. TEMPORAL_CONFIG_FILE overrides XDG
+        host.write_file(
+            "/etc/temporal/override.toml",
+            "[profile.default]\naddress = \"from-env-file:7233\"\n",
+        )
+        host.set_env("TEMPORAL_CONFIG_FILE", "/etc/temporal/override.toml")
+        let from_env_file = load_client_config_profile()?
+        assert from_env_file.address == .Some("from-env-file:7233")
+
+        // 6. Explicit options.config_source overrides TEMPORAL_CONFIG_FILE
+        let from_explicit = load_client_config_profile(LoadClientConfigProfileOptions {
+            config_source: .Some(.Data(std.bytes.of_str(
+                "[profile.default]\naddress = \"from-explicit:7233\"\n",
+            ))),
+        })?
+        assert from_explicit.address == .Some("from-explicit:7233")
+    }
+}
+
+test "env_config profile precedence, TEMPORAL_* overrides, grpc_meta normalization/deletion, and ext preservation" {
+    let toml_text = r#"
+[profile.default]
+address = "default-addr:7233"
+namespace = "default-ns"
+
+[profile.staging]
+address = "staging-addr:7233"
+namespace = "staging-ns"
+api_key = "toml-api-key"
+
+[profile.staging.tls]
+disabled = true
+client_cert_path = "/certs/old-cert.pem"
+client_key_path = "/certs/old-key.pem"
+server_name = "old.staging.local"
+disable_host_verification = true
+
+[profile.staging.codec]
+endpoint = "http://old-codec"
+auth = "old-auth"
+
+[profile.staging.grpc_meta]
+Keep_Header = "keep-val"
+Override_Header = "old-val"
+Delete_Me = "bye-val"
+
+[profile.staging.ext.my_ext]
+token = "from-toml"
+
+[profile.prod]
+address = "prod-addr:7233"
+"#
+
+    let host = TestEnvHostControl.new()
+    defer TestEnvHostControl.release(move host)
+
+    provide { TestEnvHost(host) } {
+        host.write_file("/cfg/temporal.toml", toml_text)
+        host.set_env("TEMPORAL_CONFIG_FILE", "/cfg/temporal.toml")
+        host.set_env("TEMPORAL_PROFILE", "prod")
+        host.set_env("TEMPORAL_ADDRESS", "env-addr:7233")
+        host.set_env("TEMPORAL_NAMESPACE", "env-ns")
+        host.set_env("TEMPORAL_API_KEY", "env-api-key")
+        host.set_env("TEMPORAL_TLS", "TRUE")
+        host.set_env("TEMPORAL_TLS_CLIENT_CERT_PATH", "/certs/new-cert.pem")
+        host.set_env("TEMPORAL_TLS_CLIENT_KEY_PATH", "/certs/new-key.pem")
+        host.set_env("TEMPORAL_TLS_SERVER_CA_CERT_PATH", "/certs/ca.pem")
+        host.set_env("TEMPORAL_TLS_SERVER_NAME", "new.staging.local")
+        host.set_env("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "0")
+        host.set_env("TEMPORAL_CODEC_ENDPOINT", "https://new-codec")
+        host.set_env("TEMPORAL_CODEC_AUTH", "Bearer new-auth")
+        host.set_env("TEMPORAL_GRPC_META_OVERRIDE_HEADER", "new-val")
+        host.set_env("TEMPORAL_GRPC_META_DELETE_ME", "")
+        host.set_env("TEMPORAL_GRPC_META_ADDED_HEADER_NAME", "added-val")
+        host.set_env("TEMPORAL_GRPC_META_PAYLOAD_BIN", "bin-val")
+        host.set_env("TEMPORAL_EXT_MY_EXT_TOKEN", "from-env")
+
+        // Explicit config_file_profile ("staging") overrides TEMPORAL_PROFILE ("prod")
+        let profile = load_client_config_profile(LoadClientConfigProfileOptions {
+            config_file_profile: .Some("staging"),
+        })?
+
+        assert profile.address == .Some("env-addr:7233")
+        assert profile.namespace_name == .Some("env-ns")
+        assert profile.api_key == .Some("env-api-key")
+
+        let .Some(tls) = profile.tls else { assert false }
+        assert tls.disabled == .Some(false)
+        assert tls.client_cert == .Some(.Path("/certs/new-cert.pem"))
+        assert tls.client_key == .Some(.Path("/certs/new-key.pem"))
+        assert tls.server_ca_cert == .Some(.Path("/certs/ca.pem"))
+        assert tls.server_name == .Some("new.staging.local")
+        assert !tls.disable_host_verification
+
+        let .Some(codec) = profile.codec else { assert false }
+        assert codec.endpoint == .Some("https://new-codec")
+        assert codec.auth == .Some("Bearer new-auth")
+
+        assert profile.grpc_meta.get_cloned("keep-header") == .Some("keep-val")
+        assert profile.grpc_meta.get_cloned("override-header") == .Some("new-val")
+        assert profile.grpc_meta.get_cloned("delete-me") == .None
+        assert profile.grpc_meta.get_cloned("added-header-name") == .Some("added-val")
+        assert profile.grpc_meta.get_cloned("payload-bin") == .Some("bin-val")
+        assert profile.grpc_meta.len() == 4
+
+        // Core leaves ext untouched by env vars
+        let .Some(my_ext) = profile.ext.get_cloned("my_ext") else { assert false }
+        assert my_ext.get_cloned("token") == .Some(.String("from-toml"))
+
+        // Without explicit profile option, TEMPORAL_PROFILE selects "prod"
+        host.unset_env("TEMPORAL_ADDRESS")
+        let prod_profile = load_client_config_profile()?
+        assert prod_profile.address == .Some("prod-addr:7233")
+    }
+}
+
+test "env_config respects disable_file and disable_env and rejects disabling both" {
+    let host = TestEnvHostControl.new()
+    defer TestEnvHostControl.release(move host)
+
+    provide { TestEnvHost(host) } {
+        host.write_file(
+            "/cfg/temporal.toml",
+            "[profile.default]\naddress = \"file-addr:7233\"\nnamespace = \"file-ns\"\n",
+        )
+        host.set_env("TEMPORAL_CONFIG_FILE", "/cfg/temporal.toml")
+        host.set_env("TEMPORAL_ADDRESS", "env-addr:7233")
+        host.set_env("TEMPORAL_NAMESPACE", "env-ns")
+        host.set_env("TEMPORAL_PROFILE", "nonexistent")
+
+        // disable_file ignores file (and ignores missing config_source / TEMPORAL_PROFILE)
+        let env_only = load_client_config_profile(LoadClientConfigProfileOptions {
+            config_source: .Some(.Path("/does/not/exist.toml")),
+            disable_file: true,
+        })?
+        assert env_only.address == .Some("env-addr:7233")
+        assert env_only.namespace_name == .Some("env-ns")
+
+        // disable_env ignores TEMPORAL_* env vars and loads explicit file source
+        let file_only = load_client_config_profile(LoadClientConfigProfileOptions {
+            config_source: .Some(.Path("/cfg/temporal.toml")),
+            disable_env: true,
+        })?
+        assert file_only.address == .Some("file-addr:7233")
+        assert file_only.namespace_name == .Some("file-ns")
+
+        // disable_file + disable_env fails InvalidConfig
+        expect_invalid_env_config(
+            try load_client_config_profile(LoadClientConfigProfileOptions {
+                disable_file: true,
+                disable_env: true,
+            }),
+            "both file and environment",
+        )?
+    }
+}
+
+// ============================================================================
+// 4. Profile-to-ClientConfig Conversion & Implicit TLS Rules
+// ============================================================================
+
+test "env_config to_client_config defaults, implicit TLS with api_key, explicit disable, and mTLS from MemFs and inline data" {
+    let host = TestEnvHostControl.new()
+    defer TestEnvHostControl.release(move host)
+
+    provide { TestEnvHost(host), SecretResolver.None } {
+        // 1. Empty profile -> defaults localhost:7233 / default / plaintext
+        let default_cfg = load_client_config_from_env()?
+        assert default_cfg.target_url == "localhost:7233"
+        assert default_cfg.namespace_name == "default"
+        assert default_cfg.api_key.is_empty()
+        assert default_cfg.tls.is_none()
+
+        // 2. api_key enables implicit TLS when tls is None
+        host.set_env("TEMPORAL_API_KEY", "cloud-key")
+        let implicit_tls = load_client_config_from_env()?
+        assert implicit_tls.api_key == "cloud-key"
+        assert implicit_tls.tls == .Some(TlsConfig {})
+
+        // 3. Explicit TEMPORAL_TLS=false disables TLS even with api_key (and even with disable_host_verification=true)
+        host.set_env("TEMPORAL_TLS", "false")
+        host.set_env("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "true")
+        let disabled_tls = load_client_config_from_env()?
+        assert disabled_tls.api_key == "cloud-key"
+        assert disabled_tls.tls.is_none()
+
+        // 4. Empty api_key does not trigger implicit TLS
+        host.unset_env("TEMPORAL_TLS")
+        host.unset_env("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION")
+        host.set_env("TEMPORAL_API_KEY", "")
+        let empty_key_cfg = load_client_config_from_env()?
+        assert empty_key_cfg.tls.is_none()
+
+        // 5. Full mTLS loaded from paths + binary/ASCII header routing
+        host.write_file("/pki/ca.pem", "CA-PEM-BYTES")
+        host.write_file("/pki/client.pem", "CLIENT-CERT-BYTES")
+        host.write_file("/pki/client.key", "CLIENT-KEY-BYTES")
+        host.write_file(
+            "/etc/temporal.toml",
+            r#"
+[profile.mtls]
+address = "cloud.temporal.io:7233"
+namespace = "orders.prod"
+api_key = "prod-token"
+
+[profile.mtls.tls]
+server_ca_cert_path = "/pki/ca.pem"
+client_cert_path = "/pki/client.pem"
+client_key_path = "/pki/client.key"
+server_name = "orders.tmprl.cloud"
+
+[profile.mtls.grpc_meta]
+Request_Source = "blood-sdk"
+Trace_Context_Bin = "raw-bin-payload"
+"#,
+        )
+        host.unset_env("TEMPORAL_API_KEY")
+        let mtls_cfg = load_client_config_from_env(LoadClientConfigProfileOptions {
+            config_source: .Some(.Path("/etc/temporal.toml")),
+            config_file_profile: .Some("mtls"),
+        })?
+        assert mtls_cfg.target_url == "cloud.temporal.io:7233"
+        assert mtls_cfg.namespace_name == "orders.prod"
+        assert mtls_cfg.api_key == "prod-token"
+        assert mtls_cfg.headers.get_cloned("request-source") == .Some("blood-sdk")
+        assert mtls_cfg.binary_headers.get_cloned("trace-context-bin")
+            == .Some(std.bytes.of_str("raw-bin-payload"))
+        assert mtls_cfg.tls == .Some(TlsConfig {
+            server_root_ca_cert: std.bytes.of_str("CA-PEM-BYTES"),
+            domain: "orders.tmprl.cloud",
+            client_cert: std.bytes.of_str("CLIENT-CERT-BYTES"),
+            client_private_key: std.bytes.of_str("CLIENT-KEY-BYTES"),
+        })
+
+        // 6. Inline PEM data in env vars
+        host.set_env("TEMPORAL_TLS_CLIENT_CERT_DATA", "INLINE-CERT")
+        host.set_env("TEMPORAL_TLS_CLIENT_KEY_DATA", "INLINE-KEY")
+        host.set_env("TEMPORAL_TLS_SERVER_CA_CERT_DATA", "INLINE-CA")
+        let inline_cfg = load_client_config_from_env(LoadClientConfigProfileOptions {
+            disable_file: true,
+        })?
+        assert inline_cfg.tls == .Some(TlsConfig {
+            server_root_ca_cert: std.bytes.of_str("INLINE-CA"),
+            domain: "",
+            client_cert: std.bytes.of_str("INLINE-CERT"),
+            client_private_key: std.bytes.of_str("INLINE-KEY"),
+        })
+    }
+}
+
+
+test "env_config rejects missing explicit files, missing profiles, invalid booleans, and mutual exclusion" {
+    let host = TestEnvHostControl.new()
+    defer TestEnvHostControl.release(move host)
+
+    provide { TestEnvHost(host) } {
+        // Missing explicit config_source path -> IoError
+        expect_io_error(
+            try load_client_config(LoadClientConfigOptions {
+                config_source: .Some(.Path("/missing/explicit.toml")),
+            }),
+            "/missing/explicit.toml",
+        )?
+
+        // Missing TEMPORAL_CONFIG_FILE -> IoError
+        host.set_env("TEMPORAL_CONFIG_FILE", "/missing/from-env.toml")
+        expect_io_error(try load_client_config(), "/missing/from-env.toml")?
+        host.unset_env("TEMPORAL_CONFIG_FILE")
+
+        // Missing requested profile (explicit option & TEMPORAL_PROFILE) -> ProfileNotFound
+        let sample = "[profile.existing]\naddress = \"localhost:7233\"\n"
+        expect_profile_not_found(
+            try load_client_config_profile(LoadClientConfigProfileOptions {
+                config_source: .Some(.Data(std.bytes.of_str(sample))),
+                config_file_profile: .Some("nope"),
+            }),
+            "nope",
+        )?
+        host.set_env("TEMPORAL_PROFILE", "also-missing")
+        expect_profile_not_found(
+            try load_client_config_profile(LoadClientConfigProfileOptions {
+                config_source: .Some(.Data(std.bytes.of_str(sample))),
+            }),
+            "also-missing",
+        )?
+        host.unset_env("TEMPORAL_PROFILE")
+
+        // Implicit default missing is OK (empty profile)
+        let implicit_default = load_client_config_profile(LoadClientConfigProfileOptions {
+            config_source: .Some(.Data(std.bytes.of_str(sample))),
+        })?
+        assert implicit_default == EnvClientConfigProfile.empty()
+
+        // Invalid booleans for TEMPORAL_TLS and TEMPORAL_TLS_DISABLE_HOST_VERIFICATION
+        for bad_bool in ["yes", "no", "2", "", "tru"] {
+            host.set_env("TEMPORAL_TLS", bad_bool)
+            expect_invalid_env_config(
+                try load_client_config_profile(LoadClientConfigProfileOptions {
+                    disable_file: true,
+                }),
+                "TEMPORAL_TLS",
+            )?
+            host.unset_env("TEMPORAL_TLS")
+
+            host.set_env("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", bad_bool)
+            expect_invalid_env_config(
+                try load_client_config_profile(LoadClientConfigProfileOptions {
+                    disable_file: true,
+                }),
+                "TEMPORAL_TLS_DISABLE_HOST_VERIFICATION",
+            )?
+            host.unset_env("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION")
+        }
+
+        // Mutually exclusive *_path and *_data in TOML (all three pairs)
+        expect_invalid_env_config(
+            try EnvClientConfig.from_toml(
+                "[profile.default.tls]\nclient_cert_path = \"a\"\nclient_cert_data = \"b\"\n",
+            ),
+            "client_cert_path",
+        )?
+        expect_invalid_env_config(
+            try EnvClientConfig.from_toml(
+                "[profile.default.tls]\nclient_key_path = \"a\"\nclient_key_data = \"b\"\n",
+            ),
+            "client_key_path",
+        )?
+        expect_invalid_env_config(
+            try EnvClientConfig.from_toml(
+                "[profile.default.tls]\nserver_ca_cert_path = \"a\"\nserver_ca_cert_data = \"b\"\n",
+            ),
+            "server_ca_cert_path",
+        )?
+
+        // Mutually exclusive *_PATH and *_DATA in env
+        host.set_env("TEMPORAL_TLS_CLIENT_CERT_PATH", "/a.pem")
+        host.set_env("TEMPORAL_TLS_CLIENT_CERT_DATA", "DATA")
+        expect_invalid_env_config(
+            try load_client_config_profile(LoadClientConfigProfileOptions {
+                disable_file: true,
+            }),
+            "TEMPORAL_TLS_CLIENT_CERT_PATH",
+        )?
+        host.unset_env("TEMPORAL_TLS_CLIENT_CERT_PATH")
+        host.unset_env("TEMPORAL_TLS_CLIENT_CERT_DATA")
+
+        // Cross-source mutual exclusion: path in TOML + data in env, and vice versa
+        host.set_env("TEMPORAL_TLS_CLIENT_KEY_DATA", "INLINE")
+        expect_invalid_env_config(
+            try load_client_config_profile(LoadClientConfigProfileOptions {
+                config_source: .Some(.Data(std.bytes.of_str(
+                    "[profile.default.tls]\nclient_key_path = \"/k.pem\"\n",
+                ))),
+            }),
+            "TEMPORAL_TLS_CLIENT_KEY_DATA",
+        )?
+        host.unset_env("TEMPORAL_TLS_CLIENT_KEY_DATA")
+
+        host.set_env("TEMPORAL_TLS_SERVER_CA_CERT_PATH", "/ca.pem")
+        expect_invalid_env_config(
+            try load_client_config_profile(LoadClientConfigProfileOptions {
+                config_source: .Some(.Data(std.bytes.of_str(
+                    "[profile.default.tls]\nserver_ca_cert_data = \"CA\"\n",
+                ))),
+            }),
+            "TEMPORAL_TLS_SERVER_CA_CERT_PATH",
+        )?
+        host.unset_env("TEMPORAL_TLS_SERVER_CA_CERT_PATH")
+    }
+}
+
+test "env_config to_client_config forwards disable_host_verification from TOML and env while preserving TLS-off precedence" {
+    let host = TestEnvHostControl.new()
+    defer TestEnvHostControl.release(move host)
+
+    provide { TestEnvHost(host), SecretResolver.None } {
+        host.write_file("/pki/ca.pem", "TRUSTED-CA-PEM")
+        host.write_file(
+            "/etc/temporal.toml",
+            r#"
+[profile.hv_enabled]
+address = "https://127.0.0.1:7233"
+
+[profile.hv_enabled.tls]
+server_ca_cert_path = "/pki/ca.pem"
+server_name = "mismatched.temporal.local"
+disable_host_verification = true
+
+[profile.hv_disabled_tls]
+address = "https://127.0.0.1:7233"
+
+[profile.hv_disabled_tls.tls]
+disabled = true
+server_ca_cert_path = "/pki/ca.pem"
+disable_host_verification = true
+"#,
+        )
+
+        // 1. TOML disable_host_verification = true flows into TlsConfig
+        let from_toml = load_client_config_from_env(LoadClientConfigProfileOptions {
+            config_source: .Some(.Path("/etc/temporal.toml")),
+            config_file_profile: .Some("hv_enabled"),
+            disable_env: true,
+        })?
+        assert from_toml.tls == .Some(TlsConfig {
+            server_root_ca_cert: std.bytes.of_str("TRUSTED-CA-PEM"),
+            domain: "mismatched.temporal.local",
+            disable_host_verification: true,
+        })
+
+        // 2. TEMPORAL_TLS_DISABLE_HOST_VERIFICATION=false overrides TOML true
+        host.set_env("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "false")
+        let env_false = load_client_config_from_env(LoadClientConfigProfileOptions {
+            config_source: .Some(.Path("/etc/temporal.toml")),
+            config_file_profile: .Some("hv_enabled"),
+        })?
+        assert env_false.tls == .Some(TlsConfig {
+            server_root_ca_cert: std.bytes.of_str("TRUSTED-CA-PEM"),
+            domain: "mismatched.temporal.local",
+            disable_host_verification: false,
+        })
+
+        // 3. TEMPORAL_TLS=false overrides TOML TLS + disable_host_verification = true
+        host.set_env("TEMPORAL_TLS", "false")
+        host.set_env("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "true")
+        let env_tls_off = load_client_config_from_env(LoadClientConfigProfileOptions {
+            config_source: .Some(.Path("/etc/temporal.toml")),
+            config_file_profile: .Some("hv_enabled"),
+        })?
+        assert env_tls_off.tls.is_none()
+        host.unset_env("TEMPORAL_TLS")
+
+        // 4. TOML tls.disabled = true keeps config.tls == .None even with disable_host_verification = true (TOML & env)
+        let toml_tls_off = load_client_config_from_env(LoadClientConfigProfileOptions {
+            config_source: .Some(.Path("/etc/temporal.toml")),
+            config_file_profile: .Some("hv_disabled_tls"),
+        })?
+        assert toml_tls_off.tls.is_none()
+
+        // 5. TEMPORAL_TLS=true re-enables TLS over TOML tls.disabled = true and preserves disable_host_verification = true
+        host.set_env("TEMPORAL_TLS", "true")
+        let env_reenabled = load_client_config_from_env(LoadClientConfigProfileOptions {
+            config_source: .Some(.Path("/etc/temporal.toml")),
+            config_file_profile: .Some("hv_disabled_tls"),
+        })?
+        assert env_reenabled.tls == .Some(TlsConfig {
+            server_root_ca_cert: std.bytes.of_str("TRUSTED-CA-PEM"),
+            domain: "",
+            disable_host_verification: true,
+        })
+        host.unset_env("TEMPORAL_TLS")
+
+        // 6. TEMPORAL_TLS_DISABLE_HOST_VERIFICATION=true alone (no TOML) enables TLS with disable_host_verification = true
+        let env_only = load_client_config_from_env(LoadClientConfigProfileOptions {
+            disable_file: true,
+        })?
+        assert env_only.tls == .Some(TlsConfig {
+            disable_host_verification: true,
+        })
+    }
+}
+
+test "env_config to_client_config rejects missing cert files and half-configured mTLS" {
+    let host = TestEnvHostControl.new()
+    defer TestEnvHostControl.release(move host)
+
+    provide { TestEnvHost(host), SecretResolver.None } {
+        // 1. Missing cert file path -> EnvConfigError.IoError
+        let prof_missing_cert = EnvClientConfigProfile {
+            tls: .Some(EnvClientConfigTls {
+                server_ca_cert: .Some(.Path("/pki/missing-ca.pem")),
+            }),
+            grpc_meta: Map.new(),
+            ext: Map.new(),
+        }
+        try {
+            let _ = EnvClientConfigProfile.to_client_config(prof_missing_cert)?
+            assert false
+        } catch {
+            EnvConfigError.IoError { path, detail } => {
+                assert path == "/pki/missing-ca.pem"
+                assert !detail.is_empty()
+            },
+            _ => ?,
+        }
+
+        // 2. Half-configured mTLS (cert without key) -> CoreError.InvalidConfig via ClientConfig.validate
+        let prof_half_mtls = EnvClientConfigProfile {
+            tls: .Some(EnvClientConfigTls {
+                client_cert: .Some(.Data(std.bytes.of_str("CERT-ONLY"))),
+            }),
+            grpc_meta: Map.new(),
+            ext: Map.new(),
+        }
+        try {
+            let _ = EnvClientConfigProfile.to_client_config(prof_half_mtls)?
+            assert false
+        } catch {
+            CoreError.InvalidConfig { detail } => {
+                assert detail.contains("client_cert")
+            },
+            _ => ?,
+        }
+
+        // 3. Empty header key from TEMPORAL_GRPC_META_=val -> CoreError.InvalidConfig via ClientConfig.validate
+        host.set_env("TEMPORAL_GRPC_META_", "orphan-val")
+        try {
+            let _ = load_client_config_from_env(LoadClientConfigProfileOptions {
+                disable_file: true,
+            })?
+            assert false
+        } catch {
+            CoreError.InvalidConfig { detail } => {
+                assert detail.contains("empty")
+            },
+            _ => ?,
+        }
+    }
+}
+
+
+test "env_config disable_env ignores TEMPORAL_CONFIG_FILE and default IsDir surfaces IoError" {
+    // 5. Default config path that is a directory (non-NotFound IoError) surfaces as IoError,
+    //    and disable_env ignores TEMPORAL_CONFIG_FILE pointing to a nonexistent file.
+    let host = TestEnvHostControl.new()
+    defer TestEnvHostControl.release(move host)
+
+    provide { TestEnvHost(host) } {
+        host.set_env("TEMPORAL_CONFIG_FILE", "/nonexistent/ignored.toml")
+        let ignored_env_file = load_client_config_profile(LoadClientConfigProfileOptions {
+            disable_env: true,
+        })?
+        assert ignored_env_file == EnvClientConfigProfile.empty()
+        host.unset_env("TEMPORAL_CONFIG_FILE")
+
+        host.set_env("XDG_CONFIG_HOME", "/xdg")
+        host.set_io_error("/xdg/temporalio/temporal.toml", "is a directory")
+        expect_io_error(try load_client_config(), "/xdg/temporalio/temporal.toml")?
+    }
+}
+
+test "env_config EnvConfigHost.Memory serves env, files, mTLS paths, and missing-file IoError without host caps" {
+    let env: Map<str, str> = Map.new()
+    env.insert("TEMPORAL_CONFIG_FILE", "/etc/temporal.toml")
+    env.insert("TEMPORAL_NAMESPACE", "override-ns")
+    env.insert("TEMPORAL_TLS_CLIENT_KEY_DATA", "INLINE-KEY-BYTES")
+    env.insert("TEMPORAL_GRPC_META_X_ENV_HEADER", "from-mem-env")
+
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert(
+        "/etc/temporal.toml",
+        std.bytes.of_str(
+            """
+            [profile.default]
+            address = "mem.temporal.local:7233"
+            namespace = "file-ns"
+
+            [profile.default.tls]
+            server_ca_cert_path = "/pki/ca.pem"
+            client_cert_path = "/pki/client.pem"
+            """,
+        ),
+    )
+    files.insert("/pki/ca.pem", std.bytes.of_str("MEM-CA-PEM"))
+    files.insert("/pki/client.pem", std.bytes.of_str("MEM-CERT-PEM"))
+
+    provide { EnvConfigHost.Memory(env, files), SecretResolver.None } {
+        let config = load_client_config_from_env()?
+        assert config.target_url == "mem.temporal.local:7233"
+        assert config.namespace_name == "override-ns"
+        assert config.headers.get_cloned("x-env-header") == .Some("from-mem-env")
+        assert config.tls == .Some(TlsConfig {
+            server_root_ca_cert: std.bytes.of_str("MEM-CA-PEM"),
+            domain: "",
+            client_cert: std.bytes.of_str("MEM-CERT-PEM"),
+            client_private_key: std.bytes.of_str("INLINE-KEY-BYTES"),
+        })
+
+        // Missing explicit file surfaces EnvConfigError.IoError
+        expect_io_error(
+            try load_client_config(LoadClientConfigOptions {
+                config_source: .Some(.Path("/pki/missing.toml")),
+            }),
+            "/pki/missing.toml",
+        )?
+    }
+
+    // Missing default config path returns empty config (not an error)
+    let xdg_env: Map<str, str> = Map.new()
+    xdg_env.insert("XDG_CONFIG_HOME", "/missing-xdg")
+    provide { EnvConfigHost.Memory(xdg_env, Map.new()) } {
+        let empty_config = load_client_config()?
+        assert empty_config.profiles.is_empty()
+    }
+}

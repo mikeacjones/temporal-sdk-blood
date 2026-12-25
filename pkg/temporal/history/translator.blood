@@ -1,0 +1,968 @@
+/// Pure-Blood Temporal History Protobuf JSON (`temporal.api.history.v1.History`)
+/// translator producing ordered `WorkflowActivation` turns and expected
+/// `WorkflowCommand` sequences for deterministic replay verification.
+namespace temporal.history
+
+priv fn handle_workflow_task_event(
+    mut state: TranslationState,
+    event_type: HistoryEventType,
+    event_cursor: std.json.Cursor,
+    event_id: i64,
+    event_time_ms: u64,
+) fails { temporal.workflow.TaskFailure } {
+    match event_type {
+        .WorkflowTaskScheduled => {
+            let _ = opt_attrs(
+                event_cursor,
+                "workflowTaskScheduledEventAttributes",
+                "workflow_task_scheduled_event_attributes",
+                "WorkflowTaskScheduled",
+            )?
+            if has_open_workflow_task(state) {
+                fail invalid_state(
+                    "WorkflowTaskScheduled at eventId $event_id while prior workflow task is still open",
+                )
+            }
+            state.scheduled_workflow_task_event_id = .Some(event_id)
+            state.current_turn_index = .None
+            state.wft_first_turn_index = .None
+            state.wft_current_activation_index = 0
+        },
+        .WorkflowTaskStarted => {
+            let attributes_opt = opt_attrs(
+                event_cursor,
+                "workflowTaskStartedEventAttributes",
+                "workflow_task_started_event_attributes",
+                "WorkflowTaskStarted",
+            )?
+            if state.pending_workflow_task is .Some(_) {
+                fail invalid_state(
+                    "WorkflowTaskStarted at eventId $event_id while prior workflow task is still open",
+                )
+            }
+            if attributes_opt is .Some(attributes) {
+                validate_optional_ref_id(
+                    attributes,
+                    "scheduledEventId",
+                    "scheduled_event_id",
+                    state.scheduled_workflow_task_event_id,
+                    false,
+                    "WorkflowTaskStarted",
+                    event_id,
+                )?
+            }
+            let started_metadata = parse_wft_started_metadata(attributes_opt)?
+            if event_id > std.u32.MAX.to_i64() {
+                fail invalid_state("eventId $event_id out of u32 history_length range")
+            }
+            let last_started = state.last_completed_wft_started_event_id
+            prune_stale_admitted_updates(mut state.admitted_updates, last_started)
+            state.pending_workflow_task = .Some(OpenWorkflowTask {
+                scheduled_event_id: state.scheduled_workflow_task_event_id,
+                started_event_id: event_id,
+                timestamp_ms: event_time_ms,
+                history_length: event_id.to_u32(),
+                history_size_bytes: started_metadata.history_size_bytes,
+                continue_as_new_suggested: started_metadata.continue_as_new_suggested,
+            })
+            state.current_turn_index = .None
+            state.wft_first_turn_index = .None
+            state.wft_current_activation_index = 0
+        },
+        .WorkflowTaskCompleted => {
+            let (open_task, attributes_opt) = take_validated_open_workflow_task(
+                mut state,
+                event_cursor,
+                "workflowTaskCompletedEventAttributes",
+                "workflow_task_completed_event_attributes",
+                "WorkflowTaskCompleted",
+                event_id,
+            )?
+            let completed_metadata = parse_wft_completed_metadata(attributes_opt)?
+            state.scheduled_workflow_task_event_id = .None
+            state.last_completed_wft_started_event_id = open_task.started_event_id
+            let jobs = std.mem.take(mut state.pending_jobs)
+            let turn_index = state.turns.len()
+            state.turns.push(HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: state.run_id.clone(),
+                    timestamp_ms: open_task.timestamp_ms,
+                    is_replaying: true,
+                    history_length: open_task.history_length,
+                    history_size_bytes: open_task.history_size_bytes,
+                    continue_as_new_suggested: open_task.continue_as_new_suggested,
+                    deployment_version_for_current_task: move completed_metadata.deployment_version,
+                    jobs: move jobs,
+                },
+                expected_commands: [],
+            })
+            state.turn_index_by_completed_id.insert(event_id, turn_index)
+            state.current_turn_index = .Some(turn_index)
+            state.wft_first_turn_index = .Some(turn_index)
+            state.wft_current_activation_index = 0
+        },
+        .WorkflowTaskTimedOut => {
+            let attributes_opt = opt_attrs(
+                event_cursor,
+                "workflowTaskTimedOutEventAttributes",
+                "workflow_task_timed_out_event_attributes",
+                "WorkflowTaskTimedOut",
+            )?
+            if !has_open_workflow_task(state) {
+                fail invalid_state(
+                    "WorkflowTaskTimedOut at eventId $event_id without matching open workflow task",
+                )
+            }
+            let (expected_scheduled, expected_started): (Option<i64>, Option<i64>) = match state.pending_workflow_task {
+                .Some(open_task) => (open_task.scheduled_event_id, .Some(open_task.started_event_id)),
+                .None => (state.scheduled_workflow_task_event_id, .None),
+            }
+            validate_wft_refs(
+                attributes_opt,
+                expected_scheduled,
+                expected_started,
+                true,
+                "WorkflowTaskTimedOut",
+                event_id,
+            )?
+            state.pending_workflow_task = .None
+            state.scheduled_workflow_task_event_id = .None
+            state.current_turn_index = .None
+            state.wft_first_turn_index = .None
+            state.wft_current_activation_index = 0
+        },
+        .WorkflowTaskFailed => {
+            let _ = take_validated_open_workflow_task(
+                mut state,
+                event_cursor,
+                "workflowTaskFailedEventAttributes",
+                "workflow_task_failed_event_attributes",
+                "WorkflowTaskFailed",
+                event_id,
+            )?
+            state.scheduled_workflow_task_event_id = .None
+            state.current_turn_index = .None
+            state.wft_first_turn_index = .None
+            state.wft_current_activation_index = 0
+        },
+        _ => {},
+    }
+}
+
+priv fn handle_update_event(
+    mut state: TranslationState,
+    event_type: HistoryEventType,
+    event_cursor: std.json.Cursor,
+    event_id: i64,
+) fails { temporal.workflow.TaskFailure } {
+    match event_type {
+        .WorkflowExecutionUpdateAdmitted => {
+            let attributes = require_attrs(
+                event_cursor,
+                "workflowExecutionUpdateAdmittedEventAttributes",
+                "workflow_execution_update_admitted_event_attributes",
+                "WorkflowExecutionUpdateAdmitted",
+                event_id,
+            )?
+            require_no_started_workflow_task(state, "WorkflowExecutionUpdateAdmitted", event_id)?
+            let .Some(request_cursor) = opt_field(attributes, "request")? else {
+                fail invalid_state(
+                    "WorkflowExecutionUpdateAdmitted at eventId $event_id missing required 'request'",
+                )
+            }
+            state.admitted_updates.push(AdmittedUpdate {
+                event_id,
+                request: parse_update_request(request_cursor)?,
+            })
+        },
+        .WorkflowExecutionUpdateAccepted => {
+            let (turn_index, protocol_instance_id, request, _) = resolve_update_event(
+                mut state,
+                event_cursor,
+                true,
+                event_id,
+            )?
+            let resolved_ids = resolve_update_ids(
+                move protocol_instance_id,
+                move request.update_id,
+                "WorkflowExecutionUpdateAccepted",
+                event_id,
+            )?
+            state.update_protocol_by_accepted_event_id.insert(
+                event_id,
+                resolved_ids.protocol_instance_id.clone(),
+            )
+            state.update_protocol_by_update_id.insert(
+                resolved_ids.update_id.clone(),
+                resolved_ids.protocol_instance_id.clone(),
+            )
+            let _ = state.accepted_update_protocols.insert(resolved_ids.protocol_instance_id.clone())
+            state.turns[turn_index].activation.jobs.push(
+                temporal.activation.ActivationJob.DoUpdate {
+                    id: move resolved_ids.update_id,
+                    protocol_instance_id: resolved_ids.protocol_instance_id.clone(),
+                    name: move request.name,
+                    input: move request.input,
+                    headers: move request.headers,
+                    run_validator: false,
+                },
+            )
+            state.turns[turn_index].expected_commands.push(
+                temporal.activation.WorkflowCommand.UpdateResponse {
+                    protocol_instance_id: move resolved_ids.protocol_instance_id,
+                    response: .Accepted,
+                },
+            )
+        },
+        .WorkflowExecutionUpdateRejected => {
+            let (turn_index, raw_protocol_instance_id, request, failure_opt) = resolve_update_event(
+                mut state,
+                event_cursor,
+                false,
+                event_id,
+            )?
+            let protocol_instance_id = if !raw_protocol_instance_id.is_empty() {
+                move raw_protocol_instance_id
+            } else if !request.update_id.is_empty() {
+                state.update_protocol_by_update_id.get_cloned(request.update_id) ?? ""
+            } else {
+                ""
+            }
+            let resolved_ids = resolve_update_ids(
+                move protocol_instance_id,
+                move request.update_id,
+                "WorkflowExecutionUpdateRejected",
+                event_id,
+            )?
+            let failure = failure_opt
+                ?? temporal.Failure.application("Update rejected", "UpdateRejected")
+            if !state.accepted_update_protocols.contains(resolved_ids.protocol_instance_id) {
+                state.turns[turn_index].activation.jobs.push(
+                    temporal.activation.ActivationJob.DoUpdate {
+                        id: move resolved_ids.update_id,
+                        protocol_instance_id: resolved_ids.protocol_instance_id.clone(),
+                        name: move request.name,
+                        input: move request.input,
+                        headers: move request.headers,
+                        run_validator: true,
+                    },
+                )
+            }
+            state.turns[turn_index].expected_commands.push(
+                temporal.activation.WorkflowCommand.UpdateResponse {
+                    protocol_instance_id: move resolved_ids.protocol_instance_id,
+                    response: .Rejected { failure: move failure },
+                },
+            )
+        },
+        .WorkflowExecutionUpdateCompleted => {
+            let attributes = require_attrs(
+                event_cursor,
+                "workflowExecutionUpdateCompletedEventAttributes",
+                "workflow_execution_update_completed_event_attributes",
+                "WorkflowExecutionUpdateCompleted",
+                event_id,
+            )?
+            let turn_index = resolve_command_turn_index(
+                state,
+                0,
+                "WorkflowExecutionUpdateCompleted",
+                event_id,
+            )?
+            let accepted_event_id = i64_or_zero(
+                attributes,
+                "acceptedEventId",
+                "accepted_event_id",
+            )?
+            if accepted_event_id < 0 {
+                fail invalid_state(
+                    "WorkflowExecutionUpdateCompleted at eventId $event_id has invalid acceptedEventId $accepted_event_id",
+                )
+            }
+            let meta_update_id = if opt_field(attributes, "meta")? is .Some(meta_cursor) {
+                str_or_empty(meta_cursor, "updateId", "update_id")?
+            } else {
+                ""
+            }
+            let protocol_instance_id = if accepted_event_id > 0 {
+                let .Some(mapped) = state.update_protocol_by_accepted_event_id.get_cloned(accepted_event_id) else {
+                    fail invalid_state(
+                        "WorkflowExecutionUpdateCompleted references unknown acceptedEventId $accepted_event_id",
+                    )
+                }
+                move mapped
+            } else if !meta_update_id.is_empty() {
+                if state.update_protocol_by_update_id.get_cloned(meta_update_id) is .Some(mapped) {
+                    move mapped
+                } else if state.accepted_update_protocols.contains(meta_update_id) {
+                    move meta_update_id
+                } else {
+                    fail invalid_state(
+                        "WorkflowExecutionUpdateCompleted at eventId $event_id references unknown update '$meta_update_id'",
+                    )
+                }
+            } else {
+                fail invalid_state(
+                    "WorkflowExecutionUpdateCompleted at eventId $event_id missing acceptedEventId and meta.updateId",
+                )
+            }
+            let response: temporal.activation.UpdateOutcome = if opt_field(attributes, "outcome")? is .Some(outcome_cursor) {
+                if opt_failure(outcome_cursor, "failure")? is .Some(failure) {
+                    .Rejected { failure: move failure }
+                } else {
+                    let result_payloads = payloads_or_empty(outcome_cursor, "success")?
+                    .Completed { result: first_payload_or_null(result_payloads) }
+                }
+            } else {
+                .Completed { result: temporal.Payload.null() }
+            }
+            state.turns[turn_index].expected_commands.push(
+                temporal.activation.WorkflowCommand.UpdateResponse {
+                    protocol_instance_id: move protocol_instance_id,
+                    response: move response,
+                },
+            )
+        },
+        _ => {},
+    }
+}
+
+priv fn handle_workflow_terminal_event(
+    mut state: TranslationState,
+    event_type: HistoryEventType,
+    event_cursor: std.json.Cursor,
+    event_id: i64,
+) fails { temporal.workflow.TaskFailure } {
+    match event_type {
+        .WorkflowExecutionCompleted => {
+            let attributes = require_attrs(
+                event_cursor,
+                "workflowExecutionCompletedEventAttributes",
+                "workflow_execution_completed_event_attributes",
+                "WorkflowExecutionCompleted",
+                event_id,
+            )?
+            let turn_index = command_turn_from_attrs(
+                state,
+                attributes,
+                "WorkflowExecutionCompleted",
+                event_id,
+            )?
+            let result_payloads = payloads_or_empty(attributes, "result")?
+            let result = first_payload_or_null(result_payloads)
+            state.turns[turn_index].expected_commands.push(
+                temporal.activation.WorkflowCommand.CompleteWorkflowExecution {
+                    result: move result,
+                },
+            )
+            state.workflow_closed = true
+        },
+        .WorkflowExecutionFailed => {
+            let attributes = require_attrs(
+                event_cursor,
+                "workflowExecutionFailedEventAttributes",
+                "workflow_execution_failed_event_attributes",
+                "WorkflowExecutionFailed",
+                event_id,
+            )?
+            let turn_index = command_turn_from_attrs(
+                state,
+                attributes,
+                "WorkflowExecutionFailed",
+                event_id,
+            )?
+            let failure = opt_failure(attributes, "failure")?
+                ?? temporal.Failure.application("Workflow execution failed", "WorkflowFailed")
+            state.turns[turn_index].expected_commands.push(
+                temporal.activation.WorkflowCommand.FailWorkflowExecution {
+                    failure: move failure,
+                },
+            )
+            state.workflow_closed = true
+        },
+        .WorkflowExecutionCanceled => {
+            let completed_id = if opt_attrs(
+                event_cursor,
+                "workflowExecutionCanceledEventAttributes",
+                "workflow_execution_canceled_event_attributes",
+                "WorkflowExecutionCanceled",
+            )? is .Some(attributes) {
+                i64_or_zero(
+                    attributes,
+                    "workflowTaskCompletedEventId",
+                    "workflow_task_completed_event_id",
+                )?
+            } else {
+                0
+            }
+            let turn_index = resolve_command_turn_index(
+                state,
+                completed_id,
+                "WorkflowExecutionCanceled",
+                event_id,
+            )?
+            state.turns[turn_index].expected_commands.push(
+                temporal.activation.WorkflowCommand.CancelWorkflowExecution,
+            )
+            state.workflow_closed = true
+        },
+        .WorkflowExecutionContinuedAsNew => {
+            let attrs_opt = opt_attrs(
+                event_cursor,
+                "workflowExecutionContinuedAsNewEventAttributes",
+                "workflow_execution_continued_as_new_event_attributes",
+                "WorkflowExecutionContinuedAsNew",
+            )?
+            if attrs_opt is .Some(attributes) {
+                let completed_id = i64_or_zero(
+                    attributes,
+                    "workflowTaskCompletedEventId",
+                    "workflow_task_completed_event_id",
+                )?
+                if completed_id > 0 {
+                    let turn_index = resolve_command_turn_index(
+                        state,
+                        completed_id,
+                        "WorkflowExecutionContinuedAsNew",
+                        event_id,
+                    )?
+                    let workflow_type = parse_named_object(
+                        attributes,
+                        "workflowType",
+                        "workflow_type",
+                    )?
+                    state.turns[turn_index].expected_commands.push(
+                        temporal.activation.WorkflowCommand.ContinueAsNewWorkflowExecution {
+                            workflow_type: move workflow_type,
+                        },
+                    )
+                }
+            }
+            state.pending_workflow_task = .None
+            state.scheduled_workflow_task_event_id = .None
+            state.current_turn_index = .None
+            state.wft_first_turn_index = .None
+            state.wft_current_activation_index = 0
+            state.pending_jobs.clear()
+            state.admitted_updates.clear()
+            state.workflow_closed = true
+        },
+        .WorkflowExecutionTimedOut
+        | .WorkflowExecutionTerminated => {
+            let (camel, snake, name) = match event_type {
+                .WorkflowExecutionTimedOut => (
+                    "workflowExecutionTimedOutEventAttributes",
+                    "workflow_execution_timed_out_event_attributes",
+                    "WorkflowExecutionTimedOut",
+                ),
+                _ => (
+                    "workflowExecutionTerminatedEventAttributes",
+                    "workflow_execution_terminated_event_attributes",
+                    "WorkflowExecutionTerminated",
+                ),
+            }
+            let _ = opt_attrs(event_cursor, camel, snake, name)?
+            state.pending_workflow_task = .None
+            state.scheduled_workflow_task_event_id = .None
+            state.current_turn_index = .None
+            state.wft_first_turn_index = .None
+            state.wft_current_activation_index = 0
+            state.pending_jobs.clear()
+            state.admitted_updates.clear()
+            state.workflow_closed = true
+        },
+        _ => {},
+    }
+}
+
+priv fn flush_open_workflow_task_and_sort(mut state: TranslationState) {
+    let pending = std.mem.take(mut state.pending_workflow_task)
+    if pending is .Some(open_task) {
+        let jobs = std.mem.take(mut state.pending_jobs)
+        let admitted_updates = std.mem.take(mut state.admitted_updates)
+        admitted_updates.drain_with { move admitted =>
+            let protocol_instance_id = admitted.request.update_id.clone()
+            jobs.push(temporal.activation.ActivationJob.DoUpdate {
+                id: move admitted.request.update_id,
+                protocol_instance_id: move protocol_instance_id,
+                name: move admitted.request.name,
+                input: move admitted.request.input,
+                headers: move admitted.request.headers,
+                run_validator: true,
+            })
+        }
+        state.turns.push(HistoryTurn {
+            activation: temporal.activation.WorkflowActivation {
+                run_id: state.run_id.clone(),
+                timestamp_ms: open_task.timestamp_ms,
+                is_replaying: false,
+                history_length: open_task.history_length,
+                history_size_bytes: open_task.history_size_bytes,
+                continue_as_new_suggested: open_task.continue_as_new_suggested,
+                deployment_version_for_current_task: .None,
+                jobs: move jobs,
+            },
+            expected_commands: [],
+        })
+    }
+
+    for i in 0..state.turns.len() {
+        state.turns[i].activation.jobs.sort_by(compare_activation_jobs)
+    }
+}
+
+priv fn try_extract_local_activity_marker_seq(
+    event_cursor: std.json.Cursor,
+) -> Option<u32> {
+    let parsed: Result<Option<u32>, temporal.workflow.TaskFailure> = try {
+        if parse_event_type(event_cursor, true)? != .MarkerRecorded {
+            return .None
+        }
+        let .Some(attributes) = opt_attrs(
+            event_cursor,
+            "markerRecordedEventAttributes",
+            "marker_recorded_event_attributes",
+            "MarkerRecorded",
+        )? else {
+            return .None
+        }
+        let marker_name = str_or_empty(attributes, "markerName", "marker_name")?
+        if marker_name != "core_local_activity" && marker_name != "LocalActivity" {
+            return .None
+        }
+        let .Some(details_cursor) = opt_field(attributes, "details")? else {
+            return .None
+        }
+        let .Some(data_cursor) = opt_field(details_cursor, "data")? else {
+            return .None
+        }
+        let payloads = parse_payloads(data_cursor)?
+        let .Some(first_payload) = payloads.get_view(0) else {
+            return .None
+        }
+        let stream = std.json.Cursor.new(first_payload.data.view_of())
+        let doc_opt = try { stream.next_doc()? } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let .Some(doc) = doc_opt else {
+            return .None
+        }
+        expect_object(doc, "LocalActivityMarkerData")?
+        let seq = u32_or_default(doc, "seq", "seq", 0)?
+        if seq > 0 { .Some(seq) } else { .None }
+    }
+    match move parsed {
+        .Ok(found) => found,
+        .Err(_) => .None,
+    }
+}
+
+priv fn precollect_claimed_local_activity_seqs(
+    events_cursor: std.json.Cursor,
+    mut claimed: Set<u32>,
+) {
+    let iter = events_cursor
+    loop {
+        let next = try { iter.next_elem()? } catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(event_cursor) = next else {
+            break
+        }
+        if try_extract_local_activity_marker_seq(event_cursor) is .Some(seq) {
+            let _ = claimed.insert(seq)
+        }
+    }
+}
+
+priv fn handle_child_workflow_event(
+    mut state: TranslationState,
+    event_type: HistoryEventType,
+    event_cursor: std.json.Cursor,
+    event_id: i64,
+) fails { temporal.workflow.TaskFailure } {
+    match event_type {
+        .StartChildWorkflowExecutionInitiated => {
+            let attributes = require_attrs(
+                event_cursor,
+                "startChildWorkflowExecutionInitiatedEventAttributes",
+                "start_child_workflow_execution_initiated_event_attributes",
+                "StartChildWorkflowExecutionInitiated",
+                event_id,
+            )?
+            let turn_index = command_turn_from_attrs(
+                state,
+                attributes,
+                "StartChildWorkflowExecutionInitiated",
+                event_id,
+            )?
+            let child_workflow_id = str_or_empty(attributes, "workflowId", "workflow_id")?
+            let child_workflow_type = parse_named_object(attributes, "workflowType", "workflow_type")?
+            let task_queue = parse_named_object(attributes, "taskQueue", "task_queue")?
+            state.next_child_seq += 1
+            let seq = state.next_child_seq
+            state.child_seq_by_event_id.insert(event_id, seq)
+            state.turns[turn_index].expected_commands.push(
+                temporal.activation.WorkflowCommand.StartChildWorkflowExecution {
+                    seq,
+                    workflow_id: move child_workflow_id,
+                    workflow_type: move child_workflow_type,
+                    task_queue: move task_queue,
+                },
+            )
+        },
+        .StartChildWorkflowExecutionFailed => {
+            let attributes = require_attrs(
+                event_cursor,
+                "startChildWorkflowExecutionFailedEventAttributes",
+                "start_child_workflow_execution_failed_event_attributes",
+                "StartChildWorkflowExecutionFailed",
+                event_id,
+            )?
+            require_no_started_workflow_task(state, "StartChildWorkflowExecutionFailed", event_id)?
+            let (_, seq) = lookup_event_seq(
+                attributes,
+                "initiatedEventId",
+                "initiated_event_id",
+                state.child_seq_by_event_id,
+                "StartChildWorkflowExecutionFailed",
+            )?
+            let wf_id = str_or_empty(attributes, "workflowId", "workflow_id")?
+            let wf_type = parse_named_object(attributes, "workflowType", "workflow_type")?
+            state.pending_jobs.push(
+                temporal.activation.ActivationJob.ResolveChildWorkflowExecutionStart {
+                    seq,
+                    status: .Failed {
+                        workflow_id: move wf_id,
+                        workflow_type: move wf_type,
+                        cause: .WorkflowAlreadyExists,
+                    },
+                },
+            )
+        },
+        .ChildWorkflowExecutionStarted => {
+            let attributes = require_attrs(
+                event_cursor,
+                "childWorkflowExecutionStartedEventAttributes",
+                "child_workflow_execution_started_event_attributes",
+                "ChildWorkflowExecutionStarted",
+                event_id,
+            )?
+            require_no_started_workflow_task(state, "ChildWorkflowExecutionStarted", event_id)?
+            let (_, seq) = lookup_event_seq(
+                attributes,
+                "initiatedEventId",
+                "initiated_event_id",
+                state.child_seq_by_event_id,
+                "ChildWorkflowExecutionStarted",
+            )?
+            let child_run_id = match opt_field_alt(attributes, "workflowExecution", "workflow_execution")? {
+                .Some(exec_cursor) => str_or_empty(exec_cursor, "runId", "run_id")?,
+                .None => "",
+            }
+            state.pending_jobs.push(
+                temporal.activation.ActivationJob.ResolveChildWorkflowExecutionStart {
+                    seq,
+                    status: .Succeeded { run_id: move child_run_id },
+                },
+            )
+        },
+        .ChildWorkflowExecutionCompleted => {
+            let attributes = require_attrs(
+                event_cursor,
+                "childWorkflowExecutionCompletedEventAttributes",
+                "child_workflow_execution_completed_event_attributes",
+                "ChildWorkflowExecutionCompleted",
+                event_id,
+            )?
+            require_no_started_workflow_task(state, "ChildWorkflowExecutionCompleted", event_id)?
+            let (_, seq) = lookup_event_seq(
+                attributes,
+                "initiatedEventId",
+                "initiated_event_id",
+                state.child_seq_by_event_id,
+                "ChildWorkflowExecutionCompleted",
+            )?
+            let result_payload = match opt_field(attributes, "result")? {
+                .Some(result_cursor) => {
+                    let payloads = parse_payloads(result_cursor)?
+                    match payloads.get_cloned(0) {
+                        .Some(p) => move p,
+                        .None => temporal.Payload.null(),
+                    }
+                },
+                .None => temporal.Payload.null(),
+            }
+            state.pending_jobs.push(
+                temporal.activation.ActivationJob.ResolveChildWorkflowExecution {
+                    seq,
+                    result: .Completed { result: move result_payload },
+                },
+            )
+        },
+        .ChildWorkflowExecutionFailed => {
+            let attributes = require_attrs(
+                event_cursor,
+                "childWorkflowExecutionFailedEventAttributes",
+                "child_workflow_execution_failed_event_attributes",
+                "ChildWorkflowExecutionFailed",
+                event_id,
+            )?
+            require_no_started_workflow_task(state, "ChildWorkflowExecutionFailed", event_id)?
+            let (_, seq) = lookup_event_seq(
+                attributes,
+                "initiatedEventId",
+                "initiated_event_id",
+                state.child_seq_by_event_id,
+                "ChildWorkflowExecutionFailed",
+            )?
+            let failure = match opt_field(attributes, "failure")? {
+                .Some(failure_cursor) => parse_failure(failure_cursor, 0)?,
+                .None => temporal.Failure.application("Child workflow failed", "ChildWorkflowFailed"),
+            }
+            state.pending_jobs.push(
+                temporal.activation.ActivationJob.ResolveChildWorkflowExecution {
+                    seq,
+                    result: .Failed { failure: move failure },
+                },
+            )
+        },
+        .ChildWorkflowExecutionCanceled => {
+            let attributes = require_attrs(
+                event_cursor,
+                "childWorkflowExecutionCanceledEventAttributes",
+                "child_workflow_execution_canceled_event_attributes",
+                "ChildWorkflowExecutionCanceled",
+                event_id,
+            )?
+            require_no_started_workflow_task(state, "ChildWorkflowExecutionCanceled", event_id)?
+            let (_, seq) = lookup_event_seq(
+                attributes,
+                "initiatedEventId",
+                "initiated_event_id",
+                state.child_seq_by_event_id,
+                "ChildWorkflowExecutionCanceled",
+            )?
+            state.pending_jobs.push(
+                temporal.activation.ActivationJob.ResolveChildWorkflowExecution {
+                    seq,
+                    result: .Cancelled { failure: temporal.Failure.canceled("Child workflow canceled") },
+                },
+            )
+        },
+        .ChildWorkflowExecutionTimedOut | .ChildWorkflowExecutionTerminated => {
+            let (camel_k, snake_k, label) = if event_type == .ChildWorkflowExecutionTimedOut {
+                (
+                    "childWorkflowExecutionTimedOutEventAttributes",
+                    "child_workflow_execution_timed_out_event_attributes",
+                    "ChildWorkflowExecutionTimedOut",
+                )
+            } else {
+                (
+                    "childWorkflowExecutionTerminatedEventAttributes",
+                    "child_workflow_execution_terminated_event_attributes",
+                    "ChildWorkflowExecutionTerminated",
+                )
+            }
+            let attributes = require_attrs(event_cursor, camel_k, snake_k, label, event_id)?
+            require_no_started_workflow_task(state, label, event_id)?
+            let (_, seq) = lookup_event_seq(
+                attributes,
+                "initiatedEventId",
+                "initiated_event_id",
+                state.child_seq_by_event_id,
+                label,
+            )?
+            state.pending_jobs.push(
+                temporal.activation.ActivationJob.ResolveChildWorkflowExecution {
+                    seq,
+                    result: .Failed {
+                        failure: temporal.Failure.application(label, label),
+                    },
+                },
+            )
+        },
+        _ => {},
+    }
+}
+
+/// Parse a Temporal History Protobuf JSON document (`{ "events": [...] }`) into
+/// workflow metadata, ordered `WorkflowActivation` turns, and expected `WorkflowCommand` lists.
+pub fn parse_history_json(json: str) -> TranslatedHistory fails { temporal.workflow.TaskFailure } {
+    let stream = std.json.Cursor.new(json)
+    let first_doc = try { stream.next_doc()? } catch {
+        std.json.Bad { .. } => fail codec_error("malformed Temporal history JSON"),
+    }
+    let .Some(root) = first_doc else {
+        fail codec_error("empty Temporal history JSON document")
+    }
+    let trailing_doc = try { stream.next_doc()? } catch {
+        std.json.Bad { .. } => fail codec_error("malformed trailing data in Temporal history JSON"),
+    }
+    if trailing_doc is .Some(_) {
+        fail codec_error("unexpected trailing JSON document after history root object")
+    }
+    let .Some(events_cursor) = opt_field(root, "events")? else {
+        fail invalid_state("history JSON missing 'events' array")
+    }
+
+    let state = new_translation_state()
+    precollect_claimed_local_activity_seqs(events_cursor, mut state.claimed_local_activity_seqs)
+    let events_iter = events_cursor
+    let event_index: u64 = 0
+    let prev_event_id: i64 = 0
+    loop {
+        let .Some(event_cursor) = next_array_elem(mut events_iter, "History.events")? else {
+            break
+        }
+
+        let raw_event_id = i64_or_zero(event_cursor, "eventId", "event_id")?
+        if raw_event_id < 0 {
+            fail invalid_state("negative eventId $raw_event_id")
+        }
+        let event_id: i64 = if raw_event_id > 0 { raw_event_id } else { (event_index + 1).to_i64() }
+        if event_id <= prev_event_id {
+            fail invalid_state(
+                "non-monotonic or duplicate eventId $event_id after previous eventId $prev_event_id",
+            )
+        }
+        prev_event_id = event_id
+
+        let event_time_ms = parse_event_time_ms(event_cursor)?
+        let worker_may_ignore = bool_or_false(event_cursor, "workerMayIgnore", "worker_may_ignore")?
+        let event_type = parse_event_type(event_cursor, worker_may_ignore)?
+
+        if state.workflow_closed {
+            fail invalid_state(
+                "unexpected history event at eventId $event_id after terminal workflow execution event",
+            )
+        }
+        if event_index == 0 && event_type != .WorkflowExecutionStarted {
+            fail invalid_state("history must start with WorkflowExecutionStarted event")
+        }
+        if event_index > 0 && event_type == .WorkflowExecutionStarted {
+            fail invalid_state("duplicate WorkflowExecutionStarted event at eventId $event_id")
+        }
+
+        match event_type {
+            .WorkflowExecutionStarted => handle_workflow_execution_started(
+                mut state,
+                event_cursor,
+                event_id,
+            )?,
+            .WorkflowTaskScheduled
+            | .WorkflowTaskStarted
+            | .WorkflowTaskCompleted
+            | .WorkflowTaskTimedOut
+            | .WorkflowTaskFailed => handle_workflow_task_event(
+                mut state,
+                event_type,
+                event_cursor,
+                event_id,
+                event_time_ms,
+            )?,
+            .TimerStarted | .TimerFired | .TimerCanceled => handle_timer_event(
+                mut state,
+                event_type,
+                event_cursor,
+                event_id,
+            )?,
+            .ActivityTaskScheduled
+            | .ActivityTaskStarted
+            | .ActivityTaskCompleted
+            | .ActivityTaskFailed
+            | .ActivityTaskTimedOut
+            | .ActivityTaskCancelRequested
+            | .ActivityTaskCanceled => handle_activity_event(
+                mut state,
+                event_type,
+                event_cursor,
+                event_id,
+            )?,
+            .WorkflowExecutionSignaled
+            | .WorkflowExecutionCancelRequested
+            | .MarkerRecorded => handle_signal_cancel_marker_event(
+                mut state,
+                event_type,
+                event_cursor,
+                event_id,
+            )?,
+            .WorkflowExecutionUpdateAdmitted
+            | .WorkflowExecutionUpdateAccepted
+            | .WorkflowExecutionUpdateRejected
+            | .WorkflowExecutionUpdateCompleted => handle_update_event(
+                mut state,
+                event_type,
+                event_cursor,
+                event_id,
+            )?,
+            .StartChildWorkflowExecutionInitiated
+            | .StartChildWorkflowExecutionFailed
+            | .ChildWorkflowExecutionStarted
+            | .ChildWorkflowExecutionCompleted
+            | .ChildWorkflowExecutionFailed
+            | .ChildWorkflowExecutionCanceled
+            | .ChildWorkflowExecutionTimedOut
+            | .ChildWorkflowExecutionTerminated => handle_child_workflow_event(
+                mut state,
+                event_type,
+                event_cursor,
+                event_id,
+            )?,
+            .NexusOperationScheduled
+            | .NexusOperationStarted
+            | .NexusOperationCompleted
+            | .NexusOperationFailed
+            | .NexusOperationCanceled
+            | .NexusOperationTimedOut
+            | .NexusOperationCancelRequested
+            | .NexusOperationCancelRequestCompleted
+            | .NexusOperationCancelRequestFailed => handle_nexus_event(
+                mut state,
+                event_type,
+                event_cursor,
+                event_id,
+            )?,
+            .WorkflowExecutionCompleted
+            | .WorkflowExecutionFailed
+            | .WorkflowExecutionCanceled
+            | .WorkflowExecutionTimedOut
+            | .WorkflowExecutionTerminated
+            | .WorkflowExecutionContinuedAsNew => handle_workflow_terminal_event(
+                mut state,
+                event_type,
+                event_cursor,
+                event_id,
+            )?,
+            .Ignored => {},
+        }
+
+        event_index += 1
+    }
+
+    if event_index == 0 {
+        fail invalid_state("history JSON 'events' array is empty")
+    }
+
+    flush_open_workflow_task_and_sort(mut state)
+
+    TranslatedHistory {
+        workflow_id: move state.workflow_id,
+        run_id: move state.run_id,
+        workflow_type: move state.workflow_type,
+        turns: move state.turns,
+    }
+}
+
+/// Translate a Temporal History Protobuf JSON document directly into its ordered
+/// `WorkflowActivation` sequence matching `parse_history_json(json).turns`.
+pub fn history_json_to_activations(
+    json: str,
+) -> Vec<temporal.activation.WorkflowActivation> fails { temporal.workflow.TaskFailure } {
+    let translated = parse_history_json(json)?
+    let activations: Vec<temporal.activation.WorkflowActivation> = Vec.with_capacity(translated.turns.len())
+    translated.turns.drain_with { move turn =>
+        activations.push(move turn.activation)
+    }
+    move activations
+}

@@ -1,0 +1,624 @@
+/// Workflow execution lifecycle and visibility operations on `temporal.Client` and
+/// `WorkflowHandle`: start, execute, result, describe, history, list, count, cancel, terminate.
+namespace temporal
+
+// ============================================================================
+// Existing Handle & Start / Execute Workflow
+// ============================================================================
+
+/// Construct a droppable `WorkflowHandle` targeting an existing workflow execution
+/// without making any RPC.
+pub fn Client.get_workflow_handle(
+    client: Client,
+    workflow_id: str,
+    run_id: str = "",
+    first_execution_run_id: str = "",
+) -> WorkflowHandle fails { ClientError } {
+    if workflow_id.is_empty() {
+        fail ClientError.InvalidConfig { detail: "workflow_id must not be empty" }
+    }
+    make_workflow_handle(WorkflowHandleTarget {
+        namespace_name: client.namespace_name.clone(),
+        workflow_id: workflow_id.clone(),
+        run_id: run_id.clone(),
+        first_execution_run_id: first_execution_run_id.clone(),
+        workflow_type: "",
+    })
+}
+
+priv fn start_workflow_with_payloads(
+    client: Client,
+    workflow_type: str,
+    options: StartWorkflowOptions,
+    move input: Vec<Payload>,
+    move memo: Map<str, Payload>,
+    move user_metadata: Option<temporal.workflow.UserMetadata>,
+) -> WorkflowHandle needs { Core } fails { ClientError } {
+    let snapshot = read_state_snapshot(client.state)
+    let request_id = resolve_request_id(options.request_id)
+    let request = build_start_workflow_request(
+        client.namespace_name,
+        snapshot.identity,
+        workflow_type,
+        options,
+        move input,
+        move memo,
+        move user_metadata,
+        request_id,
+    )
+    let request_bytes = temporal.proto.encode_start_workflow_execution_request(request)
+    let response_bytes = invoke_state_rpc(
+        client.state,
+        .Workflow,
+        "StartWorkflowExecution",
+        move request_bytes,
+        options.rpc_options,
+        options.workflow_id,
+        "",
+        true,
+    )?
+    let response = try {
+        temporal.proto.decode_start_workflow_execution_response(response_bytes.view_of())?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    make_started_workflow_handle(
+        client,
+        workflow_type,
+        WorkflowExecution {
+            workflow_id: options.workflow_id.clone(),
+            run_id: move response.run_id,
+        },
+        response.first_execution_run_id,
+    )
+}
+
+priv fn start_workflow_values_unintercepted(
+    client: Client,
+    workflow_type: str,
+    move input_values: Vec<PayloadValue>,
+    options: StartWorkflowOptions,
+) -> WorkflowHandle needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log } fails { ClientError } {
+    validate_start_options(workflow_type, options)?
+    let snapshot = read_state_snapshot(client.state)
+    let context = workflow_serialization_context(
+        client.namespace_name,
+        options.workflow_id,
+        workflow_type,
+    )
+    let encoded_args = encode_data_for_client<Arguments>(
+        snapshot.data_converter,
+        context,
+        Arguments.from_values(move input_values),
+    )?
+    let encoded_memo = encode_memo_map(snapshot.data_converter, context, options.memo)?
+    let encoded_user_metadata = encode_client_user_metadata(
+        snapshot.data_converter,
+        context,
+        options.static_summary,
+        options.static_details,
+    )?
+    start_workflow_with_payloads(
+        client,
+        workflow_type,
+        options,
+        move encoded_args,
+        move encoded_memo,
+        move encoded_user_metadata,
+    )?
+}
+
+/// Start a workflow execution using a generated `.target()`, a typed `WorkflowRef<Req, Resp>`,
+/// or a dynamic workflow type name (`str`), encoding `input` through the target and
+/// `DataConverter`. Returns `TypedWorkflowHandle<Resp>` for typed/coded targets and
+/// `WorkflowHandle` for dynamic `str` targets.
+pub fn Client.start_workflow<Req, Handle, T: WorkflowStartHandleTarget<Req, Handle>>(
+    client: Client,
+    workflow: T,
+    input: Req,
+    options: StartWorkflowOptions,
+) -> Handle
+    needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log, ClientInterceptor }
+    fails { ClientError }
+{
+    let workflow_type = WorkflowStartHandleTarget.workflow_type<T>(workflow)
+    let input_values = try {
+        WorkflowStartHandleTarget.encode_input<T>(workflow, input)?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    let handle = start_workflow_values(client, workflow_type, move input_values, options)?
+    WorkflowStartHandleTarget.wrap_handle<T>(workflow, move handle)
+}
+
+/// Start a workflow execution and wait for its typed result, encoding `input` and
+/// decoding `Resp` through the workflow target and `DataConverter`.
+pub fn Client.execute_workflow<Req, Resp, T: WorkflowTarget<Req, Resp>>(
+    client: Client,
+    workflow: T,
+    input: Req,
+    options: StartWorkflowOptions,
+    rpc_options: RpcOptions = RpcOptions.default(),
+    follow_runs: bool = true,
+) -> Resp needs { ClientEffects } fails { Failure, ClientError } {
+    validate_rpc_options(rpc_options)?
+    let workflow_type = WorkflowTarget.workflow_type<T>(workflow)
+    let input_values = try {
+        WorkflowTarget.encode_input<T>(workflow, input)?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    let handle = start_workflow_values(client, workflow_type, move input_values, options)?
+    let (converter, context, payloads) = get_decoded_payloads(handle, client, follow_runs, rpc_options)?
+    decode_target_result_for_client<Req, Resp, T>(converter, context, workflow, move payloads)?
+}
+
+// ============================================================================
+// Workflow Result (`WorkflowHandle.result`)
+// ============================================================================
+
+priv fn poll_workflow_close_outcome(
+    handle: WorkflowHandle,
+    client: Client,
+    follow_runs: bool,
+    rpc_options: RpcOptions,
+) -> RawCloseOutcome needs { Core } fails { ClientError } {
+    let current_run_id = handle.run_id.clone()
+    let next_page_token: Vec<u8> = []
+    loop {
+        let request = temporal.proto.GetWorkflowExecutionHistoryRequest {
+            namespace_name: handle.namespace_name.clone(),
+            execution: .Some(WorkflowExecution {
+                workflow_id: handle.workflow_id.clone(),
+                run_id: current_run_id.clone(),
+            }),
+            maximum_page_size: 0,
+            next_page_token: next_page_token.clone(),
+            wait_new_event: true,
+            history_event_filter_type: .CloseEvent,
+            skip_archival: false,
+        }
+        let request_bytes = temporal.proto.encode_get_workflow_execution_history_request(request)
+        let response_bytes = invoke_state_rpc(
+            client.state,
+            .Workflow,
+            "GetWorkflowExecutionHistory",
+            move request_bytes,
+            rpc_options,
+            handle.workflow_id,
+            current_run_id,
+            false,
+        )?
+        let response = try {
+            temporal.proto.decode_get_workflow_execution_history_response(
+                response_bytes.view_of(),
+            )?
+        } catch {
+            err => fail map_payload_error(move err),
+        }
+        let page_was_empty = response.history.is_empty()
+        let followed_next_run = for event in move response.history {
+            match move event.attributes {
+                .WorkflowExecutionCompleted { result, new_execution_run_id, .. } => {
+                    if follow_runs && !new_execution_run_id.is_empty() {
+                        current_run_id = move new_execution_run_id
+                        next_page_token = []
+                        break true
+                    }
+                    return .Completed { payloads: move result }
+                }
+                .WorkflowExecutionFailed { failure, new_execution_run_id, .. } => {
+                    if follow_runs && !new_execution_run_id.is_empty() {
+                        current_run_id = move new_execution_run_id
+                        next_page_token = []
+                        break true
+                    }
+                    let wire_failure = match move failure {
+                        .Some(inner) => move inner,
+                        .None => Failure.application(
+                            "workflow execution failed",
+                            "WorkflowExecutionFailed",
+                        ),
+                    }
+                    return .Failed { failure: move wire_failure }
+                }
+                .WorkflowExecutionCanceled { details, .. } => {
+                    let canceled = Failure.canceled("workflow execution canceled")
+                        .with_details(move details)
+                    return .Failed { failure: move canceled }
+                }
+                .WorkflowExecutionTerminated { reason, .. } => {
+                    let message = if reason.is_empty() {
+                        "workflow execution terminated"
+                    } else {
+                        move reason
+                    }
+                    return .Failed { failure: Failure.terminated(message) }
+                }
+                .WorkflowExecutionTimedOut { new_execution_run_id, .. } => {
+                    if follow_runs && !new_execution_run_id.is_empty() {
+                        current_run_id = move new_execution_run_id
+                        next_page_token = []
+                        break true
+                    }
+                    return .Failed {
+                        failure: Failure.timeout(
+                            "workflow execution timed out",
+                            .StartToClose,
+                        ),
+                    }
+                }
+                .WorkflowExecutionContinuedAsNew { new_execution_run_id, .. } => {
+                    if !follow_runs {
+                        fail ClientError.ContinuedAsNew {
+                            new_execution_run_id: move new_execution_run_id,
+                        }
+                    }
+                    if new_execution_run_id.is_empty() {
+                        fail ClientError.UnexpectedResponse {
+                            rpc: "GetWorkflowExecutionHistory",
+                            detail: "continue-as-new event missing new_execution_run_id",
+                        }
+                    }
+                    current_run_id = move new_execution_run_id
+                    next_page_token = []
+                    break true
+                }
+                .Other => {}
+            }
+        } else {
+            false
+        }
+        if followed_next_run {
+            continue
+        }
+        if response.next_page_token.is_empty() {
+            if page_was_empty {
+                next_page_token = []
+                continue
+            }
+            fail ClientError.UnexpectedResponse {
+                rpc: "GetWorkflowExecutionHistory",
+                detail: "history ended without a workflow close event",
+            }
+        }
+        next_page_token = move response.next_page_token
+    }
+}
+
+priv fn get_decoded_payloads(
+    handle: WorkflowHandle,
+    client: Client,
+    follow_runs: bool,
+    rpc_options: RpcOptions,
+) -> (DataConverter, SerializationContext, Vec<Payload>) needs { Core, PayloadCodec, FailureConverter, ExternalStorageDriver } fails { Failure, ClientError } {
+    let outcome = poll_workflow_close_outcome(handle, client, follow_runs, rpc_options)?
+    unwrap_decoded_close_outcome(
+        client.state,
+        handle.namespace_name,
+        handle.workflow_id,
+        handle.workflow_type,
+        move outcome,
+    )?
+}
+
+/// Long-poll for the workflow's close event and decode its typed `Data` result via
+/// `DataConverter`.
+pub fn WorkflowHandle.result<Resp: Data>(
+    handle: WorkflowHandle,
+    client: Client,
+    rpc_options: RpcOptions = RpcOptions.default(),
+    follow_runs: bool = true,
+) -> Resp needs { Core, PayloadConverter, PayloadCodec, FailureConverter, ExternalStorageDriver } fails { Failure, ClientError } {
+    let (converter, context, payloads) = get_decoded_payloads(handle, client, follow_runs, rpc_options)?
+    decode_data_for_client<Resp>(converter, context, move payloads)?
+}
+
+// ============================================================================
+// Describe & History RPCs
+// ============================================================================
+
+/// Fetch execution config and visibility info via `DescribeWorkflowExecution`.
+pub fn WorkflowHandle.describe(
+    handle: WorkflowHandle,
+    client: Client,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> WorkflowExecutionDescription needs { Core } fails { ClientError } {
+    let request = temporal.proto.DescribeWorkflowExecutionRequest {
+        namespace_name: handle.namespace_name.clone(),
+        execution: .Some(WorkflowExecution {
+            workflow_id: handle.workflow_id.clone(),
+            run_id: handle.run_id.clone(),
+        }),
+    }
+    let request_bytes = temporal.proto.encode_describe_workflow_execution_request(request)
+    let response_bytes = invoke_state_rpc(
+        client.state,
+        .Workflow,
+        "DescribeWorkflowExecution",
+        move request_bytes,
+        rpc_options,
+        handle.workflow_id,
+        handle.run_id,
+        false,
+    )?
+    try {
+        temporal.proto.decode_describe_workflow_execution_response(response_bytes.view_of())?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+}
+
+/// Fetch a single page of workflow execution history via `GetWorkflowExecutionHistory`.
+pub fn WorkflowHandle.fetch_history_page(
+    handle: WorkflowHandle,
+    client: Client,
+    options: FetchHistoryOptions = FetchHistoryOptions.default(),
+) -> HistoryPage needs { Core } fails { ClientError } {
+    if options.maximum_page_size < 0 {
+        fail ClientError.InvalidConfig { detail: "maximum_page_size must be >= 0" }
+    }
+    let request = temporal.proto.GetWorkflowExecutionHistoryRequest {
+        namespace_name: handle.namespace_name.clone(),
+        execution: .Some(WorkflowExecution {
+            workflow_id: handle.workflow_id.clone(),
+            run_id: handle.run_id.clone(),
+        }),
+        maximum_page_size: options.maximum_page_size,
+        next_page_token: options.next_page_token.clone(),
+        wait_new_event: options.wait_new_event,
+        history_event_filter_type: options.filter_type,
+        skip_archival: options.skip_archival,
+    }
+    let request_bytes = temporal.proto.encode_get_workflow_execution_history_request(request)
+    let response_bytes = invoke_state_rpc(
+        client.state,
+        .Workflow,
+        "GetWorkflowExecutionHistory",
+        move request_bytes,
+        options.rpc_options,
+        handle.workflow_id,
+        handle.run_id,
+        false,
+    )?
+    let response = try {
+        temporal.proto.decode_get_workflow_execution_history_response(response_bytes.view_of())?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    HistoryPage {
+        events: move response.history,
+        next_page_token: move response.next_page_token,
+        archived: response.archived,
+    }
+}
+
+/// Fetch all workflow history events (`AllEvent`) by paginating until `next_page_token` is empty.
+pub fn WorkflowHandle.fetch_history(
+    handle: WorkflowHandle,
+    client: Client,
+    maximum_page_size: i32 = 0,
+    skip_archival: bool = false,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Vec<BinaryHistoryEvent> needs { Core } fails { ClientError } {
+    let all_events: Vec<BinaryHistoryEvent> = []
+    let next_page_token: Vec<u8> = []
+    loop {
+        let page = handle.fetch_history_page(
+            client,
+            FetchHistoryOptions {
+                maximum_page_size,
+                next_page_token: move next_page_token,
+                wait_new_event: false,
+                filter_type: .AllEvent,
+                skip_archival,
+                rpc_options: rpc_options.clone(),
+            },
+        )?
+        for event in move page.events {
+            all_events.push(move event)
+        }
+        if page.next_page_token.is_empty() {
+            return move all_events
+        }
+        next_page_token = move page.next_page_token
+    }
+}
+
+// ============================================================================
+// List & Count Workflows
+// ============================================================================
+
+/// List a single page of workflow executions matching a visibility query.
+pub fn Client.list_workflows_page(
+    client: Client,
+    options: ListWorkflowsOptions = ListWorkflowsOptions.default(),
+) -> WorkflowListPage needs { Core } fails { ClientError } {
+    if options.page_size < 0 {
+        fail ClientError.InvalidConfig { detail: "page_size must be >= 0" }
+    }
+    let request = temporal.proto.ListWorkflowExecutionsRequest {
+        namespace_name: client.namespace_name.clone(),
+        page_size: options.page_size,
+        next_page_token: options.next_page_token.clone(),
+        query: options.query.clone(),
+    }
+    let request_bytes = temporal.proto.encode_list_workflow_executions_request(request)
+    let response_bytes = invoke_state_rpc(
+        client.state,
+        .Workflow,
+        "ListWorkflowExecutions",
+        move request_bytes,
+        options.rpc_options,
+        "",
+        "",
+        false,
+    )?
+    let response = try {
+        temporal.proto.decode_list_workflow_executions_response(response_bytes.view_of())?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    WorkflowListPage {
+        executions: move response.executions,
+        next_page_token: move response.next_page_token,
+    }
+}
+
+/// List all workflow executions matching `query` by paginating across `next_page_token`.
+pub fn Client.list_workflows(
+    client: Client,
+    query: str = "",
+    page_size: i32 = 0,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Vec<WorkflowExecutionInfo> needs { Core } fails { ClientError } {
+    let all_executions: Vec<WorkflowExecutionInfo> = []
+    let next_page_token: Vec<u8> = []
+    loop {
+        let page = client.list_workflows_page(ListWorkflowsOptions {
+            query: query.clone(),
+            page_size,
+            next_page_token: move next_page_token,
+            rpc_options: rpc_options.clone(),
+        })?
+        for execution in move page.executions {
+            all_executions.push(move execution)
+        }
+        if page.next_page_token.is_empty() {
+            return move all_executions
+        }
+        next_page_token = move page.next_page_token
+    }
+}
+
+/// Count workflow executions matching `query` (including optional `GROUP BY` aggregation groups).
+pub fn Client.count_workflows(
+    client: Client,
+    query: str = "",
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> WorkflowExecutionCount needs { Core } fails { ClientError } {
+    let request = temporal.proto.CountWorkflowExecutionsRequest {
+        namespace_name: client.namespace_name.clone(),
+        query: query.clone(),
+    }
+    let request_bytes = temporal.proto.encode_count_workflow_executions_request(request)
+    let response_bytes = invoke_state_rpc(
+        client.state,
+        .Workflow,
+        "CountWorkflowExecutions",
+        move request_bytes,
+        rpc_options,
+        "",
+        "",
+        false,
+    )?
+    try {
+        temporal.proto.decode_count_workflow_executions_response(response_bytes.view_of())?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+}
+
+// ============================================================================
+// Cancel & Terminate
+// ============================================================================
+
+priv fn cancel_workflow_unintercepted(
+    handle: WorkflowHandle,
+    client: Client,
+    reason: str,
+    request_id: str,
+    rpc_options: RpcOptions,
+) needs { Core } fails { ClientError } {
+    let snapshot = read_state_snapshot(client.state)
+    let request = temporal.proto.RequestCancelWorkflowExecutionRequest {
+        namespace_name: handle.namespace_name.clone(),
+        workflow_execution: .Some(WorkflowExecution {
+            workflow_id: handle.workflow_id.clone(),
+            run_id: handle.run_id.clone(),
+        }),
+        identity: snapshot.identity,
+        request_id: resolve_request_id(request_id),
+        first_execution_run_id: handle.first_execution_run_id.clone(),
+        reason: reason.clone(),
+    }
+    let request_bytes = temporal.proto.encode_request_cancel_workflow_execution_request(request)
+    let _ = invoke_state_rpc(
+        client.state,
+        .Workflow,
+        "RequestCancelWorkflowExecution",
+        move request_bytes,
+        rpc_options,
+        handle.workflow_id,
+        handle.run_id,
+        false,
+    )?
+}
+
+/// Request cooperative cancellation of this workflow execution.
+pub fn WorkflowHandle.cancel(
+    handle: WorkflowHandle,
+    client: Client,
+    reason: str = "",
+    request_id: str = "",
+    rpc_options: RpcOptions = RpcOptions.default(),
+) needs { Core, ClientInterceptor } fails { ClientError } {
+    cancel_workflow_data(handle, client, reason, request_id, rpc_options)?
+}
+
+priv fn terminate_workflow_unintercepted(
+    handle: WorkflowHandle,
+    client: Client,
+    reason: str,
+    options: TerminateWorkflowOptions,
+) needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log } fails { ClientError } {
+    validate_rpc_options(options.rpc_options)?
+    let snapshot = read_state_snapshot(client.state)
+    let encoded_details: Vec<Payload> = if options.details.is_empty() {
+        []
+    } else {
+        let context = workflow_serialization_context(
+            handle.namespace_name,
+            handle.workflow_id,
+            handle.workflow_type,
+        )
+        encode_data_for_client<Arguments>(
+            snapshot.data_converter,
+            context,
+            Arguments.from_values(options.details.clone()),
+        )?
+    }
+    let request = temporal.proto.TerminateWorkflowExecutionRequest {
+        namespace_name: handle.namespace_name.clone(),
+        workflow_execution: .Some(WorkflowExecution {
+            workflow_id: handle.workflow_id.clone(),
+            run_id: handle.run_id.clone(),
+        }),
+        reason: reason.clone(),
+        details: move encoded_details,
+        identity: snapshot.identity,
+        first_execution_run_id: handle.first_execution_run_id.clone(),
+    }
+    let request_bytes = temporal.proto.encode_terminate_workflow_execution_request(request)
+    let _ = invoke_state_rpc(
+        client.state,
+        .Workflow,
+        "TerminateWorkflowExecution",
+        move request_bytes,
+        options.rpc_options,
+        handle.workflow_id,
+        handle.run_id,
+        false,
+    )?
+}
+
+/// Forcefully terminate this workflow execution, encoding any `options.details` through
+/// `DataConverter`.
+pub fn WorkflowHandle.terminate(
+    handle: WorkflowHandle,
+    client: Client,
+    reason: str = "",
+    options: TerminateWorkflowOptions = TerminateWorkflowOptions.default(),
+) needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log, ClientInterceptor } fails { ClientError } {
+    terminate_workflow_data(handle, client, reason, options)?
+}

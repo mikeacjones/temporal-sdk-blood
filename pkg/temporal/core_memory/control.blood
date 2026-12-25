@@ -1,0 +1,715 @@
+/// Deterministic pure-Blood (`caps: []`) in-memory implementation of `temporal.Core`.
+///
+/// Provides `MemoryCoreControl` for scripting RPC outcomes, enqueuing worker
+/// activations/activity tasks, injecting failures, and inspecting recorded calls
+/// and handle reference counts, together with `Core.Memory` and `Core.MemoryDefault`.
+namespace temporal
+
+/// Snapshot of external and internal reference counts for an allocated core resource.
+@derive(Copy, Eq, Show)
+pub struct HandleRefCounts {
+    pub external_refs: u64
+    pub internal_refs: u64
+}
+
+/// Recorded raw protobuf RPC invocation observed by `Core.Memory`.
+@derive(Eq, Show)
+pub struct RecordedRpcCall {
+    pub client_id: u64
+    pub service: RpcService
+    pub rpc: str
+    pub request_bytes: Vec<u8>
+    pub headers: Map<str, str>
+    pub binary_headers: Map<str, Vec<u8>>
+    pub retry: bool
+    pub timeout_ms: Option<u64>
+}
+
+/// Scripted outcome for an RPC call matched by `(service, rpc)`.
+@derive(Eq, Show)
+priv enum ScriptedRpcOutcome {
+    Response { bytes: Vec<u8> },
+    Error { error: CoreError },
+}
+
+priv struct RuntimeEntry {
+    config: RuntimeConfig
+    refs: HandleRefCounts
+}
+
+priv struct ClientEntry {
+    runtime_id: u64
+    headers: Map<str, str>
+    binary_headers: Map<str, Vec<u8>>
+    api_key: str
+    plugins: Vec<PluginInfo>
+    refs: HandleRefCounts
+}
+
+priv struct WorkerEntry {
+    client_id: u64
+    config: WorkerConfig
+    external_refs: u64
+    shutting_down: bool
+    workflow_activations: std.VecDeque<Vec<u8>>
+    activity_tasks: std.VecDeque<Vec<u8>>
+    nexus_tasks: std.VecDeque<Vec<u8>>
+    workflow_completions: Vec<Vec<u8>>
+    activity_completions: Vec<Vec<u8>>
+    activity_heartbeats: Vec<Vec<u8>>
+    nexus_completions: Vec<Vec<u8>>
+    eviction_requests: Vec<str>
+}
+
+@derive(Copy)
+priv struct EphemeralServerEntry {
+    runtime_id: u64
+    external_refs: u64
+}
+
+/// Opaque shared state backing `Core.Memory` / `Core.MemoryShared` / `Core.MemoryDefault`.
+pub struct MemoryCoreState {
+    next_id: u64
+    next_ephemeral_port: u16
+    runtimes: Map<u64, RuntimeEntry>
+    clients: Map<u64, ClientEntry>
+    workers: Map<u64, WorkerEntry>
+    ephemeral_servers: Map<u64, EphemeralServerEntry>
+    scripted_rpcs: Map<str, std.VecDeque<ScriptedRpcOutcome>>
+    rpc_calls: Vec<RecordedRpcCall>
+    next_runtime_init_failure: Option<str>
+    next_client_connect_failure: Option<str>
+    next_worker_validate_failure: Option<CoreError>
+    next_dev_server_start_failure: Option<str>
+    next_test_server_start_failure: Option<str>
+}
+
+priv fn rpc_route_key(service: RpcService, rpc: str) -> str {
+    let prefix = match service {
+        .Workflow => "workflow",
+        .Operator => "operator",
+        .Cloud => "cloud",
+        .Test => "test",
+        .Health => "health",
+    }
+    "${prefix}:${rpc}"
+}
+
+priv fn alloc_handle_id(mut state: MemoryCoreState) -> u64 {
+    let id = state.next_id
+    state.next_id += 1
+    id
+}
+
+priv fn release_runtime_internal_ref(mut state: MemoryCoreState, runtime_id: u64) {
+    let should_remove = false
+    let _ = state.runtimes.modify(runtime_id) { mut entry =>
+        entry.refs.internal_refs -= 1
+        should_remove = entry.refs.external_refs == 0 && entry.refs.internal_refs == 0
+    }
+    if should_remove {
+        let _ = state.runtimes.remove(runtime_id)
+    }
+}
+
+priv fn release_client_internal_ref(mut state: MemoryCoreState, client_id: u64) {
+    let should_remove = false
+    let parent_runtime_id: u64 = 0
+    let _ = state.clients.modify(client_id) { mut entry =>
+        entry.refs.internal_refs -= 1
+        parent_runtime_id = entry.runtime_id
+        should_remove = entry.refs.external_refs == 0 && entry.refs.internal_refs == 0
+    }
+    if should_remove {
+        let _ = state.clients.remove(client_id)
+        release_runtime_internal_ref(mut state, parent_runtime_id)
+    }
+}
+
+/// Shared linear control handle for configuring and inspecting `Core.Memory`.
+pub linear struct MemoryCoreControl {
+    priv state: Shared<Mutex<MemoryCoreState>>
+}
+
+/// Create a fresh deterministic `MemoryCoreControl`.
+pub fn MemoryCoreControl.new() -> MemoryCoreControl {
+    MemoryCoreControl {
+        state: Shared.new_mutex(MemoryCoreState {
+            next_id: 1,
+            next_ephemeral_port: 7233,
+            runtimes: Map.new(),
+            clients: Map.new(),
+            workers: Map.new(),
+            ephemeral_servers: Map.new(),
+            scripted_rpcs: Map.new(),
+            rpc_calls: [],
+            next_runtime_init_failure: .None,
+            next_client_connect_failure: .None,
+            next_worker_validate_failure: .None,
+            next_dev_server_start_failure: .None,
+            next_test_server_start_failure: .None,
+        }),
+    }
+}
+
+/// Share an additional linear reference to the same in-memory core state.
+pub fn MemoryCoreControl.share(control: MemoryCoreControl) -> MemoryCoreControl {
+    MemoryCoreControl {
+        state: control.state.share(),
+    }
+}
+
+/// Share the underlying `Shared<Mutex<MemoryCoreState>>` for thread-safe `Core.MemoryShared`.
+pub fn MemoryCoreControl.share_state(
+    control: MemoryCoreControl,
+) -> Shared<Mutex<MemoryCoreState>> {
+    control.state.share()
+}
+
+/// Wrap an existing `Shared<Mutex<MemoryCoreState>>` as a [[MemoryCoreControl]].
+pub fn MemoryCoreControl.from_state(
+    move state: Shared<Mutex<MemoryCoreState>>,
+) -> MemoryCoreControl {
+    MemoryCoreControl { state: move state }
+}
+
+/// Release a `Shared<Mutex<MemoryCoreState>>` cleanly (free helper for layer `defer`).
+pub fn release_memory_core_state(move state: Shared<Mutex<MemoryCoreState>>) {
+    Shared.release_mutex(move state)
+}
+
+/// Release this linear reference to the in-memory core state.
+pub fn MemoryCoreControl.release(move control: MemoryCoreControl) {
+    let MemoryCoreControl { state } = move control
+    Shared.release_mutex(move state)
+}
+
+priv fn script_rpc_outcome(
+    control: view MemoryCoreControl,
+    service: RpcService,
+    rpc: str,
+    move outcome: ScriptedRpcOutcome,
+) {
+    let pending: Option<ScriptedRpcOutcome> = .Some(move outcome)
+    Shared.with_mutex(control.state) { mut state =>
+        let key = rpc_route_key(service, rpc)
+        let idx = state.scripted_rpcs.ensure(move key, std.VecDeque.new())
+        state.scripted_rpcs.with_value_mut(idx) { mut queue =>
+            if std.mem.replace(mut pending, .None) is .Some(item) {
+                queue.push_back(move item)
+            }
+        }
+    }
+}
+
+/// Enqueue a successful raw protobuf response for the next matching `(service, rpc)` call.
+pub fn MemoryCoreControl.script_rpc_response(
+    control: view MemoryCoreControl,
+    service: RpcService,
+    rpc: str,
+    move response_bytes: Vec<u8>,
+) {
+    script_rpc_outcome(control, service, rpc, ScriptedRpcOutcome.Response { bytes: move response_bytes })
+}
+
+/// Enqueue a `CoreError` failure for the next matching `(service, rpc)` call.
+pub fn MemoryCoreControl.script_rpc_error(
+    control: view MemoryCoreControl,
+    service: RpcService,
+    rpc: str,
+    move error: CoreError,
+) {
+    script_rpc_outcome(control, service, rpc, ScriptedRpcOutcome.Error { error: move error })
+}
+
+@derive(Copy)
+priv enum WorkerQueueKind {
+    Workflow,
+    Activity,
+    Nexus,
+}
+
+priv fn enqueue_worker_bytes(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+    kind: WorkerQueueKind,
+    move payload: Vec<u8>,
+) fails { CoreError } {
+    let pending: Option<Vec<u8>> = .Some(move payload)
+    Shared.with_mutex(control.state) { mut state =>
+        let found = state.workers.modify(worker_id) { mut entry =>
+            if std.mem.replace(mut pending, .None) is .Some(bytes) {
+                match kind {
+                    .Workflow => entry.workflow_activations.push_back(move bytes),
+                    .Activity => entry.activity_tasks.push_back(move bytes),
+                    .Nexus => entry.nexus_tasks.push_back(move bytes),
+                }
+            }
+        }
+        if !found {
+            fail CoreError.InvalidHandle { resource: "worker", id: worker_id }
+        }
+    }
+}
+
+/// Enqueue raw workflow activation bytes for a live worker's next `poll_workflow_activation`.
+pub fn MemoryCoreControl.enqueue_workflow_activation(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+    move activation_bytes: Vec<u8>,
+) fails { CoreError } {
+    enqueue_worker_bytes(control, worker_id, .Workflow, move activation_bytes)?
+}
+
+/// Enqueue raw activity task bytes for a live worker's next `poll_activity_task`.
+pub fn MemoryCoreControl.enqueue_activity_task(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+    move task_bytes: Vec<u8>,
+) fails { CoreError } {
+    enqueue_worker_bytes(control, worker_id, .Activity, move task_bytes)?
+}
+
+/// Enqueue raw Nexus task bytes for a live worker's next `poll_nexus_task`.
+pub fn MemoryCoreControl.enqueue_nexus_task(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+    move task_bytes: Vec<u8>,
+) fails { CoreError } {
+    enqueue_worker_bytes(control, worker_id, .Nexus, move task_bytes)?
+}
+
+/// Inject a one-shot `CoreError.InitFailed` on the next `create_runtime` call.
+pub fn MemoryCoreControl.fail_next_runtime_init(control: view MemoryCoreControl, detail: str) {
+    Shared.with_mutex(control.state) { mut state =>
+        state.next_runtime_init_failure = .Some(detail.clone())
+    }
+}
+
+/// Inject a one-shot `CoreError.ConnectionFailed` on the next valid `connect_client` call.
+pub fn MemoryCoreControl.fail_next_client_connect(control: view MemoryCoreControl, detail: str) {
+    Shared.with_mutex(control.state) { mut state =>
+        state.next_client_connect_failure = .Some(detail.clone())
+    }
+}
+
+/// Inject a one-shot `CoreError` on the next valid `validate_worker` call.
+pub fn MemoryCoreControl.fail_next_worker_validate(
+    control: view MemoryCoreControl,
+    move error: CoreError,
+) {
+    let pending: Option<CoreError> = .Some(move error)
+    Shared.with_mutex(control.state) { mut state =>
+        state.next_worker_validate_failure = std.mem.replace(mut pending, .None)
+    }
+}
+
+/// Inject a one-shot `CoreError.EphemeralServerFailed` on the next valid `start_dev_server` call.
+pub fn MemoryCoreControl.fail_next_dev_server_start(
+    control: view MemoryCoreControl,
+    detail: str,
+) {
+    Shared.with_mutex(control.state) { mut state =>
+        state.next_dev_server_start_failure = .Some(detail.clone())
+    }
+}
+
+/// Inject a one-shot `CoreError.EphemeralServerFailed` on the next valid `start_test_server` call.
+pub fn MemoryCoreControl.fail_next_test_server_start(
+    control: view MemoryCoreControl,
+    detail: str,
+) {
+    Shared.with_mutex(control.state) { mut state =>
+        state.next_test_server_start_failure = .Some(detail.clone())
+    }
+}
+
+/// Return a snapshot of all recorded RPC calls in invocation order.
+pub fn MemoryCoreControl.recorded_rpc_calls(
+    control: view MemoryCoreControl,
+) -> Vec<RecordedRpcCall> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.rpc_calls.clone()
+    }
+}
+
+/// Return the current headers map stored on `client_id`, if allocated.
+pub fn MemoryCoreControl.client_headers(
+    control: view MemoryCoreControl,
+    client_id: u64,
+) -> Option<Map<str, str>> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.clients.get_view(client_id).map { move entry => entry.headers.clone() }
+    }
+}
+
+/// Return the current binary headers map stored on `client_id`, if allocated.
+pub fn MemoryCoreControl.client_binary_headers(
+    control: view MemoryCoreControl,
+    client_id: u64,
+) -> Option<Map<str, Vec<u8>>> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.clients.get_view(client_id).map { move entry => entry.binary_headers.clone() }
+    }
+}
+
+/// Return the current API key stored on `client_id`, if allocated.
+pub fn MemoryCoreControl.client_api_key(
+    control: view MemoryCoreControl,
+    client_id: u64,
+) -> Option<str> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.clients.get_view(client_id).map { move entry => entry.api_key.clone() }
+    }
+}
+
+/// Return the parent client ID currently bound to `worker_id`, if allocated.
+pub fn MemoryCoreControl.worker_client_id(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+) -> Option<u64> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.workers.get_view(worker_id).map { move entry => entry.client_id }
+    }
+}
+
+/// Return whether `initiate_worker_shutdown` has been called on `worker_id`, if allocated.
+pub fn MemoryCoreControl.worker_is_shutting_down(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+) -> Option<bool> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.workers.get_view(worker_id).map { move entry => entry.shutting_down }
+    }
+}
+
+/// Return a snapshot of workflow activation completions recorded on `worker_id`.
+pub fn MemoryCoreControl.workflow_completions(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+) -> Vec<Vec<u8>> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.workers.get_view(worker_id).map { move entry => entry.workflow_completions.clone() } ?? []
+    }
+}
+
+/// Return a snapshot of activity task completions recorded on `worker_id`.
+pub fn MemoryCoreControl.activity_completions(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+) -> Vec<Vec<u8>> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.workers.get_view(worker_id).map { move entry => entry.activity_completions.clone() } ?? []
+    }
+}
+
+/// Return the `RuntimeConfig` stored for `runtime_id`, if allocated.
+pub fn MemoryCoreControl.runtime_config(
+    control: view MemoryCoreControl,
+    runtime_id: u64,
+) -> Option<RuntimeConfig> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.runtimes.get_view(runtime_id).map { move entry => entry.config.clone() }
+    }
+}
+
+/// Return the plugins stored on `client_id`, if allocated.
+pub fn MemoryCoreControl.client_plugins(
+    control: view MemoryCoreControl,
+    client_id: u64,
+) -> Option<Vec<PluginInfo>> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.clients.get_view(client_id).map { move entry => entry.plugins.clone() }
+    }
+}
+
+/// Return the `WorkerConfig` stored for `worker_id`, if allocated.
+pub fn MemoryCoreControl.worker_config(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+) -> Option<WorkerConfig> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.workers.get_view(worker_id).map { move entry => entry.config.clone() }
+    }
+}
+
+/// Return the `PluginInfo` list stored on `worker_id`, if allocated.
+pub fn MemoryCoreControl.worker_plugins(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+) -> Option<Vec<PluginInfo>> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.workers.get_view(worker_id).map { move entry => entry.config.plugins.clone() }
+    }
+}
+
+/// Return the effective [[WorkerTuner]] stored on `worker_id`, if allocated.
+pub fn MemoryCoreControl.worker_tuner(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+) -> Option<WorkerTuner> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.workers.get_view(worker_id).map { move entry =>
+            WorkerConfig.effective_tuner(entry.config)
+        }
+    }
+}
+
+/// Return a snapshot of activity heartbeats recorded on `worker_id`.
+pub fn MemoryCoreControl.activity_heartbeats(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+) -> Vec<Vec<u8>> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.workers.get_view(worker_id).map { move entry => entry.activity_heartbeats.clone() } ?? []
+    }
+}
+
+/// Return a snapshot of workflow run IDs requested for eviction on `worker_id`.
+pub fn MemoryCoreControl.workflow_eviction_requests(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+) -> Vec<str> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.workers.get_view(worker_id).map { move entry => entry.eviction_requests.clone() } ?? []
+    }
+}
+
+/// Return a snapshot of Nexus task completions recorded on `worker_id`.
+pub fn MemoryCoreControl.nexus_completions(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+) -> Vec<Vec<u8>> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.workers.get_view(worker_id).map { move entry => entry.nexus_completions.clone() } ?? []
+    }
+}
+
+/// Return the external and internal reference counts for `runtime_id`, if allocated.
+pub fn MemoryCoreControl.runtime_refs(
+    control: view MemoryCoreControl,
+    runtime_id: u64,
+) -> Option<HandleRefCounts> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.runtimes.get_view(runtime_id).map { move entry => entry.refs }
+    }
+}
+
+/// Return the external and internal reference counts for `client_id`, if allocated.
+pub fn MemoryCoreControl.client_refs(
+    control: view MemoryCoreControl,
+    client_id: u64,
+) -> Option<HandleRefCounts> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.clients.get_view(client_id).map { move entry => entry.refs }
+    }
+}
+
+/// Return the reference counts for `worker_id`, if allocated.
+pub fn MemoryCoreControl.worker_refs(
+    control: view MemoryCoreControl,
+    worker_id: u64,
+) -> Option<HandleRefCounts> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.workers.get_view(worker_id).map { move entry =>
+            HandleRefCounts { external_refs: entry.external_refs, internal_refs: 0 }
+        }
+    }
+}
+
+/// Return the reference counts for `server_id`, if allocated.
+pub fn MemoryCoreControl.ephemeral_server_refs(
+    control: view MemoryCoreControl,
+    server_id: u64,
+) -> Option<HandleRefCounts> {
+    Shared.with_mutex(control.state) { mut state =>
+        state.ephemeral_servers.get_view(server_id).map { move entry =>
+            HandleRefCounts { external_refs: entry.external_refs, internal_refs: 0 }
+        }
+    }
+}
+
+/// Count of currently allocated runtime entries (including parent-retained entries).
+pub fn MemoryCoreControl.allocated_runtime_count(control: view MemoryCoreControl) -> u64 {
+    Shared.with_mutex(control.state) { mut state => state.runtimes.len() }
+}
+
+/// Count of currently allocated client entries (including parent-retained entries).
+pub fn MemoryCoreControl.allocated_client_count(control: view MemoryCoreControl) -> u64 {
+    Shared.with_mutex(control.state) { mut state => state.clients.len() }
+}
+
+/// Count of currently allocated worker entries.
+pub fn MemoryCoreControl.allocated_worker_count(control: view MemoryCoreControl) -> u64 {
+    Shared.with_mutex(control.state) { mut state => state.workers.len() }
+}
+
+/// Count of currently allocated ephemeral server entries.
+pub fn MemoryCoreControl.allocated_ephemeral_server_count(control: view MemoryCoreControl) -> u64 {
+    Shared.with_mutex(control.state) { mut state => state.ephemeral_servers.len() }
+}
+
+
+// ---------------------------------------------------------------------------
+// Runtime & ephemeral-server state transitions
+// ---------------------------------------------------------------------------
+
+priv fn mem_create_runtime(
+    control: view MemoryCoreControl,
+    config: RuntimeConfig,
+) -> RuntimeHandle fails { CoreError } {
+    RuntimeConfig.validate(config)?
+    Shared.with_mutex(control.state) { mut state =>
+        if std.mem.replace(mut state.next_runtime_init_failure, .None) is .Some(detail) {
+            fail CoreError.InitFailed { detail: move detail }
+        }
+        let id = alloc_handle_id(mut state)
+        state.runtimes.insert(
+            id,
+            RuntimeEntry {
+                config: config.clone(),
+                refs: HandleRefCounts { external_refs: 1, internal_refs: 0 },
+            },
+        )
+        RuntimeHandle.from_raw(id)
+    }
+}
+
+priv fn mem_share_runtime(
+    control: view MemoryCoreControl,
+    runtime: RuntimeHandle,
+) -> RuntimeHandle fails { CoreError } {
+    let id = runtime.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let _ = state.runtimes.modify(id) { mut entry =>
+            if entry.refs.external_refs > 0 {
+                entry.refs.external_refs += 1
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "runtime", id }
+        }
+        RuntimeHandle.from_raw(id)
+    }
+}
+
+priv fn mem_shutdown_runtime(
+    control: view MemoryCoreControl,
+    move runtime: RuntimeHandle,
+) fails { CoreError } {
+    let id = runtime.into_raw()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let should_remove = false
+        let _ = state.runtimes.modify(id) { mut entry =>
+            if entry.refs.external_refs > 0 {
+                entry.refs.external_refs -= 1
+                is_live = true
+                should_remove = entry.refs.external_refs == 0 && entry.refs.internal_refs == 0
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "runtime", id }
+        }
+        if should_remove {
+            let _ = state.runtimes.remove(id)
+        }
+    }
+}
+
+
+priv fn mem_start_ephemeral_server_locked(
+    mut state: MemoryCoreState,
+    runtime_id: u64,
+    ip: str,
+    requested_port: u16,
+    has_test_service: bool,
+) -> (EphemeralServerHandle, EphemeralServerInfo) {
+    let resolved_ip = if ip.is_empty() { "127.0.0.1" } else { ip.clone() }
+    let port = if requested_port == 0 {
+        let assigned = state.next_ephemeral_port
+        state.next_ephemeral_port = if assigned == 65_535u16 {
+            7233u16
+        } else {
+            assigned + 1u16
+        }
+        assigned
+    } else {
+        requested_port
+    }
+    let info = EphemeralServerInfo {
+        target: "${resolved_ip}:${port}",
+        has_test_service,
+    }
+    let server_id = alloc_handle_id(mut state)
+    let _ = state.runtimes.modify(runtime_id) { mut entry =>
+        entry.refs.internal_refs += 1
+    }
+    state.ephemeral_servers.insert(server_id, EphemeralServerEntry { runtime_id, external_refs: 1 })
+    (EphemeralServerHandle.from_raw(server_id), move info)
+}
+
+priv fn mem_start_dev_server(
+    control: view MemoryCoreControl,
+    runtime: RuntimeHandle,
+    config: DevServerConfig,
+) -> (EphemeralServerHandle, EphemeralServerInfo) fails { CoreError } {
+    let runtime_id = runtime.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let runtime_live = state.runtimes.get_view(runtime_id).map { move entry => entry.refs.external_refs > 0 } ?? false
+        if !runtime_live {
+            fail CoreError.InvalidHandle { resource: "runtime", id: runtime_id }
+        }
+        if std.mem.replace(mut state.next_dev_server_start_failure, .None) is .Some(detail) {
+            fail CoreError.EphemeralServerFailed { detail: move detail }
+        }
+        mem_start_ephemeral_server_locked(mut state, runtime_id, config.ip, config.port, false)
+    }
+}
+
+priv fn mem_start_test_server(
+    control: view MemoryCoreControl,
+    runtime: RuntimeHandle,
+    config: TestServerConfig,
+) -> (EphemeralServerHandle, EphemeralServerInfo) fails { CoreError } {
+    let runtime_id = runtime.id()
+    Shared.with_mutex(control.state) { mut state =>
+        let runtime_live = state.runtimes.get_view(runtime_id).map { move entry => entry.refs.external_refs > 0 } ?? false
+        if !runtime_live {
+            fail CoreError.InvalidHandle { resource: "runtime", id: runtime_id }
+        }
+        if std.mem.replace(mut state.next_test_server_start_failure, .None) is .Some(detail) {
+            fail CoreError.EphemeralServerFailed { detail: move detail }
+        }
+        mem_start_ephemeral_server_locked(mut state, runtime_id, "127.0.0.1", config.port, true)
+    }
+}
+
+priv fn mem_shutdown_ephemeral_server(
+    control: view MemoryCoreControl,
+    move server: EphemeralServerHandle,
+) fails { CoreError } {
+    let id = server.into_raw()
+    Shared.with_mutex(control.state) { mut state =>
+        let is_live = false
+        let should_remove = false
+        let parent_runtime_id: u64 = 0
+        let _ = state.ephemeral_servers.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.external_refs -= 1
+                is_live = true
+                parent_runtime_id = entry.runtime_id
+                should_remove = entry.external_refs == 0
+            }
+        }
+        if !is_live {
+            fail CoreError.InvalidHandle { resource: "ephemeral_server", id }
+        }
+        if should_remove {
+            let _ = state.ephemeral_servers.remove(id)
+            release_runtime_internal_ref(mut state, parent_runtime_id)
+        }
+    }
+}

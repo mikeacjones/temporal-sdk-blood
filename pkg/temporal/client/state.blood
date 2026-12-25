@@ -1,0 +1,895 @@
+/// Shared connection state, `linear` `Client` handle, droppable value handles
+/// (`WorkflowHandle`, `UpdateHandle`), validation, gRPC error detail mapping, RPC
+/// dispatch, and shared `DataConverter` helpers for `temporal.Client`.
+namespace temporal
+
+// ============================================================================
+// Shared Connection State, `linear` `Client`, and Value Handles
+// ============================================================================
+
+priv linear struct ClientState {
+    refs: u64
+    config: ClientConfig
+    owned_runtime: Option<RuntimeHandle>
+    client: Option<ClientHandle>
+    headers_generation: u64
+    binary_headers_generation: u64
+    api_key_generation: u64
+}
+
+priv struct ClientSnapshot {
+    identity: str
+    data_converter: DataConverter
+    rpc_timeout_ms: Option<u64>
+}
+
+/// Linear handle to a Temporal client targeting a specific namespace.
+///
+/// Must be explicitly closed with `Client.close(move client)` (typically via `defer`).
+/// Sibling clients created with `Client.for_namespace` share the same underlying
+/// connection and keep it alive until the final `Client` is closed.
+pub linear struct Client {
+    priv state: Shared<Mutex<ClientState>>
+    priv namespace_name: str
+}
+
+/// Droppable value handle to a specific Temporal workflow execution.
+///
+/// Holds workflow identifiers and metadata with zero connection refcount or FFI resource
+/// to release, so fire-and-forget `client.start_workflow(...)` drops cleanly without
+/// `close`. Operational methods borrow a `Client` (`describe`, `signal`, `query`,
+/// `start_update`, `execute_update`, `cancel`, `terminate`, `result`, `fetch_history*`).
+@derive(Eq, Show)
+pub struct WorkflowHandle {
+    priv namespace_name: str
+    priv workflow_id: str
+    priv run_id: str
+    priv first_execution_run_id: str
+    priv workflow_type: str
+}
+
+/// Droppable value handle to a Temporal workflow update invocation.
+///
+/// Holds update target identifiers and any cached completion outcome returned during
+/// start with zero connection refcount to release. Borrowing `result(client)` returns a
+/// cached outcome immediately when completed during start, or long-polls
+/// `PollWorkflowExecutionUpdate` until completion.
+@derive(Eq, Show)
+pub struct UpdateHandle {
+    priv namespace_name: str
+    priv workflow_id: str
+    priv run_id: str
+    priv update_id: str
+    priv workflow_type: str
+    priv cached_outcome: Option<temporal.proto.UpdateOutcome>
+}
+
+priv struct WorkflowHandleTarget {
+    namespace_name: str
+    workflow_id: str
+    run_id: str
+    first_execution_run_id: str
+    workflow_type: str
+}
+
+priv struct UpdateHandleTarget {
+    namespace_name: str
+    workflow_id: str
+    run_id: str
+    update_id: str
+    workflow_type: str
+}
+
+priv enum RawCloseOutcome {
+    Completed { payloads: Vec<Payload> },
+    Failed { failure: Failure },
+}
+
+// ============================================================================
+// Validation, Error Mapping, and Request Helpers
+// ============================================================================
+
+priv fn map_core_error(move error: CoreError) -> ClientError {
+    match move error {
+        .InvalidConfig { detail } => ClientError.InvalidConfig { detail: move detail },
+        other => ClientError.Core(move other),
+    }
+}
+
+priv fn map_payload_error(move error: PayloadError) -> ClientError {
+    ClientError.Payload(move error)
+}
+
+priv fn validate_client_config(config: ClientConfig) fails { ClientError } {
+    try { ClientConfig.validate(config)? } catch {
+        err => fail map_core_error(move err),
+    }
+}
+
+priv fn validate_positive_duration(
+    field_name: str,
+    duration: Option<std.time.Duration>,
+) fails { ClientError } {
+    if duration is .Some(d) {
+        if !duration_is_positive(d) {
+            fail ClientError.InvalidConfig { detail: "${field_name} must be > 0" }
+        }
+    }
+}
+
+priv fn validate_nonnegative_duration(
+    field_name: str,
+    duration: Option<std.time.Duration>,
+) fails { ClientError } {
+    if duration is .Some(d) {
+        if duration_is_negative(d) {
+            fail ClientError.InvalidConfig { detail: "${field_name} must be >= 0" }
+        }
+    }
+}
+
+priv fn duration_opt_to_ms_ceil(duration: Option<std.time.Duration>) -> Option<u64> {
+    duration.map { move d => duration_to_ms_ceil(d) }
+}
+
+priv fn validate_rpc_options(options: RpcOptions) fails { ClientError } {
+    try {
+        validate_ascii_headers(options.headers)?
+        validate_binary_headers(options.binary_headers)?
+    } catch {
+        err => fail map_core_error(move err),
+    }
+    validate_positive_duration("rpc timeout", options.timeout)?
+}
+
+priv fn validate_start_options(
+    workflow_type: str,
+    options: StartWorkflowOptions,
+) fails { ClientError } {
+    if workflow_type.is_empty() {
+        fail ClientError.InvalidConfig { detail: "workflow_type must not be empty" }
+    }
+    if options.workflow_id.is_empty() {
+        fail ClientError.InvalidConfig { detail: "workflow_id must not be empty" }
+    }
+    if options.task_queue.is_empty() {
+        fail ClientError.InvalidConfig { detail: "task_queue must not be empty" }
+    }
+    validate_positive_duration("execution_timeout", options.execution_timeout)?
+    validate_positive_duration("run_timeout", options.run_timeout)?
+    validate_positive_duration("task_timeout", options.task_timeout)?
+    validate_nonnegative_duration("start_delay", options.start_delay)?
+    validate_versioning_override(options.versioning_override)?
+    validate_rpc_options(options.rpc_options)?
+}
+
+priv fn validate_update_options(
+    update_name: str,
+    options: UpdateWorkflowOptions,
+) fails { ClientError } {
+    if update_name.is_empty() {
+        fail ClientError.InvalidConfig { detail: "update_name must not be empty" }
+    }
+    if options.wait_for_stage == .Unspecified {
+        fail ClientError.InvalidConfig {
+            detail: "update wait_for_stage must not be Unspecified",
+        }
+    }
+    validate_rpc_options(options.rpc_options)?
+}
+
+priv fn validate_update_with_start_options(
+    workflow_type: str,
+    start_options: StartWorkflowOptions,
+    update_name: str,
+    update_options: UpdateWorkflowOptions,
+) fails { ClientError } {
+    validate_start_options(workflow_type, start_options)?
+    if start_options.id_conflict_policy == .Unspecified {
+        fail ClientError.InvalidConfig {
+            detail: "update_with_start requires an explicit id_conflict_policy (not Unspecified)",
+        }
+    }
+    if !start_options.cron_schedule.is_empty() {
+        fail ClientError.InvalidConfig {
+            detail: "update_with_start does not support cron_schedule",
+        }
+    }
+    if start_options.start_delay.is_some() {
+        fail ClientError.InvalidConfig {
+            detail: "update_with_start does not support start_delay",
+        }
+    }
+    if start_options.request_eager_execution {
+        fail ClientError.InvalidConfig {
+            detail: "update_with_start does not support request_eager_execution",
+        }
+    }
+    validate_update_options(update_name, update_options)?
+}
+
+priv fn merge_rpc_options(base: RpcOptions, override_options: RpcOptions) -> RpcOptions {
+    let headers = base.headers.clone()
+    for key in override_options.headers.keys_view() {
+        if override_options.headers.get_view(key) is .Some(val) {
+            headers.insert(key.clone(), val.to_owned())
+        }
+    }
+    let binary_headers = base.binary_headers.clone()
+    for key in override_options.binary_headers.keys_view() {
+        if override_options.binary_headers.get_view(key) is .Some(val) {
+            binary_headers.insert(key.clone(), val.to_owned())
+        }
+    }
+    let timeout: Option<std.time.Duration> = match override_options.timeout {
+        .Some(d) => .Some(d),
+        .None => base.timeout,
+    }
+    RpcOptions {
+        headers: move headers,
+        binary_headers: move binary_headers,
+        timeout,
+        retry: base.retry || override_options.retry,
+    }
+}
+
+priv fn resolve_request_id(request_id: str) -> str {
+    if !request_id.is_empty() {
+        return request_id.clone()
+    }
+    let id = std.sync.next_unique_id()
+    "temporal-blood-${id}"
+}
+
+priv fn resolve_update_id(update_id: str) -> str {
+    if !update_id.is_empty() {
+        return update_id.clone()
+    }
+    let id = std.sync.next_unique_id()
+    "temporal-blood-update-${id}"
+}
+
+priv fn workflow_serialization_context(
+    namespace_name: str,
+    workflow_id: str,
+    workflow_type: str,
+) -> SerializationContext {
+    .Workflow {
+        namespace_name: namespace_name.clone(),
+        workflow_id: workflow_id.clone(),
+        workflow_type: workflow_type.clone(),
+    }
+}
+
+priv fn update_stage_rank(stage: UpdateWorkflowExecutionLifecycleStage) -> u32 {
+    match stage {
+        .Unspecified => 0,
+        .Admitted => 1,
+        .Accepted => 2,
+        .Completed => 3,
+    }
+}
+
+// ============================================================================
+// Lifecycle Cleanup & Lock-Free-I/O Lazy Connect
+// ============================================================================
+
+priv fn cleanup_client_on_error(move handle: ClientHandle) needs { Core } {
+    let result = try Core.close_client(move handle)
+    if result is .Err(err) {
+        let _ = err
+    }
+}
+
+priv fn cleanup_runtime_on_error(move handle: RuntimeHandle) needs { Core } {
+    let result = try Core.shutdown_runtime(move handle)
+    if result is .Err(err) {
+        let _ = err
+    }
+}
+
+priv fn cleanup_handle_pair_on_error(
+    move client_handle: Option<ClientHandle>,
+    move runtime_handle: Option<RuntimeHandle>,
+) needs { Core } {
+    match move client_handle {
+        .Some(ch) => cleanup_client_on_error(move ch),
+        .None => {}
+    }
+    match move runtime_handle {
+        .Some(rt) => cleanup_runtime_on_error(move rt),
+        .None => {}
+    }
+}
+
+priv fn close_handle_pair(
+    move client_handle: Option<ClientHandle>,
+    move runtime_handle: Option<RuntimeHandle>,
+) needs { Core } fails { ClientError } {
+    let first_error: Option<ClientError> = .None
+    match move client_handle {
+        .Some(ch) => match try Core.close_client(move ch) {
+            .Ok(_) => {}
+            .Err(err) => first_error = .Some(map_core_error(move err)),
+        },
+        .None => {}
+    }
+    match move runtime_handle {
+        .Some(rt) => match try Core.shutdown_runtime(move rt) {
+            .Ok(_) => {}
+            .Err(err) => if first_error.is_none() {
+                first_error = .Some(map_core_error(move err))
+            },
+        },
+        .None => {}
+    }
+    if first_error is .Some(err) {
+        fail move err
+    }
+}
+
+priv fn close_shared_state(
+    move state: Shared<Mutex<ClientState>>,
+) needs { Core } fails { ClientError } {
+    let (extracted_client, extracted_runtime): (Option<ClientHandle>, Option<RuntimeHandle>) = Shared.with_mutex(state) { mut inner =>
+        inner.refs -= 1
+        if inner.refs == 0 {
+            (
+                std.mem.replace(mut inner.client, .None),
+                std.mem.replace(mut inner.owned_runtime, .None),
+            )
+        } else {
+            (.None, .None)
+        }
+    }
+    Shared.release_mutex_with(move state) { move inner =>
+        let ClientState { owned_runtime, client, .. } = move inner
+        match move client {
+            .Some(handle) => { let _ = handle.into_raw() }
+            .None => {}
+        }
+        match move owned_runtime {
+            .Some(handle) => { let _ = handle.into_raw() }
+            .None => {}
+        }
+    }
+    close_handle_pair(move extracted_client, move extracted_runtime)?
+}
+
+priv fn snapshot_state(inner: ClientState) -> ClientSnapshot {
+    ClientSnapshot {
+        identity: inner.config.identity.clone(),
+        data_converter: inner.config.data_converter,
+        rpc_timeout_ms: inner.config.rpc_timeout_ms,
+    }
+}
+
+priv fn read_state_snapshot(state: view Shared<Mutex<ClientState>>) -> ClientSnapshot {
+    Shared.with_mutex(state) { mut inner =>
+        snapshot_state(inner)
+    }
+}
+
+priv fn unwrap_core_and_close(
+    move handle: ClientHandle,
+    move result: Result<(), CoreError>,
+) needs { Core } fails { ClientError } {
+    let close_res = try Core.close_client(move handle)
+    if result is .Err(err) {
+        fail map_core_error(move err)
+    }
+    if close_res is .Err(err) {
+        fail map_core_error(move err)
+    }
+}
+
+// ============================================================================
+// RPC Dispatch, Error Decoding, Handle Spawners & DataConverter Bridges
+// ============================================================================
+
+priv fn decode_rpc_error(
+    move error: CoreError,
+    workflow_id: str,
+    run_id: str,
+    is_start: bool,
+) -> ClientError {
+    match move error {
+        .RpcFailed { status_code, message, details } => {
+            let saw_namespace_not_found = false
+            if !details.is_empty() {
+                if (try temporal.proto.decode_rpc_status(details.view_of())) is .Ok(rpc_status) {
+                    let effective_message = if !rpc_status.message.is_empty() {
+                        rpc_status.message.clone()
+                    } else {
+                        message.clone()
+                    }
+                    for detail in rpc_status.details {
+                        if detail.type_url == temporal.proto.TYPE_URL_WORKFLOW_EXECUTION_ALREADY_STARTED {
+                            if (try temporal.proto.decode_workflow_execution_already_started_failure(
+                                detail.value.view_of(),
+                            )) is .Ok(started) {
+                                return ClientError.WorkflowAlreadyStarted {
+                                    workflow_id: workflow_id.clone(),
+                                    run_id: move started.run_id,
+                                    start_request_id: move started.start_request_id,
+                                    first_execution_run_id: move started.first_execution_run_id,
+                                }
+                            }
+                        } else if detail.type_url == temporal.proto.TYPE_URL_NOT_FOUND
+                            && !workflow_id.is_empty() {
+                            if (try temporal.proto.decode_not_found_failure(
+                                detail.value.view_of(),
+                            )) is .Ok(_) {
+                                return ClientError.WorkflowNotFound {
+                                    workflow_id: workflow_id.clone(),
+                                    run_id: run_id.clone(),
+                                    message: move effective_message,
+                                }
+                            }
+                        } else if detail.type_url == temporal.proto.TYPE_URL_NAMESPACE_NOT_FOUND {
+                            saw_namespace_not_found = true
+                        } else if detail.type_url == temporal.proto.TYPE_URL_QUERY_FAILED {
+                            if (try temporal.proto.decode_query_failed_failure(
+                                detail.value.view_of(),
+                            )) is .Ok(query_failed) {
+                                return ClientError.QueryFailed {
+                                    message: move effective_message,
+                                    failure: move query_failed.failure,
+                                }
+                            }
+                        } else if detail.type_url == temporal.proto.TYPE_URL_MULTI_OPERATION_EXECUTION {
+                            if (try temporal.proto.decode_multi_operation_execution_failure(
+                                detail.value.view_of(),
+                            )) is .Ok(multi_err) {
+                                let start_code: i32 = if multi_err.statuses.len() > 0 {
+                                    multi_err.statuses[0].code
+                                } else {
+                                    0
+                                }
+                                let update_code: i32 = if multi_err.statuses.len() > 1 {
+                                    multi_err.statuses[1].code
+                                } else {
+                                    0
+                                }
+                                return ClientError.MultiOperationFailed {
+                                    message: move effective_message,
+                                    start_status_code: start_code,
+                                    update_status_code: update_code,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if status_code == 5u32 && !saw_namespace_not_found && !workflow_id.is_empty() {
+                return ClientError.WorkflowNotFound {
+                    workflow_id: workflow_id.clone(),
+                    run_id: run_id.clone(),
+                    message: move message,
+                }
+            }
+            if status_code == 6u32 && is_start && !workflow_id.is_empty() {
+                return ClientError.WorkflowAlreadyStarted {
+                    workflow_id: workflow_id.clone(),
+                    run_id: "",
+                    start_request_id: "",
+                    first_execution_run_id: "",
+                }
+            }
+            ClientError.Core(CoreError.RpcFailed {
+                status_code,
+                message: move message,
+                details: move details,
+            })
+        }
+        other => map_core_error(move other),
+    }
+}
+
+priv fn invoke_state_rpc(
+    state: view Shared<Mutex<ClientState>>,
+    service: RpcService,
+    rpc: str,
+    move request_bytes: Vec<u8>,
+    rpc_options: RpcOptions,
+    workflow_id: str,
+    run_id: str,
+    is_start: bool,
+) -> Vec<u8> needs { Core } fails { ClientError } {
+    if rpc.is_empty() {
+        fail ClientError.InvalidConfig { detail: "rpc method name must not be empty" }
+    }
+    validate_rpc_options(rpc_options)?
+    let (handle, snapshot) = acquire_connected_client(state)?
+    let effective_timeout: Option<u64> = match rpc_options.timeout {
+        .Some(d) => .Some(duration_to_ms_ceil(d)),
+        .None => snapshot.rpc_timeout_ms,
+    }
+    let call_options = RpcCallOptions {
+        service,
+        rpc: rpc.clone(),
+        request_bytes: move request_bytes,
+        headers: rpc_options.headers.clone(),
+        binary_headers: rpc_options.binary_headers.clone(),
+        retry: rpc_options.retry,
+        timeout_ms: effective_timeout,
+    }
+    let call_result = try Core.rpc_call(handle, call_options)
+    let close_result = try Core.close_client(move handle)
+    match move call_result {
+        .Ok(bytes) => {
+            if close_result is .Err(err) {
+                fail map_core_error(move err)
+            }
+            move bytes
+        }
+        .Err(err) => fail decode_rpc_error(move err, workflow_id, run_id, is_start),
+    }
+}
+
+priv fn make_workflow_handle(move target: WorkflowHandleTarget) -> WorkflowHandle {
+    WorkflowHandle {
+        namespace_name: move target.namespace_name,
+        workflow_id: move target.workflow_id,
+        run_id: move target.run_id,
+        first_execution_run_id: move target.first_execution_run_id,
+        workflow_type: move target.workflow_type,
+    }
+}
+
+priv fn make_started_workflow_handle(
+    client: Client,
+    workflow_type: str,
+    move execution: WorkflowExecution,
+    first_execution_run_id: str,
+) -> WorkflowHandle {
+    let first_run = if !first_execution_run_id.is_empty() {
+        first_execution_run_id.clone()
+    } else {
+        execution.run_id.clone()
+    }
+    make_workflow_handle(WorkflowHandleTarget {
+        namespace_name: client.namespace_name.clone(),
+        workflow_id: move execution.workflow_id,
+        run_id: move execution.run_id,
+        first_execution_run_id: move first_run,
+        workflow_type: workflow_type.clone(),
+    })
+}
+
+priv fn make_update_handle(
+    move target: UpdateHandleTarget,
+    move cached_outcome: Option<temporal.proto.UpdateOutcome>,
+) -> UpdateHandle {
+    UpdateHandle {
+        namespace_name: move target.namespace_name,
+        workflow_id: move target.workflow_id,
+        run_id: move target.run_id,
+        update_id: move target.update_id,
+        workflow_type: move target.workflow_type,
+        cached_outcome: move cached_outcome,
+    }
+}
+
+priv fn encode_data_for_client<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    input: T,
+) -> Vec<Payload>
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { ClientError }
+{
+    try { converter.to_payloads<T>(context, input)? } catch {
+        err => fail map_payload_error(move err),
+    }
+}
+
+priv fn decode_data_for_client<T: Data>(
+    converter: DataConverter,
+    context: SerializationContext,
+    move payloads: Vec<Payload>,
+) -> T
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver }
+    fails { ClientError }
+{
+    try { converter.from_payloads<T>(context, move payloads)? } catch {
+        err => fail map_payload_error(move err),
+    }
+}
+
+priv fn decode_target_result_for_client<Req, Resp, T: WorkflowTarget<Req, Resp>>(
+    converter: DataConverter,
+    context: SerializationContext,
+    workflow: T,
+    move payloads: Vec<Payload>,
+) -> Resp
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver }
+    fails { ClientError }
+{
+    let retrieved = try { converter.retrieve_external_payloads(context, move payloads)? } catch {
+        err => fail map_payload_error(map_external_storage_error(err)),
+    }
+    let decoded = try { PayloadCodec.decode(context, move retrieved)? } catch {
+        err => fail map_payload_error(move err),
+    }
+    if decoded.len() == 1 {
+        if WorkflowTarget.decode_raw_payload<T>(workflow, decoded[0]) is .Some(raw_value) {
+            return move raw_value
+        }
+    }
+    let values = try { from_payloads(context, decoded)? } catch {
+        err => fail map_payload_error(move err),
+    }
+    try { WorkflowTarget.decode_result_values<T>(workflow, values)? } catch {
+        err => fail map_payload_error(move err),
+    }
+}
+
+priv fn decode_query_target_result_for_client<Arg, Resp, T: QueryTarget<Arg, Resp>>(
+    converter: DataConverter,
+    context: SerializationContext,
+    query: T,
+    move payloads: Vec<Payload>,
+) -> Resp
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver }
+    fails { ClientError }
+{
+    let retrieved = try { converter.retrieve_external_payloads(context, move payloads)? } catch {
+        err => fail map_payload_error(map_external_storage_error(err)),
+    }
+    let decoded = try { PayloadCodec.decode(context, move retrieved)? } catch {
+        err => fail map_payload_error(move err),
+    }
+    if decoded.len() == 1 {
+        if QueryTarget.decode_raw_payload<T>(query, decoded[0]) is .Some(raw_value) {
+            return move raw_value
+        }
+    }
+    let values = try { from_payloads(context, decoded)? } catch {
+        err => fail map_payload_error(move err),
+    }
+    try { QueryTarget.decode_result_values<T>(query, values)? } catch {
+        err => fail map_payload_error(move err),
+    }
+}
+
+priv fn decode_update_target_result_for_client<Arg, Resp, T: UpdateTarget<Arg, Resp>>(
+    converter: DataConverter,
+    context: SerializationContext,
+    update: T,
+    move payloads: Vec<Payload>,
+) -> Resp
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver }
+    fails { ClientError }
+{
+    let retrieved = try { converter.retrieve_external_payloads(context, move payloads)? } catch {
+        err => fail map_payload_error(map_external_storage_error(err)),
+    }
+    let decoded = try { PayloadCodec.decode(context, move retrieved)? } catch {
+        err => fail map_payload_error(move err),
+    }
+    if decoded.len() == 1 {
+        if UpdateTarget.decode_raw_payload<T>(update, decoded[0]) is .Some(raw_value) {
+            return move raw_value
+        }
+    }
+    let values = try { from_payloads(context, decoded)? } catch {
+        err => fail map_payload_error(move err),
+    }
+    try { UpdateTarget.decode_result_values<T>(update, values)? } catch {
+        err => fail map_payload_error(move err),
+    }
+}
+
+priv fn decode_handle_result_for_client<Resp>(
+    converter: DataConverter,
+    context: SerializationContext,
+    move payloads: Vec<Payload>,
+    decoder: Option<fn(move PayloadValue) -> Result<Resp, PayloadError>>,
+    values_decoder: Option<fn(move Vec<PayloadValue>) -> Result<Resp, PayloadError>>,
+    raw_decoder: Option<fn(move Payload) -> Option<Resp>>,
+    label: str,
+) -> Resp
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver }
+    fails { ClientError }
+{
+    let retrieved = try { converter.retrieve_external_payloads(context, move payloads)? } catch {
+        err => fail map_payload_error(map_external_storage_error(err)),
+    }
+    let decoded = try { PayloadCodec.decode(context, move retrieved)? } catch {
+        err => fail map_payload_error(move err),
+    }
+    if decoded.len() == 1 {
+        if raw_decoder is .Some(raw_fn) {
+            if raw_fn(decoded[0].clone()) is .Some(raw_value) {
+                return move raw_value
+            }
+        }
+    }
+    let values = try { from_payloads(context, decoded)? } catch {
+        err => fail map_payload_error(move err),
+    }
+    if values_decoder is .Some(values_fn) {
+        return match values_fn(move values) {
+            .Ok(val) => move val,
+            .Err(err) => fail map_payload_error(move err),
+        }
+    }
+    if decoder is .Some(decode_fn) {
+        let single = if values.is_empty() {
+            PayloadValue.null()
+        } else if values.len() == 1 {
+            values[0].clone()
+        } else {
+            fail map_payload_error(PayloadError.InvalidJson {
+                detail: "expected 1 ${label} result payload, got ${values.len()}",
+            })
+        }
+        return match decode_fn(move single) {
+            .Ok(val) => move val,
+            .Err(err) => fail map_payload_error(move err),
+        }
+    }
+    fail map_payload_error(PayloadError.InvalidJson {
+        detail: "typed ${label} handle has no decoder attached",
+    })
+}
+
+priv fn decode_client_failure(
+    converter: DataConverter,
+    context: SerializationContext,
+    failure: Failure,
+) -> Failure
+    needs { FailureConverter, PayloadCodec, ExternalStorageDriver }
+    fails { ClientError }
+{
+    try { converter.decode_failure(context, failure)? } catch {
+        err => fail map_payload_error(move err),
+    }
+}
+
+priv fn encode_memo_map(
+    converter: DataConverter,
+    context: SerializationContext,
+    memo: Map<str, PayloadValue>,
+) -> Map<str, Payload>
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { ClientError }
+{
+    if memo.is_empty() {
+        return Map.new()
+    }
+    let out: Map<str, Payload> = Map.new()
+    for key in memo.keys_view() {
+        if memo.get_view(key) is .Some(val) {
+            let encoded = try { converter.to_payload<PayloadValue>(context, val)? } catch {
+                err => fail map_payload_error(move err),
+            }
+            out.insert(key.clone(), move encoded)
+        }
+    }
+    move out
+}
+
+priv fn decode_query_error(
+    converter: DataConverter,
+    context: SerializationContext,
+    move error: ClientError,
+) -> ClientError
+    needs { FailureConverter, PayloadCodec, ExternalStorageDriver }
+    fails { ClientError }
+{
+    match move error {
+        .QueryFailed { message, failure } => {
+            let decoded_failure: Option<Failure> = match move failure {
+                .Some(wire_failure) => .Some(decode_client_failure(
+                    converter,
+                    context,
+                    wire_failure,
+                )?),
+                .None => .None,
+            }
+            ClientError.QueryFailed {
+                message: move message,
+                failure: move decoded_failure,
+            }
+        }
+        other => move other,
+    }
+}
+
+priv fn unwrap_decoded_close_outcome(
+    state: view Shared<Mutex<ClientState>>,
+    namespace_name: str,
+    workflow_id: str,
+    workflow_type: str,
+    move outcome: RawCloseOutcome,
+) -> (DataConverter, SerializationContext, Vec<Payload>)
+    needs { FailureConverter, PayloadCodec, ExternalStorageDriver }
+    fails { Failure, ClientError }
+{
+    let snapshot = read_state_snapshot(state)
+    let context = workflow_serialization_context(namespace_name, workflow_id, workflow_type)
+    match move outcome {
+        .Completed { payloads } => (snapshot.data_converter, move context, move payloads),
+        .Failed { failure } => fail decode_client_failure(snapshot.data_converter, context, failure)?,
+    }
+}
+
+priv fn encode_client_user_metadata(
+    converter: DataConverter,
+    context: SerializationContext,
+    summary: str,
+    details: str,
+) -> Option<temporal.workflow.UserMetadata>
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { ClientError }
+{
+    if summary.is_empty() && details.is_empty() {
+        return .None
+    }
+    let encoded_summary: Option<Payload> = if summary.is_empty() {
+        .None
+    } else {
+        try { .Some(converter.to_payload<str>(context, summary)?) } catch {
+            err => fail map_payload_error(move err),
+        }
+    }
+    let encoded_details: Option<Payload> = if details.is_empty() {
+        .None
+    } else {
+        try { .Some(converter.to_payload<str>(context, details)?) } catch {
+            err => fail map_payload_error(move err),
+        }
+    }
+    .Some(temporal.workflow.UserMetadata {
+        summary: move encoded_summary,
+        details: move encoded_details,
+    })
+}
+
+priv fn build_start_workflow_request(
+    namespace_name: str,
+    identity: str,
+    workflow_type: str,
+    options: StartWorkflowOptions,
+    move input: Vec<Payload>,
+    move memo: Map<str, Payload>,
+    move user_metadata: Option<temporal.workflow.UserMetadata>,
+    request_id: str,
+) -> temporal.proto.StartWorkflowExecutionRequest {
+    temporal.proto.StartWorkflowExecutionRequest {
+        namespace_name: namespace_name.clone(),
+        workflow_id: options.workflow_id.clone(),
+        workflow_type: workflow_type.clone(),
+        task_queue: .Some(TaskQueue { name: options.task_queue.clone(), kind: .Normal }),
+        input: move input,
+        workflow_execution_timeout_ms: duration_opt_to_ms_ceil(options.execution_timeout),
+        workflow_run_timeout_ms: duration_opt_to_ms_ceil(options.run_timeout),
+        workflow_task_timeout_ms: duration_opt_to_ms_ceil(options.task_timeout),
+        identity: identity.clone(),
+        request_id: request_id.clone(),
+        workflow_id_reuse_policy: options.id_reuse_policy,
+        retry_policy: options.retry_policy.clone(),
+        cron_schedule: options.cron_schedule.clone(),
+        memo: move memo,
+        search_attributes: options.search_attributes.clone(),
+        header: options.header.clone(),
+        request_eager_execution: options.request_eager_execution,
+        workflow_start_delay_ms: duration_opt_to_ms_ceil(options.start_delay),
+        workflow_id_conflict_policy: options.id_conflict_policy,
+        user_metadata: move user_metadata,
+        versioning_override: options.versioning_override.clone(),
+        priority: options.priority.clone(),
+    }
+}
+
+/// Invoke a protobuf RPC on `temporal.api.cloud.cloudservice.v1.CloudService`.
+pub fn Client.call_cloud_service(
+    client: Client,
+    rpc: str,
+    move request_bytes: Vec<u8>,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Vec<u8> needs { Core } fails { ClientError } {
+    client.call_rpc(.Cloud, rpc, move request_bytes, rpc_options)?
+}

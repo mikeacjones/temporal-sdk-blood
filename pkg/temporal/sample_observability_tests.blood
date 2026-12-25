@@ -1,0 +1,260 @@
+/// Migrated regression tests from the retired `interceptors_metrics_and_codec_server` sample:
+/// `Meter.Memory` + `Meter.WithGlobalTags` replay-quiet metrics, W3C `_tracer-data` span
+/// stitching across Client/Workflow/Activity, `HeaderCodec` + `ContextPropagator`, and
+/// `PayloadCodec.Remote` + `CodecServerHandler` Bearer auth / CORS preflight.
+namespace temporal
+
+@derive(Eq, Show, temporal.Data)
+priv struct SampleObsOrder {
+    pub order_id: str
+    pub amount_cents: i64
+}
+
+priv layer SampleStubObsWorkflow(
+    is_replaying: bool,
+    inbound_headers: Map<str, Payload>,
+): workflow.Workflow {
+    fn info() -> workflow.Info {
+        workflow.Info {
+            workflow_id: "wf-sample-obs-1",
+            run_id: "run-sample-obs-1",
+            workflow_type: "OrderWorkflow",
+            task_queue: "orders-tq",
+            namespace_name: "billing",
+            attempt: 1,
+            is_replaying,
+            headers: inbound_headers.clone(),
+            memo: Map.new(),
+            search_attributes: Map.new(),
+        }
+    }
+
+    fn now() -> std.time.Timestamp {
+        timestamp_from_ms(1_700_000_000_000)
+    }
+
+    fn sleep(_duration: std.time.Duration) fails { Failure } {}
+    fn random_u64() -> u64 { 7 }
+    fn patched(_patch_id: str) -> bool { false }
+
+    fn execute_activity_values(
+        _activity_type: str,
+        _input: Vec<PayloadValue>,
+        options: workflow.ActivityOptions,
+    ) -> PayloadValue fails { Failure, PayloadError } {
+        Data.to_payload_value<i64>(options.headers.len().to_i64())
+    }
+}
+
+priv layer SampleObsActivityDispatch: ActivityDispatch {
+    fn dispatch(
+        activity_type: str,
+        _input: Vec<PayloadValue>,
+    ) -> PayloadValue fails { Failure, PayloadError } {
+        if activity_type == "fail_charge" {
+            fail Failure.application("card declined", "PaymentDeclined")
+        }
+        Data.to_payload_value<str>("charged:${activity_type}")
+    }
+}
+
+priv fn sample_run_obs_workflow(request: SampleObsOrder) -> i64
+    needs { workflow.Workflow, metrics.Meter, tracing.Tracer }
+    fails { Failure, PayloadError }
+{
+    let span = tracing.workflow_span_start("ProcessOrder")
+    let tags: Map<str, str> = Map.new()
+    tags.insert("workflow", "OrderWorkflow")
+    workflow.metric_counter_add("orders_started", 1, tags, "Orders started", "1")
+    workflow.metric_histogram_record_duration(
+        "order_processing_ms",
+        std.time.millis(35),
+        tags,
+        "Order duration",
+        "ms",
+    )
+    let count_val = workflow.Workflow.execute_activity_values(
+        "charge_order",
+        [Data.to_payload_value<SampleObsOrder>(request)],
+        workflow.ActivityOptions { start_to_close_timeout: std.time.seconds(10) },
+    )?
+    tracing.workflow_span_end(span, .Ok)
+    Data.from_payload_value<i64>(count_val)?
+}
+
+test "migrated observability: replay-quiet workflow metrics and W3C _tracer-data span stitching" {
+    let meter = metrics.MemoryMeter.new()
+    defer metrics.MemoryMeter.release(move meter)
+
+    let global_tags: Map<str, str> = Map.new()
+    global_tags.insert("env", "prod")
+
+    let req = SampleObsOrder { order_id: "ord-101", amount_cents: 4_500 }
+    provide {
+        metrics.Meter.Memory(meter),
+        metrics.Meter.WithGlobalTags(global_tags.clone()),
+        tracing.Tracer.Null,
+        SampleStubObsWorkflow(false, Map.new()),
+    } {
+        let _ = sample_run_obs_workflow(req)?
+    }
+    assert meter.events().len() == 2
+    assert meter.counter_total("orders_started") == 1
+    assert meter.events()[0].tags.lookup("env") == .Some("prod")
+
+    // Replay suppresses duplicate metrics.
+    provide {
+        metrics.Meter.Memory(meter),
+        metrics.Meter.WithGlobalTags(global_tags),
+        tracing.Tracer.Null,
+        SampleStubObsWorkflow(true, Map.new()),
+    } {
+        let _ = sample_run_obs_workflow(req)?
+    }
+    assert meter.events().len() == 2
+
+    // W3C _tracer-data span stitching across Client -> Workflow -> Activity.
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    let tracer = tracing.MemoryTracer.new()
+    defer tracing.MemoryTracer.release(move tracer)
+
+    provide {
+        Core.Memory(control),
+        DataServices,
+        metrics.Meter.Null,
+        tracing.Tracer.Memory(tracer),
+    } {
+        provide {
+            tracing.TracingClientLayer,
+            tracing.TracingWorkflowInboundLayer,
+        } {
+            let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+            defer Client.close(move client)?
+            control.script_rpc_response(
+                .Workflow,
+                "StartWorkflowExecution",
+                proto.encode_start_workflow_execution_response(
+                    proto.StartWorkflowExecutionResponse { run_id: "run-tr-1", started: true },
+                ),
+            )
+            let _ = client.start_workflow(
+                "OrderWorkflow",
+                SampleObsOrder { order_id: "ord-202", amount_cents: 9_900 },
+                StartWorkflowOptions.new("wf-tr-202", "orders-tq"),
+            )?
+            let calls = control.recorded_rpc_calls()
+            let start_req = proto.decode_start_workflow_execution_request(
+                calls[0].request_bytes.view_of(),
+            )?
+            assert start_req.header.contains(tracing.TRACER_HEADER_KEY)
+
+            provide { SampleStubObsWorkflow(false, start_req.header.clone()) } {
+                let _ = sample_run_obs_workflow(SampleObsOrder { order_id: "ord-202", amount_cents: 9_900 })?
+            }
+            provide {
+                SampleObsActivityDispatch,
+                tracing.TracingActivityDispatchLayer(start_req.header),
+            } {
+                let ok = ActivityDispatch.dispatch("charge_order", [])?
+                assert Data.from_payload_value<str>(ok)? == "charged:charge_order"
+                let err_opt: Option<PayloadValue> = try ActivityDispatch.dispatch("fail_charge", [])
+                assert err_opt.is_none()
+            }
+        }
+    }
+
+    let spans = tracer.spans()
+    assert spans.len() == 4
+    let root_trace = spans[0].trace_id.clone()
+    assert spans[1].trace_id == root_trace
+    assert spans[2].trace_id == root_trace
+    assert spans[3].trace_id == root_trace
+    assert spans[3].status == .Error { message: "card declined" }
+}
+
+test "migrated observability: HeaderCodec + ContextPropagator and Remote CodecServer auth" {
+    let prop_vals: Map<str, Payload> = Map.new()
+    prop_vals.insert("x-auth-token", Payload.from_json("jwt-secret-value"))
+    prop_vals.insert(
+        tracing.TRACER_HEADER_KEY.clone(),
+        tracing.TraceContext {
+            traceparent: "00-abcdef0123456789abcdef0123456789-0123456789abcdef-01",
+            tracestate: "tenant=acme",
+        }.to_payload(),
+    )
+
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        FailureConverter.Default,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+        HeaderCodec.FromPayloadCodecDefault,
+        propagation.ContextPropagator.None,
+        propagation.ContextPropagator.Keys(["x-auth-token", tracing.TRACER_HEADER_KEY], prop_vals),
+        ClientInterceptor.Identity,
+        propagation.ClientPropagationLayer,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        control.script_rpc_response(
+            .Workflow,
+            "StartWorkflowExecution",
+            proto.encode_start_workflow_execution_response(
+                proto.StartWorkflowExecutionResponse { run_id: "run-hdr-1", started: true },
+            ),
+        )
+        let _ = client.start_workflow(
+            "OrderWorkflow",
+            (),
+            StartWorkflowOptions.new("wf-hdr-1", "orders-tq"),
+        )?
+        let calls = control.recorded_rpc_calls()
+        let start_req = proto.decode_start_workflow_execution_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        let enc_auth = start_req.header.get_view("x-auth-token").get()?.to_owned()
+        assert enc_auth.encoding()? == .Some("binary/zlib")
+        let plain_trace = start_req.header.get_view(tracing.TRACER_HEADER_KEY).get()?.to_owned()
+        assert plain_trace.encoding()? == .Some("json/plain")
+    }
+
+    // Remote codec round-trip and 401 Bearer token rejection.
+    let config = CodecServerConfig {
+        allowed_origins: ["http://localhost:8233"],
+        auth_token: .Some("demo-secret"),
+    }
+    let original = Payload.from_json("sensitive-order-payload-sensitive-order-payload")
+    provide { PayloadCodec.Identity } {
+        provide { PayloadCodec.Zlib(CompressionConfig.default()) } {
+            provide { RemoteCodecTransport.Loopback(config.clone()) } {
+                provide { PayloadCodec.Remote(RemoteCodecConfig { endpoint: "http://127.0.0.1:8081", auth: "demo-secret" }) } {
+                    let encoded = PayloadCodec.encode(.Unspecified, [original.clone()])?
+                    assert encoded[0].encoding()? == .Some("binary/zlib")
+                    assert PayloadCodec.decode(.Unspecified, move encoded)? == [original.clone()]
+                }
+            }
+        }
+    }
+    provide { PayloadCodec.Identity } {
+        provide { PayloadCodec.Zlib(CompressionConfig.default()) } {
+            provide { RemoteCodecTransport.Loopback(config) } {
+                provide { PayloadCodec.Remote(RemoteCodecConfig { endpoint: "http://127.0.0.1:8081", auth: "wrong" }) } {
+                    let denied = try {
+                        let _ = PayloadCodec.encode(.Unspecified, [original])?
+                        false
+                    } catch {
+                        PayloadError.CodecError { detail, .. } => detail.contains("401"),
+                        _ => ?,
+                    }
+                    assert denied
+                }
+            }
+        }
+    }
+}

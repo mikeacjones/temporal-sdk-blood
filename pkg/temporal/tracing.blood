@@ -1,0 +1,933 @@
+/// Pure-Blood OpenTelemetry distributed tracing (`temporal.tracing.Tracer`) with W3C
+/// `traceparent`/`tracestate` propagation under Temporal's standard cross-SDK
+/// `"_tracer-data"` header key, replay-quiet workflow spans, and composable tracing
+/// wrapping layers across Client, Workflow, and Activity boundaries.
+namespace temporal.tracing
+
+/// Standard Temporal cross-SDK tracing header key used by Go, TypeScript, Python,
+/// Java, .NET, and Ruby OpenTelemetry interceptors for polyglot trace stitching.
+pub const TRACER_HEADER_KEY: str = "_tracer-data"
+
+/// W3C Trace Context propagated inside the Temporal `"_tracer-data"` header payload.
+@derive(Eq, Show)
+pub struct TraceContext {
+    pub traceparent: str
+    pub tracestate: str = ""
+}
+
+/// Parsed fields of a W3C `traceparent` (`00-<trace_id>-<span_id>-<flags>`).
+@derive(Eq, Show)
+pub struct TraceParentParts {
+    pub trace_id: str
+    pub span_id: str
+    pub flags: str
+}
+
+/// Parse a W3C `traceparent` string (`00-<32-hex>-<16-hex>-<2-hex>`).
+pub fn TraceContext.parse_traceparent(traceparent: str) -> Option<TraceParentParts> {
+    let parts = traceparent.split("-")
+    if parts.len() != 4 {
+        return .None
+    }
+    if parts[0].len() != 2 || parts[1].len() != 32 || parts[2].len() != 16 || parts[3].len() != 2 {
+        return .None
+    }
+    .Some(TraceParentParts {
+        trace_id: parts[1].clone(),
+        span_id: parts[2].clone(),
+        flags: parts[3].clone(),
+    })
+}
+
+/// Encode `ctx` into Temporal's standard JSON payload (`{"traceparent": ..., "tracestate": ...}`).
+pub fn TraceContext.to_payload(ctx: TraceContext) -> temporal.Payload {
+    let keys = std.buf.one<str>("traceparent")
+    let values = std.buf.one<std.json.Value>(.Str { value: ctx.traceparent.clone() })
+    if !ctx.tracestate.is_empty() {
+        std.buf.push(mut keys, "tracestate")
+        std.buf.push(mut values, .Str { value: ctx.tracestate.clone() })
+    }
+    temporal.Payload.from_json(std.json.Value.Object {
+        keys: move keys,
+        values: move values,
+    })
+}
+
+/// Decode a [[TraceContext]] from a Temporal `"_tracer-data"` JSON payload.
+pub fn TraceContext.from_payload(payload: temporal.Payload) -> Option<TraceContext> {
+    let parsed = match try std.json.Value.parse_bytes(payload.data.view_of()) {
+        .Ok(v) => move v,
+        .Err(_) => return .None,
+    }
+    match parsed {
+        .Object { keys, values } => {
+            let traceparent = ""
+            let tracestate = ""
+            let i: u64 = 0
+            while i < keys.len() && i < values.len() {
+                if keys[i] == "traceparent" {
+                    if values[i] is .Str { value } {
+                        traceparent = value.clone()
+                    }
+                } else if keys[i] == "tracestate" {
+                    if values[i] is .Str { value } {
+                        tracestate = value.clone()
+                    }
+                }
+                i += 1
+            }
+            if traceparent.is_empty() {
+                return .None
+            }
+            .Some(TraceContext { traceparent: move traceparent, tracestate: move tracestate })
+        }
+        _ => .None,
+    }
+}
+
+/// Insert `ctx` under [[TRACER_HEADER_KEY]] (`"_tracer-data"`) in `headers`.
+pub fn inject_trace_header(
+    move headers: Map<str, temporal.Payload>,
+    ctx: TraceContext,
+) -> Map<str, temporal.Payload> {
+    let out = move headers
+    out.insert(TRACER_HEADER_KEY.clone(), ctx.to_payload())
+    move out
+}
+
+/// Extract a [[TraceContext]] from [[TRACER_HEADER_KEY]] (`"_tracer-data"`) in `headers`.
+pub fn extract_trace_header(headers: Map<str, temporal.Payload>) -> Option<TraceContext> {
+    match headers.get_view(TRACER_HEADER_KEY) {
+        .Some(payload) => TraceContext.from_payload(payload.to_owned()),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// Pure `Tracer` Service, `Tracer.Null`, and `MemoryTracer` / `Tracer.Memory`
+// ============================================================================
+
+/// OpenTelemetry span kind.
+@derive(Copy, Eq, Show)
+pub enum SpanKind {
+    Client,
+    Server,
+    Internal,
+}
+
+/// Terminal status recorded when a span ends.
+@derive(Eq, Show)
+pub enum SpanStatus {
+    Unset,
+    Ok,
+    Error { message: str },
+}
+
+/// Completed or in-flight span record stored by [[MemoryTracer]].
+@derive(Eq, Show)
+pub struct SpanRecord {
+    pub trace_id: str
+    pub span_id: str
+    pub parent_span_id: Option<str> = .None
+    pub name: str
+    pub kind: SpanKind
+    pub attributes: Map<str, str>
+    pub status: SpanStatus = .Unset
+    pub ended: bool = false
+    pub started_at_ns: Option<u64> = .None
+    pub ended_at_ns: Option<u64> = .None
+    pub duration: Option<std.time.Duration> = .None
+}
+
+/// Pure-Blood timing service (`caps: []`, default [[TraceClock.Null]]) used by timed
+/// [[Tracer]] implementations for deterministic duration measurement without `std.sys.Clock`.
+pub service TraceClock default TraceClock.Null {
+    /// Return the current monotonic timestamp in nanoseconds, or `.None` when untimed.
+    fn now_ns() -> Option<u64> {
+        .None
+    }
+}
+
+/// Default untimed [[TraceClock]] layer returning `.None`.
+pub layer TraceClock.Null: TraceClock {
+    fn now_ns() -> Option<u64> {
+        .None
+    }
+}
+
+/// Linear handle to a deterministic manual [[TraceClock]] for unit tests.
+pub linear struct ManualTraceClock {
+    priv now_ns: Shared<Mutex<u64>>
+}
+
+/// Construct a [[ManualTraceClock]] initialized to `initial_ns` nanoseconds.
+pub fn ManualTraceClock.new(initial_ns: u64 = 0u64) -> ManualTraceClock {
+    ManualTraceClock {
+        now_ns: Shared.new_mutex(initial_ns),
+    }
+}
+
+/// Return the current timestamp in nanoseconds.
+pub fn ManualTraceClock.current_ns(clock: ManualTraceClock) -> u64 {
+    Shared.with_mutex(clock.now_ns) { mut ns => ns }
+}
+
+/// Set the manual clock to `ns` nanoseconds.
+pub fn ManualTraceClock.set_ns(clock: ManualTraceClock, ns: u64) {
+    Shared.with_mutex(clock.now_ns) { mut current =>
+        current = ns
+    }
+}
+
+/// Advance the manual clock by `delta_ns` nanoseconds.
+pub fn ManualTraceClock.advance_ns(clock: ManualTraceClock, delta_ns: u64) {
+    Shared.with_mutex(clock.now_ns) { mut current =>
+        current += delta_ns
+    }
+}
+
+/// Advance the manual clock by `delta_ms` milliseconds.
+pub fn ManualTraceClock.advance_ms(clock: ManualTraceClock, delta_ms: u64) {
+    clock.advance_ns(delta_ms * 1_000_000u64)
+}
+
+/// Share the underlying mutex state for cross-task `provide { TraceClock.ManualShared(...) }`.
+pub fn ManualTraceClock.share_state(clock: ManualTraceClock) -> Shared<Mutex<u64>> {
+    clock.now_ns.share()
+}
+
+/// Release a shared [[ManualTraceClock]] state obtained from [[ManualTraceClock.share_state]].
+pub fn release_manual_trace_clock_state(move state: Shared<Mutex<u64>>) {
+    Shared.release_mutex(move state)
+}
+
+/// Release `clock` and its underlying shared state.
+pub fn ManualTraceClock.release(move clock: ManualTraceClock) {
+    let ManualTraceClock { now_ns } = move clock
+    Shared.release_mutex(move now_ns)
+}
+
+/// Deterministic [[TraceClock]] layer borrowing a [[ManualTraceClock]].
+pub layer TraceClock.Manual(clock: ManualTraceClock): TraceClock {
+    fn now_ns() -> Option<u64> {
+        .Some(clock.current_ns())
+    }
+}
+
+/// Cross-task shareable [[TraceClock]] layer taking a shared manual clock state.
+pub layer TraceClock.ManualShared(state: Shared<Mutex<u64>>): TraceClock {
+    fn now_ns() -> Option<u64> {
+        .Some(Shared.with_mutex(state) { mut ns => ns })
+    }
+}
+
+/// Pure-Blood OpenTelemetry tracing capability (`caps: []`, default [[Tracer.Null]]).
+pub service Tracer default Tracer.Null {
+    /// Start a span linked to `parent` (or the active span if `.None`) and return its [[TraceContext]].
+    fn start_span(
+        name: str,
+        kind: SpanKind,
+        parent: Option<TraceContext>,
+        attributes: Map<str, str>,
+    ) -> TraceContext
+
+    /// Finish the span identified by `ctx` with `status`.
+    fn end_span(ctx: TraceContext, status: SpanStatus)
+
+    /// Return the currently active [[TraceContext]], if any.
+    fn current_context() -> Option<TraceContext>
+}
+
+/// Default no-op [[Tracer]] layer.
+pub layer Tracer.Null: Tracer {
+    fn start_span(
+        _name: str,
+        _kind: SpanKind,
+        parent: Option<TraceContext>,
+        _attributes: Map<str, str>,
+    ) -> TraceContext {
+        match parent {
+            .Some(ctx) => ctx.clone(),
+            .None => TraceContext { traceparent: "" },
+        }
+    }
+
+    fn end_span(_ctx: TraceContext, _status: SpanStatus) {}
+
+    fn current_context() -> Option<TraceContext> {
+        .None
+    }
+}
+
+priv fn hex_digit(nibble: u64) -> str {
+    match nibble & 0xFu64 {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+priv fn format_hex_u64(value: u64, width: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < width {
+        let shift = (width - 1 - i) * 4
+        let nibble = if shift >= 64 { 0u64 } else { (value >> shift) & 0xFu64 }
+        out = "${out}${hex_digit(nibble)}"
+        i += 1
+    }
+    move out
+}
+
+/// Backing state for [[MemoryTracer]] and [[Tracer.MemoryShared]].
+pub struct MemoryTracerState {
+    priv next_trace_seq: u64 = 1
+    priv next_span_seq: u64 = 1
+    priv active_stack: Vec<TraceContext> = []
+    priv spans: Vec<SpanRecord> = []
+}
+
+/// Linear handle to an in-memory recording [[Tracer]] for deterministic trace-stitching tests.
+pub linear struct MemoryTracer {
+    priv state: Shared<Mutex<MemoryTracerState>>
+}
+
+/// Construct a fresh [[MemoryTracer]]. Release with `MemoryTracer.release(move tracer)`.
+pub fn MemoryTracer.new() -> MemoryTracer {
+    MemoryTracer {
+        state: Shared.new_mutex(MemoryTracerState {}),
+    }
+}
+
+/// Share the underlying mutex state for cross-task `provide { Tracer.MemoryShared(...) }`.
+pub fn MemoryTracer.share_state(tracer: MemoryTracer) -> Shared<Mutex<MemoryTracerState>> {
+    tracer.state.share()
+}
+
+/// Release a shared [[MemoryTracerState]] obtained from [[MemoryTracer.share_state]].
+pub fn release_memory_tracer_state(move state: Shared<Mutex<MemoryTracerState>>) {
+    Shared.release_mutex(move state)
+}
+
+/// Release `tracer` and its underlying shared state.
+pub fn MemoryTracer.release(move tracer: MemoryTracer) {
+    let MemoryTracer { state } = move tracer
+    Shared.release_mutex(move state)
+}
+
+/// Snapshot all recorded [[SpanRecord]] entries in creation order.
+pub fn MemoryTracer.spans(tracer: MemoryTracer) -> Vec<SpanRecord> {
+    Shared.with_mutex(tracer.state) { mut inner =>
+        inner.spans.clone()
+    }
+}
+
+/// Clear all recorded spans and active context stack in `tracer`.
+pub fn MemoryTracer.clear(tracer: MemoryTracer) {
+    Shared.with_mutex(tracer.state) { mut inner =>
+        inner.spans = []
+        inner.active_stack = []
+    }
+}
+
+priv fn memory_start_span_at(
+    state: view Shared<Mutex<MemoryTracerState>>,
+    name: str,
+    kind: SpanKind,
+    parent: Option<TraceContext>,
+    attributes: Map<str, str>,
+    started_at_ns: Option<u64>,
+) -> TraceContext {
+    Shared.with_mutex(state) { mut inner =>
+        let effective_parent: Option<TraceContext> = match parent {
+            .Some(ctx) => .Some(ctx.clone()),
+            .None => if inner.active_stack.is_empty() {
+                .None
+            } else {
+                .Some(inner.active_stack[inner.active_stack.len() - 1].clone())
+            },
+        }
+        let (trace_id, parent_span_id, tracestate): (str, Option<str>, str) = match effective_parent {
+            .Some(p) => match TraceContext.parse_traceparent(p.traceparent) {
+                .Some(parts) => (move parts.trace_id, .Some(move parts.span_id), p.tracestate.clone()),
+                .None => {
+                    let seq = inner.next_trace_seq
+                    inner.next_trace_seq += 1
+                    (format_hex_u64(seq, 32), .None, p.tracestate.clone())
+                }
+            },
+            .None => {
+                let seq = inner.next_trace_seq
+                inner.next_trace_seq += 1
+                (format_hex_u64(seq, 32), .None, "")
+            }
+        }
+        let span_seq = inner.next_span_seq
+        inner.next_span_seq += 1
+        let span_id = format_hex_u64(span_seq, 16)
+        let traceparent = "00-${trace_id}-${span_id}-01"
+        let ctx = TraceContext { traceparent: move traceparent, tracestate: move tracestate }
+        inner.spans.push(SpanRecord {
+            trace_id: move trace_id,
+            span_id: move span_id,
+            parent_span_id: move parent_span_id,
+            name: name.clone(),
+            kind,
+            attributes: attributes.clone(),
+            status: .Unset,
+            ended: false,
+            started_at_ns,
+            ended_at_ns: .None,
+            duration: .None,
+        })
+        inner.active_stack.push(ctx.clone())
+        move ctx
+    }
+}
+
+priv fn memory_end_span_at(
+    state: view Shared<Mutex<MemoryTracerState>>,
+    ctx: TraceContext,
+    status: SpanStatus,
+    ended_at_ns: Option<u64>,
+) {
+    let target_span_id = match TraceContext.parse_traceparent(ctx.traceparent) {
+        .Some(parts) => parts.span_id,
+        .None => return,
+    }
+    Shared.with_mutex(state) { mut inner =>
+        let idx: u64 = 0
+        while idx < inner.spans.len() {
+            if inner.spans[idx].span_id == target_span_id {
+                inner.spans[idx].status = status.clone()
+                inner.spans[idx].ended = true
+                inner.spans[idx].ended_at_ns = ended_at_ns
+                if inner.spans[idx].started_at_ns is .Some(start_ns) {
+                    if ended_at_ns is .Some(end_ns) {
+                        let elapsed_ns = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+                        inner.spans[idx].duration = .Some(std.time.nanos(elapsed_ns))
+                    }
+                }
+            }
+            idx += 1
+        }
+        // Remove matching active span from top down even when spans finish out of order.
+        let remove_idx: Option<u64> = .None
+        let pos = inner.active_stack.len()
+        while pos > 0 {
+            pos -= 1
+            if inner.active_stack[pos].traceparent == ctx.traceparent {
+                remove_idx = .Some(pos)
+                break
+            }
+        }
+        if remove_idx is .Some(found_idx) {
+            let _ = try inner.active_stack.remove(found_idx)
+        }
+    }
+}
+
+priv fn memory_current_context(
+    state: view Shared<Mutex<MemoryTracerState>>,
+) -> Option<TraceContext> {
+    Shared.with_mutex(state) { mut inner =>
+        if inner.active_stack.is_empty() {
+            .None
+        } else {
+            .Some(inner.active_stack[inner.active_stack.len() - 1].clone())
+        }
+    }
+}
+
+/// In-memory [[Tracer]] layer borrowing a [[MemoryTracer]] for deterministic unit tests.
+pub layer Tracer.Memory(tracer: MemoryTracer): Tracer {
+    fn start_span(
+        name: str,
+        kind: SpanKind,
+        parent: Option<TraceContext>,
+        attributes: Map<str, str>,
+    ) -> TraceContext {
+        memory_start_span_at(tracer.state, name, kind, parent, attributes, .None)
+    }
+
+    fn end_span(ctx: TraceContext, status: SpanStatus) {
+        memory_end_span_at(tracer.state, ctx, status, .None)
+    }
+
+    fn current_context() -> Option<TraceContext> {
+        memory_current_context(tracer.state)
+    }
+}
+
+/// In-memory [[Tracer]] layer borrowing a [[MemoryTracer]] and recording elapsed span
+/// durations via the ambient [[TraceClock]].
+pub layer Tracer.MemoryTimed(tracer: MemoryTracer): Tracer needs { TraceClock } {
+    fn start_span(
+        name: str,
+        kind: SpanKind,
+        parent: Option<TraceContext>,
+        attributes: Map<str, str>,
+    ) -> TraceContext {
+        memory_start_span_at(tracer.state, name, kind, parent, attributes, TraceClock.now_ns())
+    }
+
+    fn end_span(ctx: TraceContext, status: SpanStatus) {
+        memory_end_span_at(tracer.state, ctx, status, TraceClock.now_ns())
+    }
+
+    fn current_context() -> Option<TraceContext> {
+        memory_current_context(tracer.state)
+    }
+}
+
+/// Cross-task shareable in-memory [[Tracer]] layer taking a shared [[MemoryTracerState]].
+pub layer Tracer.MemoryShared(state: Shared<Mutex<MemoryTracerState>>): Tracer {
+    fn start_span(
+        name: str,
+        kind: SpanKind,
+        parent: Option<TraceContext>,
+        attributes: Map<str, str>,
+    ) -> TraceContext {
+        memory_start_span_at(state, name, kind, parent, attributes, .None)
+    }
+
+    fn end_span(ctx: TraceContext, status: SpanStatus) {
+        memory_end_span_at(state, ctx, status, .None)
+    }
+
+    fn current_context() -> Option<TraceContext> {
+        memory_current_context(state)
+    }
+}
+
+/// Cross-task shareable timed [[Tracer]] layer taking a shared [[MemoryTracerState]]
+/// and recording elapsed span durations via the ambient [[TraceClock]].
+pub layer Tracer.MemorySharedTimed(
+    state: Shared<Mutex<MemoryTracerState>>,
+): Tracer needs { TraceClock } {
+    fn start_span(
+        name: str,
+        kind: SpanKind,
+        parent: Option<TraceContext>,
+        attributes: Map<str, str>,
+    ) -> TraceContext {
+        memory_start_span_at(state, name, kind, parent, attributes, TraceClock.now_ns())
+    }
+
+    fn end_span(ctx: TraceContext, status: SpanStatus) {
+        memory_end_span_at(state, ctx, status, TraceClock.now_ns())
+    }
+
+    fn current_context() -> Option<TraceContext> {
+        memory_current_context(state)
+    }
+}
+
+// ============================================================================
+// Replay-Quiet Workflow Spans & Composable Boundary Tracing Layers
+// ============================================================================
+
+/// Start a workflow span only when `!temporal.workflow.info().is_replaying`, linking
+/// to the inbound `"_tracer-data"` header (or ambient active trace context).
+pub fn workflow_span_start(
+    name: str,
+    attributes: Map<str, str> = Map.new(),
+) -> Option<TraceContext> needs { temporal.workflow.Workflow, Tracer } {
+    let wf_info = temporal.workflow.info()
+    if wf_info.is_replaying {
+        return .None
+    }
+    let parent: Option<TraceContext> = match extract_trace_header(wf_info.headers) {
+        .Some(ctx) => .Some(move ctx),
+        .None => Tracer.current_context(),
+    }
+    .Some(Tracer.start_span(name, .Internal, parent, attributes))
+}
+
+/// End a span previously started by [[workflow_span_start]] (no-op during replay or `.None`).
+pub fn workflow_span_end(
+    ctx: Option<TraceContext>,
+    status: SpanStatus = .Ok,
+) needs { temporal.workflow.Workflow, Tracer } {
+    if !temporal.workflow.info().is_replaying {
+        if ctx is .Some(active) {
+            Tracer.end_span(active, status)
+        }
+    }
+}
+
+/// Composable [[temporal.ClientInterceptor]] layer that opens a `.Client` span for the
+/// full lifetime of each outbound client RPC via `begin_client_call`/`end_client_call`
+/// and injects the active W3C `traceparent`/`tracestate` under `"_tracer-data"`.
+pub layer TracingClientLayer: temporal.ClientInterceptor
+    needs { temporal.ClientInterceptor, Tracer }
+{
+    fn begin_client_call(
+        name: str,
+        attributes: Map<str, str>,
+    ) -> Option<TraceContext> {
+        let _ = temporal.ClientInterceptor.begin_client_call(name.clone(), attributes.clone())
+        .Some(Tracer.start_span(name, .Client, .None, attributes))
+    }
+
+    fn end_client_call(span: Option<TraceContext>, status: SpanStatus) {
+        if span is .Some(active) {
+            Tracer.end_span(active, status.clone())
+        }
+        temporal.ClientInterceptor.end_client_call(.None, status)
+    }
+
+    fn on_start_workflow(
+        move input: temporal.StartWorkflowInterceptInput,
+    ) -> temporal.StartWorkflowInterceptInput fails { temporal.ClientError } {
+        let next = temporal.ClientInterceptor.on_start_workflow(move input)?
+        let header = match Tracer.current_context() {
+            .Some(span) => inject_trace_header(next.options.header.clone(), span),
+            .None => next.options.header.clone(),
+        }
+        let options = temporal.StartWorkflowOptions { header: move header, ..next.options }
+        temporal.StartWorkflowInterceptInput {
+            workflow_type: move next.workflow_type,
+            options: move options,
+        }
+    }
+
+    fn on_signal_workflow(
+        move input: temporal.SignalWorkflowInterceptInput,
+    ) -> temporal.SignalWorkflowInterceptInput fails { temporal.ClientError } {
+        let next = temporal.ClientInterceptor.on_signal_workflow(move input)?
+        let header = match Tracer.current_context() {
+            .Some(span) => inject_trace_header(next.options.header.clone(), span),
+            .None => next.options.header.clone(),
+        }
+        let options = temporal.SignalWorkflowOptions { header: move header, ..next.options }
+        temporal.SignalWorkflowInterceptInput {
+            workflow_id: move next.workflow_id,
+            run_id: move next.run_id,
+            signal_name: move next.signal_name,
+            options: move options,
+        }
+    }
+
+    fn on_query_workflow(
+        move input: temporal.QueryWorkflowInterceptInput,
+    ) -> temporal.QueryWorkflowInterceptInput fails { temporal.ClientError } {
+        let next = temporal.ClientInterceptor.on_query_workflow(move input)?
+        let header = match Tracer.current_context() {
+            .Some(span) => inject_trace_header(next.options.header.clone(), span),
+            .None => next.options.header.clone(),
+        }
+        let options = temporal.QueryWorkflowOptions { header: move header, ..next.options }
+        temporal.QueryWorkflowInterceptInput {
+            workflow_id: move next.workflow_id,
+            run_id: move next.run_id,
+            query_type: move next.query_type,
+            options: move options,
+        }
+    }
+
+    fn on_start_update(
+        move input: temporal.StartUpdateInterceptInput,
+    ) -> temporal.StartUpdateInterceptInput fails { temporal.ClientError } {
+        let next = temporal.ClientInterceptor.on_start_update(move input)?
+        let header = match Tracer.current_context() {
+            .Some(span) => inject_trace_header(next.options.header.clone(), span),
+            .None => next.options.header.clone(),
+        }
+        let options = temporal.UpdateWorkflowOptions { header: move header, ..next.options }
+        temporal.StartUpdateInterceptInput {
+            workflow_id: move next.workflow_id,
+            run_id: move next.run_id,
+            update_name: move next.update_name,
+            options: move options,
+        }
+    }
+
+    fn on_cancel_workflow(
+        move input: temporal.CancelWorkflowInterceptInput,
+    ) -> temporal.CancelWorkflowInterceptInput fails { temporal.ClientError } {
+        temporal.ClientInterceptor.on_cancel_workflow(move input)?
+    }
+
+    fn on_terminate_workflow(
+        move input: temporal.TerminateWorkflowInterceptInput,
+    ) -> temporal.TerminateWorkflowInterceptInput fails { temporal.ClientError } {
+        temporal.ClientInterceptor.on_terminate_workflow(move input)?
+    }
+
+    fn on_start_activity(
+        move input: temporal.StartActivityInterceptInput,
+    ) -> temporal.StartActivityInterceptInput fails { temporal.ClientError } {
+        let next = temporal.ClientInterceptor.on_start_activity(move input)?
+        let headers = match Tracer.current_context() {
+            .Some(span) => inject_trace_header(next.options.headers.clone(), span),
+            .None => next.options.headers.clone(),
+        }
+        let options = temporal.StartActivityOptions { headers: move headers, ..next.options }
+        temporal.StartActivityInterceptInput {
+            activity_type: move next.activity_type,
+            options: move options,
+        }
+    }
+}
+
+/// Composable [[temporal.WorkflowInbound]] layer that extracts `"_tracer-data"` from
+/// inbound workflow/signal/query/update headers and records a linked `.Server` span
+/// (suppressed during historical replay when `input.is_replaying` is `true`).
+pub layer TracingWorkflowInboundLayer: temporal.WorkflowInbound
+    needs { temporal.WorkflowInbound, Tracer }
+{
+    fn on_execute(
+        move input: temporal.WorkflowExecuteInterceptInput,
+    ) -> temporal.WorkflowExecuteInterceptInput fails { temporal.Failure } {
+        if input.is_replaying {
+            return temporal.WorkflowInbound.on_execute(move input)?
+        }
+        let parent = extract_trace_header(input.headers)
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("temporalWorkflowType", input.workflow_type.clone())
+        attrs.insert("temporalWorkflowID", input.workflow_id.clone())
+        let span = Tracer.start_span("RunWorkflow:${input.workflow_type}", .Server, parent, attrs)
+        let res = try temporal.WorkflowInbound.on_execute(move input)
+        match move res {
+            .Ok(out) => {
+                Tracer.end_span(span, .Ok)
+                move out
+            }
+            .Err(err) => {
+                Tracer.end_span(span, .Error { message: err.message.clone() })
+                fail move err
+            }
+        }
+    }
+
+    fn on_signal(
+        move input: temporal.WorkflowSignalInterceptInput,
+    ) -> temporal.WorkflowSignalInterceptInput fails { temporal.Failure } {
+        if input.is_replaying {
+            return temporal.WorkflowInbound.on_signal(move input)?
+        }
+        let parent = extract_trace_header(input.headers)
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("temporalSignalName", input.signal_name.clone())
+        let span = Tracer.start_span("HandleSignal:${input.signal_name}", .Server, parent, attrs)
+        let res = try temporal.WorkflowInbound.on_signal(move input)
+        match move res {
+            .Ok(out) => {
+                Tracer.end_span(span, .Ok)
+                move out
+            }
+            .Err(err) => {
+                Tracer.end_span(span, .Error { message: err.message.clone() })
+                fail move err
+            }
+        }
+    }
+
+    fn on_query(
+        move input: temporal.WorkflowQueryInterceptInput,
+    ) -> temporal.WorkflowQueryInterceptInput fails { temporal.Failure } {
+        if input.is_replaying {
+            return temporal.WorkflowInbound.on_query(move input)?
+        }
+        let parent = extract_trace_header(input.headers)
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("temporalQueryType", input.query_type.clone())
+        let span = Tracer.start_span("HandleQuery:${input.query_type}", .Server, parent, attrs)
+        let res = try temporal.WorkflowInbound.on_query(move input)
+        match move res {
+            .Ok(out) => {
+                Tracer.end_span(span, .Ok)
+                move out
+            }
+            .Err(err) => {
+                Tracer.end_span(span, .Error { message: err.message.clone() })
+                fail move err
+            }
+        }
+    }
+
+    fn on_update(
+        move input: temporal.WorkflowUpdateInterceptInput,
+    ) -> temporal.WorkflowUpdateInterceptInput fails { temporal.Failure } {
+        if input.is_replaying {
+            return temporal.WorkflowInbound.on_update(move input)?
+        }
+        let parent = extract_trace_header(input.headers)
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("temporalUpdateName", input.update_name.clone())
+        let span = Tracer.start_span("HandleUpdate:${input.update_name}", .Server, parent, attrs)
+        let res = try temporal.WorkflowInbound.on_update(move input)
+        match move res {
+            .Ok(out) => {
+                Tracer.end_span(span, .Ok)
+                move out
+            }
+            .Err(err) => {
+                Tracer.end_span(span, .Error { message: err.message.clone() })
+                fail move err
+            }
+        }
+    }
+}
+
+/// Composable [[temporal.ActivityDispatch]] layer that links each activity execution to
+/// an inbound `"_tracer-data"` trace context (from `inbound_headers` or ambient active span).
+pub layer TracingActivityDispatchLayer(
+    inbound_headers: Map<str, temporal.Payload>,
+): temporal.ActivityDispatch needs { temporal.ActivityDispatch, Tracer } {
+    fn dispatch(
+        activity_type: str,
+        input: Vec<temporal.PayloadValue>,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        let parent = extract_trace_header(inbound_headers)
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("temporalActivityType", activity_type.clone())
+        let span = Tracer.start_span("RunActivity:${activity_type}", .Server, parent, attrs)
+        let res = try {
+            temporal.ActivityDispatch.dispatch(activity_type, input)?
+        } catch {
+            temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                Tracer.end_span(span, .Error { message: message.clone() })
+                fail temporal.Failure {
+                    message: move message,
+                    source: move source,
+                    stack_trace: move stack_trace,
+                    encoded_attributes: move encoded_attributes,
+                    cause: move cause,
+                    info: move info,
+                }
+            }
+            temporal.PayloadError.SizeLimitExceeded { actual, limit } => {
+                Tracer.end_span(span, .Error { message: "payload size limit exceeded" })
+                fail temporal.PayloadError.SizeLimitExceeded { actual, limit }
+            }
+            _ => {
+                Tracer.end_span(span, .Error { message: "activity dispatch failed" })
+                fail temporal.PayloadError.CodecError {
+                    codec: "TracingActivityDispatchLayer",
+                    detail: "activity payload error during traced dispatch",
+                }
+            }
+        }
+        Tracer.end_span(span, .Ok)
+        move res
+    }
+}
+
+/// Composable [[temporal.nexus.Dispatch]] interceptor layer that extracts W3C
+/// `traceparent`/`tracestate` (or `"_tracer-data"`) from [[temporal.nexus.Context.current]]
+/// headers and records `.Server` spans around `dispatch_start` and `dispatch_cancel`.
+pub layer TracingNexusDispatchLayer: temporal.nexus.Dispatch
+    needs { temporal.nexus.Dispatch, temporal.nexus.Context, Tracer }
+{
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        let op_ctx = temporal.nexus.Context.current()
+        let parent = nexus_span_parent(op_ctx.headers)
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("temporalNexusService", service_name.clone())
+        attrs.insert("temporalNexusOperation", operation_name.clone())
+        if !op_ctx.endpoint.is_empty() {
+            attrs.insert("temporalNexusEndpoint", op_ctx.endpoint.clone())
+        }
+        let span = Tracer.start_span(
+            "StartNexusOperation:${service_name}/${operation_name}",
+            .Server,
+            parent,
+            attrs,
+        )
+        let res = try {
+            temporal.nexus.Dispatch.dispatch_start(service_name, operation_name, input)?
+        } catch {
+            temporal.nexus.HandlerError { error_type, message, retry_behavior, stack_trace } => {
+                Tracer.end_span(span, .Error { message: message.clone() })
+                fail temporal.nexus.HandlerError {
+                    error_type,
+                    message: move message,
+                    retry_behavior,
+                    stack_trace: move stack_trace,
+                }
+            }
+            temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                Tracer.end_span(span, .Error { message: message.clone() })
+                fail temporal.Failure {
+                    message: move message,
+                    source: move source,
+                    stack_trace: move stack_trace,
+                    encoded_attributes: move encoded_attributes,
+                    cause: move cause,
+                    info: move info,
+                }
+            }
+            err => {
+                Tracer.end_span(span, .Error { message: std.text.show(err) })
+                fail move err
+            }
+        }
+        Tracer.end_span(span, .Ok)
+        move res
+    }
+
+    fn dispatch_cancel(
+        service_name: str,
+        operation_name: str,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let op_ctx = temporal.nexus.Context.current()
+        let parent = nexus_span_parent(op_ctx.headers)
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("temporalNexusService", service_name.clone())
+        attrs.insert("temporalNexusOperation", operation_name.clone())
+        if !operation_token.is_empty() {
+            attrs.insert("temporalNexusOperationToken", operation_token.clone())
+        }
+        let span = Tracer.start_span(
+            "CancelNexusOperation:${service_name}/${operation_name}",
+            .Server,
+            parent,
+            attrs,
+        )
+        let res = try {
+            temporal.nexus.Dispatch.dispatch_cancel(
+                service_name,
+                operation_name,
+                operation_token,
+            )?
+        } catch {
+            temporal.nexus.HandlerError { error_type, message, retry_behavior, stack_trace } => {
+                Tracer.end_span(span, .Error { message: message.clone() })
+                fail temporal.nexus.HandlerError {
+                    error_type,
+                    message: move message,
+                    retry_behavior,
+                    stack_trace: move stack_trace,
+                }
+            }
+            err => {
+                Tracer.end_span(span, .Error { message: err.message.clone() })
+                fail move err
+            }
+        }
+        Tracer.end_span(span, .Ok)
+        move res
+    }
+}

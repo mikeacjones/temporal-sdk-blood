@@ -1,0 +1,243 @@
+/// Migrated regression and property tests from the retired `payload_size_limits` sample:
+/// three-band size enforcement (clean / warn / error), exact `warn_bytes` and `error_bytes`
+/// boundaries, batch wire-size checks, Zlib compression rescue & incompressible rejection,
+/// and shrinking property tests.
+namespace temporal
+
+priv const SAMPLE_LIMITS_WARN: u64 = 256
+priv const SAMPLE_LIMITS_ERROR: u64 = 1_024
+
+@derive(temporal.Data, Eq, Show)
+priv struct SampleAuditDocument {
+    pub document_id: str
+    pub tenant: str
+    pub body: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct SampleWarningEvent {
+    pub actual_bytes: u64
+    pub warn_bytes: u64
+    pub error_bytes: u64
+    pub payload_count: u64
+}
+
+priv layer SampleWarningObserver(
+    log: Shared<Mutex<Vec<SampleWarningEvent>>>,
+): std.Log {
+
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        level == .Warn
+    }
+
+    fn emit(
+        level: std.log.Level,
+        _target: str,
+        _span_context: Option<std.log.SpanContext>,
+        _message: str,
+        fields: [std.log.Field],
+    ) {
+        if level != .Warn {
+            return
+        }
+        let actual_bytes: u64 = 0
+        let warn_bytes: u64 = 0
+        let error_bytes: u64 = 0
+        let payload_count: u64 = 0
+        for field in fields {
+            match field {
+                .Uint("actual_bytes", v) => actual_bytes = v,
+                .Uint("warn_bytes", v) => warn_bytes = v,
+                .Uint("error_bytes", v) => error_bytes = v,
+                .Uint("payload_count", v) => payload_count = v,
+                _ => (),
+            }
+        }
+        let ev = SampleWarningEvent { actual_bytes, warn_bytes, error_bytes, payload_count }
+        Shared.with_mutex(log) { mut entries => entries.push(move ev) }
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(
+        move open: std.log.SpanOpen,
+        _status: std.log.SpanStatus,
+        _fields: [std.log.Field],
+    ) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv fn sample_repeat_ascii(ch: u8, count: u64) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        bytes.push_byte(ch)
+    }
+    std.bytes.Bytes.into_str(move bytes) ?? ""
+}
+
+@overflow(wrap)
+priv fn sample_incompressible_bytes(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let state: u64 = 0x517C_C1B7_2722_0A95u64
+    let i: u64 = 0
+    while i < count {
+        state += 0x9E37_79B9_7F4A_7C15u64
+        let z = state
+        z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+        z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+        let word = z ^ (z >> 31u64)
+        for shift in 0..8 {
+            if i >= count {
+                break
+            }
+            out.push(((word >> (shift * 8)) & 0xFFu64).to_u8())
+            i += 1
+        }
+    }
+    move out
+}
+
+test "migrated payload_size_limits: three bands, Zlib rescue, and incompressible rejection" {
+    let limits = PayloadSizeLimits {
+        warn_bytes: SAMPLE_LIMITS_WARN,
+        error_bytes: SAMPLE_LIMITS_ERROR,
+    }
+    let converter = DataConverter.default().with_limits(limits)
+    let context = SerializationContext.Workflow {
+        namespace_name: "billing",
+        workflow_id: "wf-audit-9001",
+        workflow_type: "AuditExportWorkflow",
+    }
+
+    // 1. Clean band (< warn_bytes): 0 warnings.
+    let log1 = Shared.new_mutex<Vec<SampleWarningEvent>>([])
+    defer Shared.release_mutex(move log1)
+    let small = SampleAuditDocument { document_id: "d1", tenant: "acme", body: "ok" }
+    provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        ExternalStorageDriver.None,
+        SampleWarningObserver(log1),
+    } {
+        let p = converter.to_payload(context, small)?
+        assert p.encoded_size() < SAMPLE_LIMITS_WARN
+    }
+    assert Shared.with_mutex(log1) { e => e.len() } == 0
+
+    // 2. Warn band (warn_bytes < size <= error_bytes): 1 structured warning.
+    let log2 = Shared.new_mutex<Vec<SampleWarningEvent>>([])
+    defer Shared.release_mutex(move log2)
+    let medium = SampleAuditDocument {
+        document_id: "d2",
+        tenant: "acme",
+        body: sample_repeat_ascii('m', 420),
+    }
+    let med_size = provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        ExternalStorageDriver.None,
+        SampleWarningObserver(log2),
+    } {
+        converter.to_payload(context, medium)?.encoded_size()
+    }
+    let w2 = Shared.with_mutex(log2) { e => e.clone() }
+    assert w2.len() == 1
+    assert w2[0] == SampleWarningEvent {
+        actual_bytes: med_size,
+        warn_bytes: SAMPLE_LIMITS_WARN,
+        error_bytes: SAMPLE_LIMITS_ERROR,
+        payload_count: 1,
+    }
+
+    // 3. Oversized repetitive payload rejected uncompressed, rescued by PayloadCodec.Zlib.
+    let large = SampleAuditDocument {
+        document_id: "d3",
+        tenant: "acme",
+        body: sample_repeat_ascii('R', 4_096),
+    }
+    let rejected_plain = provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        (try converter.to_payload(context, large.clone())) is .Err(PayloadError.SizeLimitExceeded { .. })
+    }
+    assert rejected_plain
+
+    let rescued = provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let wire = converter.to_payload(context, large.clone())?
+        assert wire.encoding()? == .Some("binary/zlib")
+        assert wire.encoded_size() < SAMPLE_LIMITS_WARN
+        converter.from_payload<SampleAuditDocument>(context, move wire)?
+    }
+    assert rescued == large
+
+    // 4. Incompressible oversized payload still fails with SizeLimitExceeded even with Zlib.
+    let incompressible = PayloadValue.bytes(sample_incompressible_bytes(2_048))
+    let rejected_zlib = provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        PayloadCodec.Zlib(CompressionConfig.default()),
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        (try converter.to_payload(context, incompressible)) is .Err(PayloadError.SizeLimitExceeded { .. })
+    }
+    assert rejected_zlib
+}
+
+@tag("property")
+test "property migrated payload_size_limits: exact three-band partition for arbitrary thresholds" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let data_len = random.pick(256)
+    let raw_bytes: Vec<u8> = Vec.filled(data_len, 'p')
+    let wire_size = Payload.binary(raw_bytes.clone()).encoded_size()
+
+    let warn_bytes: u64 = if random.pick(5) == 0 { 0 } else { random.pick(wire_size + 32) }
+    let error_bytes: u64 = if random.pick(5) == 0 { 0 } else { random.pick(wire_size + 32) }
+    let converter = DataConverter.default().with_limits(PayloadSizeLimits { warn_bytes, error_bytes })
+
+    let log = Shared.new_mutex<Vec<SampleWarningEvent>>([])
+    defer Shared.release_mutex(move log)
+
+    let res = provide {
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        ExternalStorageDriver.None,
+        SampleWarningObserver(log),
+    } {
+        try converter.to_payload(.Unspecified, PayloadValue.bytes(raw_bytes.clone()))
+    }
+    let warnings = Shared.with_mutex(log) { e => e.clone() }
+
+    if error_bytes > 0 && wire_size > error_bytes {
+        assert res == .Err(PayloadError.SizeLimitExceeded { actual: wire_size, limit: error_bytes })
+        assert warnings.is_empty()
+    } else {
+        assert res is .Ok(_)
+        if warn_bytes > 0 && wire_size > warn_bytes {
+            assert warnings.len() == 1
+            assert warnings[0].actual_bytes == wire_size
+        } else {
+            assert warnings.is_empty()
+        }
+    }
+}

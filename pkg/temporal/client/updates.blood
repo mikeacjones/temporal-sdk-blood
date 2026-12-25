@@ -1,0 +1,652 @@
+/// Workflow update operations: `WorkflowHandle.get_update_handle`,
+/// `WorkflowHandle.start_update`, `UpdateHandle.result`, `WorkflowHandle.execute_update`,
+/// `Client.start_update_with_start`, and `Client.execute_update_with_start`.
+namespace temporal
+
+/// Construct a droppable `UpdateHandle` for an existing workflow update without making
+/// any RPC.
+pub fn WorkflowHandle.get_update_handle(
+    handle: WorkflowHandle,
+    update_id: str,
+) -> UpdateHandle fails { ClientError } {
+    if update_id.is_empty() {
+        fail ClientError.InvalidConfig { detail: "update_id must not be empty" }
+    }
+    make_update_handle(
+        UpdateHandleTarget {
+            namespace_name: handle.namespace_name.clone(),
+            workflow_id: handle.workflow_id.clone(),
+            run_id: handle.run_id.clone(),
+            update_id: update_id.clone(),
+            workflow_type: handle.workflow_type.clone(),
+        },
+        .None,
+    )
+}
+
+priv fn build_update_workflow_request(
+    target: UpdateHandleTarget,
+    first_execution_run_id: str,
+    identity: str,
+    update_name: str,
+    move args: Vec<Payload>,
+    options: UpdateWorkflowOptions,
+    request_id: str,
+) -> temporal.proto.UpdateWorkflowExecutionRequest {
+    temporal.proto.UpdateWorkflowExecutionRequest {
+        namespace_name: target.namespace_name.clone(),
+        workflow_execution: .Some(WorkflowExecution {
+            workflow_id: target.workflow_id.clone(),
+            run_id: target.run_id.clone(),
+        }),
+        first_execution_run_id: first_execution_run_id.clone(),
+        wait_policy: .Some(temporal.proto.WaitPolicy {
+            lifecycle_stage: options.wait_for_stage,
+        }),
+        request: .Some(temporal.proto.UpdateRequest {
+            meta: .Some(temporal.proto.UpdateMeta {
+                update_id: target.update_id.clone(),
+                identity: identity.clone(),
+            }),
+            input: .Some(temporal.proto.UpdateInput {
+                header: options.header.clone(),
+                name: update_name.clone(),
+                args: move args,
+            }),
+            request_id: request_id.clone(),
+        }),
+    }
+}
+
+priv fn poll_update_outcome_for_target(
+    state: view Shared<Mutex<ClientState>>,
+    target: UpdateHandleTarget,
+    rpc_options: RpcOptions,
+) -> RawCloseOutcome needs { Core } fails { ClientError } {
+    let snapshot = read_state_snapshot(state)
+    let request = temporal.proto.PollWorkflowExecutionUpdateRequest {
+        namespace_name: target.namespace_name.clone(),
+        update_ref: .Some(temporal.proto.ProtoUpdateRef {
+            workflow_execution: .Some(WorkflowExecution {
+                workflow_id: target.workflow_id.clone(),
+                run_id: target.run_id.clone(),
+            }),
+            update_id: target.update_id.clone(),
+        }),
+        identity: snapshot.identity,
+        wait_policy: .Some(temporal.proto.WaitPolicy { lifecycle_stage: .Completed }),
+    }
+    let request_bytes = temporal.proto.encode_poll_workflow_execution_update_request(request)
+    loop {
+        let response_bytes = invoke_state_rpc(
+            state,
+            .Workflow,
+            "PollWorkflowExecutionUpdate",
+            request_bytes.clone(),
+            rpc_options,
+            target.workflow_id,
+            target.run_id,
+            false,
+        )?
+        let response = try {
+            temporal.proto.decode_poll_workflow_execution_update_response(
+                response_bytes.view_of(),
+            )?
+        } catch {
+            err => fail map_payload_error(move err),
+        }
+        if response.outcome is .Some(outcome) {
+            match move outcome {
+                .Success { payloads } => return .Completed { payloads: move payloads },
+                .Failure { failure } => return .Failed { failure: move failure },
+                .Unspecified => {}
+            }
+        }
+        if response.stage == .Completed {
+            fail ClientError.UnexpectedResponse {
+                rpc: "PollWorkflowExecutionUpdate",
+                detail: "completed update response missing outcome",
+            }
+        }
+    }
+}
+
+priv fn finish_update_handle(
+    state: view Shared<Mutex<ClientState>>,
+    move target: UpdateHandleTarget,
+    move response: temporal.proto.UpdateWorkflowExecutionResponse,
+    wait_for_stage: UpdateWorkflowExecutionLifecycleStage,
+    rpc_options: RpcOptions,
+) -> UpdateHandle needs { Core } fails { Failure, ClientError } {
+    let resolved = move target
+    if response.update_ref is .Some(update_ref) {
+        if !update_ref.update_id.is_empty() {
+            resolved.update_id = move update_ref.update_id
+        }
+        if update_ref.workflow_execution is .Some(exec) {
+            if !exec.run_id.is_empty() {
+                resolved.run_id = move exec.run_id
+            }
+        }
+    }
+    let cached_outcome: Option<temporal.proto.UpdateOutcome> = match move response.outcome {
+        .Some(outcome) => match move outcome {
+            .Failure { failure } => fail move failure,
+            .Success { payloads } => .Some(.Success { payloads: move payloads }),
+            .Unspecified => .None,
+        },
+        .None => .None,
+    }
+    if cached_outcome.is_none() && wait_for_stage == .Completed {
+        match poll_update_outcome_for_target(state, resolved, rpc_options)? {
+            .Completed { payloads } => {
+                cached_outcome = .Some(.Success { payloads: move payloads })
+            }
+            .Failed { failure } => fail move failure,
+        }
+    }
+    make_update_handle(move resolved, move cached_outcome)
+}
+
+priv fn start_update_payloads(
+    handle: WorkflowHandle,
+    client: Client,
+    update_name: str,
+    move args: Vec<Payload>,
+    options: UpdateWorkflowOptions,
+) -> UpdateHandle needs { Core } fails { Failure, ClientError } {
+    let snapshot = read_state_snapshot(client.state)
+    let target = UpdateHandleTarget {
+        namespace_name: handle.namespace_name.clone(),
+        workflow_id: handle.workflow_id.clone(),
+        run_id: handle.run_id.clone(),
+        update_id: resolve_update_id(options.update_id),
+        workflow_type: handle.workflow_type.clone(),
+    }
+    let effective_request_id = resolve_request_id(options.request_id)
+    let target_rank = update_stage_rank(options.wait_for_stage)
+    let max_start_retry_rank = std.num.min(target_rank, update_stage_rank(.Accepted))
+    let request = build_update_workflow_request(
+        target,
+        handle.first_execution_run_id,
+        snapshot.identity,
+        update_name,
+        move args,
+        options,
+        effective_request_id,
+    )
+    let request_bytes = temporal.proto.encode_update_workflow_execution_request(request)
+    loop {
+        let response_bytes = invoke_state_rpc(
+            client.state,
+            .Workflow,
+            "UpdateWorkflowExecution",
+            request_bytes.clone(),
+            options.rpc_options,
+            handle.workflow_id,
+            handle.run_id,
+            false,
+        )?
+        let response = try {
+            temporal.proto.decode_update_workflow_execution_response(response_bytes.view_of())?
+        } catch {
+            err => fail map_payload_error(move err),
+        }
+        if update_stage_rank(response.stage) < max_start_retry_rank && response.outcome.is_none() {
+            continue
+        }
+        return finish_update_handle(
+            client.state,
+            move target,
+            move response,
+            options.wait_for_stage,
+            options.rpc_options,
+        )?
+    }
+}
+
+priv fn start_update_values_unintercepted(
+    handle: WorkflowHandle,
+    client: Client,
+    update_name: str,
+    move input_values: Vec<PayloadValue>,
+    options: UpdateWorkflowOptions,
+) -> UpdateHandle needs { ClientEffects } fails { Failure, ClientError } {
+    validate_update_options(update_name, options)?
+    let snapshot = read_state_snapshot(client.state)
+    let context = workflow_serialization_context(
+        handle.namespace_name,
+        handle.workflow_id,
+        handle.workflow_type,
+    )
+    let encoded_args = encode_data_for_client<Arguments>(
+        snapshot.data_converter,
+        context,
+        Arguments.from_values(move input_values),
+    )?
+    try { start_update_payloads(handle, client, update_name, move encoded_args, options)? } catch {
+        Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            fail decode_client_failure(
+                snapshot.data_converter,
+                context,
+                Failure {
+                    message: move message,
+                    source: move source,
+                    stack_trace: move stack_trace,
+                    encoded_attributes: move encoded_attributes,
+                    cause: move cause,
+                    info: move info,
+                },
+            )?
+        }
+        _ => ?,
+    }
+}
+
+/// Start a workflow update using either a typed `UpdateRef<Arg, Resp>`, a generated
+/// structural target, or a dynamic update name (`str`), retrying automatically until
+/// `options.wait_for_stage` is reached. Returns `TypedUpdateHandle<Resp>` for typed
+/// targets and `UpdateHandle` for dynamic `str` targets.
+pub fn WorkflowHandle.start_update<Arg, Handle, T: UpdateStartHandleTarget<Arg, Handle>>(
+    handle: WorkflowHandle,
+    client: Client,
+    update: T,
+    input: Arg,
+    options: UpdateWorkflowOptions = UpdateWorkflowOptions.default(),
+) -> Handle needs { ClientEffects } fails { Failure, ClientError } {
+    let update_name = UpdateStartHandleTarget.update_name<T>(update)
+    let input_values = try {
+        UpdateStartHandleTarget.encode_arg<T>(update, input)?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    let started = start_update_values(handle, client, update_name, move input_values, options)?
+    UpdateStartHandleTarget.wrap_handle<T>(update, move started)
+}
+
+priv fn poll_update_outcome(
+    handle: UpdateHandle,
+    client: Client,
+    rpc_options: RpcOptions,
+) -> RawCloseOutcome needs { Core } fails { ClientError } {
+    validate_rpc_options(rpc_options)?
+    if handle.cached_outcome is .Some(cached) {
+        match cached {
+            .Success { payloads } => return .Completed { payloads: payloads.clone() },
+            .Failure { failure } => return .Failed { failure: failure.clone() },
+            .Unspecified => {}
+        }
+    }
+    let target = UpdateHandleTarget {
+        namespace_name: handle.namespace_name.clone(),
+        workflow_id: handle.workflow_id.clone(),
+        run_id: handle.run_id.clone(),
+        update_id: handle.update_id.clone(),
+        workflow_type: handle.workflow_type.clone(),
+    }
+    poll_update_outcome_for_target(client.state, target, rpc_options)?
+}
+
+/// Wait for this update to complete (or return the cached outcome if already completed
+/// during start) and decode its typed `Data` result via `DataConverter`.
+pub fn UpdateHandle.result<Resp: Data>(
+    handle: UpdateHandle,
+    client: Client,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> Resp needs { Core, PayloadConverter, PayloadCodec, FailureConverter, ExternalStorageDriver } fails { Failure, ClientError } {
+    let outcome = poll_update_outcome(handle, client, rpc_options)?
+    let (converter, context, payloads) = unwrap_decoded_close_outcome(
+        client.state,
+        handle.namespace_name,
+        handle.workflow_id,
+        handle.workflow_type,
+        move outcome,
+    )?
+    decode_data_for_client<Resp>(converter, context, move payloads)?
+}
+
+/// Start a workflow update, wait for completion, and decode its typed result.
+pub fn WorkflowHandle.execute_update<Arg, Resp, T: UpdateTarget<Arg, Resp>>(
+    handle: WorkflowHandle,
+    client: Client,
+    update: T,
+    input: Arg,
+    options: UpdateWorkflowOptions = UpdateWorkflowOptions.default(),
+) -> Resp needs { ClientEffects } fails { Failure, ClientError } {
+    let rpc_options = options.rpc_options.clone()
+    let completed_options = options.clone().with_wait_for_stage(.Completed)
+    let update_name = UpdateTarget.update_name<T>(update)
+    let input_values = try {
+        UpdateTarget.encode_arg<T>(update, input)?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    let update_handle = start_update_values(
+        handle,
+        client,
+        update_name,
+        move input_values,
+        completed_options,
+    )?
+    let outcome = poll_update_outcome(update_handle, client, rpc_options)?
+    let (converter, context, payloads) = unwrap_decoded_close_outcome(
+        client.state,
+        update_handle.namespace_name,
+        update_handle.workflow_id,
+        update_handle.workflow_type,
+        move outcome,
+    )?
+    decode_update_target_result_for_client<Arg, Resp, T>(converter, context, update, move payloads)?
+}
+
+// ============================================================================
+// Atomic Update-with-Start (`ExecuteMultiOperation`)
+// ============================================================================
+
+priv fn start_update_with_start_payloads(
+    client: Client,
+    workflow_type: str,
+    start_options: StartWorkflowOptions,
+    move workflow_args: Vec<Payload>,
+    move memo: Map<str, Payload>,
+    move user_metadata: Option<temporal.workflow.UserMetadata>,
+    update_name: str,
+    move update_args: Vec<Payload>,
+    update_options: UpdateWorkflowOptions,
+) -> (WorkflowHandle, UpdateHandle) needs { Core } fails { Failure, ClientError } {
+    let snapshot = read_state_snapshot(client.state)
+    let start_request_id = resolve_request_id(start_options.request_id)
+    let effective_update_id = resolve_update_id(update_options.update_id)
+    let update_request_id = resolve_request_id(update_options.request_id)
+    let start_req = build_start_workflow_request(
+        client.namespace_name,
+        snapshot.identity,
+        workflow_type,
+        start_options,
+        move workflow_args,
+        move memo,
+        move user_metadata,
+        start_request_id,
+    )
+    let update_target = UpdateHandleTarget {
+        namespace_name: client.namespace_name.clone(),
+        workflow_id: start_options.workflow_id.clone(),
+        run_id: "",
+        update_id: effective_update_id,
+        workflow_type: workflow_type.clone(),
+    }
+    let update_req = build_update_workflow_request(
+        update_target,
+        "",
+        snapshot.identity,
+        update_name,
+        move update_args,
+        update_options,
+        update_request_id,
+    )
+    let multi_request = temporal.proto.ExecuteMultiOperationRequest {
+        namespace_name: client.namespace_name.clone(),
+        operations: [
+            .StartWorkflow { request: move start_req },
+            .UpdateWorkflow { request: move update_req },
+        ],
+        resource_id: start_options.workflow_id.clone(),
+    }
+    let request_bytes = temporal.proto.encode_execute_multi_operation_request(multi_request)
+    let merged_rpc_options = merge_rpc_options(start_options.rpc_options, update_options.rpc_options)
+    let target_rank = update_stage_rank(update_options.wait_for_stage)
+    let max_start_retry_rank = std.num.min(target_rank, update_stage_rank(.Accepted))
+
+    loop {
+        let response_bytes = invoke_state_rpc(
+            client.state,
+            .Workflow,
+            "ExecuteMultiOperation",
+            request_bytes.clone(),
+            merged_rpc_options,
+            start_options.workflow_id,
+            "",
+            true,
+        )?
+        let response = try {
+            temporal.proto.decode_execute_multi_operation_response(response_bytes.view_of())?
+        } catch {
+            err => fail map_payload_error(move err),
+        }
+        if response.responses.len() != 2 {
+            fail ClientError.UnexpectedResponse {
+                rpc: "ExecuteMultiOperation",
+                detail: "expected 2 multi-operation responses, got ${response.responses.len()}",
+            }
+        }
+        let update_item = response.responses.pop() catch {
+            NotFound => fail ClientError.UnexpectedResponse {
+                rpc: "ExecuteMultiOperation",
+                detail: "missing update response",
+            },
+        }
+        let start_item = response.responses.pop() catch {
+            NotFound => fail ClientError.UnexpectedResponse {
+                rpc: "ExecuteMultiOperation",
+                detail: "missing start response",
+            },
+        }
+        let start_resp = match move start_item {
+            .StartWorkflow { response: inner } => move inner,
+            _ => fail ClientError.UnexpectedResponse {
+                rpc: "ExecuteMultiOperation",
+                detail: "first multi-operation response was not StartWorkflow",
+            },
+        }
+        let update_resp = match move update_item {
+            .UpdateWorkflow { response: inner } => move inner,
+            _ => fail ClientError.UnexpectedResponse {
+                rpc: "ExecuteMultiOperation",
+                detail: "second multi-operation response was not UpdateWorkflow",
+            },
+        }
+        if update_stage_rank(update_resp.stage) < max_start_retry_rank
+            && update_resp.outcome.is_none() {
+            continue
+        }
+        let update_target_with_run = UpdateHandleTarget {
+            run_id: start_resp.run_id.clone(),
+            ..update_target
+        }
+        let update_handle = finish_update_handle(
+            client.state,
+            move update_target_with_run,
+            move update_resp,
+            update_options.wait_for_stage,
+            merged_rpc_options,
+        )?
+        let workflow_handle = make_started_workflow_handle(
+            client,
+            workflow_type,
+            WorkflowExecution {
+                workflow_id: start_options.workflow_id.clone(),
+                run_id: move start_resp.run_id,
+            },
+            start_resp.first_execution_run_id,
+        )
+        return (move workflow_handle, move update_handle)
+    }
+}
+
+priv fn start_update_with_start_values_unintercepted(
+    client: Client,
+    workflow_type: str,
+    move input_values: Vec<PayloadValue>,
+    update_name: str,
+    move update_input_values: Vec<PayloadValue>,
+    start_options: StartWorkflowOptions,
+    update_options: UpdateWorkflowOptions,
+) -> (WorkflowHandle, UpdateHandle) needs { ClientEffects } fails { Failure, ClientError } {
+    validate_update_with_start_options(workflow_type, start_options, update_name, update_options)?
+    let snapshot = read_state_snapshot(client.state)
+    let context = workflow_serialization_context(
+        client.namespace_name,
+        start_options.workflow_id,
+        workflow_type,
+    )
+    let encoded_wf_args = encode_data_for_client<Arguments>(
+        snapshot.data_converter,
+        context,
+        Arguments.from_values(move input_values),
+    )?
+    let encoded_upd_args = encode_data_for_client<Arguments>(
+        snapshot.data_converter,
+        context,
+        Arguments.from_values(move update_input_values),
+    )?
+    let encoded_memo = encode_memo_map(snapshot.data_converter, context, start_options.memo)?
+    let encoded_user_metadata = encode_client_user_metadata(
+        snapshot.data_converter,
+        context,
+        start_options.static_summary,
+        start_options.static_details,
+    )?
+    try {
+        start_update_with_start_payloads(
+            client,
+            workflow_type,
+            start_options,
+            move encoded_wf_args,
+            move encoded_memo,
+            move encoded_user_metadata,
+            update_name,
+            move encoded_upd_args,
+            update_options,
+        )?
+    } catch {
+        Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            fail decode_client_failure(
+                snapshot.data_converter,
+                context,
+                Failure {
+                    message: move message,
+                    source: move source,
+                    stack_trace: move stack_trace,
+                    encoded_attributes: move encoded_attributes,
+                    cause: move cause,
+                    info: move info,
+                },
+            )?
+        }
+        _ => ?,
+    }
+}
+
+/// Atomically start-or-reuse a workflow and start an update via `ExecuteMultiOperation`.
+/// Returns typed handles independently for typed/coded workflow and update targets and
+/// untyped handles for dynamic `str` targets.
+///
+/// Rejects unset `id_conflict_policy`, non-empty `cron_schedule`, set `start_delay`,
+/// or `request_eager_execution` client-side before invoking `Core.rpc_call`.
+pub fn Client.start_update_with_start<
+    Req,
+    UpdArg,
+    WfHandle,
+    UpdHandle,
+    Wf: WorkflowStartHandleTarget<Req, WfHandle>,
+    Upd: UpdateStartHandleTarget<UpdArg, UpdHandle>,
+>(
+    client: Client,
+    workflow: Wf,
+    input: Req,
+    update: Upd,
+    update_input: UpdArg,
+    start_options: StartWorkflowOptions,
+    update_options: UpdateWorkflowOptions = UpdateWorkflowOptions.default(),
+) -> (WfHandle, UpdHandle)
+    needs { ClientEffects }
+    fails { Failure, ClientError }
+{
+    let workflow_type = WorkflowStartHandleTarget.workflow_type<Wf>(workflow)
+    let input_values = try {
+        WorkflowStartHandleTarget.encode_input<Wf>(workflow, input)?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    let update_name = UpdateStartHandleTarget.update_name<Upd>(update)
+    let update_input_values = try {
+        UpdateStartHandleTarget.encode_arg<Upd>(update, update_input)?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    let (workflow_handle, update_handle) = start_update_with_start_values(
+        client,
+        workflow_type,
+        move input_values,
+        update_name,
+        move update_input_values,
+        start_options,
+        update_options,
+    )?
+    (
+        WorkflowStartHandleTarget.wrap_handle<Wf>(workflow, move workflow_handle),
+        UpdateStartHandleTarget.wrap_handle<Upd>(update, move update_handle),
+    )
+}
+
+/// Atomically start-or-reuse a workflow, execute an update to completion, and return
+/// `(WfHandle, UpdResp)` where `WfHandle` is `TypedWorkflowHandle<Resp>` for typed/coded
+/// workflow targets and `WorkflowHandle` for dynamic `str` targets.
+pub fn Client.execute_update_with_start<
+    Req,
+    UpdArg,
+    UpdResp,
+    WfHandle,
+    Wf: WorkflowStartHandleTarget<Req, WfHandle>,
+    Upd: UpdateTarget<UpdArg, UpdResp>,
+>(
+    client: Client,
+    workflow: Wf,
+    input: Req,
+    update: Upd,
+    update_input: UpdArg,
+    start_options: StartWorkflowOptions,
+    update_options: UpdateWorkflowOptions = UpdateWorkflowOptions.default(),
+) -> (WfHandle, UpdResp)
+    needs { ClientEffects }
+    fails { Failure, ClientError }
+{
+    let workflow_type = WorkflowStartHandleTarget.workflow_type<Wf>(workflow)
+    let input_values = try {
+        WorkflowStartHandleTarget.encode_input<Wf>(workflow, input)?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    let update_name = UpdateTarget.update_name<Upd>(update)
+    let update_input_values = try {
+        UpdateTarget.encode_arg<Upd>(update, update_input)?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    let poll_rpc_options = merge_rpc_options(start_options.rpc_options, update_options.rpc_options)
+    let completed_options = update_options.clone().with_wait_for_stage(.Completed)
+    let (workflow_handle, update_handle) = start_update_with_start_values(
+        client,
+        workflow_type,
+        move input_values,
+        update_name,
+        move update_input_values,
+        start_options,
+        completed_options,
+    )?
+    let outcome = poll_update_outcome(update_handle, client, poll_rpc_options)?
+    let (converter, context, payloads) = unwrap_decoded_close_outcome(
+        client.state,
+        update_handle.namespace_name,
+        update_handle.workflow_id,
+        update_handle.workflow_type,
+        move outcome,
+    )?
+    let value = decode_update_target_result_for_client<UpdArg, UpdResp, Upd>(
+        converter,
+        context,
+        update,
+        move payloads,
+    )?
+    (WorkflowStartHandleTarget.wrap_handle<Wf>(workflow, move workflow_handle), move value)
+}

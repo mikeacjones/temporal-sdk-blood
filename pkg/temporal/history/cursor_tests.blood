@@ -1,0 +1,761 @@
+/// Unit and property tests for Temporal History JSON cursor/payload decoding,
+/// patch markers, event ID/type validation, and terminal workflow events.
+namespace temporal.history
+
+priv fn encode_b64(text: str) -> str {
+    std.enc.base64_str(text, std.enc.Base64.Standard)
+}
+
+priv fn encode_b64_bytes(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+priv fn json_payload_fragment(json_body: str) -> str {
+    let enc = encode_b64("json/plain")
+    let data = encode_b64(json_body)
+    "{\"metadata\":{\"encoding\":\"$enc\"},\"data\":\"$data\"}"
+}
+
+priv fn null_payload_fragment() -> str {
+    let enc = encode_b64("binary/null")
+    "{\"metadata\":{\"encoding\":\"$enc\"}}"
+}
+
+priv fn expect_task_failure_kind(
+    json: str,
+    expected_kind: temporal.workflow.TaskFailureKind,
+) -> bool {
+    try {
+        let _ = parse_history_json(json)?
+        false
+    } catch {
+        temporal.workflow.TaskFailure { kind, .. } => kind == expected_kind,
+    }
+}
+
+priv fn started_history(event_time: str, extra_attrs: str) -> str {
+    "{\"events\":[{\"eventId\":\"1\",\"eventTime\":\"$event_time\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_STARTED\",\"workflowExecutionStartedEventAttributes\":{\"workflowType\":{\"name\":\"W\"}$extra_attrs}}]}"
+}
+
+priv fn minimal_history(extra_events: str) -> str {
+    "{\"events\":[{\"eventId\":\"1\",\"eventTime\":\"2024-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_STARTED\",\"workflowExecutionStartedEventAttributes\":{\"workflowType\":{\"name\":\"W\"}}}$extra_events]}"
+}
+
+priv fn wft_history(extra_events: str) -> str {
+    minimal_history(
+        ",{\"eventId\":\"2\",\"eventTime\":\"2024-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"},{\"eventId\":\"3\",\"eventTime\":\"2024-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\"},{\"eventId\":\"4\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\"}$extra_events",
+    )
+}
+
+test "base64 payloads decode json/plain, binary/null with omitted data, and raw binary losslessly" {
+    let json_enc = encode_b64("json/plain")
+    let json_data = encode_b64("{\"k\":123}")
+    let null_enc = encode_b64("binary/null")
+    let bin_enc = encode_b64("binary/plain")
+    let custom_meta = encode_b64("v1-custom")
+    let raw_bytes: Vec<u8> = [0u8, 1u8, 127u8, 128u8, 222u8, 173u8, 190u8, 239u8, 255u8]
+    let bin_data = encode_b64_bytes(raw_bytes.view_of())
+    let null_omitted = null_payload_fragment()
+
+    let history_json = """
+    {
+      "events": [
+        {
+          "eventId": "1",
+          "eventTime": "2024-01-01T00:00:00Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+          "workflowExecutionStartedEventAttributes": {
+            "workflowType": { "name": "PayloadWf" },
+            "workflowId": "wf-payloads",
+            "originalExecutionRunId": "run-p",
+            "input": {
+              "payloads": [
+                { "metadata": { "encoding": "$json_enc" }, "data": "$json_data" },
+                $null_omitted,
+                { "metadata": { "encoding": "$null_enc" }, "data": "" },
+                { "metadata": { "encoding": "$bin_enc", "x-tag": "$custom_meta" }, "data": "$bin_data" }
+              ]
+            }
+          }
+        },
+        { "eventId": "2", "eventTime": "2024-01-01T00:00:00Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED" },
+        { "eventId": "3", "eventTime": "2024-01-01T00:00:01Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED" }
+      ]
+    }
+    """
+
+    let translated = parse_history_json(history_json)?
+    assert translated.turns.len() == 1
+    // Open trailing workflow task -> is_replaying is false
+    assert !translated.turns[0].activation.is_replaying
+    assert translated.turns[0].expected_commands.is_empty()
+
+    match translated.turns[0].activation.jobs[0] {
+        .InitializeWorkflow { arguments, .. } => {
+            assert arguments.len() == 4
+            assert arguments[0] == temporal.Payload.json_raw("{\"k\":123}")
+            assert arguments[1] == temporal.Payload.null()
+            assert arguments[2] == temporal.Payload.null()
+            assert arguments[3].data == raw_bytes
+            assert arguments[3].metadata.get_cloned("encoding") == .Some(std.bytes.of_str("binary/plain"))
+            assert arguments[3].metadata.get_cloned("x-tag") == .Some(std.bytes.of_str("v1-custom"))
+        },
+        _ => assert false,
+    }
+}
+
+test "patch markers in both core_patch formats produce NotifyHasPatch and SetPatchMarker matching PatchLedger" {
+    let patch_data_payload = json_payload_fragment("{\"id\":\"sdk-core-patch\",\"deprecated\":true}")
+    let legacy_patch_id = json_payload_fragment("\"legacy-patch\"")
+    let deprecated_byte = encode_b64_bytes([1u8])
+    let bin_enc = encode_b64("binary/plain")
+
+    let history_json = """
+    {
+      "events": [
+        {
+          "eventId": "1",
+          "eventTime": "2024-02-01T00:00:00Z",
+          "eventType": "WorkflowExecutionStarted",
+          "workflowExecutionStartedEventAttributes": {
+            "workflowType": { "name": "PatchedWf" },
+            "workflowId": "wf-patch",
+            "originalExecutionRunId": "run-patch"
+          }
+        },
+        { "eventId": "2", "eventTime": "2024-02-01T00:00:00Z", "eventType": "WorkflowTaskScheduled" },
+        { "eventId": "3", "eventTime": "2024-02-01T00:00:01Z", "eventType": "WorkflowTaskStarted" },
+        { "eventId": "4", "eventTime": "2024-02-01T00:00:02Z", "eventType": "WorkflowTaskCompleted" },
+        {
+          "eventId": "5",
+          "eventTime": "2024-02-01T00:00:02Z",
+          "eventType": "MarkerRecorded",
+          "markerRecordedEventAttributes": {
+            "markerName": "core_patch",
+            "details": {
+              "patch-data": { "payloads": [$patch_data_payload] }
+            },
+            "workflowTaskCompletedEventId": "4"
+          }
+        },
+        {
+          "eventId": "6",
+          "eventTime": "2024-02-01T00:00:02Z",
+          "eventType": "MarkerRecorded",
+          "markerRecordedEventAttributes": {
+            "markerName": "core_patch",
+            "details": {
+              "patch_id": { "payloads": [$legacy_patch_id] },
+              "deprecated": {
+                "payloads": [{ "metadata": { "encoding": "$bin_enc" }, "data": "$deprecated_byte" }]
+              }
+            },
+            "workflowTaskCompletedEventId": "4"
+          }
+        },
+        {
+          "eventId": "7",
+          "eventTime": "2024-02-01T00:00:02Z",
+          "eventType": "WorkflowExecutionCompleted",
+          "workflowExecutionCompletedEventAttributes": {
+            "workflowTaskCompletedEventId": "4"
+          }
+        }
+      ]
+    }
+    """
+
+    let translated = parse_history_json(history_json)?
+    assert translated.turns.len() == 1
+    let turn = translated.turns[0]
+    assert turn.activation.jobs.len() == 3
+    assert turn.activation.jobs[1] == .NotifyHasPatch { patch_id: "sdk-core-patch" }
+    assert turn.activation.jobs[2] == .NotifyHasPatch { patch_id: "legacy-patch" }
+
+    assert turn.expected_commands.len() == 3
+    assert turn.expected_commands[0] == .SetPatchMarker { patch_id: "sdk-core-patch", deprecated: true }
+    assert turn.expected_commands[1] == .SetPatchMarker { patch_id: "legacy-patch", deprecated: true }
+    assert turn.expected_commands[2] == .CompleteWorkflowExecution { result: temporal.Payload.null() }
+
+    // Feeding NotifyHasPatch into PatchLedger matches replayed patched() calls.
+    let patches = temporal.workflow.PatchLedger.new()
+    for job in turn.activation.jobs {
+        if job is .NotifyHasPatch { patch_id } {
+            patches.notify_has_patch(patch_id)
+        }
+    }
+    assert patches.patched("sdk-core-patch", true) == temporal.workflow.PatchDecision {
+        has_patch: true,
+        emit_marker: true,
+    }
+    assert patches.patched("legacy-patch", true) == temporal.workflow.PatchDecision {
+        has_patch: true,
+        emit_marker: true,
+    }
+    assert patches.patched("unrecorded-patch", true) == temporal.workflow.PatchDecision {
+        has_patch: false,
+        emit_marker: false,
+    }
+}
+
+test "negative: malformed JSON fails cleanly with CodecError" {
+    assert expect_task_failure_kind("", .CodecError)
+    assert expect_task_failure_kind("{", .CodecError)
+    assert expect_task_failure_kind("not json at all", .CodecError)
+    assert expect_task_failure_kind("[]", .CodecError)
+    assert expect_task_failure_kind("{\"events\": [ { ] }", .CodecError)
+    assert expect_task_failure_kind("{\"events\": []} trailing", .CodecError)
+    assert expect_task_failure_kind("{\"events\": 42}", .CodecError)
+    assert expect_task_failure_kind(
+        "{\"events\":[{\"eventId\":\"1\",\"eventType\":\"EVENT_TYPE_DOES_NOT_EXIST\"}]}",
+        .CodecError,
+    )
+}
+
+test "negative: missing events, empty events, or missing initial WorkflowExecutionStarted fails with InvalidState" {
+    assert expect_task_failure_kind("{}", .InvalidState)
+    assert expect_task_failure_kind("{\"events\": null}", .InvalidState)
+    assert expect_task_failure_kind("{\"events\": []}", .InvalidState)
+    assert expect_task_failure_kind(
+        "{\"events\":[{\"eventId\":\"1\",\"eventTime\":\"2024-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"}]}",
+        .InvalidState,
+    )
+    assert expect_task_failure_kind(
+        minimal_history(
+            ",{\"eventId\":\"2\",\"eventTime\":\"2024-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_STARTED\",\"workflowExecutionStartedEventAttributes\":{\"workflowType\":{\"name\":\"W\"}}}",
+        ),
+        .InvalidState,
+    )
+}
+
+test "negative: invalid RFC 3339 eventTime or invalid base64 payload bytes fail with CodecError" {
+    assert expect_task_failure_kind(started_history("not-an-rfc3339-time", ""), .CodecError)
+    assert expect_task_failure_kind(started_history("2024-01-01T00:00:00", ""), .CodecError)
+    assert expect_task_failure_kind(started_history("1969-12-31T23:59:59Z", ""), .CodecError)
+    // Invalid base64 in Payload.data
+    let valid_enc = encode_b64("binary/plain")
+    assert expect_task_failure_kind(
+        started_history(
+            "2024-01-01T00:00:00Z",
+            ",\"input\":{\"payloads\":[{\"metadata\":{\"encoding\":\"$valid_enc\"},\"data\":\"!!!not-base64!!!\"}]}",
+        ),
+        .CodecError,
+    )
+    // Invalid base64 in Payload.metadata
+    assert expect_task_failure_kind(
+        started_history(
+            "2024-01-01T00:00:00Z",
+            ",\"input\":{\"payloads\":[{\"metadata\":{\"encoding\":\"bad*pad\"}}]}",
+        ),
+        .CodecError,
+    )
+}
+
+test "multi-turn admitted update, handler failure outcome, and workerMayIgnore unknown events" {
+    let update_arg = json_payload_fragment("\"item-9\"")
+    let history_json = """
+    {
+      "events": [
+        {
+          "eventId": "1",
+          "eventTime": "2024-07-01T00:00:00Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+          "workflowExecutionStartedEventAttributes": {
+            "workflowType": { "name": "UpdateWf" },
+            "workflowId": "wf-upd",
+            "originalExecutionRunId": "run-upd"
+          }
+        },
+        {
+          "eventId": "2",
+          "eventTime": "2024-07-01T00:00:00Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED",
+          "workflowExecutionUpdateAdmittedEventAttributes": {
+            "request": {
+              "meta": { "updateId": "u-admitted" },
+              "input": { "name": "reserve", "args": { "payloads": [$update_arg] } }
+            }
+          }
+        },
+        {
+          "eventId": "3",
+          "eventTime": "2024-07-01T00:00:00Z",
+          "eventType": "EVENT_TYPE_FUTURE_EXTENSION",
+          "workerMayIgnore": true
+        },
+        { "eventId": "4", "eventTime": "2024-07-01T00:00:00Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED" },
+        { "eventId": "5", "eventTime": "2024-07-01T00:00:01Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED" },
+        { "eventId": "6", "eventTime": "2024-07-01T00:00:02Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED" },
+        {
+          "eventId": "7",
+          "eventTime": "2024-07-01T00:00:02Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED",
+          "workflowExecutionUpdateAcceptedEventAttributes": {
+            "protocolInstanceId": "proto-admitted",
+            "acceptedRequestSequencingEventId": "2"
+          }
+        },
+        {
+          "eventId": "8",
+          "eventTime": "2024-07-01T00:00:02Z",
+          "eventType": "EVENT_TYPE_TIMER_STARTED",
+          "timerStartedEventAttributes": { "timerId": "1", "startToFireTimeout": "1s", "workflowTaskCompletedEventId": "6" }
+        },
+        {
+          "eventId": "9",
+          "eventTime": "2024-07-01T00:00:03Z",
+          "eventType": "EVENT_TYPE_TIMER_FIRED",
+          "timerFiredEventAttributes": { "timerId": "1", "startedEventId": "8" }
+        },
+        { "eventId": "10", "eventTime": "2024-07-01T00:00:03Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED" },
+        { "eventId": "11", "eventTime": "2024-07-01T00:00:04Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED" },
+        { "eventId": "12", "eventTime": "2024-07-01T00:00:05Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED" },
+        {
+          "eventId": "13",
+          "eventTime": "2024-07-01T00:00:05Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED",
+          "workflowExecutionUpdateCompletedEventAttributes": {
+            "meta": { "updateId": "u-admitted" },
+            "acceptedEventId": "7",
+            "outcome": {
+              "failure": {
+                "message": "inventory exhausted",
+                "applicationFailureInfo": { "type": "OutOfStock" }
+              }
+            }
+          }
+        },
+        {
+          "eventId": "14",
+          "eventTime": "2024-07-01T00:00:05Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED",
+          "workflowExecutionCompletedEventAttributes": { "workflowTaskCompletedEventId": "12" }
+        }
+      ]
+    }
+    """
+
+    let translated = parse_history_json(history_json)?
+    assert translated.turns.len() == 2
+    match translated.turns[0].activation.jobs[1] {
+        .DoUpdate { id, protocol_instance_id, name, input, run_validator, .. } => {
+            assert id == "u-admitted"
+            assert protocol_instance_id == "proto-admitted"
+            assert name == "reserve"
+            assert input == [temporal.Payload.json_raw("\"item-9\"")]
+            assert !run_validator
+        },
+        _ => assert false,
+    }
+    assert translated.turns[0].expected_commands[0] == .UpdateResponse {
+        protocol_instance_id: "proto-admitted",
+        response: .Accepted,
+    }
+    match translated.turns[1].expected_commands[0] {
+        .UpdateResponse { protocol_instance_id, response: .Rejected { failure } } => {
+            assert protocol_instance_id == "proto-admitted"
+            assert failure.error_type() == "OutOfStock"
+            assert failure.message == "inventory exhausted"
+        },
+        _ => assert false,
+    }
+
+    // Dangling acceptedEventId in UpdateCompleted fails InvalidState
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-07-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED\",\"workflowExecutionUpdateCompletedEventAttributes\":{\"acceptedEventId\":\"999\"}}",
+        ),
+        .InvalidState,
+    )
+    // Invalid duration string fails CodecError
+    assert expect_task_failure_kind(
+        started_history("2024-07-01T00:00:00Z", ",\"workflowRunTimeout\":\"10ms\""),
+        .CodecError,
+    )
+}
+
+test "abrupt terminal workflow events abort open workflow task without emitting a live trailing turn" {
+    // Turn 1 completes and starts a timer; Turn 2 starts a workflow task, then WorkflowExecutionTimedOut
+    // arrives while the workflow task is still open (no WorkflowTaskTimedOut/Failed).
+    let timed_out_history = wft_history(
+        ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_TIMER_STARTED\",\"timerStartedEventAttributes\":{\"timerId\":\"1\",\"startToFireTimeout\":\"5s\",\"workflowTaskCompletedEventId\":\"4\"}},{\"eventId\":\"6\",\"eventTime\":\"2024-01-01T00:00:07Z\",\"eventType\":\"EVENT_TYPE_TIMER_FIRED\",\"timerFiredEventAttributes\":{\"timerId\":\"1\",\"startedEventId\":\"5\"}},{\"eventId\":\"7\",\"eventTime\":\"2024-01-01T00:00:07Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"},{\"eventId\":\"8\",\"eventTime\":\"2024-01-01T00:00:08Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\"},{\"eventId\":\"9\",\"eventTime\":\"2024-01-01T00:00:10Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT\",\"workflowExecutionTimedOutEventAttributes\":{\"retryState\":\"RETRY_STATE_TIMEOUT\"}}",
+    )
+    let timed_out = parse_history_json(timed_out_history)?
+    assert timed_out.turns.len() == 1
+    assert timed_out.turns[0].activation.is_replaying
+    assert timed_out.turns[0].activation.history_length == 3
+    assert timed_out.turns[0].expected_commands == [.StartTimer { seq: 1, start_to_fire_timeout_ms: 5_000 }]
+    let timed_out_activations = history_json_to_activations(timed_out_history)?
+    assert timed_out_activations.len() == 1
+    assert timed_out_activations[0] == timed_out.turns[0].activation
+
+    // WorkflowExecutionTerminated arriving while an open workflow task is in flight (numeric code 27).
+    let terminated_history = wft_history(
+        ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_TIMER_STARTED\",\"timerStartedEventAttributes\":{\"timerId\":\"1\",\"startToFireTimeout\":\"5s\",\"workflowTaskCompletedEventId\":\"4\"}},{\"eventId\":\"6\",\"eventTime\":\"2024-01-01T00:00:07Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"},{\"eventId\":\"7\",\"eventTime\":\"2024-01-01T00:00:08Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\"},{\"eventId\":\"8\",\"eventTime\":\"2024-01-01T00:00:09Z\",\"eventType\":27,\"workflowExecutionTerminatedEventAttributes\":{\"reason\":\"operator terminated\"}}",
+    )
+    let terminated = parse_history_json(terminated_history)?
+    assert terminated.turns.len() == 1
+    assert terminated.turns[0].activation.is_replaying
+    assert terminated.turns[0].expected_commands == [.StartTimer { seq: 1, start_to_fire_timeout_ms: 5_000 }]
+
+    // Abrupt timeout on the very first open workflow task (numeric code 4) produces zero turns.
+    let first_wft_timed_out = minimal_history(
+        ",{\"eventId\":\"2\",\"eventTime\":\"2024-01-01T00:00:00Z\",\"eventType\":5},{\"eventId\":\"3\",\"eventTime\":\"2024-01-01T00:00:01Z\",\"eventType\":6},{\"eventId\":\"4\",\"eventTime\":\"2024-01-01T00:00:05Z\",\"eventType\":4}",
+    )
+    let empty_turns = parse_history_json(first_wft_timed_out)?
+    assert empty_turns.turns.is_empty()
+    assert history_json_to_activations(first_wft_timed_out)?.is_empty()
+
+    // PascalCase WorkflowExecutionTerminated without an open workflow task leaves prior completed turns intact.
+    let idle_terminated = wft_history(
+        ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:05Z\",\"eventType\":\"WorkflowExecutionTerminated\"}",
+    )
+    let idle_result = parse_history_json(idle_terminated)?
+    assert idle_result.turns.len() == 1
+    assert idle_result.turns[0].activation.is_replaying
+
+    // Non-object attributes on abrupt terminal events fail with CodecError.
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:05Z\",\"eventType\":\"WorkflowExecutionTimedOut\",\"workflowExecutionTimedOutEventAttributes\":42}",
+        ),
+        .CodecError,
+    )
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:05Z\",\"eventType\":\"WorkflowExecutionTerminated\",\"workflowExecutionTerminatedEventAttributes\":\"bad\"}",
+        ),
+        .CodecError,
+    )
+}
+
+test "negative: events after any terminal workflow execution event fail with InvalidState" {
+    let trailing_signal = ",{\"eventId\":\"99\",\"eventTime\":\"2024-01-01T00:00:30Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED\",\"workflowExecutionSignaledEventAttributes\":{\"signalName\":\"late\"}}"
+    let trailing_ignored = ",{\"eventId\":\"99\",\"eventTime\":\"2024-01-01T00:00:30Z\",\"eventType\":\"EVENT_TYPE_FUTURE_EXTENSION\",\"workerMayIgnore\":true}"
+
+    // After WorkflowExecutionCompleted
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED\",\"workflowExecutionCompletedEventAttributes\":{\"workflowTaskCompletedEventId\":\"4\"}}$trailing_signal",
+        ),
+        .InvalidState,
+    )
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED\",\"workflowExecutionCompletedEventAttributes\":{\"workflowTaskCompletedEventId\":\"4\"}}$trailing_ignored",
+        ),
+        .InvalidState,
+    )
+
+    // After WorkflowExecutionFailed
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_FAILED\",\"workflowExecutionFailedEventAttributes\":{\"workflowTaskCompletedEventId\":\"4\"}}$trailing_signal",
+        ),
+        .InvalidState,
+    )
+
+    // After WorkflowExecutionCanceled
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED\",\"workflowExecutionCanceledEventAttributes\":{\"workflowTaskCompletedEventId\":\"4\"}}$trailing_signal",
+        ),
+        .InvalidState,
+    )
+
+    // After WorkflowExecutionTimedOut (including a subsequent WorkflowTaskCompleted)
+    assert expect_task_failure_kind(
+        minimal_history(
+            ",{\"eventId\":\"2\",\"eventTime\":\"2024-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"},{\"eventId\":\"3\",\"eventTime\":\"2024-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\"},{\"eventId\":\"4\",\"eventTime\":\"2024-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT\"},{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:06Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\"}",
+        ),
+        .InvalidState,
+    )
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT\"}$trailing_ignored",
+        ),
+        .InvalidState,
+    )
+
+    // After WorkflowExecutionTerminated
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED\"}$trailing_signal",
+        ),
+        .InvalidState,
+    )
+
+    // Command-emitted terminal events while a subsequent workflow task is open fail with InvalidState
+    let open_wft = ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:03Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"},{\"eventId\":\"6\",\"eventTime\":\"2024-01-01T00:00:04Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\"}"
+    assert expect_task_failure_kind(
+        wft_history(
+            "$open_wft,{\"eventId\":\"7\",\"eventTime\":\"2024-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED\",\"workflowExecutionCompletedEventAttributes\":{\"workflowTaskCompletedEventId\":\"4\"}}",
+        ),
+        .InvalidState,
+    )
+    assert expect_task_failure_kind(
+        wft_history(
+            "$open_wft,{\"eventId\":\"7\",\"eventTime\":\"2024-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_FAILED\",\"workflowExecutionFailedEventAttributes\":{\"workflowTaskCompletedEventId\":\"4\"}}",
+        ),
+        .InvalidState,
+    )
+    assert expect_task_failure_kind(
+        wft_history(
+            "$open_wft,{\"eventId\":\"7\",\"eventTime\":\"2024-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED\",\"workflowExecutionCanceledEventAttributes\":{\"workflowTaskCompletedEventId\":\"4\"}}",
+        ),
+        .InvalidState,
+    )
+}
+
+test "negative: non-monotonic, duplicate, negative, or out-of-range eventIds fail with InvalidState" {
+    // Negative eventId -> InvalidState (not CodecError)
+    assert expect_task_failure_kind(
+        "{\"events\":[{\"eventId\":\"-1\",\"eventTime\":\"2024-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_STARTED\",\"workflowExecutionStartedEventAttributes\":{\"workflowType\":{\"name\":\"W\"}}}]}",
+        .InvalidState,
+    )
+    // Duplicate eventId -> InvalidState
+    assert expect_task_failure_kind(
+        minimal_history(
+            ",{\"eventId\":\"1\",\"eventTime\":\"2024-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"}",
+        ),
+        .InvalidState,
+    )
+    // Decreasing eventId -> InvalidState
+    assert expect_task_failure_kind(
+        minimal_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"},{\"eventId\":\"3\",\"eventTime\":\"2024-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\"}",
+        ),
+        .InvalidState,
+    )
+    // Explicit eventId colliding with omitted-eventId (event_index + 1) fallback -> InvalidState
+    assert expect_task_failure_kind(
+        "{\"events\":[{\"eventId\":\"2\",\"eventTime\":\"2024-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_STARTED\",\"workflowExecutionStartedEventAttributes\":{\"workflowType\":{\"name\":\"W\"}}},{\"eventTime\":\"2024-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"}]}",
+        .InvalidState,
+    )
+    // eventId > u32.MAX on WorkflowTaskStarted -> InvalidState (not CodecError)
+    assert expect_task_failure_kind(
+        minimal_history(
+            ",{\"eventId\":\"4294967295\",\"eventTime\":\"2024-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"},{\"eventId\":\"4294967296\",\"eventTime\":\"2024-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\"}",
+        ),
+        .InvalidState,
+    )
+}
+
+test "Proto3 default omitted eventType is ignored when workerMayIgnore is true and rejected otherwise" {
+    let proto3_ignored = minimal_history(
+        ",{\"eventId\":\"2\",\"eventTime\":\"2024-09-01T00:00:00Z\",\"workerMayIgnore\":true},{\"eventId\":\"3\",\"eventTime\":\"2024-09-01T00:00:00Z\",\"eventType\":0,\"workerMayIgnore\":true},{\"eventId\":\"4\",\"eventTime\":\"2024-09-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_UNSPECIFIED\",\"workerMayIgnore\":true},{\"eventId\":\"5\",\"eventTime\":\"2024-09-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"},{\"eventId\":\"6\",\"eventTime\":\"2024-09-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\"},{\"eventId\":\"7\",\"eventTime\":\"2024-09-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\"},{\"eventId\":\"8\",\"eventTime\":\"2024-09-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED\",\"workflowExecutionCompletedEventAttributes\":{\"workflowTaskCompletedEventId\":\"7\"}}",
+    )
+    let translated = parse_history_json(proto3_ignored)?
+    assert translated.turns.len() == 1
+    assert translated.turns[0].activation.history_length == 6
+    assert translated.turns[0].expected_commands == [.CompleteWorkflowExecution { result: temporal.Payload.null() }]
+
+    // Omitted eventType without workerMayIgnore -> CodecError
+    assert expect_task_failure_kind(
+        minimal_history(",{\"eventId\":\"2\",\"eventTime\":\"2024-09-01T00:00:00Z\"}"),
+        .CodecError,
+    )
+    // Omitted eventType with workerMayIgnore: true at event_index == 0 -> InvalidState
+    assert expect_task_failure_kind(
+        "{\"events\":[{\"eventId\":\"1\",\"eventTime\":\"2024-09-01T00:00:00Z\",\"workerMayIgnore\":true}]}",
+        .InvalidState,
+    )
+    // Omitted eventType with workerMayIgnore: true after terminal event -> InvalidState
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-09-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED\",\"workflowExecutionCompletedEventAttributes\":{\"workflowTaskCompletedEventId\":\"4\"}},{\"eventId\":\"6\",\"eventTime\":\"2024-09-01T00:00:03Z\",\"workerMayIgnore\":true}",
+        ),
+        .InvalidState,
+    )
+}
+
+test "Version marker events are ignored and emit neither NotifyHasPatch nor SetPatchMarker" {
+    let change_id_payload = json_payload_fragment("\"v1-change\"")
+    let default_version_payload = json_payload_fragment("-1")
+    let empty_change_id_payload = json_payload_fragment("\"\"")
+    let core_patch_payload = json_payload_fragment("\"real-patch\"")
+
+    let history_json = wft_history(
+        ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_MARKER_RECORDED\",\"markerRecordedEventAttributes\":{\"markerName\":\"Version\",\"details\":{\"change-id\":{\"payloads\":[$change_id_payload]},\"version\":{\"payloads\":[$default_version_payload]}},\"workflowTaskCompletedEventId\":\"4\"}},{\"eventId\":\"6\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_MARKER_RECORDED\",\"markerRecordedEventAttributes\":{\"markerName\":\"Version\",\"details\":{\"change-id\":{\"payloads\":[$empty_change_id_payload]},\"version\":{\"payloads\":[$default_version_payload]}},\"workflowTaskCompletedEventId\":\"4\"}},{\"eventId\":\"7\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_MARKER_RECORDED\",\"markerRecordedEventAttributes\":{\"markerName\":\"core_patch\",\"details\":{\"patch_id\":{\"payloads\":[$core_patch_payload]}},\"workflowTaskCompletedEventId\":\"4\"}},{\"eventId\":\"8\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED\",\"workflowExecutionCompletedEventAttributes\":{\"workflowTaskCompletedEventId\":\"4\"}}",
+    )
+
+    let translated = parse_history_json(history_json)?
+    assert translated.turns.len() == 1
+    let turn = translated.turns[0]
+    assert turn.activation.jobs.len() == 2
+    assert turn.activation.jobs[1] == .NotifyHasPatch { patch_id: "real-patch" }
+    assert turn.expected_commands == [
+        .SetPatchMarker { patch_id: "real-patch", deprecated: false },
+        .CompleteWorkflowExecution { result: temporal.Payload.null() },
+    ]
+}
+
+test "WorkflowExecutionContinuedAsNew closes workflow cleanly and rejects trailing events" {
+    let canonical = wft_history(
+        ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW\",\"workflowExecutionContinuedAsNewEventAttributes\":{\"newExecutionRunId\":\"run-next-1\",\"workflowTaskCompletedEventId\":\"4\"}}",
+    )
+    let translated_canonical = parse_history_json(canonical)?
+    assert translated_canonical.turns.len() == 1
+    assert translated_canonical.turns[0].expected_commands.len() == 1
+    assert translated_canonical.turns[0].expected_commands[0] is .ContinueAsNewWorkflowExecution { .. }
+
+    let pascal = wft_history(
+        ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"WorkflowExecutionContinuedAsNew\",\"workflowExecutionContinuedAsNewEventAttributes\":{\"newExecutionRunId\":\"run-next-2\"}}",
+    )
+    let translated_pascal = parse_history_json(pascal)?
+    assert translated_pascal.turns.len() == 1
+    assert translated_pascal.turns[0].expected_commands.is_empty()
+
+    let numeric = wft_history(
+        ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":28,\"workflow_execution_continued_as_new_event_attributes\":{\"new_execution_run_id\":\"run-next-3\"}}",
+    )
+    let translated_numeric = parse_history_json(numeric)?
+    assert translated_numeric.turns.len() == 1
+    assert translated_numeric.turns[0].expected_commands.is_empty()
+
+    // Trailing event after canonical string WorkflowExecutionContinuedAsNew -> InvalidState
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW\",\"workflowExecutionContinuedAsNewEventAttributes\":{\"newExecutionRunId\":\"run-next-1\"}},{\"eventId\":\"6\",\"eventTime\":\"2024-01-01T00:00:03Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"}",
+        ),
+        .InvalidState,
+    )
+    // Trailing event after PascalCase WorkflowExecutionContinuedAsNew -> InvalidState
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":\"WorkflowExecutionContinuedAsNew\"},{\"eventId\":\"6\",\"eventTime\":\"2024-01-01T00:00:03Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED\",\"workflowExecutionSignaledEventAttributes\":{\"signalName\":\"late\"}}",
+        ),
+        .InvalidState,
+    )
+    // Trailing event after numeric code 28 -> InvalidState
+    assert expect_task_failure_kind(
+        wft_history(
+            ",{\"eventId\":\"5\",\"eventTime\":\"2024-01-01T00:00:02Z\",\"eventType\":28},{\"eventId\":\"6\",\"eventTime\":\"2024-01-01T00:00:03Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"}",
+        ),
+        .InvalidState,
+    )
+}
+
+@tag("property")
+test "arbitrary payload bytes round-trip losslessly through history JSON base64 decoding" (seed: u64, mut random: std.Tape) {
+    let length = random.pick(48)
+    let raw: Vec<u8> = Vec.with_capacity(length)
+    for _ in 0..length {
+        raw.push(random.pick(256).to_u8())
+    }
+    let bin_enc = encode_b64("binary/plain")
+    let data_b64 = encode_b64_bytes(raw.view_of())
+    let history_json = """
+    {
+      "events": [
+        {
+          "eventId": "1",
+          "eventTime": "2024-05-01T00:00:00Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+          "workflowExecutionStartedEventAttributes": {
+            "workflowType": { "name": "PropWf" },
+            "workflowId": "prop-wf",
+            "originalExecutionRunId": "prop-run",
+            "input": {
+              "payloads": [{ "metadata": { "encoding": "$bin_enc" }, "data": "$data_b64" }]
+            }
+          }
+        },
+        { "eventId": "2", "eventTime": "2024-05-01T00:00:00Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED" },
+        { "eventId": "3", "eventTime": "2024-05-01T00:00:01Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED" },
+        { "eventId": "4", "eventTime": "2024-05-01T00:00:02Z", "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED" }
+      ]
+    }
+    """
+
+    let translated = parse_history_json(history_json)?
+    assert translated.turns.len() == 1
+    match translated.turns[0].activation.jobs[0] {
+        .InitializeWorkflow { arguments, .. } => {
+            assert arguments.len() == 1
+            assert arguments[0].data == raw
+            assert arguments[0].metadata.get_cloned("encoding") == .Some(std.bytes.of_str("binary/plain"))
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_history_json decodes prost serde nested attributes and explicit null optional fields" {
+    let null_enc = encode_b64("binary/null")
+    let history_json = """
+    {
+      "events": [
+        {
+          "event_id": 1,
+          "event_time": "2026-12-28T17:48:23.251533Z",
+          "event_type": 1,
+          "worker_may_ignore": false,
+          "attributes": {
+            "WorkflowExecutionStartedEventAttributes": {
+              "workflow_type": { "name": "ParallelWorkflowsWf" },
+              "task_queue": { "name": "tq-rust" },
+              "input": null,
+              "header": null,
+              "original_execution_run_id": "run-serde-1",
+              "workflow_id": "wf-serde-1"
+            }
+          }
+        },
+        {
+          "event_id": 2,
+          "event_time": "2026-12-28T17:48:23.251547Z",
+          "event_type": 5,
+          "attributes": {
+            "WorkflowTaskScheduledEventAttributes": {
+              "task_queue": { "name": "tq-rust" },
+              "attempt": 1
+            }
+          }
+        },
+        {
+          "event_id": 3,
+          "event_time": "2026-12-28T17:48:23.301808Z",
+          "event_type": 6,
+          "attributes": {
+            "WorkflowTaskStartedEventAttributes": {
+              "scheduled_event_id": 2
+            }
+          }
+        },
+        {
+          "event_id": 4,
+          "event_time": "2026-12-28T17:48:23.303443Z",
+          "event_type": 7,
+          "attributes": {
+            "WorkflowTaskCompletedEventAttributes": {
+              "scheduled_event_id": 2,
+              "started_event_id": 3
+            }
+          }
+        },
+        {
+          "event_id": 5,
+          "event_time": "2026-12-28T17:48:23.303450Z",
+          "event_type": 2,
+          "attributes": {
+            "WorkflowExecutionCompletedEventAttributes": {
+              "result": {
+                "payloads": [{ "metadata": { "encoding": "$null_enc" }, "data": null }]
+              },
+              "workflow_task_completed_event_id": 4
+            }
+          }
+        }
+      ]
+    }
+    """
+
+    let translated = parse_history_json(history_json)?
+    assert translated.workflow_id == "wf-serde-1"
+    assert translated.run_id == "run-serde-1"
+    assert translated.workflow_type == "ParallelWorkflowsWf"
+    assert translated.turns.len() == 1
+    assert translated.turns[0].expected_commands == [
+        .CompleteWorkflowExecution { result: temporal.Payload.null() },
+    ]
+}
