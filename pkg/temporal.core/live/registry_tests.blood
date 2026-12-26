@@ -1,0 +1,713 @@
+/// Registry refcount, worker finalization/replace serialization, and cancellation tests for `pkg/temporal.core`.
+namespace temporal.core
+
+// ---------------------------------------------------------------------------
+// LiveRegistry concurrency & refcount conservation regression tests
+// ---------------------------------------------------------------------------
+
+priv fn seed_registry_with_worker(client_count: u64) -> LiveRegistry {
+    let state = LiveRegistry {
+        next_id: 100,
+        runtimes: Map.new(),
+        clients: Map.new(),
+        workers: Map.new(),
+        ephemeral_servers: Map.new(),
+        replace_waiters: Map.new(),
+    }
+    // Runtime id=1, raw=100, external_refs=0 (externally closed), internal_refs=client_count
+    state.runtimes.insert(
+        1,
+        RuntimeEntry { raw: 100, external_refs: 0, internal_refs: client_count },
+    )
+    // Clients id=10..10+client_count, raw=200+i; client 10 starts owned by worker 30.
+    for i in 0..client_count {
+        let cid = 10 + i
+        let internal_refs: u64 = if i == 0 { 1 } else { 0 }
+        state.clients.insert(
+            cid,
+            ClientEntry {
+                raw: 200 + i,
+                runtime_id: 1,
+                external_refs: 1,
+                internal_refs,
+            },
+        )
+    }
+    state.workers.insert(
+        30,
+        WorkerEntry {
+            raw: 300,
+            client_id: 10,
+            external_refs: 1,
+            internal_refs: 0,
+            finalize_waiter_box: 0,
+            replace_in_flight: false,
+        },
+    )
+    state.next_id = 100
+    move state
+}
+
+priv fn drop_external_client_ref_locked(mut state: LiveRegistry, client_id: u64) -> PendingCleanup {
+    let cleanup = empty_cleanup()
+    let parent_runtime_id: u64 = 0
+    let _ = state.clients.modify(client_id) { mut entry =>
+        if entry.external_refs > 0 {
+            entry.external_refs -= 1
+            if entry.external_refs == 0 && entry.internal_refs == 0 {
+                cleanup.client_raw = entry.raw
+                parent_runtime_id = entry.runtime_id
+            }
+        }
+    }
+    if cleanup.client_raw != 0 {
+        let _ = state.clients.remove(client_id)
+        cleanup.runtime_raw = release_runtime_internal_locked(mut state, parent_runtime_id)
+    }
+    cleanup
+}
+
+@tag("core-ffi")
+test "live registry finalize_worker_shutdown retains worker_raw until in-flight worker op completes" {
+    let state = seed_registry_with_worker(1)
+
+    // Close external handle for parent client 10; worker 30 still keeps client 10 and runtime 1 alive.
+    let c10_close = drop_external_client_ref_locked(mut state, 10)
+    assert c10_close.client_raw == 0
+    assert c10_close.runtime_raw == 0
+
+    // Simulate an in-flight worker op (e.g., poll/validate) acquiring internal_refs += 1.
+    let _ = state.workers.modify(30) { mut entry =>
+        entry.internal_refs += 1
+    }
+
+    // finalize_worker_shutdown drops external_refs 1 -> 0 and takes internal_refs += 1 (now 2),
+    // keeping entry 30 in state.workers and signaling needs_wait == true while the op is in flight.
+    let (should_finalize, worker_raw, needs_wait) = begin_finalize_worker_shutdown_locked(mut state, 30)?
+    assert should_finalize
+    assert worker_raw == 300
+    assert needs_wait
+    assert state.workers.contains(30)
+
+    // Any subsequent external call on worker 30 must immediately fail with InvalidHandle.
+    expect_invalid_handle("worker", 30, try {
+        let _ = begin_finalize_worker_shutdown_locked(mut state, 30)?
+    })?
+    expect_invalid_handle("worker", 30, try {
+        let _ = try_begin_replace_client_locked(mut state, 30, 10)?
+    })?
+
+    // Even if finalize_worker_shutdown completes BEFORE the in-flight worker op, nothing is freed yet.
+    let finalize_cleanup = release_worker_internal_locked(mut state, 30)
+    assert finalize_cleanup.worker_raw == 0
+    assert finalize_cleanup.client_raw == 0
+    assert finalize_cleanup.runtime_raw == 0
+    assert state.workers.contains(30)
+
+    // Once the in-flight worker op finishes, worker -> client -> runtime teardown cascades cleanly.
+    let op_cleanup = release_worker_internal_locked(mut state, 30)
+    assert op_cleanup.worker_raw == 300
+    assert op_cleanup.client_raw == 200
+    assert op_cleanup.runtime_raw == 100
+    assert state.workers.is_empty()
+    assert state.clients.is_empty()
+    assert state.runtimes.is_empty()
+}
+
+@tag("core-ffi")
+test "live registry finalize_worker_shutdown overlapping replace_client conserves refs in all orders" {
+    for finalize_first in [false, true] {
+        for replace_succeeded in [true, false] {
+            let state = seed_registry_with_worker(2)
+
+            // Task A starts replace_client(30, 11) before finalize_worker_shutdown arrives.
+            let outcome = try_begin_replace_client_locked(mut state, 30, 11)?
+            match outcome {
+                .Acquired { worker_raw, new_client_raw } => {
+                    assert worker_raw == 300
+                    assert new_client_raw == 201
+                },
+                _ => assert false,
+            }
+
+            // Drop external refs on both clients; neither may free yet.
+            let c10_close = drop_external_client_ref_locked(mut state, 10)
+            let c11_close = drop_external_client_ref_locked(mut state, 11)
+            assert c10_close.client_raw == 0
+            assert c11_close.client_raw == 0
+
+            // Task B begins finalize_worker_shutdown(30) while replace_client is in flight.
+            let (should_finalize, fin_raw, needs_wait) = begin_finalize_worker_shutdown_locked(mut state, 30)?
+            assert should_finalize
+            assert fin_raw == 300
+            assert needs_wait
+
+            let released_workers: Vec<u64> = []
+            let released_clients: Vec<u64> = []
+            let released_runtimes: Vec<u64> = []
+
+            if finalize_first {
+                let fin_cleanup = release_worker_internal_locked(mut state, 30)
+                assert fin_cleanup.worker_raw == 0
+                assert fin_cleanup.client_raw == 0
+                assert fin_cleanup.runtime_raw == 0
+
+                let (w_cleanup, c_cleanup, _) = finish_replace_client_locked(mut state, 30, 11, replace_succeeded)
+                if w_cleanup.worker_raw != 0 { released_workers.push(w_cleanup.worker_raw) }
+                if w_cleanup.client_raw != 0 { released_clients.push(w_cleanup.client_raw) }
+                if w_cleanup.runtime_raw != 0 { released_runtimes.push(w_cleanup.runtime_raw) }
+                if c_cleanup.worker_raw != 0 { released_workers.push(c_cleanup.worker_raw) }
+                if c_cleanup.client_raw != 0 { released_clients.push(c_cleanup.client_raw) }
+                if c_cleanup.runtime_raw != 0 { released_runtimes.push(c_cleanup.runtime_raw) }
+            } else {
+                let (w_cleanup, c_cleanup, _) = finish_replace_client_locked(mut state, 30, 11, replace_succeeded)
+                assert w_cleanup.worker_raw == 0
+                assert w_cleanup.client_raw == 0
+                assert w_cleanup.runtime_raw == 0
+                assert c_cleanup.worker_raw == 0
+                assert c_cleanup.runtime_raw == 0
+                if replace_succeeded {
+                    assert c_cleanup.client_raw == 200
+                } else {
+                    assert c_cleanup.client_raw == 201
+                }
+                released_clients.push(c_cleanup.client_raw)
+
+                let fin_cleanup = release_worker_internal_locked(mut state, 30)
+                if fin_cleanup.worker_raw != 0 { released_workers.push(fin_cleanup.worker_raw) }
+                if fin_cleanup.client_raw != 0 { released_clients.push(fin_cleanup.client_raw) }
+                if fin_cleanup.runtime_raw != 0 { released_runtimes.push(fin_cleanup.runtime_raw) }
+            }
+
+            // Worker 300, both clients (200 and 201), and runtime 100 must each be freed exactly once.
+            assert state.workers.is_empty()
+            assert state.clients.is_empty()
+            assert state.runtimes.is_empty()
+            assert released_workers.len() == 1
+            assert released_workers[0] == 300
+            assert released_clients.len() == 2
+            assert released_clients.contains(200)
+            assert released_clients.contains(201)
+            assert released_runtimes.len() == 1
+            assert released_runtimes[0] == 100
+        }
+    }
+}
+
+@tag("core-ffi")
+test "live registry replace_client serializes per worker and releases each superseded client once" {
+    // Case 1: second replace_client returns Busy while first is in flight, including targeting old client.
+    {
+        let state = seed_registry_with_worker(3)
+
+        let first = try_begin_replace_client_locked(mut state, 30, 11)?
+        match first {
+            .Acquired { worker_raw, new_client_raw } => {
+                assert worker_raw == 300
+                assert new_client_raw == 201
+            },
+            _ => assert false,
+        }
+        assert try_begin_replace_client_locked(mut state, 30, 12)? is .Busy
+        assert try_begin_replace_client_locked(mut state, 30, 10)? is .Busy
+
+        // Task A finishes: swaps 10 -> 11 and releases client 10 (raw 200) once external ref is dropped.
+        assert drop_external_client_ref_locked(mut state, 10).client_raw == 0
+        let (wa, ca, _) = finish_replace_client_locked(mut state, 30, 11, true)
+        assert wa.worker_raw == 0 && wa.client_raw == 0 && wa.runtime_raw == 0
+        assert ca.client_raw == 200 && ca.runtime_raw == 0
+
+        // Now Task B can acquire and swap 11 -> 12.
+        let second = try_begin_replace_client_locked(mut state, 30, 12)?
+        match second {
+            .Acquired { worker_raw, new_client_raw } => {
+                assert worker_raw == 300
+                assert new_client_raw == 202
+            },
+            _ => assert false,
+        }
+        assert drop_external_client_ref_locked(mut state, 11).client_raw == 0
+        assert drop_external_client_ref_locked(mut state, 12).client_raw == 0
+
+        let (wb, cb, _) = finish_replace_client_locked(mut state, 30, 12, true)
+        assert wb.worker_raw == 0 && wb.client_raw == 0 && wb.runtime_raw == 0
+        assert cb.client_raw == 201 && cb.runtime_raw == 0
+
+        // Finalizing worker 30 with no ops in flight needs no wait and releases worker 300, client 12, runtime 100.
+        let (should_fin, _, needs_wait) = begin_finalize_worker_shutdown_locked(mut state, 30)?
+        assert should_fin
+        assert !needs_wait
+        let fin = release_worker_internal_locked(mut state, 30)
+        assert fin.worker_raw == 300
+        assert fin.client_raw == 202
+        assert fin.runtime_raw == 100
+        assert state.workers.is_empty()
+        assert state.clients.is_empty()
+        assert state.runtimes.is_empty()
+    }
+
+    // Case 2: after 10 -> 11 commits, another call targeting 11 observes SameClient (no-op).
+    {
+        let state = seed_registry_with_worker(2)
+        assert try_begin_replace_client_locked(mut state, 30, 11)? is .Acquired { .. }
+        assert try_begin_replace_client_locked(mut state, 30, 11)? is .Busy
+        assert drop_external_client_ref_locked(mut state, 10).client_raw == 0
+
+        let (wa, ca, _) = finish_replace_client_locked(mut state, 30, 11, true)
+        assert wa.worker_raw == 0 && ca.client_raw == 200 && ca.runtime_raw == 0
+
+        assert try_begin_replace_client_locked(mut state, 30, 11)? is .SameClient
+        assert drop_external_client_ref_locked(mut state, 11).client_raw == 0
+
+        let (should_fin, _, needs_wait) = begin_finalize_worker_shutdown_locked(mut state, 30)?
+        assert should_fin
+        assert !needs_wait
+        let fin = release_worker_internal_locked(mut state, 30)
+        assert fin.worker_raw == 300
+        assert fin.client_raw == 201
+        assert fin.runtime_raw == 100
+        assert state.workers.is_empty()
+        assert state.clients.is_empty()
+        assert state.runtimes.is_empty()
+    }
+}
+
+@tag("core-ffi")
+test "live registry wait_for_worker_ops_drained blocks finalize until in-flight op completes" {
+    provide { std.tasks.PoolTasks } {
+        let registry = Shared.new_mutex(seed_registry_with_worker(1))
+        defer Shared.release_mutex(move registry)
+
+        // Acquire an in-flight worker op (simulating an active poll/completion).
+        let op_raw = acquire_worker_raw(registry, 30)?
+        assert op_raw == 300
+
+        let events = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move events)
+
+        let started_wait = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move started_wait)
+
+        scope {
+            let fin_task = fork {
+                let (should_fin, raw, needs_wait) = Shared.with_mutex(registry) { mut st =>
+                    begin_finalize_worker_shutdown_locked(mut st, 30)?
+                }
+                assert should_fin
+                assert raw == 300
+                assert needs_wait
+                let _ = std.sync.Channel.try_send(started_wait, ())
+
+                wait_for_worker_ops_drained(registry, 30)?
+                Shared.with_mutex(events) { mut ev =>
+                    ev.push("finalize_dispatched")
+                }
+                let cleanup = Shared.with_mutex(registry) { mut st =>
+                    release_worker_internal_locked(mut st, 30)
+                }
+                assert cleanup.worker_raw == 300
+            }
+
+            // Wait until finalize task has entered drain-wait.
+            let waited: Result<(), std.sync.ChannelClosed> = try std.sync.Channel.recv(started_wait)
+            assert waited.is_ok()
+
+            // Record op completion BEFORE releasing the worker ref; finalize must not run first.
+            Shared.with_mutex(events) { mut ev =>
+                assert ev.is_empty()
+                ev.push("op_completed")
+            }
+            let op_cleanup = Shared.with_mutex(registry) { mut st =>
+                release_worker_internal_locked(mut st, 30)
+            }
+            assert op_cleanup.worker_raw == 0
+            signal_box(op_cleanup.finalize_wake_box)
+
+            fin_task.join()?
+        }
+
+        Shared.with_mutex(events) { ev =>
+            assert ev.len() == 2
+            assert ev[0] == "op_completed"
+            assert ev[1] == "finalize_dispatched"
+        }
+    }
+}
+
+@tag("core-ffi")
+test "live registry concurrent acquire_replace_client_slot serializes swaps and wakes on finalize" {
+    provide { std.tasks.PoolTasks } {
+        // Part 1: Two concurrent replace_client tasks serialize strictly so Core & registry commit in identical order.
+        {
+            let registry = Shared.new_mutex(seed_registry_with_worker(3))
+            defer Shared.release_mutex(move registry)
+
+            let commit_log = Shared.new_mutex<Vec<u64>>([])
+            defer Shared.release_mutex(move commit_log)
+
+            let a_acquired = std.sync.Channel.new<()>(1)
+            defer std.sync.Channel.release(move a_acquired)
+
+            let release_a = std.sync.Channel.new<()>(1)
+            defer std.sync.Channel.release(move release_a)
+
+            scope {
+                let task_a = fork {
+                    let (same, w_raw, c_raw) = acquire_replace_client_slot(registry, 30, 11)?
+                    assert !same && w_raw == 300 && c_raw == 201
+                    let _ = std.sync.Channel.try_send(a_acquired, ())
+
+                    // Hold the slot until the driver lets task A finish.
+                    let go: Result<(), std.sync.ChannelClosed> = try std.sync.Channel.recv(release_a)
+                    assert go.is_ok()
+                    Shared.with_mutex(commit_log) { mut log => log.push(11) }
+                    let (_, _, waiters) = Shared.with_mutex(registry) { mut st =>
+                        finish_replace_client_locked(mut st, 30, 11, true)
+                    }
+                    signal_boxes(waiters)
+                }
+
+                // Wait until task A holds replace_in_flight before launching task B.
+                let got_a: Result<(), std.sync.ChannelClosed> = try std.sync.Channel.recv(a_acquired)
+                assert got_a.is_ok()
+
+                let task_b = fork {
+                    let (same, w_raw, c_raw) = acquire_replace_client_slot(registry, 30, 12)?
+                    assert !same && w_raw == 300 && c_raw == 202
+                    Shared.with_mutex(commit_log) { mut log => log.push(12) }
+                    let (_, _, waiters) = Shared.with_mutex(registry) { mut st =>
+                        finish_replace_client_locked(mut st, 30, 12, true)
+                    }
+                    signal_boxes(waiters)
+                }
+
+                // While task A holds the slot, commit_log must still be empty (task B is blocked).
+                Shared.with_mutex(commit_log) { log =>
+                    assert log.is_empty()
+                }
+                let _ = std.sync.Channel.try_send(release_a, ())
+
+                let a_res = task_a.join()
+                let b_res = task_b.join()
+                a_res?
+                b_res?
+            }
+
+            Shared.with_mutex(commit_log) { log =>
+                assert log.len() == 2
+                assert log[0] == 11
+                assert log[1] == 12
+            }
+            Shared.with_mutex(registry) { st =>
+                match st.workers.get_view(30) {
+                    .Some(w) => {
+                        assert w.client_id == 12
+                        assert !w.replace_in_flight
+                        assert w.internal_refs == 0
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+
+        // Part 2: Queued replace_client wakes with InvalidHandle when finalize_worker_shutdown runs.
+        {
+            let registry = Shared.new_mutex(seed_registry_with_worker(3))
+            defer Shared.release_mutex(move registry)
+
+            // Hold replace_in_flight for 10 -> 11.
+            let (same_a, _, _) = acquire_replace_client_slot(registry, 30, 11)?
+            assert !same_a
+
+            let b_invalid = Shared.new_mutex<bool>(false)
+            defer Shared.release_mutex(move b_invalid)
+
+            scope {
+                let task_b = fork {
+                    let saw_invalid = try {
+                        let _ = acquire_replace_client_slot(registry, 30, 12)?
+                        false
+                    } catch {
+                        temporal.CoreError.InvalidHandle { resource, id } => resource == "worker" && id == 30,
+                        _ => ?,
+                    }
+                    Shared.with_mutex(b_invalid) { mut flag => flag = saw_invalid }
+                }
+
+                // Begin finalize while replace A is in flight; finalize must report needs_wait == true.
+                let fin_res: Result<(bool, u64, bool), temporal.CoreError> = try {
+                    Shared.with_mutex(registry) { mut st =>
+                        begin_finalize_worker_shutdown_locked(mut st, 30)?
+                    }
+                }
+                let (should_fin, _, needs_wait) = match fin_res {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        let _ = task_b.join()
+                        fail e.clone()
+                    },
+                }
+                assert should_fin
+                assert needs_wait
+
+                // Complete replace A: wakes queued task B (which fails InvalidHandle) and drains worker ops.
+                let (wc, _, waiters) = Shared.with_mutex(registry) { mut st =>
+                    finish_replace_client_locked(mut st, 30, 11, true)
+                }
+                signal_boxes(waiters)
+                signal_box(wc.finalize_wake_box)
+
+                task_b.join()?
+            }
+
+            Shared.with_mutex(b_invalid) { flag => assert flag }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synchronous FFI cancellation & handle-leak regression tests
+// ---------------------------------------------------------------------------
+
+priv fn read_self_thread_count() -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if !std.sys.Fs.exists("/proc/self/status")? {
+        return .None
+    }
+    let status = std.sys.Fs.read_text("/proc/self/status")?
+    for line in std.text.lines(status) {
+        if line.starts_with("Threads:") {
+            let trimmed = std.text.trim(std.text.strip_prefix(line, "Threads:") ?? "")
+            return .Some(std.text.parse_u64(trimmed)?)
+        }
+    }
+    .None
+}
+
+@tag("core-ffi", "core-tokio")
+test "live cancelled create_runtime does not leak Tokio runtime threads" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, Live } {
+        // Warm up PoolTasks and one normal runtime create/shutdown before snapshotting thread count.
+        {
+            let rt0 = temporal.Core.create_runtime(temporal.RuntimeConfig {})?
+            temporal.Core.shutdown_runtime(move rt0)?
+        }
+        let before = read_self_thread_count()?
+
+        for _ in 0..8 {
+            let cancelled = false
+            scope {
+                let token = std.tasks.scope_token()
+                token.cancel()
+                cancelled = try {
+                    let rt = temporal.Core.create_runtime(temporal.RuntimeConfig {})?
+                    temporal.Core.shutdown_runtime(move rt)?
+                    false
+                } catch {
+                    temporal.CoreError.Cancelled => true,
+                    _ => ?,
+                }
+            }
+            assert cancelled
+        }
+
+        let after = read_self_thread_count()?
+        match (before, after) {
+            (.Some(before_count), .Some(after_count)) => {
+                // Each leaked TemporalCoreRuntime leaves its entire Tokio worker pool alive permanently.
+                assert after_count <= before_count + 4
+            },
+            _ => {},
+        }
+    }
+}
+
+@tag("core-ffi", "core-tokio")
+test "live abandoned runtime callback releases real Tokio runtime without leaking threads" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, Live } {
+        // Warm up PoolTasks and one normal runtime create/shutdown before snapshotting thread count.
+        {
+            let rt0 = temporal.Core.create_runtime(temporal.RuntimeConfig {})?
+            temporal.Core.shutdown_runtime(move rt0)?
+        }
+        let before = read_self_thread_count()?
+
+        // Simulate mid-call cancellation where CoreCBridge.runtime_new already allocated a real
+        // Tokio runtime and delivered HandleOk into ch before await_callback_result runs.
+        for _ in 0..8 {
+            let cancelled = false
+            scope {
+                let (ch, box_id) = alloc_callback_slot()?
+                let (rt_scalars, rt_blobs) = build_runtime_payload(temporal.RuntimeConfig {})
+                CoreCBridge.runtime_new(rt_scalars, rt_blobs, box_id)
+                std.tasks.scope_token().cancel()
+                cancelled = try {
+                    let _ = await_callback_result(move ch, 0, .Runtime)?
+                    false
+                } catch {
+                    temporal.CoreError.Cancelled => true,
+                    _ => ?,
+                }
+            }
+            assert cancelled
+        }
+
+        let after = read_self_thread_count()?
+        match (before, after) {
+            (.Some(before_count), .Some(after_count)) => {
+                assert after_count <= before_count + 4
+            },
+            _ => {},
+        }
+    }
+}
+
+@tag("core-ffi")
+test "live cancelled create_worker replace_client and heartbeat preserve LiveRegistry without calling FFI" {
+    let registry = Shared.new_mutex(seed_registry_with_worker(2))
+    defer Shared.release_mutex(move registry)
+
+    provide { std.tasks.PoolTasks, CoreCBridge } {
+        let c10 = temporal.ClientHandle.from_raw(10)
+        defer drop_client(move c10)
+        let c11 = temporal.ClientHandle.from_raw(11)
+        defer drop_client(move c11)
+        let w30 = temporal.WorkerHandle.from_raw(30)
+        defer drop_worker(move w30)
+
+        // 1. Pre-cancelled create_worker returns Cancelled without invoking FFI and conserves client refs.
+        let worker_cancelled = false
+        scope {
+            std.tasks.scope_token().cancel()
+            worker_cancelled = try {
+                let w = live_create_worker(registry, c10, temporal.WorkerConfig { namespace_name: "default", task_queue: "q" })?
+                drop_worker(move w)
+                false
+            } catch {
+                temporal.CoreError.Cancelled => true,
+                _ => ?,
+            }
+        }
+        assert worker_cancelled
+
+        // 2. Pre-cancelled replace_client returns Cancelled without mutating Core or LiveRegistry.
+        let replace_cancelled = false
+        scope {
+            std.tasks.scope_token().cancel()
+            replace_cancelled = try {
+                live_replace_client(registry, w30, c11)?
+                false
+            } catch {
+                temporal.CoreError.Cancelled => true,
+                _ => ?,
+            }
+        }
+        assert replace_cancelled
+
+        // 3. Pre-cancelled replace_client targeting same client also returns Cancelled cleanly.
+        let same_replace_cancelled = false
+        scope {
+            std.tasks.scope_token().cancel()
+            same_replace_cancelled = try {
+                live_replace_client(registry, w30, c10)?
+                false
+            } catch {
+                temporal.CoreError.Cancelled => true,
+                _ => ?,
+            }
+        }
+        assert same_replace_cancelled
+
+        // 4. Pre-cancelled record_activity_heartbeat returns Cancelled without calling FFI.
+        let hb_cancelled = false
+        scope {
+            std.tasks.scope_token().cancel()
+            hb_cancelled = try {
+                live_record_activity_heartbeat(registry, w30, [])?
+                false
+            } catch {
+                temporal.CoreError.Cancelled => true,
+                _ => ?,
+            }
+        }
+        assert hb_cancelled
+
+        // 5. Abandoned .Worker callback path handles HandleOk release cleanly on cancellation.
+        let abandoned_worker_cancelled = false
+        scope {
+            let (ch, box_id) = alloc_callback_slot()?
+            let delivered = deliver_callback_result(box_id, CallbackResult.HandleOk { handle: 0, text: "" })
+            assert delivered == 1u8
+            std.tasks.scope_token().cancel()
+            abandoned_worker_cancelled = try {
+                let _ = await_callback_result(move ch, 0, .Worker)?
+                false
+            } catch {
+                temporal.CoreError.Cancelled => true,
+                _ => ?,
+            }
+        }
+        assert abandoned_worker_cancelled
+
+        // Verify LiveRegistry state and all internal_refs remained completely intact.
+        Shared.with_mutex(registry) { st =>
+            match st.workers.get_view(30) {
+                .Some(w) => {
+                    assert w.client_id == 10
+                    assert w.external_refs == 1
+                    assert w.internal_refs == 0
+                },
+                .None => assert false,
+            }
+            match st.clients.get_view(10) {
+                .Some(c) => {
+                    assert c.external_refs == 1
+                    assert c.internal_refs == 1
+                },
+                .None => assert false,
+            }
+            match st.clients.get_view(11) {
+                .Some(c) => {
+                    assert c.external_refs == 1
+                    assert c.internal_refs == 0
+                },
+                .None => assert false,
+            }
+        }
+    }
+}
+
+@tag("core-ffi")
+test "live take_sync_callback_result preserves synchronous Core results under scope cancellation" {
+    provide { std.tasks.PoolTasks } {
+        // Simulates cancellation arriving concurrently after synchronous worker_replace_client
+        // or worker_record_activity_heartbeat has already mutated Core and delivered VoidOk.
+        scope {
+            let (ch, box_id) = alloc_callback_slot()?
+            let delivered = deliver_callback_result(box_id, CallbackResult.VoidOk)
+            assert delivered == 1u8
+            std.tasks.scope_token().cancel()
+            assert std.tasks.scope_cancelled()
+
+            let result = take_sync_callback_result(move ch)?
+            expect_void_callback(move result, "replace_client")?
+        }
+
+        // Synchronous error text is also preserved rather than masked by cancellation.
+        scope {
+            let (ch, box_id) = alloc_callback_slot()?
+            let delivered = deliver_callback_result(box_id, CallbackResult.ErrorText { message: "core error" })
+            assert delivered == 1u8
+            std.tasks.scope_token().cancel()
+
+            let saw_internal = try {
+                let result = take_sync_callback_result(move ch)?
+                expect_void_callback(move result, "replace_client")?
+                false
+            } catch {
+                temporal.CoreError.Internal { detail } => detail == "core error",
+                _ => ?,
+            }
+            assert saw_internal
+        }
+    }
+}

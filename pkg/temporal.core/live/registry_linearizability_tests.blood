@@ -1,0 +1,493 @@
+/// Native concurrent linearizability and negative-control (`verify.breaks`)
+/// tests for `LiveRegistry` (`pkg/temporal.core/live/registry.blood`).
+///
+/// Exercises the real production `LiveRegistry` synchronization helpers
+/// (`acquire_replace_client_slot`, `finish_replace_client_locked`,
+/// `begin_finalize_worker_shutdown_locked`, `wait_for_worker_ops_drained`,
+/// `acquire_worker_raw`, `release_worker_internal_locked`) under concurrent
+/// `std.tasks.PoolTasks` execution with `SeqCst` logical timestamps, then
+/// proves linearizability via `verify.Spec.linearizable` (Wing & Gong + Lowe).
+namespace temporal.core
+
+// ---------------------------------------------------------------------------
+// Sequential specification model & logical-clock helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct RegistryLinearState {
+    pub worker_open: bool
+    pub owner_client: u8
+    pub worker_ops: u8
+    pub replace_active: bool
+    pub finalize_started: bool
+    pub drained: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RegistryLinearOp {
+    AcquireWorkerOp(bool),
+    ReleaseWorkerOp,
+    BeginReplace(u8, bool),
+    FinishReplace(u8, bool),
+    BeginFinalize(bool),
+    DrainWorker,
+    ObserveOwner(u8),
+}
+
+@derive(Copy, Eq, Show)
+priv struct RegistryLinearModel {}
+
+priv fn registry_linear_init() -> RegistryLinearState {
+    RegistryLinearState {
+        worker_open: true,
+        owner_client: 10u8,
+        worker_ops: 0u8,
+        replace_active: false,
+        finalize_started: false,
+        drained: false,
+    }
+}
+
+impl verify.Model<RegistryLinearState, RegistryLinearOp> for RegistryLinearModel {
+    fn init(_m: RegistryLinearModel, mut out: Vec<RegistryLinearState>) {
+        out.push(registry_linear_init())
+    }
+
+    fn actions(_m: RegistryLinearModel, s: RegistryLinearState, mut out: Vec<RegistryLinearOp>) {
+        if s.worker_open {
+            out.push(.AcquireWorkerOp(true))
+            if !s.replace_active && s.owner_client != 11u8 {
+                out.push(.BeginReplace(11u8, true))
+            }
+            if !s.finalize_started {
+                out.push(.BeginFinalize(true))
+            }
+        } else {
+            out.push(.AcquireWorkerOp(false))
+            out.push(.BeginReplace(11u8, false))
+            out.push(.BeginFinalize(false))
+        }
+        if s.worker_ops > 0u8 {
+            out.push(.ReleaseWorkerOp)
+        }
+        if s.replace_active {
+            out.push(.FinishReplace(11u8, true))
+            out.push(.FinishReplace(11u8, false))
+        }
+        if s.finalize_started && !s.drained && s.worker_ops == 0u8 && !s.replace_active {
+            out.push(.DrainWorker)
+        }
+        out.push(.ObserveOwner(s.owner_client))
+    }
+
+    fn step(
+        _m: RegistryLinearModel,
+        s: RegistryLinearState,
+        a: RegistryLinearOp,
+    ) -> Option<RegistryLinearState> {
+        let next = s
+        match a {
+            .AcquireWorkerOp(ok) => {
+                if ok {
+                    if !next.worker_open {
+                        return .None
+                    }
+                    next.worker_ops += 1u8
+                } else if next.worker_open {
+                    return .None
+                }
+            },
+            .ReleaseWorkerOp => {
+                if next.worker_ops == 0u8 {
+                    return .None
+                }
+                next.worker_ops -= 1u8
+            },
+            .BeginReplace(target, ok) => {
+                if ok {
+                    if !next.worker_open || next.replace_active || next.owner_client == target {
+                        return .None
+                    }
+                    next.replace_active = true
+                } else if next.worker_open {
+                    return .None
+                }
+            },
+            .FinishReplace(target, succeeded) => {
+                if !next.replace_active {
+                    return .None
+                }
+                next.replace_active = false
+                if succeeded {
+                    next.owner_client = target
+                }
+            },
+            .BeginFinalize(ok) => {
+                if ok {
+                    if !next.worker_open || next.finalize_started {
+                        return .None
+                    }
+                    next.worker_open = false
+                    next.finalize_started = true
+                } else if next.worker_open {
+                    return .None
+                }
+            },
+            .DrainWorker => {
+                if !next.finalize_started || next.drained || next.worker_ops != 0u8 || next.replace_active {
+                    return .None
+                }
+                next.drained = true
+            },
+            .ObserveOwner(expected) => {
+                if next.owner_client != expected {
+                    return .None
+                }
+            },
+        }
+        .Some(next)
+    }
+}
+
+impl verify.Named<RegistryLinearOp> for RegistryLinearModel {
+    fn action_name(_m: RegistryLinearModel, a: RegistryLinearOp) -> str {
+        match a {
+            .AcquireWorkerOp(true) => "acquire_worker_op(ok)",
+            .AcquireWorkerOp(false) => "acquire_worker_op(invalid)",
+            .ReleaseWorkerOp => "release_worker_op",
+            .BeginReplace(_, true) => "begin_replace(ok)",
+            .BeginReplace(_, false) => "begin_replace(invalid)",
+            .FinishReplace(_, true) => "finish_replace(ok)",
+            .FinishReplace(_, false) => "finish_replace(err)",
+            .BeginFinalize(true) => "begin_finalize(ok)",
+            .BeginFinalize(false) => "begin_finalize(invalid)",
+            .DrainWorker => "drain_worker",
+            .ObserveOwner(_) => "observe_owner",
+        }
+    }
+}
+
+@inline
+priv fn registry_tick(clock: std.sync.Atomic<u64>) -> u64 {
+    clock.fetch_add(1u64, .SeqCst)
+}
+
+priv fn registry_history_has_overlap(calls: Vec<verify.Call<RegistryLinearOp>>) -> bool {
+    let saw_drain_replace = false
+    let saw_drain_release = false
+    for i in 0..calls.len() {
+        let a = calls[i]
+        let .Some(a_ret) = a.return_t else {
+            continue
+        }
+        for j in (i + 1)..calls.len() {
+            let b = calls[j]
+            if a.client == b.client {
+                continue
+            }
+            let .Some(b_ret) = b.return_t else {
+                continue
+            }
+            if a.invoke_t < b_ret && b.invoke_t < a_ret {
+                if (a.op is .DrainWorker && b.op is .FinishReplace(_, _))
+                    || (b.op is .DrainWorker && a.op is .FinishReplace(_, _))
+                {
+                    saw_drain_replace = true
+                }
+                if (a.op is .DrainWorker && b.op is .ReleaseWorkerOp)
+                    || (b.op is .DrainWorker && a.op is .ReleaseWorkerOp)
+                {
+                    saw_drain_release = true
+                }
+            }
+        }
+    }
+    saw_drain_replace && saw_drain_release
+}
+
+priv struct CleanupLog {
+    pub workers: Vec<u64>
+    pub clients: Vec<u64>
+    pub runtimes: Vec<u64>
+}
+
+priv fn record_cleanup_log(mut log: CleanupLog, cleanup: PendingCleanup) {
+    if cleanup.worker_raw != 0 {
+        log.workers.push(cleanup.worker_raw)
+    }
+    if cleanup.client_raw != 0 {
+        log.clients.push(cleanup.client_raw)
+    }
+    if cleanup.runtime_raw != 0 {
+        log.runtimes.push(cleanup.runtime_raw)
+    }
+}
+
+priv fn run_replace_overlap_scenario(replace_succeeded: bool) -> (Vec<verify.Call<RegistryLinearOp>>, CleanupLog)
+    needs { std.tasks.Tasks }
+    fails { temporal.CoreError }
+{
+    let registry = Shared.new_mutex(seed_registry_with_worker(2))
+    defer Shared.release_mutex(move registry)
+
+    // Drop external ref on client 10 up front (client 11's external ref is
+    // dropped by t_replace immediately after acquire_replace_client_slot
+    // retains an internal ref on client 11).
+    Shared.with_mutex(registry) { mut state =>
+        let c10 = drop_external_client_ref_locked(mut state, 10)
+        assert c10.client_raw == 0 && c10.runtime_raw == 0
+    }
+
+    let cleanup_log = Shared.new_mutex(CleanupLog { workers: [], clients: [], runtimes: [] })
+    defer Shared.release_mutex(move cleanup_log)
+
+    let clock = std.sync.Atomic.new(0u64)
+    let key: u64 = 30u64
+
+    let replace_acquired_ch = std.sync.Channel.new<()>(1)
+    let op_acquired_ch = std.sync.Channel.new<()>(1)
+    let finalize_begun_r_ch = std.sync.Channel.new<()>(1)
+    let finalize_begun_w_ch = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move replace_acquired_ch)
+    defer std.sync.Channel.release(move op_acquired_ch)
+    defer std.sync.Channel.release(move finalize_begun_r_ch)
+    defer std.sync.Channel.release(move finalize_begun_w_ch)
+
+    let replace_calls: Vec<verify.Call<RegistryLinearOp>> = []
+    let worker_calls: Vec<verify.Call<RegistryLinearOp>> = []
+    let finalize_calls: Vec<verify.Call<RegistryLinearOp>> = []
+
+    let (r_calls, w_calls, f_calls) = scope {
+        // Client 1: replace_client(30, 11) overlapping worker op and finalization.
+        let t_replace = fork {
+            let local: Vec<verify.Call<RegistryLinearOp>> = []
+            let t0 = registry_tick(clock)
+            let (same_client, worker_raw, new_client_raw) = acquire_replace_client_slot(registry, 30, 11)?
+            let t1 = registry_tick(clock)
+            assert !same_client
+            assert worker_raw == 300
+            assert new_client_raw == 201
+            local.push(verify.Call.completed(1u16, t0, t1, key, .BeginReplace(11u8, true)))
+
+            // Drop client 11 external ref now that replace holds an internal ref.
+            Shared.with_mutex(registry) { mut state =>
+                let c11 = drop_external_client_ref_locked(mut state, 11)
+                assert c11.client_raw == 0 && c11.runtime_raw == 0
+            }
+
+            let _ = std.sync.Channel.send(replace_acquired_ch, ())
+            let _ = try std.sync.Channel.recv(finalize_begun_r_ch)
+
+            let t2 = registry_tick(clock)
+            let (w_cleanup, c_cleanup, waiters) = Shared.with_mutex(registry) { mut state =>
+                finish_replace_client_locked(mut state, 30, 11, replace_succeeded)
+            }
+            signal_boxes(waiters)
+            signal_box(w_cleanup.finalize_wake_box)
+            let t3 = registry_tick(clock)
+            local.push(verify.Call.completed(1u16, t2, t3, key, .FinishReplace(11u8, replace_succeeded)))
+
+            Shared.with_mutex(cleanup_log) { mut log =>
+                record_cleanup_log(mut log, w_cleanup)
+                record_cleanup_log(mut log, c_cleanup)
+            }
+            move local
+        }
+
+        // Client 2: worker op acquire/release overlapping finalization, then post-finalize acquire.
+        let t_worker = fork {
+            let local: Vec<verify.Call<RegistryLinearOp>> = []
+            let _ = try std.sync.Channel.recv(replace_acquired_ch)
+
+            let t0 = registry_tick(clock)
+            let raw = acquire_worker_raw(registry, 30)?
+            let t1 = registry_tick(clock)
+            assert raw == 300
+            local.push(verify.Call.completed(2u16, t0, t1, key, .AcquireWorkerOp(true)))
+
+            let _ = std.sync.Channel.send(op_acquired_ch, ())
+            let _ = try std.sync.Channel.recv(finalize_begun_w_ch)
+
+            let t2 = registry_tick(clock)
+            let cleanup = Shared.with_mutex(registry) { mut state =>
+                release_worker_internal_locked(mut state, 30)
+            }
+            signal_box(cleanup.finalize_wake_box)
+            let t3 = registry_tick(clock)
+            local.push(verify.Call.completed(2u16, t2, t3, key, .ReleaseWorkerOp))
+
+            Shared.with_mutex(cleanup_log) { mut log =>
+                record_cleanup_log(mut log, cleanup)
+            }
+
+            // Admission is already closed; a late worker op acquisition must fail InvalidHandle.
+            let t4 = registry_tick(clock)
+            let late_ok = try {
+                let _ = acquire_worker_raw(registry, 30)?
+                true
+            } catch {
+                temporal.CoreError.InvalidHandle { .. } => false,
+                _ => ?,
+            }
+            let t5 = registry_tick(clock)
+            assert !late_ok
+            local.push(verify.Call.completed(2u16, t4, t5, key, .AcquireWorkerOp(false)))
+            move local
+        }
+
+        // Client 3: finalize_worker_shutdown closes admission, waits for drain, observes owner, releases.
+        let t_finalize = fork {
+            let local: Vec<verify.Call<RegistryLinearOp>> = []
+            let _ = try std.sync.Channel.recv(op_acquired_ch)
+
+            let t0 = registry_tick(clock)
+            let (should_finalize, fin_raw, needs_wait) = Shared.with_mutex(registry) { mut state =>
+                begin_finalize_worker_shutdown_locked(mut state, 30)?
+            }
+            let t1 = registry_tick(clock)
+            assert should_finalize
+            assert fin_raw == 300
+            assert needs_wait
+            local.push(verify.Call.completed(3u16, t0, t1, key, .BeginFinalize(true)))
+
+            // Enter the drain invocation window BEFORE releasing the two overlapping
+            // tasks so `d0 < finish/release invoke` AND `finish/release < d1` holds
+            // deterministically on every schedule (wait_for_worker_ops_drained cannot
+            // return until both in-flight refs drop).
+            let t2 = registry_tick(clock)
+            let _ = std.sync.Channel.send(finalize_begun_r_ch, ())
+            let _ = std.sync.Channel.send(finalize_begun_w_ch, ())
+            wait_for_worker_ops_drained(registry, 30)?
+            let t3 = registry_tick(clock)
+            local.push(verify.Call.completed(3u16, t2, t3, key, .DrainWorker))
+
+            // Observe retained worker owner before releasing the finalizer's own internal ref.
+            let t4 = registry_tick(clock)
+            let observed_owner = Shared.with_mutex(registry) { state =>
+                match state.workers.get_view(30) {
+                    .Some(entry) => entry.client_id.to_u8(),
+                    .None => 0u8,
+                }
+            }
+            let t5 = registry_tick(clock)
+            local.push(verify.Call.completed(3u16, t4, t5, key, .ObserveOwner(observed_owner)))
+
+            let fin_cleanup = Shared.with_mutex(registry) { mut state =>
+                release_worker_internal_locked(mut state, 30)
+            }
+            Shared.with_mutex(cleanup_log) { mut log =>
+                record_cleanup_log(mut log, fin_cleanup)
+            }
+            move local
+        }
+
+        let r_res: Result<Vec<verify.Call<RegistryLinearOp>>, temporal.CoreError> = try { t_replace.join()? }
+        let w_res: Result<Vec<verify.Call<RegistryLinearOp>>, temporal.CoreError> = try { t_worker.join()? }
+        let f_res: Result<Vec<verify.Call<RegistryLinearOp>>, temporal.CoreError> = try { t_finalize.join()? }
+        let r_ok = match move r_res {
+            .Ok(v) => move v,
+            .Err(err) => fail move err,
+        }
+        let w_ok = match move w_res {
+            .Ok(v) => move v,
+            .Err(err) => fail move err,
+        }
+        let f_ok = match move f_res {
+            .Ok(v) => move v,
+            .Err(err) => fail move err,
+        }
+        (move r_ok, move w_ok, move f_ok)
+    }
+
+    replace_calls = move r_calls
+    worker_calls = move w_calls
+    finalize_calls = move f_calls
+
+    let all_calls: Vec<verify.Call<RegistryLinearOp>> = []
+    all_calls.append_move(move replace_calls)
+    all_calls.append_move(move worker_calls)
+    all_calls.append_move(move finalize_calls)
+
+    // Registry must be completely drained with zero leaked entries.
+    Shared.with_mutex(registry) { state =>
+        assert state.workers.is_empty()
+        assert state.clients.is_empty()
+        assert state.runtimes.is_empty()
+    }
+
+    let final_log = Shared.with_mutex(cleanup_log) { log =>
+        CleanupLog {
+            workers: log.workers.clone(),
+            clients: log.clients.clone(),
+            runtimes: log.runtimes.clone(),
+        }
+    }
+
+    (move all_calls, move final_log)
+}
+
+@tag("core-ffi")
+test "registry_linearizability replacement success overlaps finalization and worker operations" {
+    provide { std.tasks.PoolTasks } {
+        let (calls, log) = run_replace_overlap_scenario(true)?
+        assert registry_history_has_overlap(calls)
+
+        // Worker 300, both clients (200 and 201), and runtime 100 must each be freed exactly once.
+        assert log.workers.len() == 1 && log.workers[0] == 300
+        assert log.clients.len() == 2 && log.clients.contains(200) && log.clients.contains(201)
+        assert log.runtimes.len() == 1 && log.runtimes[0] == 100
+
+        let sp = verify.spec<RegistryLinearModel, RegistryLinearState, RegistryLinearOp>(
+            RegistryLinearModel {},
+        )
+        sp.linearizable(
+            move calls,
+            verify.LinearOptions { name: "registry_replace_success_overlap" },
+        )
+    }
+}
+
+@tag("core-ffi")
+test "registry_linearizability replacement failure preserves original client ownership" {
+    provide { std.tasks.PoolTasks } {
+        let (calls, log) = run_replace_overlap_scenario(false)?
+        assert registry_history_has_overlap(calls)
+
+        // Worker 300, both clients (200 and 201), and runtime 100 must each be freed exactly once.
+        assert log.workers.len() == 1 && log.workers[0] == 300
+        assert log.clients.len() == 2 && log.clients.contains(200) && log.clients.contains(201)
+        assert log.runtimes.len() == 1 && log.runtimes[0] == 100
+
+        let sp = verify.spec<RegistryLinearModel, RegistryLinearState, RegistryLinearOp>(
+            RegistryLinearModel {},
+        )
+        sp.linearizable(
+            move calls,
+            verify.LinearOptions { name: "registry_replace_failure_ownership" },
+        )
+    }
+}
+
+@tag("core-ffi")
+test "registry_linearizability rejects worker acquisition after completed finalization" {
+    let key: u64 = 30u64
+    let impossible: Vec<verify.Call<RegistryLinearOp>> = [
+        verify.Call.completed(1u16, 1u64, 2u64, key, .BeginFinalize(true)),
+        verify.Call.completed(1u16, 3u64, 4u64, key, .DrainWorker),
+        verify.Call.completed(2u16, 5u64, 6u64, key, .AcquireWorkerOp(true)),
+    ]
+
+    let sp = verify.spec<RegistryLinearModel, RegistryLinearState, RegistryLinearOp>(
+        RegistryLinearModel {},
+    )
+    let proof = sp.try_linearizable(
+        move impossible,
+        verify.LinearOptions { name: "registry_acquire_after_finalize" },
+    )
+    let gate = verify.breaks(
+        "acquire_after_completed_finalization",
+        proof,
+        verify.BreakOptions { kind: .Some(.Linearizability) },
+    )
+    verify.assert_all_break([move gate])
+}

@@ -1,0 +1,621 @@
+/// Live `temporal.Core` implementation backed by `temporalio/sdk-core`.
+///
+/// Exports `CoreLive`, `pub bundle Live = { temporal.DataServices, CoreCBridge, CoreLive }`,
+/// and `pub bundle Runtime` so callers simply write `provide { temporal.core.Live } { ... }`
+/// or `provide { temporal.core.Runtime } { ... }` with zero raw pointers and zero `std.Unsafe`.
+namespace temporal.core
+
+@derive(Copy)
+priv struct RuntimeEntry {
+    raw: u64
+    external_refs: u64
+    internal_refs: u64
+}
+
+@derive(Copy)
+priv struct ClientEntry {
+    raw: u64
+    runtime_id: u64
+    external_refs: u64
+    internal_refs: u64
+}
+
+@derive(Copy)
+priv struct WorkerEntry {
+    raw: u64
+    client_id: u64
+    external_refs: u64
+    internal_refs: u64
+    finalize_waiter_box: u64
+    replace_in_flight: bool
+}
+
+@derive(Copy)
+priv struct EphemeralServerEntry {
+    raw: u64
+    runtime_id: u64
+    external_refs: u64
+}
+
+@derive(Copy)
+priv struct PendingCleanup {
+    worker_raw: u64
+    client_raw: u64
+    runtime_raw: u64
+    finalize_wake_box: u64
+}
+
+priv fn empty_cleanup() -> PendingCleanup {
+    PendingCleanup {
+        worker_raw: 0,
+        client_raw: 0,
+        runtime_raw: 0,
+        finalize_wake_box: 0,
+    }
+}
+
+priv fn run_cleanup(cleanup: PendingCleanup) needs { CoreCBridge } {
+    if cleanup.finalize_wake_box != 0 {
+        signal_box(cleanup.finalize_wake_box)
+    }
+    if cleanup.worker_raw != 0 {
+        CoreCBridge.worker_release(cleanup.worker_raw)
+    }
+    if cleanup.client_raw != 0 {
+        CoreCBridge.client_release(cleanup.client_raw)
+    }
+    if cleanup.runtime_raw != 0 {
+        CoreCBridge.runtime_release(cleanup.runtime_raw)
+    }
+}
+
+priv struct LiveRegistry {
+    next_id: u64
+    runtimes: Map<u64, RuntimeEntry>
+    clients: Map<u64, ClientEntry>
+    workers: Map<u64, WorkerEntry>
+    ephemeral_servers: Map<u64, EphemeralServerEntry>
+    replace_waiters: Map<u64, Vec<u64>>
+}
+
+priv fn new_live_registry() -> Shared<Mutex<LiveRegistry>> {
+    Shared.new_mutex(LiveRegistry.new())
+}
+
+priv fn release_live_registry(move registry: Shared<Mutex<LiveRegistry>>) {
+    Shared.release_mutex(move registry)
+}
+
+priv fn LiveRegistry.new() -> LiveRegistry {
+    LiveRegistry {
+        next_id: 1,
+        runtimes: Map.new(),
+        clients: Map.new(),
+        workers: Map.new(),
+        ephemeral_servers: Map.new(),
+        replace_waiters: Map.new(),
+    }
+}
+
+priv fn alloc_handle_id(mut state: LiveRegistry) -> u64 {
+    let id = state.next_id
+    state.next_id += 1
+    id
+}
+
+priv fn release_runtime_internal_locked(mut state: LiveRegistry, runtime_id: u64) -> u64 {
+    let raw_to_free: u64 = 0
+    let _ = state.runtimes.modify(runtime_id) { mut entry =>
+        if entry.internal_refs > 0 {
+            entry.internal_refs -= 1
+        }
+        if entry.external_refs == 0 && entry.internal_refs == 0 {
+            raw_to_free = entry.raw
+        }
+    }
+    if raw_to_free != 0 {
+        let _ = state.runtimes.remove(runtime_id)
+    }
+    raw_to_free
+}
+
+priv fn release_client_internal_locked(mut state: LiveRegistry, client_id: u64) -> PendingCleanup {
+    let cleanup = empty_cleanup()
+    let parent_runtime_id: u64 = 0
+    let _ = state.clients.modify(client_id) { mut entry =>
+        if entry.internal_refs > 0 {
+            entry.internal_refs -= 1
+        }
+        if entry.external_refs == 0 && entry.internal_refs == 0 {
+            cleanup.client_raw = entry.raw
+            parent_runtime_id = entry.runtime_id
+        }
+    }
+    if cleanup.client_raw != 0 {
+        let _ = state.clients.remove(client_id)
+        cleanup.runtime_raw = release_runtime_internal_locked(mut state, parent_runtime_id)
+    }
+    cleanup
+}
+
+priv fn release_worker_internal_locked(mut state: LiveRegistry, worker_id: u64) -> PendingCleanup {
+    let cleanup = empty_cleanup()
+    let parent_client_id: u64 = 0
+    let _ = state.workers.modify(worker_id) { mut entry =>
+        if entry.internal_refs > 0 {
+            entry.internal_refs -= 1
+        }
+        if entry.external_refs == 0 && entry.internal_refs == 1 && entry.finalize_waiter_box != 0 {
+            cleanup.finalize_wake_box = entry.finalize_waiter_box
+            entry.finalize_waiter_box = 0
+        }
+        if entry.external_refs == 0 && entry.internal_refs == 0 {
+            cleanup.worker_raw = entry.raw
+            parent_client_id = entry.client_id
+        }
+    }
+    if cleanup.worker_raw != 0 {
+        let _ = state.workers.remove(worker_id)
+        let _ = state.replace_waiters.remove(worker_id)
+        let parent_cleanup = release_client_internal_locked(mut state, parent_client_id)
+        cleanup.client_raw = parent_cleanup.client_raw
+        cleanup.runtime_raw = parent_cleanup.runtime_raw
+    }
+    cleanup
+}
+
+priv fn acquire_runtime_raw(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    runtime_id: u64,
+) -> u64 fails { temporal.CoreError } {
+    Shared.with_mutex(registry) { mut state =>
+        let raw: u64 = 0
+        let _ = state.runtimes.modify(runtime_id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.internal_refs += 1
+                raw = entry.raw
+            }
+        }
+        if raw == 0 {
+            fail temporal.CoreError.InvalidHandle { resource: "runtime", id: runtime_id }
+        }
+        raw
+    }
+}
+
+priv fn release_runtime_ref(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    runtime_id: u64,
+) needs { CoreCBridge } {
+    let runtime_raw = Shared.with_mutex(registry) { mut state =>
+        release_runtime_internal_locked(mut state, runtime_id)
+    }
+    if runtime_raw != 0 {
+        CoreCBridge.runtime_release(runtime_raw)
+    }
+}
+
+priv fn acquire_client_raw(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    client_id: u64,
+) -> u64 fails { temporal.CoreError } {
+    Shared.with_mutex(registry) { mut state =>
+        let raw: u64 = 0
+        let _ = state.clients.modify(client_id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.internal_refs += 1
+                raw = entry.raw
+            }
+        }
+        if raw == 0 {
+            fail temporal.CoreError.InvalidHandle { resource: "client", id: client_id }
+        }
+        raw
+    }
+}
+
+priv fn release_client_ref(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    client_id: u64,
+) needs { CoreCBridge } {
+    let cleanup = Shared.with_mutex(registry) { mut state =>
+        release_client_internal_locked(mut state, client_id)
+    }
+    run_cleanup(cleanup)
+}
+
+priv fn acquire_worker_raw(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker_id: u64,
+) -> u64 fails { temporal.CoreError } {
+    Shared.with_mutex(registry) { mut state =>
+        let raw: u64 = 0
+        let _ = state.workers.modify(worker_id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.internal_refs += 1
+                raw = entry.raw
+            }
+        }
+        if raw == 0 {
+            fail temporal.CoreError.InvalidHandle { resource: "worker", id: worker_id }
+        }
+        raw
+    }
+}
+
+priv fn release_worker_ref(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker_id: u64,
+) needs { CoreCBridge } {
+    let cleanup = Shared.with_mutex(registry) { mut state =>
+        release_worker_internal_locked(mut state, worker_id)
+    }
+    run_cleanup(cleanup)
+}
+
+priv fn alloc_signal_slot() -> (std.sync.Channel<()>, u64) fails { temporal.CoreError } {
+    let ch = std.sync.Channel.new<()>(1)
+    let sink = ch.sink()
+    match std.hot.try_box_new_shared(move sink) {
+        .Ok(box_id) => (move ch, box_id),
+        .Err(unboxed_sink) => {
+            std.sync.Sink.release(move unboxed_sink)
+            std.sync.Channel.release(move ch)
+            fail temporal.CoreError.Internal { detail: "failed to allocate signal box slot" }
+        },
+    }
+}
+
+priv fn signal_box(box_id: u64) {
+    if box_id == 0 {
+        return
+    }
+    match std.hot.try_box_into_inner<std.sync.Sink<()>>(box_id) {
+        .Some(sink) => {
+            let _ = std.sync.Sink.try_send(sink, ())
+            std.sync.Sink.release(move sink)
+        },
+        .None => {},
+    }
+}
+
+priv fn signal_boxes(boxes: Vec<u64>) {
+    for box_id in boxes {
+        signal_box(box_id)
+    }
+}
+
+priv fn begin_finalize_worker_shutdown_locked(
+    mut state: LiveRegistry,
+    id: u64,
+) -> (bool, u64, bool) fails { temporal.CoreError } {
+    let is_live = false
+    let finalize_now = false
+    let needs_wait = false
+    let raw: u64 = 0
+    let _ = state.workers.modify(id) { mut entry =>
+        if entry.external_refs > 0 {
+            entry.external_refs -= 1
+            is_live = true
+            if entry.external_refs == 0 {
+                entry.internal_refs += 1
+                finalize_now = true
+                needs_wait = entry.internal_refs > 1
+                raw = entry.raw
+            }
+        }
+    }
+    if !is_live {
+        fail temporal.CoreError.InvalidHandle { resource: "worker", id }
+    }
+    (finalize_now, raw, needs_wait)
+}
+
+priv fn wait_for_worker_ops_drained(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    id: u64,
+) fails { temporal.CoreError } {
+    if std.tasks.scope_cancelled() {
+        fail temporal.CoreError.Cancelled
+    }
+    let (wait_ch, wait_box_id) = alloc_signal_slot()?
+    let already_drained = Shared.with_mutex(registry) { mut state =>
+        let drained = true
+        let _ = state.workers.modify(id) { mut entry =>
+            if entry.internal_refs > 1 {
+                entry.finalize_waiter_box = wait_box_id
+                drained = false
+            }
+        }
+        drained
+    }
+    if already_drained {
+        signal_box(wait_box_id)
+        std.sync.Channel.close(wait_ch)
+        std.sync.Channel.release(move wait_ch)
+        return
+    }
+    let received: Result<(), std.sync.ChannelClosed> = try std.sync.Channel.recv(wait_ch)
+    match move received {
+        .Ok(()) => {
+            std.sync.Channel.release(move wait_ch)
+        },
+        .Err(_) => {
+            let stale_box = Shared.with_mutex(registry) { mut state =>
+                let removed: u64 = 0
+                let _ = state.workers.modify(id) { mut entry =>
+                    if entry.finalize_waiter_box == wait_box_id {
+                        entry.finalize_waiter_box = 0
+                        removed = wait_box_id
+                    }
+                }
+                removed
+            }
+            if stale_box != 0 {
+                signal_box(stale_box)
+            }
+            std.sync.Channel.close(wait_ch)
+            std.sync.Channel.release(move wait_ch)
+            if std.tasks.scope_cancelled() {
+                fail temporal.CoreError.Cancelled
+            }
+            fail temporal.CoreError.ChannelClosed
+        },
+    }
+}
+
+@derive(Copy)
+priv enum BeginReplaceOutcome {
+    SameClient,
+    Acquired { worker_raw: u64, new_client_raw: u64 },
+    Busy,
+}
+
+priv fn try_begin_replace_client_locked(
+    mut state: LiveRegistry,
+    worker_id: u64,
+    new_client_id: u64,
+) -> BeginReplaceOutcome fails { temporal.CoreError } {
+    let (old_id, in_flight) = match state.workers.get_view(worker_id) {
+        .Some(entry) if entry.external_refs > 0 => (entry.client_id, entry.replace_in_flight),
+        _ => fail temporal.CoreError.InvalidHandle { resource: "worker", id: worker_id },
+    }
+    let new_raw = match state.clients.get_view(new_client_id) {
+        .Some(entry) if entry.external_refs > 0 => entry.raw,
+        _ => fail temporal.CoreError.InvalidHandle { resource: "client", id: new_client_id },
+    }
+    if in_flight {
+        return .Busy
+    }
+    if new_client_id == old_id {
+        return .SameClient
+    }
+    let w_raw: u64 = 0
+    let _ = state.workers.modify(worker_id) { mut entry =>
+        entry.internal_refs += 1
+        entry.replace_in_flight = true
+        w_raw = entry.raw
+    }
+    let _ = state.clients.modify(new_client_id) { mut entry =>
+        entry.internal_refs += 1
+    }
+    .Acquired { worker_raw: w_raw, new_client_raw: new_raw }
+}
+
+priv fn enqueue_replace_waiter_locked(
+    mut state: LiveRegistry,
+    worker_id: u64,
+    wait_box_id: u64,
+) {
+    let existed = state.replace_waiters.modify(worker_id) { mut waiters =>
+        waiters.push(wait_box_id)
+    }
+    if !existed {
+        state.replace_waiters.insert(worker_id, [wait_box_id])
+    }
+}
+
+priv fn remove_replace_waiter_locked(
+    mut state: LiveRegistry,
+    worker_id: u64,
+    wait_box_id: u64,
+) -> bool {
+    let found = false
+    let _ = state.replace_waiters.modify(worker_id) { mut waiters =>
+        let kept: Vec<u64> = []
+        for id in waiters {
+            if id == wait_box_id {
+                found = true
+            } else {
+                kept.push(id)
+            }
+        }
+        waiters = move kept
+    }
+    found
+}
+
+priv fn finish_replace_client_locked(
+    mut state: LiveRegistry,
+    worker_id: u64,
+    new_client_id: u64,
+    succeeded: bool,
+) -> (PendingCleanup, PendingCleanup, Vec<u64>) {
+    let client_to_release = new_client_id
+    let _ = state.workers.modify(worker_id) { mut entry =>
+        entry.replace_in_flight = false
+        if succeeded {
+            client_to_release = entry.client_id
+            entry.client_id = new_client_id
+        }
+    }
+    let waiters = match state.replace_waiters.remove(worker_id) {
+        .Some(list) => move list,
+        .None => [],
+    }
+    (
+        release_worker_internal_locked(mut state, worker_id),
+        release_client_internal_locked(mut state, client_to_release),
+        move waiters,
+    )
+}
+
+priv fn acquire_replace_client_slot(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker_id: u64,
+    new_client_id: u64,
+) -> (bool, u64, u64) fails { temporal.CoreError } {
+    loop {
+        let initial = Shared.with_mutex(registry) { mut state =>
+            try_begin_replace_client_locked(mut state, worker_id, new_client_id)?
+        }
+        match initial {
+            .SameClient => return (true, 0u64, 0u64),
+            .Acquired { worker_raw, new_client_raw } => return (false, worker_raw, new_client_raw),
+            .Busy => {},
+        }
+
+        if std.tasks.scope_cancelled() {
+            fail temporal.CoreError.Cancelled
+        }
+        let (wait_ch, wait_box_id) = alloc_signal_slot()?
+        let retry_res: Result<BeginReplaceOutcome, temporal.CoreError> = try {
+            Shared.with_mutex(registry) { mut state =>
+                let outcome = try_begin_replace_client_locked(mut state, worker_id, new_client_id)?
+                if outcome is .Busy {
+                    enqueue_replace_waiter_locked(mut state, worker_id, wait_box_id)
+                }
+                outcome
+            }
+        }
+        match move retry_res {
+            .Ok(.SameClient) => {
+                signal_box(wait_box_id)
+                std.sync.Channel.close(wait_ch)
+                std.sync.Channel.release(move wait_ch)
+                return (true, 0u64, 0u64)
+            },
+            .Ok(.Acquired { worker_raw, new_client_raw }) => {
+                signal_box(wait_box_id)
+                std.sync.Channel.close(wait_ch)
+                std.sync.Channel.release(move wait_ch)
+                return (false, worker_raw, new_client_raw)
+            },
+            .Err(error) => {
+                signal_box(wait_box_id)
+                std.sync.Channel.close(wait_ch)
+                std.sync.Channel.release(move wait_ch)
+                fail error.clone()
+            },
+            .Ok(.Busy) => {},
+        }
+
+        let received: Result<(), std.sync.ChannelClosed> = try std.sync.Channel.recv(wait_ch)
+        match move received {
+            .Ok(()) => {
+                std.sync.Channel.release(move wait_ch)
+            },
+            .Err(_) => {
+                let was_queued = Shared.with_mutex(registry) { mut state =>
+                    remove_replace_waiter_locked(mut state, worker_id, wait_box_id)
+                }
+                if was_queued {
+                    signal_box(wait_box_id)
+                }
+                std.sync.Channel.close(wait_ch)
+                std.sync.Channel.release(move wait_ch)
+                if std.tasks.scope_cancelled() {
+                    fail temporal.CoreError.Cancelled
+                }
+                fail temporal.CoreError.ChannelClosed
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async callback channel & scope-cancellation protocol
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum AbandonedHandleKind {
+    None,
+    Runtime,
+    Client,
+    Worker,
+    EphemeralServer,
+}
+
+priv fn alloc_callback_slot() -> (std.sync.Channel<CallbackResult>, u64) fails { temporal.CoreError } {
+    let ch = std.sync.Channel.new<CallbackResult>(1)
+    let sink = ch.sink()
+    match std.hot.try_box_new_shared(move sink) {
+        .Ok(box_id) => (move ch, box_id),
+        .Err(unboxed_sink) => {
+            std.sync.Sink.release(move unboxed_sink)
+            std.sync.Channel.release(move ch)
+            fail temporal.CoreError.Internal { detail: "failed to allocate callback box slot" }
+        },
+    }
+}
+
+priv fn abandon_callback_channel(
+    move ch: std.sync.Channel<CallbackResult>,
+    cancel_token: u64,
+    abandoned_kind: AbandonedHandleKind,
+) needs { CoreCBridge } {
+    if cancel_token != 0 {
+        CoreCBridge.cancel_token_cancel(cancel_token)
+    }
+    std.sync.Channel.close(ch)
+    let drained = std.sync.Channel.into_vec(move ch)
+    for item in move drained {
+        if item is .HandleOk { handle, .. } {
+            match abandoned_kind {
+                .Runtime => CoreCBridge.runtime_release(handle),
+                .Client => CoreCBridge.client_release(handle),
+                .Worker => CoreCBridge.worker_release(handle),
+                .EphemeralServer => CoreCBridge.ephemeral_server_release(handle),
+                .None => {},
+            }
+        }
+    }
+}
+
+priv fn take_sync_callback_result(
+    move ch: std.sync.Channel<CallbackResult>,
+) -> CallbackResult fails { temporal.CoreError } {
+    let received = std.sync.Channel.try_recv(ch)
+    std.sync.Channel.release(move ch)
+    match move received {
+        .Ok(result) => move result,
+        .Err(_) => fail temporal.CoreError.ChannelClosed,
+    }
+}
+
+priv fn await_callback_result(
+    move ch: std.sync.Channel<CallbackResult>,
+    cancel_token: u64,
+    abandoned_kind: AbandonedHandleKind,
+) -> CallbackResult needs { CoreCBridge } fails { temporal.CoreError } {
+    if std.tasks.scope_cancelled() {
+        abandon_callback_channel(move ch, cancel_token, abandoned_kind)
+        fail temporal.CoreError.Cancelled
+    }
+    let received: Result<CallbackResult, std.sync.ChannelClosed> = try std.sync.Channel.recv(ch)
+    match move received {
+        .Ok(result) => {
+            std.sync.Channel.release(move ch)
+            move result
+        },
+        .Err(_) => {
+            let was_cancelled = !ch.is_closed() || std.tasks.scope_cancelled()
+            let token_to_cancel = if was_cancelled { cancel_token } else { 0 }
+            abandon_callback_channel(move ch, token_to_cancel, abandoned_kind)
+            if was_cancelled {
+                fail temporal.CoreError.Cancelled
+            }
+            fail temporal.CoreError.ChannelClosed
+        },
+    }
+}

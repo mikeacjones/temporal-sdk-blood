@@ -1,0 +1,515 @@
+/// Production OpenTelemetry `temporal.tracing.Tracer` adapter backed by
+/// `opentelemetry_sdk::trace::SdkTracerProvider` inside `temporal.core`.
+///
+/// Supports OTLP/HTTP binary protobuf, OTLP/gRPC (with automatic native TLS
+/// roots for `https://` and `grpcs://` endpoints), and a deterministic in-memory
+/// collector for zero-external-infra verification.
+namespace temporal.core
+
+/// Span exporter backend for [[OtelTracerConfig]].
+@derive(Copy, Eq, Show)
+pub enum OtelExporter {
+    /// Deterministic in-memory span collector inspectable via [[OtelTracer.spans]].
+    InMemory,
+    /// OTLP over HTTP with binary protobuf encoding (e.g. `http://127.0.0.1:4318/v1/traces`).
+    OtlpHttp,
+    /// OTLP over gRPC / tonic (e.g. `http://127.0.0.1:4317` or `https://collector.example.com:4317`).
+    OtlpGrpc,
+}
+
+/// Configuration for constructing an [[OtelTracer]].
+///
+/// Intentionally omits `Show` so authentication headers are never formatted
+/// into logs or diagnostic output.
+pub struct OtelTracerConfig {
+    /// OpenTelemetry `service.name` resource attribute.
+    pub service_name: str = "temporal-blood"
+    /// OTLP collector endpoint URL (required for `.OtlpHttp` and `.OtlpGrpc`).
+    pub otlp_endpoint: str = ""
+    /// Optional OTLP transport headers (e.g. `Authorization` or API keys).
+    pub headers: Map<str, str> = Map.new()
+    /// Span exporter backend (default: `.OtlpHttp`).
+    pub exporter: OtelExporter = .OtlpHttp
+}
+
+/// Construct an [[OtelTracerConfig]] targeting an OTLP/HTTP protobuf endpoint.
+pub fn OtelTracerConfig.otlp_http(
+    otlp_endpoint: str,
+    service_name: str = "temporal-blood",
+    headers: Map<str, str> = Map.new(),
+) -> OtelTracerConfig {
+    OtelTracerConfig {
+        service_name: service_name.clone(),
+        otlp_endpoint: otlp_endpoint.clone(),
+        headers: headers.clone(),
+        exporter: .OtlpHttp,
+    }
+}
+
+/// Construct an [[OtelTracerConfig]] targeting an OTLP/gRPC endpoint.
+pub fn OtelTracerConfig.otlp_grpc(
+    otlp_endpoint: str,
+    service_name: str = "temporal-blood",
+    headers: Map<str, str> = Map.new(),
+) -> OtelTracerConfig {
+    OtelTracerConfig {
+        service_name: service_name.clone(),
+        otlp_endpoint: otlp_endpoint.clone(),
+        headers: headers.clone(),
+        exporter: .OtlpGrpc,
+    }
+}
+
+/// Copyable, thread-safe reference to a live [[OtelTracer]] for wiring
+/// [[OtelTracerLayer]] across single-task scopes and multi-threaded `PoolTasks`
+/// workers. Backed by the checked native tracer registry, so references used
+/// after [[OtelTracer.close]] safely become no-ops without use-after-free.
+@derive(Copy, Eq)
+pub struct OtelTracerRef {
+    priv id: u64
+}
+
+/// Linear handle to a live OpenTelemetry `SdkTracerProvider` stored in the
+/// checked native tracer registry.
+///
+/// Must be shut down and released with [[OtelTracer.close]].
+pub linear struct OtelTracer {
+    priv id: u64
+}
+
+/// Obtain a thread-safe [[OtelTracerRef]] for passing to [[OtelTracerLayer]].
+pub fn OtelTracer.as_ref(tracer: OtelTracer) -> OtelTracerRef {
+    OtelTracerRef { id: tracer.id }
+}
+
+priv fn otel_exporter_code(exporter: OtelExporter) -> u8 {
+    match exporter {
+        .InMemory => 0u8,
+        .OtlpHttp => 1u8,
+        .OtlpGrpc => 2u8,
+    }
+}
+
+priv fn otel_span_kind_code(kind: temporal.tracing.SpanKind) -> u8 {
+    match kind {
+        .Internal => 0u8,
+        .Client => 1u8,
+        .Server => 2u8,
+    }
+}
+
+priv fn otel_span_kind_from_code(code: u8) -> temporal.tracing.SpanKind {
+    match code {
+        1u8 => .Client,
+        2u8 => .Server,
+        _ => .Internal,
+    }
+}
+
+priv fn pack_otel_config(config: OtelTracerConfig) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_len_str(mut out, config.service_name)
+    push_len_str(mut out, config.otlp_endpoint)
+    out.push_u32_le(config.headers.len().to_u32())
+    config.headers.for_each { key, value =>
+        push_len_str(mut out, key)
+        push_len_str(mut out, value)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pack_start_span(
+    name: str,
+    parent: Option<temporal.tracing.TraceContext>,
+    attributes: Map<str, str>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_len_str(mut out, name)
+    match parent {
+        .Some(context) => {
+            out.push_byte(1u8)
+            push_len_str(mut out, context.traceparent)
+            push_len_str(mut out, context.tracestate)
+        },
+        .None => {
+            out.push_byte(0u8)
+        },
+    }
+    out.push_u32_le(attributes.len().to_u32())
+    attributes.for_each { key, value =>
+        push_len_str(mut out, key)
+        push_len_str(mut out, value)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pack_end_span(traceparent: str, error_message: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_len_str(mut out, traceparent)
+    push_len_str(mut out, error_message)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct BinaryCursor {
+    data: Vec<u8>
+    pos: u64 = 0
+}
+
+priv fn BinaryCursor.read_u8(mut cursor: BinaryCursor) -> Option<u8> {
+    if cursor.pos >= cursor.data.len() {
+        return .None
+    }
+    let value = cursor.data[cursor.pos]
+    cursor.pos += 1
+    .Some(value)
+}
+
+priv fn BinaryCursor.read_u32_le(mut cursor: BinaryCursor) -> Option<u32> {
+    if cursor.data.len() - cursor.pos < 4 {
+        return .None
+    }
+    let b0 = cursor.data[cursor.pos].to_u32()
+    let b1 = cursor.data[cursor.pos + 1].to_u32()
+    let b2 = cursor.data[cursor.pos + 2].to_u32()
+    let b3 = cursor.data[cursor.pos + 3].to_u32()
+    cursor.pos += 4
+    .Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+priv fn BinaryCursor.read_u64_le(mut cursor: BinaryCursor) -> Option<u64> {
+    let lo = cursor.read_u32_le()?
+    let hi = cursor.read_u32_le()?
+    .Some(lo.to_u64() | (hi.to_u64() << 32))
+}
+
+priv fn BinaryCursor.read_str(mut cursor: BinaryCursor) -> Option<str> {
+    let len = cursor.read_u32_le()?.to_u64()
+    if cursor.data.len() - cursor.pos < len {
+        return .None
+    }
+    let buf = Vec.with_capacity<u8>(len)
+    let i: u64 = 0
+    while i < len {
+        buf.push(cursor.data[cursor.pos + i])
+        i += 1
+    }
+    cursor.pos += len
+    .Some(bytes_to_lossy_utf8(buf))
+}
+
+priv fn decode_trace_context(move bytes: Vec<u8>) -> Option<temporal.tracing.TraceContext> {
+    let cursor = BinaryCursor { data: move bytes }
+    let traceparent = cursor.read_str()?
+    let tracestate = cursor.read_str()?
+    .Some(temporal.tracing.TraceContext {
+        traceparent: move traceparent,
+        tracestate: move tracestate,
+    })
+}
+
+priv fn decode_optional_trace_context(move bytes: Vec<u8>) -> Option<temporal.tracing.TraceContext> {
+    let cursor = BinaryCursor { data: move bytes }
+    let present = cursor.read_u8()?
+    if present == 0u8 {
+        return .None
+    }
+    let traceparent = cursor.read_str()?
+    let tracestate = cursor.read_str()?
+    .Some(temporal.tracing.TraceContext {
+        traceparent: move traceparent,
+        tracestate: move tracestate,
+    })
+}
+
+priv fn decode_span_records(move bytes: Vec<u8>) -> Vec<temporal.tracing.SpanRecord> {
+    let cursor = BinaryCursor { data: move bytes }
+    let count = match cursor.read_u32_le() {
+        .Some(c) => c.to_u64(),
+        .None => return [],
+    }
+    let spans: Vec<temporal.tracing.SpanRecord> = []
+    let i: u64 = 0
+    while i < count {
+        let trace_id = match cursor.read_str() {
+            .Some(v) => move v,
+            .None => break,
+        }
+        let span_id = match cursor.read_str() {
+            .Some(v) => move v,
+            .None => break,
+        }
+        let has_parent = match cursor.read_u8() {
+            .Some(v) => v,
+            .None => break,
+        }
+        let parent_span_id: Option<str> = if has_parent != 0u8 {
+            match cursor.read_str() {
+                .Some(v) => .Some(move v),
+                .None => break,
+            }
+        } else {
+            .None
+        }
+        let name = match cursor.read_str() {
+            .Some(v) => move v,
+            .None => break,
+        }
+        let kind_code = match cursor.read_u8() {
+            .Some(v) => v,
+            .None => break,
+        }
+        let status_code = match cursor.read_u8() {
+            .Some(v) => v,
+            .None => break,
+        }
+        let status_message = match cursor.read_str() {
+            .Some(v) => move v,
+            .None => break,
+        }
+        let started_at_ns = match cursor.read_u64_le() {
+            .Some(v) => v,
+            .None => break,
+        }
+        let ended_at_ns = match cursor.read_u64_le() {
+            .Some(v) => v,
+            .None => break,
+        }
+        let attr_count = match cursor.read_u32_le() {
+            .Some(v) => v.to_u64(),
+            .None => break,
+        }
+        let attributes: Map<str, str> = Map.new()
+        let a: u64 = 0
+        while a < attr_count {
+            let k = match cursor.read_str() {
+                .Some(v) => move v,
+                .None => break,
+            }
+            let v = match cursor.read_str() {
+                .Some(val) => move val,
+                .None => break,
+            }
+            attributes.insert(move k, move v)
+            a += 1
+        }
+        let status: temporal.tracing.SpanStatus = match status_code {
+            1u8 => .Ok,
+            2u8 => .Error { message: move status_message },
+            _ => .Unset,
+        }
+        let elapsed_ns = if ended_at_ns >= started_at_ns {
+            ended_at_ns - started_at_ns
+        } else {
+            0u64
+        }
+        spans.push(temporal.tracing.SpanRecord {
+            trace_id: move trace_id,
+            span_id: move span_id,
+            parent_span_id: move parent_span_id,
+            name: move name,
+            kind: otel_span_kind_from_code(kind_code),
+            attributes: move attributes,
+            status: move status,
+            ended: true,
+            started_at_ns: .Some(started_at_ns),
+            ended_at_ns: .Some(ended_at_ns),
+            duration: .Some(std.time.nanos(elapsed_ns)),
+        })
+        i += 1
+    }
+    move spans
+}
+
+/// Construct a new [[OtelTracer]] backed by OpenTelemetry `SdkTracerProvider`.
+///
+/// Must be called inside `provide { temporal.core.Live }` or `provide { temporal.core.Runtime }`.
+pub fn OtelTracer.new(
+    config: OtelTracerConfig,
+) -> OtelTracer needs { CoreCBridge } fails { temporal.CoreError } {
+    let exporter = otel_exporter_code(config.exporter)
+    let blobs = pack_otel_config(config)
+    let (ch, box_id) = alloc_callback_slot()?
+    CoreCBridge.otel_tracer_new(exporter, blobs, box_id)
+    let result = take_sync_callback_result(move ch)?
+    match move result {
+        .HandleOk { handle, .. } => {
+            if handle == 0 {
+                fail temporal.CoreError.InitFailed {
+                    detail: "OpenTelemetry tracer initialization returned invalid id",
+                }
+            }
+            OtelTracer { id: handle }
+        },
+        .ErrorText { message } => fail temporal.CoreError.InitFailed { detail: move message },
+        _ => fail temporal.CoreError.InitFailed {
+            detail: "unexpected callback result from otel_tracer_new",
+        },
+    }
+}
+
+/// Construct an in-memory [[OtelTracer]] for deterministic tracing tests without
+/// an external OTLP collector.
+pub fn OtelTracer.in_memory(
+    service_name: str = "temporal-blood",
+) -> OtelTracer needs { CoreCBridge } fails { temporal.CoreError } {
+    OtelTracer.new(OtelTracerConfig {
+        service_name: service_name.clone(),
+        exporter: .InMemory,
+    })?
+}
+
+/// Flush all pending spans in `tracer` to its configured OpenTelemetry exporter.
+pub fn OtelTracer.flush(
+    tracer: OtelTracer,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let id = tracer.id
+    if id == 0 {
+        return
+    }
+    let (ch, box_id) = alloc_callback_slot()?
+    CoreCBridge.otel_tracer_flush(id, box_id)
+    let result = take_sync_callback_result(move ch)?
+    match move result {
+        .VoidOk => {},
+        .ErrorText { message } => fail temporal.CoreError.Internal { detail: move message },
+        _ => fail temporal.CoreError.Internal {
+            detail: "unexpected callback result from otel_tracer_flush",
+        },
+    }
+}
+
+/// Shut down the OpenTelemetry provider and release all native resources owned by `tracer`.
+pub fn OtelTracer.close(
+    move tracer: OtelTracer,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let OtelTracer { id } = move tracer
+    if id == 0 {
+        return
+    }
+    let (ch, box_id) = match try alloc_callback_slot() {
+        .Ok((c, bid)) => (move c, bid),
+        .Err(error) => {
+            CoreCBridge.otel_tracer_release(id)
+            fail move error
+        },
+    }
+    CoreCBridge.otel_tracer_close(id, box_id)
+    let result = match try take_sync_callback_result(move ch) {
+        .Ok(res) => move res,
+        .Err(error) => {
+            CoreCBridge.otel_tracer_release(id)
+            fail move error
+        },
+    }
+    match move result {
+        .VoidOk => {},
+        .ErrorText { message } => fail temporal.CoreError.Internal { detail: move message },
+        _ => fail temporal.CoreError.Internal {
+            detail: "unexpected callback result from otel_tracer_close",
+        },
+    }
+}
+
+/// Return a snapshot of all completed OpenTelemetry spans captured when `tracer`
+/// was configured with `.InMemory` exporter (empty for OTLP exporters).
+pub fn OtelTracer.spans(
+    tracer: OtelTracer,
+) -> Vec<temporal.tracing.SpanRecord> needs { CoreCBridge } {
+    let id = tracer.id
+    if id == 0 {
+        return []
+    }
+    let (ch, box_id) = match try alloc_callback_slot() {
+        .Ok((c, bid)) => (move c, bid),
+        .Err(_) => return [],
+    }
+    CoreCBridge.otel_tracer_in_memory_spans(id, box_id)
+    let result = try take_sync_callback_result(move ch)
+    match move result {
+        .Ok(.BytesOk { bytes }) => decode_span_records(move bytes),
+        _ => [],
+    }
+}
+
+/// Clear all spans currently buffered by an `.InMemory` [[OtelTracer]].
+pub fn OtelTracer.clear(tracer: OtelTracer) needs { CoreCBridge } {
+    let id = tracer.id
+    if id != 0 {
+        CoreCBridge.otel_tracer_clear_in_memory_spans(id)
+    }
+}
+
+/// Production [[temporal.tracing.Tracer]] layer backed by an OpenTelemetry [[OtelTracer]].
+///
+/// Works seamlessly across both single-task scopes and multi-threaded `PoolTasks`
+/// workers when composed with [[temporal.tracing.TracingClientLayer]],
+/// [[temporal.tracing.TracingWorkflowInboundLayer]], and
+/// [[temporal.tracing.TracingActivityDispatchLayer]].
+pub layer OtelTracerLayer(
+    tracer: OtelTracerRef,
+): temporal.tracing.Tracer needs { CoreCBridge } {
+    fn start_span(
+        name: str,
+        kind: temporal.tracing.SpanKind,
+        parent: Option<temporal.tracing.TraceContext>,
+        attributes: Map<str, str>,
+    ) -> temporal.tracing.TraceContext {
+        let id = tracer.id
+        if id == 0 {
+            return temporal.tracing.TraceContext { traceparent: "" }
+        }
+        let (ch, box_id) = match try alloc_callback_slot() {
+            .Ok((c, bid)) => (move c, bid),
+            .Err(_) => return temporal.tracing.TraceContext { traceparent: "" },
+        }
+        let blobs = pack_start_span(name, parent, attributes)
+        CoreCBridge.otel_tracer_start_span(
+            id,
+            otel_span_kind_code(kind),
+            blobs,
+            box_id,
+        )
+        let result = try take_sync_callback_result(move ch)
+        match move result {
+            .Ok(.BytesOk { bytes }) => {
+                decode_trace_context(move bytes)
+                    ?? temporal.tracing.TraceContext { traceparent: "" }
+            },
+            _ => temporal.tracing.TraceContext { traceparent: "" },
+        }
+    }
+
+    fn end_span(
+        context: temporal.tracing.TraceContext,
+        status: temporal.tracing.SpanStatus,
+    ) {
+        let id = tracer.id
+        if id == 0 || context.traceparent.is_empty() {
+            return
+        }
+        let (status_code, error_message): (u8, str) = match status {
+            .Unset => (0u8, ""),
+            .Ok => (1u8, ""),
+            .Error { message } => (2u8, message.clone()),
+        }
+        let blobs = pack_end_span(context.traceparent, error_message)
+        CoreCBridge.otel_tracer_end_span(id, status_code, blobs)
+    }
+
+    fn current_context() -> Option<temporal.tracing.TraceContext> {
+        let id = tracer.id
+        if id == 0 {
+            return .None
+        }
+        let (ch, box_id) = match try alloc_callback_slot() {
+            .Ok((c, bid)) => (move c, bid),
+            .Err(_) => return .None,
+        }
+        CoreCBridge.otel_tracer_current_context(id, box_id)
+        let result = try take_sync_callback_result(move ch)
+        match move result {
+            .Ok(.BytesOk { bytes }) => decode_optional_trace_context(move bytes),
+            _ => .None,
+        }
+    }
+}

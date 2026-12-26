@@ -1,0 +1,846 @@
+/// `CoreLive` operation implementations, `pub bundle Live`, and `pub bundle Runtime`.
+namespace temporal.core
+
+// ---------------------------------------------------------------------------
+// CoreLive operation implementations
+// ---------------------------------------------------------------------------
+
+priv fn live_create_runtime(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    config: temporal.RuntimeConfig,
+) -> temporal.RuntimeHandle needs { CoreCBridge } fails { temporal.CoreError } {
+    temporal.RuntimeConfig.validate(config)?
+    if std.tasks.scope_cancelled() {
+        fail temporal.CoreError.Cancelled
+    }
+    let (scalars, blobs) = build_runtime_payload(config)
+    let (ch, box_id) = alloc_callback_slot()?
+    CoreCBridge.runtime_new(scalars, blobs, box_id)
+    let result = await_callback_result(move ch, 0, .Runtime)?
+    let raw = match move result {
+        .HandleOk { handle, .. } => handle,
+        .ErrorText { message } => fail temporal.CoreError.InitFailed { detail: move message },
+        _ => fail temporal.CoreError.InitFailed { detail: "unexpected runtime_new callback result" },
+    }
+    let id = CoreCBridge.runtime_register(raw)
+    if id == 0 {
+        CoreCBridge.runtime_release(raw)
+        fail temporal.CoreError.InitFailed { detail: "failed to register runtime handle" }
+    }
+    Shared.with_mutex(registry) { mut state =>
+        state.runtimes.insert(id, RuntimeEntry { raw, external_refs: 1, internal_refs: 0 })
+    }
+    temporal.RuntimeHandle.from_raw(id)
+}
+
+priv fn live_share_runtime(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    runtime: temporal.RuntimeHandle,
+) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+    let id = runtime.id()
+    Shared.with_mutex(registry) { mut state =>
+        let is_live = false
+        let _ = state.runtimes.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.external_refs += 1
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail temporal.CoreError.InvalidHandle { resource: "runtime", id }
+        }
+        temporal.RuntimeHandle.from_raw(id)
+    }
+}
+
+priv fn live_shutdown_runtime(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    move runtime: temporal.RuntimeHandle,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let id = runtime.into_raw()
+    let (unregister, raw_to_free) = Shared.with_mutex(registry) { mut state =>
+        let is_live = false
+        let drop_id = false
+        let free_raw: u64 = 0
+        let _ = state.runtimes.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.external_refs -= 1
+                is_live = true
+                if entry.external_refs == 0 {
+                    drop_id = true
+                    if entry.internal_refs == 0 {
+                        free_raw = entry.raw
+                    }
+                }
+            }
+        }
+        if !is_live {
+            fail temporal.CoreError.InvalidHandle { resource: "runtime", id }
+        }
+        if free_raw != 0 {
+            let _ = state.runtimes.remove(id)
+        }
+        (drop_id, free_raw)
+    }
+    if unregister {
+        CoreCBridge.runtime_unregister(id)
+    }
+    if raw_to_free != 0 {
+        CoreCBridge.runtime_release(raw_to_free)
+    }
+}
+
+priv fn live_connect_client(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    runtime: temporal.RuntimeHandle,
+    config: temporal.ClientConfig,
+) -> temporal.ClientHandle needs { CoreCBridge } fails { temporal.CoreError } {
+    temporal.ClientConfig.validate(config)?
+    let runtime_id = runtime.id()
+    let runtime_raw = acquire_runtime_raw(registry, runtime_id)?
+
+    let connect_result: Result<u64, temporal.CoreError> = try {
+        let (scalars, blobs) = build_client_connect_payload(config)
+        let (ch, box_id) = alloc_callback_slot()?
+        CoreCBridge.client_connect(runtime_raw, scalars, blobs, box_id)
+        let result = await_callback_result(move ch, 0, .Client)?
+        match move result {
+            .HandleOk { handle, .. } => handle,
+            .ErrorText { message } => fail temporal.CoreError.ConnectionFailed { detail: move message },
+            _ => fail temporal.CoreError.ConnectionFailed { detail: "unexpected connect_client callback result" },
+        }
+    }
+
+    match move connect_result {
+        .Ok(client_raw) => {
+            let client_id = Shared.with_mutex(registry) { mut state =>
+                let allocated = alloc_handle_id(mut state)
+                state.clients.insert(
+                    allocated,
+                    ClientEntry {
+                        raw: client_raw,
+                        runtime_id,
+                        external_refs: 1,
+                        internal_refs: 0,
+                    },
+                )
+                allocated
+            }
+            temporal.ClientHandle.from_raw(client_id)
+        },
+        .Err(error) => {
+            release_runtime_ref(registry, runtime_id)
+            fail move error
+        },
+    }
+}
+
+priv fn live_share_client(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    client: temporal.ClientHandle,
+) -> temporal.ClientHandle fails { temporal.CoreError } {
+    let id = client.id()
+    Shared.with_mutex(registry) { mut state =>
+        let is_live = false
+        let _ = state.clients.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.external_refs += 1
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail temporal.CoreError.InvalidHandle { resource: "client", id }
+        }
+        temporal.ClientHandle.from_raw(id)
+    }
+}
+
+priv fn live_rpc_call(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    client: temporal.ClientHandle,
+    options: temporal.RpcCallOptions,
+) -> Vec<u8> needs { CoreCBridge } fails { temporal.CoreError } {
+    temporal.RpcCallOptions.validate(options)?
+    let client_id = client.id()
+    let client_raw = acquire_client_raw(registry, client_id)?
+    defer release_client_ref(registry, client_id)
+
+    let cancel_token = CoreCBridge.cancel_token_new()
+    defer CoreCBridge.cancel_token_release(cancel_token)
+
+    let (ch, box_id) = alloc_callback_slot()?
+    let rpc_bytes = std.bytes.of_str(options.rpc)
+    let headers_packed = pack_headers(options.headers)
+    let binary_headers_packed = pack_binary_headers(options.binary_headers)
+    let retry_flag: u8 = if options.retry { 1u8 } else { 0u8 }
+    let timeout_ms = clamp_timeout_u32(options.timeout_ms)
+    CoreCBridge.client_rpc_call(
+        client_raw,
+        rpc_service_code(options.service),
+        rpc_bytes,
+        options.request_bytes,
+        headers_packed,
+        binary_headers_packed,
+        retry_flag,
+        timeout_ms,
+        cancel_token,
+        box_id,
+    )
+
+    let result = await_callback_result(move ch, cancel_token, .None)?
+    match move result {
+        .BytesOk { bytes } => move bytes,
+        .RpcError { status_code, message, details } => fail build_rpc_failed_error(
+            status_code,
+            move message,
+            move details,
+        ),
+        .ErrorText { message } => fail build_rpc_failed_error(
+            0u32,
+            move message,
+            [],
+        ),
+        _ => fail temporal.CoreError.Internal { detail: "unexpected rpc_call callback result" },
+    }
+}
+
+priv fn live_update_headers(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    client: temporal.ClientHandle,
+    headers: Map<str, str>,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    temporal.validate_ascii_headers(headers)?
+    let client_id = client.id()
+    let client_raw = acquire_client_raw(registry, client_id)?
+    defer release_client_ref(registry, client_id)
+
+    let packed = pack_headers(headers)
+    CoreCBridge.client_update_headers(client_raw, packed)
+}
+
+priv fn live_update_binary_headers(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    client: temporal.ClientHandle,
+    headers: Map<str, Vec<u8>>,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    temporal.validate_binary_headers(headers)?
+    let client_id = client.id()
+    let client_raw = acquire_client_raw(registry, client_id)?
+    defer release_client_ref(registry, client_id)
+
+    let packed = pack_binary_headers(headers)
+    CoreCBridge.client_update_binary_headers(client_raw, packed)
+}
+
+priv fn live_update_api_key(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    client: temporal.ClientHandle,
+    api_key: str,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let client_id = client.id()
+    let client_raw = acquire_client_raw(registry, client_id)?
+    defer release_client_ref(registry, client_id)
+
+    let key_bytes = std.bytes.of_str(api_key)
+    CoreCBridge.client_update_api_key(client_raw, key_bytes)
+}
+
+priv fn live_close_client(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    move client: temporal.ClientHandle,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let id = client.into_raw()
+    let cleanup = Shared.with_mutex(registry) { mut state =>
+        let is_live = false
+        let pending = empty_cleanup()
+        let parent_runtime_id: u64 = 0
+        let _ = state.clients.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.external_refs -= 1
+                is_live = true
+                if entry.external_refs == 0 && entry.internal_refs == 0 {
+                    pending.client_raw = entry.raw
+                    parent_runtime_id = entry.runtime_id
+                }
+            }
+        }
+        if !is_live {
+            fail temporal.CoreError.InvalidHandle { resource: "client", id }
+        }
+        if pending.client_raw != 0 {
+            let _ = state.clients.remove(id)
+            pending.runtime_raw = release_runtime_internal_locked(mut state, parent_runtime_id)
+        }
+        pending
+    }
+    run_cleanup(cleanup)
+}
+
+priv fn live_create_worker(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    client: temporal.ClientHandle,
+    config: temporal.WorkerConfig,
+) -> temporal.WorkerHandle needs { CoreCBridge } fails { temporal.CoreError } {
+    temporal.WorkerConfig.validate(config)?
+    let client_id = client.id()
+    let client_raw = acquire_client_raw(registry, client_id)?
+
+    let worker_result: Result<u64, temporal.CoreError> = try {
+        if std.tasks.scope_cancelled() {
+            fail temporal.CoreError.Cancelled
+        }
+        let (scalars, blobs) = build_worker_payload(config)
+        let (ch, box_id) = alloc_callback_slot()?
+        CoreCBridge.worker_new(client_raw, scalars, blobs, box_id)
+        let result = await_callback_result(move ch, 0, .Worker)?
+        match move result {
+            .HandleOk { handle, .. } => handle,
+            .ErrorText { message } => fail temporal.CoreError.InitFailed { detail: move message },
+            _ => fail temporal.CoreError.InitFailed { detail: "unexpected create_worker callback result" },
+        }
+    }
+
+    match move worker_result {
+        .Ok(worker_raw) => {
+            let worker_id = Shared.with_mutex(registry) { mut state =>
+                let allocated = alloc_handle_id(mut state)
+                state.workers.insert(
+                    allocated,
+                    WorkerEntry {
+                        raw: worker_raw,
+                        client_id,
+                        external_refs: 1,
+                        internal_refs: 0,
+                        finalize_waiter_box: 0,
+                        replace_in_flight: false,
+                    },
+                )
+                allocated
+            }
+            temporal.WorkerHandle.from_raw(worker_id)
+        },
+        .Err(error) => {
+            release_client_ref(registry, client_id)
+            fail move error
+        },
+    }
+}
+
+priv fn live_share_worker(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+) -> temporal.WorkerHandle fails { temporal.CoreError } {
+    let id = worker.id()
+    Shared.with_mutex(registry) { mut state =>
+        let is_live = false
+        let _ = state.workers.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.external_refs += 1
+                is_live = true
+            }
+        }
+        if !is_live {
+            fail temporal.CoreError.InvalidHandle { resource: "worker", id }
+        }
+        temporal.WorkerHandle.from_raw(id)
+    }
+}
+
+priv fn expect_void_callback(move result: CallbackResult, operation: str) fails { temporal.CoreError } {
+    match move result {
+        .VoidOk => {},
+        .ErrorText { message } => fail temporal.CoreError.Internal { detail: move message },
+        _ => fail temporal.CoreError.Internal { detail: "unexpected ${operation} callback result" },
+    }
+}
+
+priv fn live_validate_worker(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let worker_id = worker.id()
+    let worker_raw = acquire_worker_raw(registry, worker_id)?
+    defer release_worker_ref(registry, worker_id)
+
+    let (ch, box_id) = alloc_callback_slot()?
+    CoreCBridge.worker_validate(worker_raw, box_id)
+    let result = await_callback_result(move ch, 0, .None)?
+    expect_void_callback(move result, "validate_worker")?
+}
+
+@derive(Copy)
+priv enum WorkerTaskChannel {
+    Workflow,
+    Activity,
+    Nexus,
+}
+
+priv fn live_poll_worker(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+    channel: WorkerTaskChannel,
+) -> Vec<u8> needs { CoreCBridge } fails { temporal.CoreError } {
+    let worker_id = worker.id()
+    let worker_raw = acquire_worker_raw(registry, worker_id)?
+    defer release_worker_ref(registry, worker_id)
+
+    let (ch, box_id) = alloc_callback_slot()?
+    match channel {
+        .Workflow => CoreCBridge.worker_poll_workflow_activation(worker_raw, box_id),
+        .Activity => CoreCBridge.worker_poll_activity_task(worker_raw, box_id),
+        .Nexus => CoreCBridge.worker_poll_nexus_task(worker_raw, box_id),
+    }
+    let result = await_callback_result(move ch, 0, .None)?
+    match move result {
+        .BytesOk { bytes } => move bytes,
+        .PollShutdown => fail temporal.CoreError.PollShutdown,
+        .ErrorText { message } => fail temporal.CoreError.Internal { detail: move message },
+        _ => fail temporal.CoreError.Internal { detail: "unexpected worker poll callback result" },
+    }
+}
+
+priv fn live_complete_worker_task(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+    channel: WorkerTaskChannel,
+    completion_bytes: Vec<u8>,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let worker_id = worker.id()
+    let worker_raw = acquire_worker_raw(registry, worker_id)?
+    defer release_worker_ref(registry, worker_id)
+
+    let (ch, box_id) = alloc_callback_slot()?
+    let op_label = match channel {
+        .Workflow => {
+            CoreCBridge.worker_complete_workflow_activation(worker_raw, completion_bytes, box_id)
+            "complete_workflow_activation"
+        },
+        .Activity => {
+            CoreCBridge.worker_complete_activity_task(worker_raw, completion_bytes, box_id)
+            "complete_activity_task"
+        },
+        .Nexus => {
+            CoreCBridge.worker_complete_nexus_task(worker_raw, completion_bytes, box_id)
+            "complete_nexus_task"
+        },
+    }
+    let result = await_callback_result(move ch, 0, .None)?
+    expect_void_callback(move result, op_label)?
+}
+
+priv fn live_request_workflow_eviction(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+    run_id: str,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let worker_id = worker.id()
+    let worker_raw = acquire_worker_raw(registry, worker_id)?
+    defer release_worker_ref(registry, worker_id)
+
+    let run_id_bytes = std.bytes.of_str(run_id)
+    CoreCBridge.worker_request_workflow_eviction(worker_raw, run_id_bytes)
+}
+
+priv fn live_record_activity_heartbeat(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+    heartbeat_bytes: Vec<u8>,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let worker_id = worker.id()
+    let worker_raw = acquire_worker_raw(registry, worker_id)?
+    defer release_worker_ref(registry, worker_id)
+
+    if std.tasks.scope_cancelled() {
+        fail temporal.CoreError.Cancelled
+    }
+    let (ch, box_id) = alloc_callback_slot()?
+    CoreCBridge.worker_record_activity_heartbeat(worker_raw, heartbeat_bytes, box_id)
+    let result = take_sync_callback_result(move ch)?
+    expect_void_callback(move result, "record_activity_heartbeat")?
+}
+
+priv fn live_initiate_worker_shutdown(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let worker_id = worker.id()
+    let worker_raw = acquire_worker_raw(registry, worker_id)?
+    defer release_worker_ref(registry, worker_id)
+
+    CoreCBridge.worker_initiate_shutdown(worker_raw)
+}
+
+priv fn live_finalize_worker_shutdown(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    move worker: temporal.WorkerHandle,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let id = worker.into_raw()
+    let (should_finalize, worker_raw, needs_wait) = Shared.with_mutex(registry) { mut state =>
+        begin_finalize_worker_shutdown_locked(mut state, id)?
+    }
+    if !should_finalize {
+        return
+    }
+    defer release_worker_ref(registry, id)
+
+    if needs_wait {
+        wait_for_worker_ops_drained(registry, id)?
+    }
+
+    let (ch, box_id) = alloc_callback_slot()?
+    CoreCBridge.worker_finalize_shutdown(worker_raw, box_id)
+    let result = await_callback_result(move ch, 0, .None)?
+    expect_void_callback(move result, "finalize_worker_shutdown")?
+}
+
+priv fn live_replace_client(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+    client: temporal.ClientHandle,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let worker_id = worker.id()
+    let new_client_id = client.id()
+
+    let (same_client, worker_raw, new_client_raw) =
+        acquire_replace_client_slot(registry, worker_id, new_client_id)?
+
+    if same_client {
+        if std.tasks.scope_cancelled() {
+            fail temporal.CoreError.Cancelled
+        }
+        return
+    }
+
+    let replace_result: Result<(), temporal.CoreError> = try {
+        if std.tasks.scope_cancelled() {
+            fail temporal.CoreError.Cancelled
+        }
+        let (ch, box_id) = alloc_callback_slot()?
+        CoreCBridge.worker_replace_client(worker_raw, new_client_raw, box_id)
+        let result = take_sync_callback_result(move ch)?
+        expect_void_callback(move result, "replace_client")?
+    }
+
+    let succeeded = replace_result.is_ok()
+    let (worker_cleanup, client_cleanup, waiters) = Shared.with_mutex(registry) { mut state =>
+        finish_replace_client_locked(mut state, worker_id, new_client_id, succeeded)
+    }
+    signal_boxes(waiters)
+    run_cleanup(worker_cleanup)
+    run_cleanup(client_cleanup)
+    replace_result?
+}
+
+priv fn finish_ephemeral_server_start(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    runtime_id: u64,
+    has_test_service: bool,
+    move start_result: Result<(u64, str), temporal.CoreError>,
+) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) needs { CoreCBridge } fails { temporal.CoreError } {
+    match move start_result {
+        .Ok((server_raw, target)) => {
+            let server_id = Shared.with_mutex(registry) { mut state =>
+                let allocated = alloc_handle_id(mut state)
+                state.ephemeral_servers.insert(
+                    allocated,
+                    EphemeralServerEntry {
+                        raw: server_raw,
+                        runtime_id,
+                        external_refs: 1,
+                    },
+                )
+                allocated
+            }
+            (
+                temporal.EphemeralServerHandle.from_raw(server_id),
+                temporal.EphemeralServerInfo {
+                    target: move target,
+                    has_test_service,
+                },
+            )
+        },
+        .Err(error) => {
+            release_runtime_ref(registry, runtime_id)
+            fail move error
+        },
+    }
+}
+
+priv fn live_start_dev_server(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    runtime: temporal.RuntimeHandle,
+    config: temporal.DevServerConfig,
+) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) needs { CoreCBridge } fails { temporal.CoreError } {
+    let runtime_id = runtime.id()
+    let runtime_raw = acquire_runtime_raw(registry, runtime_id)?
+
+    let start_result: Result<(u64, str), temporal.CoreError> = try {
+        let (scalars, blobs) = build_dev_server_payload(config)
+        let (ch, box_id) = alloc_callback_slot()?
+        CoreCBridge.ephemeral_server_start_dev_server(runtime_raw, scalars, blobs, box_id)
+        let result = await_callback_result(move ch, 0, .EphemeralServer)?
+        match move result {
+            .HandleOk { handle, text } => (handle, move text),
+            .ErrorText { message } => fail temporal.CoreError.EphemeralServerFailed { detail: move message },
+            _ => fail temporal.CoreError.EphemeralServerFailed {
+                detail: "unexpected start_dev_server callback result",
+            },
+        }
+    }
+
+    finish_ephemeral_server_start(registry, runtime_id, false, move start_result)?
+}
+
+priv fn live_start_test_server(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    runtime: temporal.RuntimeHandle,
+    config: temporal.TestServerConfig,
+) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) needs { CoreCBridge } fails { temporal.CoreError } {
+    let runtime_id = runtime.id()
+    let runtime_raw = acquire_runtime_raw(registry, runtime_id)?
+
+    let start_result: Result<(u64, str), temporal.CoreError> = try {
+        let (scalars, blobs) = build_test_server_payload(config)
+        let (ch, box_id) = alloc_callback_slot()?
+        CoreCBridge.ephemeral_server_start_test_server(runtime_raw, scalars, blobs, box_id)
+        let result = await_callback_result(move ch, 0, .EphemeralServer)?
+        match move result {
+            .HandleOk { handle, text } => (handle, move text),
+            .ErrorText { message } => fail temporal.CoreError.EphemeralServerFailed { detail: move message },
+            _ => fail temporal.CoreError.EphemeralServerFailed {
+                detail: "unexpected start_test_server callback result",
+            },
+        }
+    }
+
+    finish_ephemeral_server_start(registry, runtime_id, true, move start_result)?
+}
+
+priv fn live_shutdown_ephemeral_server(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    move server: temporal.EphemeralServerHandle,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    let id = server.into_raw()
+    let (server_raw, parent_runtime_id) = Shared.with_mutex(registry) { mut state =>
+        let raw: u64 = 0
+        let parent_id: u64 = 0
+        let _ = state.ephemeral_servers.modify(id) { mut entry =>
+            if entry.external_refs > 0 {
+                entry.external_refs -= 1
+                raw = entry.raw
+                parent_id = entry.runtime_id
+            }
+        }
+        if raw == 0 {
+            fail temporal.CoreError.InvalidHandle { resource: "ephemeral_server", id }
+        }
+        let _ = state.ephemeral_servers.remove(id)
+        (raw, parent_id)
+    }
+
+    let shutdown_result: Result<(), temporal.CoreError> = try {
+        let (ch, box_id) = alloc_callback_slot()?
+        CoreCBridge.ephemeral_server_shutdown(server_raw, box_id)
+        let result = await_callback_result(move ch, 0, .None)?
+        match move result {
+            .VoidOk => {},
+            .ErrorText { message } => fail temporal.CoreError.EphemeralServerFailed { detail: move message },
+            _ => fail temporal.CoreError.EphemeralServerFailed {
+                detail: "unexpected shutdown_ephemeral_server callback result",
+            },
+        }
+    }
+
+    CoreCBridge.ephemeral_server_release(server_raw)
+    release_runtime_ref(registry, parent_runtime_id)
+
+    shutdown_result?
+}
+
+/// Live `temporal.Core` layer backed by `CoreCBridge` and `temporalio/sdk-core`.
+pub layer CoreLive: temporal.Core needs { CoreCBridge } {
+    let registry: Shared<Mutex<LiveRegistry>> = new_live_registry()
+    defer release_live_registry(move registry)
+
+    fn create_runtime(config: temporal.RuntimeConfig) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        live_create_runtime(registry, config)?
+    }
+
+    fn share_runtime(runtime: temporal.RuntimeHandle) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        live_share_runtime(registry, runtime)?
+    }
+
+    fn shutdown_runtime(move runtime: temporal.RuntimeHandle) fails { temporal.CoreError } {
+        live_shutdown_runtime(registry, move runtime)?
+    }
+
+    fn connect_client(
+        runtime: temporal.RuntimeHandle,
+        config: temporal.ClientConfig,
+    ) -> temporal.ClientHandle fails { temporal.CoreError } {
+        live_connect_client(registry, runtime, config)?
+    }
+
+    fn share_client(client: temporal.ClientHandle) -> temporal.ClientHandle fails { temporal.CoreError } {
+        live_share_client(registry, client)?
+    }
+
+    fn rpc_call(
+        client: temporal.ClientHandle,
+        options: temporal.RpcCallOptions,
+    ) -> Vec<u8> fails { temporal.CoreError } {
+        live_rpc_call(registry, client, options)?
+    }
+
+    fn update_headers(
+        client: temporal.ClientHandle,
+        headers: Map<str, str>,
+    ) fails { temporal.CoreError } {
+        live_update_headers(registry, client, headers)?
+    }
+
+    fn update_binary_headers(
+        client: temporal.ClientHandle,
+        headers: Map<str, Vec<u8>>,
+    ) fails { temporal.CoreError } {
+        live_update_binary_headers(registry, client, headers)?
+    }
+
+    fn update_api_key(
+        client: temporal.ClientHandle,
+        api_key: str,
+    ) fails { temporal.CoreError } {
+        live_update_api_key(registry, client, api_key)?
+    }
+
+    fn close_client(move client: temporal.ClientHandle) fails { temporal.CoreError } {
+        live_close_client(registry, move client)?
+    }
+
+    fn create_worker(
+        client: temporal.ClientHandle,
+        config: temporal.WorkerConfig,
+    ) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        live_create_worker(registry, client, config)?
+    }
+
+    fn share_worker(worker: temporal.WorkerHandle) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        live_share_worker(registry, worker)?
+    }
+
+    fn validate_worker(worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        live_validate_worker(registry, worker)?
+    }
+
+    fn poll_workflow_activation(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        live_poll_worker(registry, worker, .Workflow)?
+    }
+
+    fn complete_workflow_activation(
+        worker: temporal.WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        live_complete_worker_task(registry, worker, .Workflow, completion_bytes)?
+    }
+
+    fn poll_activity_task(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        live_poll_worker(registry, worker, .Activity)?
+    }
+
+    fn complete_activity_task(
+        worker: temporal.WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        live_complete_worker_task(registry, worker, .Activity, completion_bytes)?
+    }
+
+    fn record_activity_heartbeat(
+        worker: temporal.WorkerHandle,
+        heartbeat_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        live_record_activity_heartbeat(registry, worker, heartbeat_bytes)?
+    }
+
+    fn request_workflow_eviction(
+        worker: temporal.WorkerHandle,
+        run_id: str,
+    ) fails { temporal.CoreError } {
+        live_request_workflow_eviction(registry, worker, run_id)?
+    }
+
+    fn poll_nexus_task(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        live_poll_worker(registry, worker, .Nexus)?
+    }
+
+    fn complete_nexus_task(
+        worker: temporal.WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        live_complete_worker_task(registry, worker, .Nexus, completion_bytes)?
+    }
+
+    fn initiate_worker_shutdown(worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        live_initiate_worker_shutdown(registry, worker)?
+    }
+
+    fn finalize_worker_shutdown(move worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        live_finalize_worker_shutdown(registry, move worker)?
+    }
+
+    fn replace_client(
+        worker: temporal.WorkerHandle,
+        client: temporal.ClientHandle,
+    ) fails { temporal.CoreError } {
+        live_replace_client(registry, worker, client)?
+    }
+
+    fn start_dev_server(
+        runtime: temporal.RuntimeHandle,
+        config: temporal.DevServerConfig,
+    ) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) fails { temporal.CoreError } {
+        live_start_dev_server(registry, runtime, config)?
+    }
+
+    fn start_test_server(
+        runtime: temporal.RuntimeHandle,
+        config: temporal.TestServerConfig,
+    ) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) fails { temporal.CoreError } {
+        live_start_test_server(registry, runtime, config)?
+    }
+
+    fn shutdown_ephemeral_server(
+        move server: temporal.EphemeralServerHandle,
+    ) fails { temporal.CoreError } {
+        live_shutdown_ephemeral_server(registry, move server)?
+    }
+}
+
+/// Public bundle providing the live `temporal.Core` layer, its private C bridge,
+/// and default `temporal.DataServices` (`PayloadConverter.Default`,
+/// `PayloadCodec.Identity`, `FailureConverter.Default`, `std.Log.Null`).
+///
+/// Callers wire `provide { temporal.core.Live } { ... }` with zero `DataServices`
+/// boilerplate, and override any converter/codec by appending it to the same
+/// `provide` block (for example `provide { temporal.core.Live, temporal.PayloadCodec.Zlib(...) }`).
+pub bundle Live = {
+    temporal.DataServices,
+    CoreCBridge,
+    CoreLive,
+}
+
+/// Production runtime for Temporal clients and workers.
+///
+/// Includes the live Core transport, standard data services,
+/// the PoolTasks scheduler, empty dispatch stacks, and identity
+/// interceptor layers.
+///
+/// ExternalStorageDriver.None is supplied through Live's DataServices.
+/// Provide custom implementations inside this scope.
+pub bundle Runtime = {
+    std.tasks.PoolTasks,
+    Live,
+    temporal.ActivityDispatch.Empty,
+    temporal.nexus.Dispatch.Empty,
+    temporal.ScopedActivityContext.None,
+    temporal.ScopedNexusContext.None,
+}
