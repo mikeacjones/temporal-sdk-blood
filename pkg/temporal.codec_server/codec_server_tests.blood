@@ -1,0 +1,511 @@
+/// Live `127.0.0.1:0` TCP loopback integration tests for `temporal.codec_server`
+/// exercising `CodecServer` <-> `RemoteCodecTransport.Http` <-> `PayloadCodec.Remote`.
+namespace temporal.codec_server
+
+priv fn close_server_ch(move ch: std.sync.Channel<CodecServer>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move srv =>
+        CodecServer.close(move srv)
+    }
+}
+
+test "live CodecServer over 127.0.0.1:0 handles /encode, /decode, CORS OPTIONS, and Bearer auth" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let cfg = temporal.CodecServerConfig {
+            allowed_origins: ["http://localhost:8233"],
+            auth_token: .Some("live-secret"),
+        }
+        let server = CodecServer.bind("127.0.0.1", 0u16, cfg)?
+        let endpoint = server.endpoint_url()
+        assert server.local_port() > 0u16
+
+        let srv_ch = std.sync.Channel.new<CodecServer>(1)
+        defer close_server_ch(move srv_ch)
+        match srv_ch.send(move server) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                CodecServer.close(move item)
+                assert false
+            },
+        }
+
+        let shut_rx = std.sync.Channel.new<()>(1)
+        let shut_tx = shut_rx.sink()
+        defer std.sync.Channel.release(move shut_rx)
+        defer std.sync.Sink.release(move shut_tx)
+
+        scope {
+            let server_task = fork {
+                provide { temporal.PayloadCodec.Identity } {
+                    provide { temporal.PayloadCodec.Zlib(temporal.CompressionConfig {}) } {
+                        if try { srv_ch.recv()? } is .Ok(srv) {
+                            defer CodecServer.close(move srv)
+                            srv.serve_until_shutdown(shut_rx)
+                        }
+                    }
+                }
+            }
+            defer {
+                std.sync.Sink.close(shut_tx)
+                server_task.join_ok()
+            }
+
+            // 1. CORS OPTIONS preflight directly over TCP HTTP/1.1.
+            let opt_headers: Map<str, str> = Map.new()
+            opt_headers.insert("Origin", "http://localhost:8233")
+            let opt_resp = send_http_request("OPTIONS", endpoint, "/encode", opt_headers, [])?
+            assert opt_resp.status == 204u16
+            assert opt_resp.headers.lookup("Access-Control-Allow-Origin") == .Some("http://localhost:8233")
+
+            // 2. PayloadCodec.Remote + RemoteCodecTransport.Http round-trip over real TCP socket!
+            let ctx = temporal.SerializationContext.Workflow {
+                namespace_name: "prod",
+                workflow_id: "wf-live-codec",
+                workflow_type: "OrderWf",
+            }
+            let payload = temporal.Payload.from_json("payload-data-payload-data-payload-data")
+
+            provide {
+                RemoteCodecTransport.Http,
+                temporal.PayloadCodec.Remote(temporal.RemoteCodecConfig {
+                    endpoint: endpoint.clone(),
+                    auth: "live-secret",
+                }),
+            } {
+                let encoded = temporal.PayloadCodec.encode(ctx, [payload.clone()])?
+                assert encoded.len() == 1
+                assert encoded[0].encoding()? == .Some("binary/zlib")
+
+                let decoded = temporal.PayloadCodec.decode(ctx, move encoded)?
+                assert decoded == [payload.clone()]
+            }
+
+            // 3. Invalid Bearer token returns HTTP 401 -> PayloadError.CodecError.
+            provide {
+                RemoteCodecTransport.Http,
+                temporal.PayloadCodec.Remote(temporal.RemoteCodecConfig {
+                    endpoint,
+                    auth: "bad-token",
+                }),
+            } {
+                let unauthorized = try {
+                    let _ = temporal.PayloadCodec.encode(ctx, [payload])?
+                    false
+                } catch {
+                    temporal.PayloadError.CodecError { detail, .. } => detail.contains("401"),
+                    _ => ?,
+                }
+                assert unauthorized
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct BlockingAcceptAudit {
+    pub awaiting_blocking_clear: bool
+    pub accept_calls: u64
+    pub accept_nonblocking_calls: u64
+    pub cleared_to_blocking_calls: u64
+}
+
+/// Intercepting `std.sys.Net` layer over `std.sys.Net.Live` that models BSD/macOS
+/// `O_NONBLOCK` inheritance on `accept()` and deterministically fails `recv_upto`/`send`
+/// with `IoKind.WouldBlock` whenever an accepted connection has not been switched to
+/// blocking mode via `set_nonblocking(conn, false)`.
+priv layer AuditBlockingNet(
+    audit: Shared<Mutex<BlockingAcceptAudit>>,
+): std.sys.Net needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.socket(family, kind)?
+    }
+
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.listen(addr, options)?
+    }
+
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let conn = std.sys.Net.accept(listener)?
+        Shared.with_mutex(audit) { mut state =>
+            state.accept_calls += 1
+            state.awaiting_blocking_clear = true
+        }
+        move conn
+    }
+
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let conn = std.sys.Net.accept_nonblocking(listener)?
+        Shared.with_mutex(audit) { mut state =>
+            state.accept_nonblocking_calls += 1
+            state.awaiting_blocking_clear = true
+        }
+        move conn
+    }
+
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.connect(addr, timeout)?
+    }
+
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sys.Net.connect_start(addr)?
+    }
+
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.connect_finish(fd)?
+    }
+
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        std.sys.Net.set_nonblocking(fd, on)?
+        if !on {
+            Shared.with_mutex(audit) { mut state =>
+                state.awaiting_blocking_clear = false
+                state.cleared_to_blocking_calls += 1
+            }
+        }
+    }
+
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        std.sys.Net.local_port(fd)?
+    }
+
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let still_nonblocking = Shared.with_mutex(audit) { state => state.awaiting_blocking_clear }
+        if still_nonblocking {
+            fail std.sys.IoError {
+                kind: .WouldBlock,
+                path: "accepted connection remained non-blocking before send",
+            }
+        }
+        std.sys.Net.send(fd, bytes)?
+    }
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
+        std.sys.Net.try_sendfile_os(fd, file, offset, len)?
+    }
+
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        std.sys.Net.native_fd(fd)
+    }
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let still_nonblocking = Shared.with_mutex(audit) { state => state.awaiting_blocking_clear }
+        if still_nonblocking {
+            fail std.sys.IoError {
+                kind: .WouldBlock,
+                path: "accepted connection remained non-blocking before recv_upto",
+            }
+        }
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.readable(fd)?
+    }
+
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.shutdown_write(fd)?
+    }
+
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        std.sys.Net.bind(fd, addr)?
+    }
+
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+    }
+}
+
+test "live CodecServer accepts blocking connections and handles split writes without WouldBlock" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let audit = Shared.new_mutex(BlockingAcceptAudit {
+            awaiting_blocking_clear: false,
+            accept_calls: 0,
+            accept_nonblocking_calls: 0,
+            cleared_to_blocking_calls: 0,
+        })
+        defer Shared.release_mutex(move audit)
+
+        let server_config = temporal.CodecServerConfig {
+            allowed_origins: [],
+            auth_token: .None,
+        }
+        let server = CodecServer.bind("127.0.0.1", 0u16, server_config)?
+        let port = server.local_port()
+        let host_header = "127.0.0.1:${port}"
+
+        let server_channel = std.sync.Channel.new<CodecServer>(1)
+        defer close_server_ch(move server_channel)
+        match server_channel.send(move server) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                CodecServer.close(move item)
+                assert false
+            },
+        }
+
+        let shutdown_rx = std.sync.Channel.new<()>(1)
+        let shutdown_tx = shutdown_rx.sink()
+        defer std.sync.Channel.release(move shutdown_rx)
+        defer std.sync.Sink.release(move shutdown_tx)
+
+        scope {
+            let server_task = fork {
+                provide {
+                    AuditBlockingNet(audit),
+                    temporal.PayloadCodec.Identity,
+                } {
+                    provide { temporal.PayloadCodec.Zlib(temporal.CompressionConfig {}) } {
+                        if try { server_channel.recv()? } is .Ok(srv) {
+                            defer CodecServer.close(move srv)
+                            srv.serve_until_shutdown(shutdown_rx)
+                        }
+                    }
+                }
+            }
+            defer {
+                std.sync.Sink.close(shutdown_tx)
+                server_task.join_ok()
+            }
+
+            let addr = std.sys.SocketAddr.V4 {
+                ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+                port,
+            }
+            let fd = std.sys.Net.connect(addr, .None)?
+            defer close_fd_quiet(move fd)
+
+            let body = std.bytes.of_str("{\"payloads\":[]}")
+            let headers: Map<str, str> = Map.new()
+            headers.insert("Content-Type", "application/json")
+            let wire = serialize_http_request("POST", "/encode", host_header, headers, body.view_of())
+            let split_at = wire.len() / 2
+            std.sys.Net.send(fd, wire.view_of()[0..split_at])?
+            std.sys.Net.send(fd, wire.view_of()[split_at..wire.len()])?
+            match try { std.sys.Net.shutdown_write(fd)? } {
+                .Ok(()) | .Err(_) => {},
+            }
+
+            let response_buffer = std.bytes.Bytes.new()
+            loop {
+                let n = std.sys.Net.recv_upto(fd, mut response_buffer, 65_536)?
+                if n == 0 {
+                    break
+                }
+            }
+            let response = parse_http_response(response_buffer.view_of())?
+            assert response.status == 200u16
+            let response_text = std.text.from_utf8_slice(response.body.view_of())?
+            assert response_text.contains("\"payloads\"")
+        }
+
+        Shared.with_mutex(audit) { state =>
+            assert state.accept_nonblocking_calls == 0
+            assert state.accept_calls >= 1
+            assert state.cleared_to_blocking_calls >= 1
+            assert !state.awaiting_blocking_clear
+        }
+    }
+}
+
+test "HTTP wire framing rejects overflowing Content-Length without trapping" {
+    let huge_request = std.bytes.of_str("POST /encode HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n{}")
+    assert parse_http_request(huge_request.view_of()) is .None
+
+    let huge_response = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\nok")
+    let parsed = parse_http_response(huge_response.view_of())?
+    assert parsed.status == 200u16
+    assert std.text.from_utf8_slice(parsed.body.view_of())? == "ok"
+}
+
+priv layer WireAuditHttpTransport(
+    captured_requests: Shared<Mutex<Vec<str>>>,
+): temporal.RemoteCodecTransport needs { std.sys.Net } {
+    fn post_json(
+        endpoint: str,
+        path: str,
+        headers: Map<str, str>,
+        body: Vec<u8>,
+    ) -> temporal.CodecHttpResponse fails { temporal.PayloadError } {
+        let parsed = parse_http_endpoint(endpoint)?
+        let full_path = "${parsed.base_path}${path}"
+        let wire = serialize_http_request("POST", full_path, parsed.host_header, headers, body.view_of())
+        let wire_text = try { std.text.from_utf8_slice(wire.view_of())? } catch {
+            std.Malformed { .. } => fail temporal.PayloadError.CodecError {
+                codec: "remote-http-audit",
+                detail: "serialized HTTP request is not valid UTF-8",
+            },
+        }
+        Shared.with_mutex(captured_requests) { mut log =>
+            log.push(move wire_text)
+        }
+        send_http_request("POST", endpoint, path, headers, body)?
+    }
+}
+
+priv fn count_header_lines(raw_http: str, header_prefix: str) -> u64 {
+    let count: u64 = 0
+    for line in raw_http.split("\r\n") {
+        if line.is_empty() {
+            break
+        }
+        if line.starts_with(header_prefix) {
+            count += 1
+        }
+    }
+    count
+}
+
+test "live CodecServer env profile TOML and env precedence with exact Authorization and X-Namespace delivery" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let server_config = temporal.CodecServerConfig {
+            allowed_origins: [],
+            auth_token: .Some("env-live-secret"),
+        }
+        let server = CodecServer.bind("127.0.0.1", 0u16, server_config)?
+        let endpoint = server.endpoint_url()
+
+        let server_channel = std.sync.Channel.new<CodecServer>(1)
+        defer close_server_ch(move server_channel)
+        match server_channel.send(move server) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                CodecServer.close(move item)
+                assert false
+            },
+        }
+
+        let shutdown_rx = std.sync.Channel.new<()>(1)
+        let shutdown_tx = shutdown_rx.sink()
+        defer std.sync.Channel.release(move shutdown_rx)
+        defer std.sync.Sink.release(move shutdown_tx)
+
+        scope {
+            let server_task = fork {
+                provide { temporal.PayloadCodec.Identity } {
+                    provide { temporal.PayloadCodec.Zlib(temporal.CompressionConfig {}) } {
+                        if try { server_channel.recv()? } is .Ok(srv) {
+                            defer CodecServer.close(move srv)
+                            srv.serve_until_shutdown(shutdown_rx)
+                        }
+                    }
+                }
+            }
+            defer {
+                std.sync.Sink.close(shutdown_tx)
+                server_task.join_ok()
+            }
+
+            let files: Map<str, Vec<u8>> = Map.new()
+            files.insert(
+                "/temporal.toml",
+                std.bytes.of_str(
+                    """
+                    [profile.prod]
+                    address = "127.0.0.1:7233"
+                    namespace = "billing-ns"
+
+                    [profile.prod.codec]
+                    endpoint = "http://127.0.0.1:1"
+                    auth = "stale-toml-secret"
+                    """,
+                ),
+            )
+            let env: Map<str, str> = Map.new()
+            env.insert("TEMPORAL_CODEC_ENDPOINT", endpoint.clone())
+            env.insert("TEMPORAL_CODEC_AUTH", "Bearer env-live-secret")
+
+            let captured = Shared.new_mutex<Vec<str>>([])
+            defer Shared.release_mutex(move captured)
+
+            provide {
+                temporal.EnvConfigHost.Memory(env, files),
+                temporal.SecretResolver.None,
+                temporal.DataServices,
+            } {
+                let load_options = temporal.LoadClientConfigProfileOptions {
+                    config_file_profile: .Some("prod"),
+                    config_source: .Some(.Path { value: "/temporal.toml" }),
+                }
+                let profile = temporal.load_client_config_profile(load_options)?
+                let client_config = profile.to_client_config()?
+                let remote_codec_config = profile.to_remote_codec_config()?
+                let client = temporal.Client.init(move client_config)?
+                assert client.namespace_name() == "billing-ns"
+                assert remote_codec_config is .Some(_)
+
+                let control = temporal.MemoryCoreControl.new()
+                defer temporal.MemoryCoreControl.release(move control)
+                provide { temporal.Core.Memory(control) } {
+                    temporal.Client.close(move client)?
+                }
+
+                provide {
+                    WireAuditHttpTransport(captured),
+                    temporal.PayloadCodec.OptionalRemote(remote_codec_config),
+                } {
+                    let converter = temporal.DataConverter.default()
+                    let encoded = converter.to_payload(
+                        .Unspecified,
+                        "env-profile-live-codec-roundtrip-env-profile-live-codec-roundtrip",
+                    )?
+                    assert encoded.encoding()? == .Some("binary/zlib")
+
+                    let decoded = converter.from_payload<str>(.Unspecified, move encoded)?
+                    assert decoded == "env-profile-live-codec-roundtrip-env-profile-live-codec-roundtrip"
+                }
+            }
+
+            Shared.with_mutex(captured) { log =>
+                assert log.len() == 2
+                assert log[0].starts_with("POST /encode HTTP/1.1\r\n")
+                assert log[1].starts_with("POST /decode HTTP/1.1\r\n")
+                for i in 0..log.len() {
+                    assert count_header_lines(log[i], "Authorization:") == 1
+                    assert count_header_lines(log[i], "X-Namespace:") == 1
+                    assert log[i].contains("Authorization: Bearer env-live-secret\r\n")
+                    assert !log[i].contains("Bearer Bearer")
+                    assert log[i].contains("X-Namespace: billing-ns\r\n")
+                }
+            }
+
+            // Built-in plain-TCP IPv4 transport explicitly rejects https://, IPv6, and non-IPv4 hostnames.
+            let unsupported_endpoints: Vec<str> = [
+                "https://127.0.0.1:8443",
+                "http://[::1]:8080",
+                "http://codec.example.com:8080",
+            ]
+            for unsupported_ep in unsupported_endpoints {
+                provide {
+                    RemoteCodecTransport.Http,
+                    temporal.PayloadCodec.Remote(temporal.RemoteCodecConfig {
+                        endpoint: unsupported_ep.clone(),
+                    }),
+                } {
+                    let rejected = try {
+                        let _ = temporal.PayloadCodec.encode(.Unspecified, [temporal.Payload.from_json("x")])?
+                        false
+                    } catch {
+                        temporal.PayloadError.CodecError { .. } => true,
+                        _ => ?,
+                    }
+                    assert rejected
+                }
+            }
+        }
+    }
+}

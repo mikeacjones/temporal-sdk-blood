@@ -1,0 +1,491 @@
+/// In-process ephemeral `127.0.0.1:0` loopback HTTP mock object-store server
+/// supporting both S3 path-style and GCS JSON API v1 routes with clean channel
+/// shutdown and zero fixed sleeps.
+namespace temporal.storage
+
+priv struct MockHttpRequest {
+    pub method: str
+    pub target: str
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+}
+
+priv struct RecordedRequest {
+    pub method: str
+    pub target: str
+    pub authorization: Option<str>
+    pub amz_date: Option<str>
+    pub amz_content_sha256: Option<str>
+    pub amz_security_token: Option<str>
+}
+
+priv struct MockStorageState {
+    pub objects: Map<str, Vec<u8>>
+    pub head_count: u64
+    pub put_count: u64
+    pub post_count: u64
+    pub get_count: u64
+    pub recorded: Vec<RecordedRequest>
+    pub require_sigv4: bool
+    pub expected_bearer: Option<str>
+    pub forced_head_status: Option<u16>
+    pub forced_put_status: Option<u16>
+    pub forced_post_status: Option<u16>
+    pub forced_get_status: Option<u16>
+}
+
+priv fn new_mock_state(
+    require_sigv4: bool,
+    expected_bearer: Option<str>,
+) -> MockStorageState {
+    MockStorageState {
+        objects: Map.new(),
+        head_count: 0,
+        put_count: 0,
+        post_count: 0,
+        get_count: 0,
+        recorded: [],
+        require_sigv4,
+        expected_bearer: expected_bearer.clone(),
+        forced_head_status: .None,
+        forced_put_status: .None,
+        forced_post_status: .None,
+        forced_get_status: .None,
+    }
+}
+
+priv linear struct MockStorageServer {
+    pub listener: std.os.Fd
+    pub port: u16
+    pub state: Shared<Mutex<MockStorageState>>
+}
+
+priv fn bind_mock_server(
+    state: view Shared<Mutex<MockStorageState>>,
+) -> MockStorageServer needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port: 0u16,
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let port = match try { std.sys.Net.local_port(listener)? } {
+        .Ok(bound_port) => bound_port,
+        .Err(err) => {
+            close_fd_quiet(move listener)
+            fail move err
+        },
+    }
+    MockStorageServer {
+        listener: move listener,
+        port,
+        state: state.share(),
+    }
+}
+
+priv fn close_mock_server(move server: MockStorageServer) needs { std.sys.Net } {
+    let MockStorageServer { listener, state, .. } = move server
+    close_fd_quiet(move listener)
+    Shared.release_mutex(move state)
+}
+
+priv fn close_mock_server_channel(
+    move channel: std.sync.Channel<MockStorageServer>,
+) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move channel) { move server =>
+        close_mock_server(move server)
+    }
+}
+
+priv fn hex_digit_value(byte: u8) -> Option<u8> {
+    if byte >= '0' && byte <= '9' {
+        .Some(byte - '0')
+    } else if byte >= 'a' && byte <= 'f' {
+        .Some(byte - 'a' + 10u8)
+    } else if byte >= 'A' && byte <= 'F' {
+        .Some(byte - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn url_decode(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let raw: [u8] = input
+    let index: u64 = 0
+    while index < raw.len() {
+        if raw[index] == '%' && raw.len() - index >= 3 {
+            if hex_digit_value(raw[index + 1]) is .Some(hi) {
+                if hex_digit_value(raw[index + 2]) is .Some(lo) {
+                    out.push_byte((hi << 4) | lo)
+                    index += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw[index])
+        index += 1
+    }
+    match try { out.to_str()? } {
+        .Ok(text) => move text,
+        .Err(_) => input.clone(),
+    }
+}
+
+priv fn lookup_header_ci(headers: Map<str, str>, name: str) -> Option<str> {
+    let target = ascii_lower(name)
+    for key in headers.keys_view() {
+        if ascii_lower(key) == target {
+            if headers.get_cloned(key) is .Some(val) {
+                return .Some(move val)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_mock_http_request(raw: [u8]) -> Option<MockHttpRequest> {
+    let .Some(header_end) = find_header_end(raw) else {
+        return .None
+    }
+    let header_text = match try { std.text.from_utf8_slice(raw[0..header_end])? } {
+        .Ok(text) => move text,
+        .Err(_) => return .None,
+    }
+    let lines = header_text.split("\r\n")
+    if lines.is_empty() {
+        return .None
+    }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 {
+        return .None
+    }
+    let (headers, content_length_opt, _) = match try { parse_headers_block(lines.view_of())? } {
+        .Ok(parsed) => move parsed,
+        .Err(_) => return .None,
+    }
+    let content_length = content_length_opt ?? 0
+    let body_start = header_end + 4
+    if raw.len() - body_start < content_length {
+        return .None
+    }
+    let body: Vec<u8> = Vec.with_capacity(content_length)
+    for i in body_start..(body_start + content_length) {
+        body.push(raw[i])
+    }
+    .Some(MockHttpRequest {
+        method: parts[0].clone(),
+        target: parts[1].clone(),
+        headers: move headers,
+        body: move body,
+    })
+}
+
+priv fn mock_status_reason(status: u16) -> str {
+    match status {
+        200u16 => "OK",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        500u16 => "Internal Server Error",
+        _ => "Error",
+    }
+}
+
+priv fn serialize_mock_response(status: u16, declared_length: u64, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${status} ${mock_status_reason(status)}\r\n")
+    out.push_str("Connection: close\r\n")
+    out.push_str("Content-Length: ${declared_length}\r\n")
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn split_path_and_query(target: str) -> (str, str) {
+    let raw: [u8] = target
+    for i in 0..raw.len() {
+        if raw[i] == '?' {
+            let path_view: view str = target[0..i]
+            let query_view: view str = target[i + 1..target.len()]
+            return (path_view.to_owned(), query_view.to_owned())
+        }
+    }
+    (target.clone(), "")
+}
+
+priv fn query_param_value(query: str, name: str) -> Option<str> {
+    if query.is_empty() {
+        return .None
+    }
+    for pair in query.split("&") {
+        let eq_prefix = "${name}="
+        if pair.starts_with(eq_prefix) {
+            let val_view: view str = pair[eq_prefix.len()..pair.len()]
+            return .Some(url_decode(val_view.to_owned()))
+        }
+    }
+    .None
+}
+
+priv fn extract_mock_object_id(target: str) -> Option<str> {
+    let (path, query) = split_path_and_query(target)
+    // GCS upload: /upload/storage/v1/b/{bucket}/o?uploadType=media&name={encoded_key}
+    let gcs_upload_prefix = "/upload/storage/v1/b/"
+    if path.starts_with(gcs_upload_prefix) && path.ends_with("/o") {
+        let bucket_end = path.len() - 2
+        if bucket_end > gcs_upload_prefix.len() {
+            let bucket_view: view str = path[gcs_upload_prefix.len()..bucket_end]
+            let bucket = url_decode(bucket_view.to_owned())
+            if query_param_value(query, "name") is .Some(key) {
+                return .Some("${bucket}/${key}")
+            }
+        }
+        return .None
+    }
+    // GCS metadata / download: /storage/v1/b/{bucket}/o/{encoded_key}[?alt=media]
+    let gcs_obj_prefix = "/storage/v1/b/"
+    if path.starts_with(gcs_obj_prefix) {
+        let rest_view: view str = path[gcs_obj_prefix.len()..path.len()]
+        let rest = rest_view.to_owned()
+        let marker = "/o/"
+        if try { rest.find(marker)? } is .Ok(marker_pos) {
+            let bucket_view: view str = rest[0..marker_pos]
+            let key_view: view str = rest[marker_pos + marker.len()..rest.len()]
+            let bucket = url_decode(bucket_view.to_owned())
+            let key = url_decode(key_view.to_owned())
+            return .Some("${bucket}/${key}")
+        }
+        return .None
+    }
+    // S3 path-style: /{bucket}/{key}
+    if path.starts_with("/") && path.len() > 1 {
+        let trimmed_view: view str = path[1..path.len()]
+        let trimmed = trimmed_view.to_owned()
+        if try { trimmed.find("/")? } is .Ok(slash_pos) {
+            let bucket_view: view str = trimmed[0..slash_pos]
+            let key_view: view str = trimmed[slash_pos + 1..trimmed.len()]
+            let bucket = url_decode(bucket_view.to_owned())
+            let key = url_decode(key_view.to_owned())
+            return .Some("${bucket}/${key}")
+        }
+    }
+    .None
+}
+
+priv fn dispatch_mock_request(
+    state: view Shared<Mutex<MockStorageState>>,
+    request: MockHttpRequest,
+) -> Vec<u8> {
+    let auth = lookup_header_ci(request.headers, "Authorization")
+    let amz_date = lookup_header_ci(request.headers, "x-amz-date")
+    let amz_sha = lookup_header_ci(request.headers, "x-amz-content-sha256")
+    let amz_token = lookup_header_ci(request.headers, "x-amz-security-token")
+    let body_sha = sha256_hex(request.body.view_of())
+
+    let pending_body: Option<Vec<u8>> = .Some(request.body.clone())
+    Shared.with_mutex(state) { mut inner =>
+        inner.recorded.push(RecordedRequest {
+            method: request.method.clone(),
+            target: request.target.clone(),
+            authorization: auth.clone(),
+            amz_date: amz_date.clone(),
+            amz_content_sha256: amz_sha.clone(),
+            amz_security_token: amz_token.clone(),
+        })
+
+        if inner.require_sigv4 {
+            let sigv4_ok = match auth {
+                .Some(header) => header.starts_with("AWS4-HMAC-SHA256 "),
+                .None => false,
+            }
+            if !sigv4_ok || amz_date.is_none() || amz_sha != .Some(body_sha.clone()) {
+                let err = std.bytes.of_str("SigV4 authentication failed")
+                return serialize_mock_response(403u16, err.len(), err.view_of())
+            }
+        }
+
+        if inner.expected_bearer is .Some(expected_token) {
+            let expected_header = "Bearer ${expected_token}"
+            if auth != .Some(move expected_header) {
+                let err = std.bytes.of_str("Bearer token unauthorized")
+                return serialize_mock_response(401u16, err.len(), err.view_of())
+            }
+        }
+
+        let .Some(object_id) = extract_mock_object_id(request.target) else {
+            let err = std.bytes.of_str("bad storage path")
+            return serialize_mock_response(400u16, err.len(), err.view_of())
+        }
+
+        if request.method == "HEAD" {
+            inner.head_count += 1
+            if inner.forced_head_status is .Some(code) {
+                return serialize_mock_response(code, 0, [])
+            }
+            match inner.objects.get_view(object_id) {
+                .Some(existing) => serialize_mock_response(200u16, existing.len(), []),
+                .None => serialize_mock_response(404u16, 0, []),
+            }
+        } else if request.method == "PUT" {
+            inner.put_count += 1
+            if inner.forced_put_status is .Some(code) {
+                let err = std.bytes.of_str("forced put error")
+                return serialize_mock_response(code, err.len(), err.view_of())
+            }
+            if std.mem.replace(mut pending_body, .None) is .Some(raw_body) {
+                inner.objects.insert(move object_id, move raw_body)
+            }
+            serialize_mock_response(200u16, 0, [])
+        } else if request.method == "POST" {
+            inner.post_count += 1
+            if inner.forced_post_status is .Some(code) {
+                let err = std.bytes.of_str("forced post error")
+                return serialize_mock_response(code, err.len(), err.view_of())
+            }
+            if std.mem.replace(mut pending_body, .None) is .Some(raw_body) {
+                inner.objects.insert(move object_id, move raw_body)
+            }
+            let ok = std.bytes.of_str("{\"kind\":\"storage#object\"}")
+            serialize_mock_response(200u16, ok.len(), ok.view_of())
+        } else if request.method == "GET" {
+            inner.get_count += 1
+            if inner.forced_get_status is .Some(code) {
+                let err = std.bytes.of_str("forced get error")
+                return serialize_mock_response(code, err.len(), err.view_of())
+            }
+            match inner.objects.get_view(object_id) {
+                .Some(existing) => serialize_mock_response(200u16, existing.len(), existing.view_of()),
+                .None => {
+                    let err = std.bytes.of_str("object not found")
+                    serialize_mock_response(404u16, err.len(), err.view_of())
+                },
+            }
+        } else {
+            let err = std.bytes.of_str("unsupported method")
+            serialize_mock_response(400u16, err.len(), err.view_of())
+        }
+    }
+}
+
+priv fn handle_mock_connection(
+    state: view Shared<Mutex<MockStorageState>>,
+    move connection: std.os.Fd,
+) needs { std.sys.Net } {
+    defer close_fd_quiet(move connection)
+    let buffer = std.bytes.Bytes.new()
+    let parsed: Option<MockHttpRequest> = .None
+    loop {
+        let read_count = match try { std.sys.Net.recv_upto(connection, mut buffer, 65_536)? } {
+            .Ok(count) => count,
+            .Err(_) => return,
+        }
+        if parse_mock_http_request(buffer.view_of()) is .Some(request) {
+            parsed = .Some(move request)
+            break
+        }
+        if read_count == 0 {
+            break
+        }
+    }
+    let wire_response = match move parsed {
+        .Some(request) => dispatch_mock_request(state, request),
+        .None => {
+            let err = std.bytes.of_str("malformed request")
+            serialize_mock_response(400u16, err.len(), err.view_of())
+        },
+    }
+    match try { std.sys.Net.send(connection, wire_response.view_of())? } {
+        .Ok(()) | .Err(_) => {},
+    }
+    match try { std.sys.Net.shutdown_write(connection)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+priv fn serve_mock_until_shutdown(
+    server: MockStorageServer,
+    shutdown_rx: view std.sync.Channel<()>,
+) needs { std.sys.Net } {
+    loop {
+        if shutdown_rx.is_closed() {
+            break
+        }
+        let connection = match try { std.sys.Net.accept(server.listener)? } {
+            .Ok(conn) => move conn,
+            .Err(_) => break,
+        }
+        if shutdown_rx.is_closed() {
+            close_fd_quiet(move connection)
+            break
+        }
+        if try { std.sys.Net.set_nonblocking(connection, false)? } is .Err(_) {
+            close_fd_quiet(move connection)
+            continue
+        }
+        handle_mock_connection(server.state, move connection)
+    }
+}
+
+priv fn wake_loopback_listener(port: u16) needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port,
+    }
+    if try { std.sys.Net.connect(addr, .None)? } is .Ok(wake_fd) {
+        close_fd_quiet(move wake_fd)
+    }
+}
+
+/// Stand up an ephemeral `127.0.0.1:0` loopback object-store server with clean
+/// channel shutdown and zero fixed sleeps, invoking `body(endpoint, state)`.
+@inline
+priv fn with_mock_server(
+    require_sigv4: bool,
+    expected_bearer: Option<str>,
+    body: (str, view Shared<Mutex<MockStorageState>>) -> () fails E,
+) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    let state = Shared.new_mutex(new_mock_state(require_sigv4, expected_bearer))
+    defer Shared.release_mutex(move state)
+
+    let server = bind_mock_server(state)?
+    let port = server.port
+    assert port > 0u16
+    let endpoint = "http://127.0.0.1:${port}"
+
+    let server_channel = std.sync.Channel.new<MockStorageServer>(1)
+    defer close_mock_server_channel(move server_channel)
+    match server_channel.send(move server) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            close_mock_server(move item)
+            assert false
+        },
+    }
+
+    let shutdown_rx = std.sync.Channel.new<()>(1)
+    let shutdown_tx = shutdown_rx.sink()
+    defer std.sync.Channel.release(move shutdown_rx)
+    defer std.sync.Sink.release(move shutdown_tx)
+
+    scope {
+        let server_task = fork {
+            if try { server_channel.recv()? } is .Ok(srv) {
+                defer close_mock_server(move srv)
+                serve_mock_until_shutdown(srv, shutdown_rx)
+            }
+        }
+        defer {
+            std.sync.Sink.close(shutdown_tx)
+            wake_loopback_listener(port)
+            server_task.join_ok()
+        }
+
+        body(endpoint, state)?
+    }
+}
+
+priv fn make_large_payload(label: str) -> temporal.Payload {
+    let text = "${label}:0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
+    temporal.Payload.from_json(text)
+}

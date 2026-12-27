@@ -1,0 +1,306 @@
+/// Amazon S3 (and S3-compatible) `temporal.ExternalStorageDriver` layer with
+/// AWS Signature Version 4 (SigV4) request signing over `std.sys.Net`.
+namespace temporal.storage
+
+/// Default S3 external storage driver name written into Temporal history references.
+pub const DEFAULT_S3_DRIVER_NAME: str = "aws.s3driver"
+
+priv const SIGV4_ALGORITHM: str = "AWS4-HMAC-SHA256"
+priv const SIGV4_SERVICE: str = "s3"
+priv const SIGV4_TERMINATOR: str = "aws4_request"
+
+/// Configuration for [[ExternalStorageDriver.S3]].
+///
+/// Endpoints must use plaintext `http://` because Blood `std.sys.Net` does not
+/// provide native TLS; connect to TLS-only S3 endpoints via an external TLS
+/// proxy or sidecar.
+@derive(Eq, Show)
+pub struct S3Config {
+    pub endpoint: str
+    pub r#region: str
+    pub bucket: str
+    pub access_key_id: str
+    pub secret_access_key: str
+    pub session_token: Option<str> = .None
+    pub driver_name: str = DEFAULT_S3_DRIVER_NAME
+    pub max_payload_size: u64 = temporal.DEFAULT_EXTERNAL_STORAGE_MAX_PAYLOAD_BYTES
+}
+
+/// Input parameters for [[sign_s3_request]].
+@derive(Eq, Show)
+pub struct SigV4Request {
+    pub method: str
+    pub canonical_uri: str
+    pub canonical_query: str = ""
+    pub host_header: str
+    pub r#region: str
+    pub access_key_id: str
+    pub secret_access_key: str
+    pub session_token: Option<str> = .None
+}
+
+/// Deterministic output of AWS Signature Version 4 (SigV4) signing for an S3 HTTP request.
+@derive(Eq, Show)
+pub struct SigV4SignedRequest {
+    pub amz_date: str
+    pub date_stamp: str
+    pub content_sha256: str
+    pub signed_headers: str
+    pub canonical_request: str
+    pub string_to_sign: str
+    pub authorization: str
+    pub headers: Map<str, str>
+}
+
+/// Sign an S3 HTTP request with AWS Signature Version 4 (`AWS4-HMAC-SHA256`) at an
+/// explicit `timestamp` (UTC), returning both the signed headers and intermediate
+/// canonical values for deterministic testing.
+pub fn sign_s3_request(
+    request: SigV4Request,
+    body: [u8],
+    timestamp: std.time.Timestamp,
+) -> SigV4SignedRequest {
+    let utc_datetime = std.time.at_offset(timestamp, 0)
+    let amz_date = std.time.format_civil(utc_datetime, "%Y%m%dT%H%M%SZ")
+    let date_stamp = std.time.format_civil(utc_datetime, "%Y%m%d")
+    let content_sha256 = sha256_hex(body)
+
+    let normalized_host = request.host_header.trim()
+    let has_session_token = match request.session_token {
+        .Some(token) => !token.is_empty(),
+        .None => false,
+    }
+
+    let canonical_headers = std.bytes.Bytes.new()
+    canonical_headers.push_str("host:${normalized_host}\n")
+    canonical_headers.push_str("x-amz-content-sha256:${content_sha256}\n")
+    canonical_headers.push_str("x-amz-date:${amz_date}\n")
+    let signed_headers = if has_session_token {
+        if request.session_token is .Some(token) {
+            canonical_headers.push_str("x-amz-security-token:${token.trim()}\n")
+        }
+        "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+    } else {
+        "host;x-amz-content-sha256;x-amz-date"
+    }
+    let canonical_headers_text = match try { canonical_headers.to_str()? } {
+        .Ok(text) => move text,
+        .Err(_) => "",
+    }
+
+    let canonical_request = "${request.method}\n${request.canonical_uri}\n${request.canonical_query}\n${canonical_headers_text}\n${signed_headers}\n${content_sha256}"
+    let canonical_request_hash = sha256_hex(std.bytes.of_str(canonical_request).view_of())
+    let credential_scope = "${date_stamp}/${request.r#region}/${SIGV4_SERVICE}/${SIGV4_TERMINATOR}"
+    let string_to_sign = "${SIGV4_ALGORITHM}\n${amz_date}\n${credential_scope}\n${canonical_request_hash}"
+
+    let secret_key = "AWS4${request.secret_access_key}"
+    let k_date = std.crypto.hmac_sha256(
+        std.bytes.of_str(secret_key).view_of(),
+        std.bytes.of_str(date_stamp).view_of(),
+    )
+    let k_region = std.crypto.hmac_sha256(k_date, std.bytes.of_str(request.r#region).view_of())
+    let k_service = std.crypto.hmac_sha256(k_region, std.bytes.of_str(SIGV4_SERVICE).view_of())
+    let k_signing = std.crypto.hmac_sha256(k_service, std.bytes.of_str(SIGV4_TERMINATOR).view_of())
+    let signature = std.enc.hex_32(
+        std.crypto.hmac_sha256(k_signing, std.bytes.of_str(string_to_sign).view_of()),
+    )
+
+    let authorization = "${SIGV4_ALGORITHM} Credential=${request.access_key_id}/${credential_scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
+
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-amz-date", amz_date.clone())
+    headers.insert("x-amz-content-sha256", content_sha256.clone())
+    if has_session_token {
+        if request.session_token is .Some(token) {
+            headers.insert("x-amz-security-token", token.trim())
+        }
+    }
+    headers.insert("Authorization", authorization.clone())
+
+    SigV4SignedRequest {
+        amz_date: move amz_date,
+        date_stamp: move date_stamp,
+        content_sha256: move content_sha256,
+        signed_headers: move signed_headers,
+        canonical_request: move canonical_request,
+        string_to_sign: move string_to_sign,
+        authorization: move authorization,
+        headers: move headers,
+    }
+}
+
+priv fn s3_object_uri(endpoint: ParsedEndpoint, bucket: str, key: str) -> str {
+    let encoded_bucket = uri_encode(bucket, true)
+    let encoded_key = uri_encode(key, false)
+    "${endpoint.base_path}/${encoded_bucket}/${encoded_key}"
+}
+
+priv fn s3_send_signed(
+    config: S3Config,
+    endpoint: ParsedEndpoint,
+    method: str,
+    bucket: str,
+    key: str,
+    body: [u8],
+) -> HttpResponse needs { std.sys.Net, std.sys.Clock } fails { HttpWireError } {
+    let uri = s3_object_uri(endpoint, bucket, key)
+    let now = std.sys.Clock.wall()
+    let signed = sign_s3_request(
+        SigV4Request {
+            method: method.clone(),
+            canonical_uri: uri.clone(),
+            canonical_query: "",
+            host_header: endpoint.host_header.clone(),
+            r#region: config.r#region.clone(),
+            access_key_id: config.access_key_id.clone(),
+            secret_access_key: config.secret_access_key.clone(),
+            session_token: config.session_token.clone(),
+        },
+        body,
+        now,
+    )
+    send_http_request(method, endpoint, uri, signed.headers, body)?
+}
+
+priv fn s3_store_payloads(
+    config: S3Config,
+    context: temporal.SerializationContext,
+    move payloads: Vec<temporal.Payload>,
+) -> Vec<temporal.ExternalStorageClaim>
+    needs { std.sys.Net, std.sys.Clock }
+    fails { temporal.ExternalStorageError }
+{
+    let endpoint = try { parse_http_endpoint(config.endpoint)? } catch {
+        HttpWireError { detail } => fail temporal.ExternalStorageError.StoreFailed {
+            driver: config.driver_name.clone(),
+            detail: move detail,
+        },
+    }
+    let (objects, claims) = prepare_batch(
+        config.bucket,
+        config.max_payload_size,
+        context,
+        move payloads,
+    )?
+
+    let seen: Set<str> = Set.new()
+    for object in move objects {
+        let dedup_token = "${object.bucket.len()}:${object.bucket}:${object.key}"
+        if !seen.insert(move dedup_token) {
+            continue
+        }
+
+        let head_response = try {
+            s3_send_signed(config, endpoint, "HEAD", object.bucket, object.key, [])?
+        } catch {
+            HttpWireError { detail } => fail temporal.ExternalStorageError.StoreFailed {
+                driver: config.driver_name.clone(),
+                detail: "S3 HEAD failed for bucket '${object.bucket}', key '${object.key}': ${detail}",
+            },
+        }
+        if head_response.status >= 200u16 && head_response.status < 300u16 {
+            continue
+        }
+        if head_response.status != 404u16 {
+            let excerpt = response_error_excerpt(head_response.body.view_of())
+            fail temporal.ExternalStorageError.StoreFailed {
+                driver: config.driver_name.clone(),
+                detail: "S3 HEAD failed for bucket '${object.bucket}', key '${object.key}' with HTTP ${head_response.status}${excerpt}",
+            }
+        }
+
+        let put_response = try {
+            s3_send_signed(
+                config,
+                endpoint,
+                "PUT",
+                object.bucket,
+                object.key,
+                object.data.view_of(),
+            )?
+        } catch {
+            HttpWireError { detail } => fail temporal.ExternalStorageError.StoreFailed {
+                driver: config.driver_name.clone(),
+                detail: "S3 PUT failed for bucket '${object.bucket}', key '${object.key}': ${detail}",
+            },
+        }
+        if put_response.status < 200u16 || put_response.status >= 300u16 {
+            let excerpt = response_error_excerpt(put_response.body.view_of())
+            fail temporal.ExternalStorageError.StoreFailed {
+                driver: config.driver_name.clone(),
+                detail: "S3 PUT failed for bucket '${object.bucket}', key '${object.key}' with HTTP ${put_response.status}${excerpt}",
+            }
+        }
+    }
+    move claims
+}
+
+priv fn s3_retrieve_payloads(
+    config: S3Config,
+    claims: Vec<temporal.ExternalStorageClaim>,
+) -> Vec<temporal.Payload>
+    needs { std.sys.Net, std.sys.Clock }
+    fails { temporal.ExternalStorageError }
+{
+    let endpoint = try { parse_http_endpoint(config.endpoint)? } catch {
+        HttpWireError { detail } => fail temporal.ExternalStorageError.RetrieveFailed {
+            driver: config.driver_name.clone(),
+            detail: move detail,
+        },
+    }
+
+    let validated: Vec<ValidatedClaim> = Vec.with_capacity(claims.len())
+    for claim in claims {
+        validated.push(validate_claim("S3StorageDriver", claim)?)
+    }
+
+    let out: Vec<temporal.Payload> = Vec.with_capacity(validated.len())
+    for claim in move validated {
+        let get_response = try {
+            s3_send_signed(config, endpoint, "GET", claim.bucket, claim.key, [])?
+        } catch {
+            HttpWireError { detail } => fail temporal.ExternalStorageError.RetrieveFailed {
+                driver: config.driver_name.clone(),
+                detail: "S3 GET failed for bucket '${claim.bucket}', key '${claim.key}': ${detail}",
+            },
+        }
+        if get_response.status < 200u16 || get_response.status >= 300u16 {
+            let excerpt = response_error_excerpt(get_response.body.view_of())
+            fail temporal.ExternalStorageError.RetrieveFailed {
+                driver: config.driver_name.clone(),
+                detail: "S3 GET failed for bucket '${claim.bucket}', key '${claim.key}' with HTTP ${get_response.status}${excerpt}",
+            }
+        }
+        let decoded = verify_and_decode_payload(
+            config.driver_name,
+            claim,
+            get_response.body.view_of(),
+        )?
+        out.push(move decoded)
+    }
+    move out
+}
+
+/// Amazon S3 (and S3-compatible) [[temporal.ExternalStorageDriver]] layer signed
+/// with AWS SigV4 over `std.sys.Net` and `std.sys.Clock`.
+pub layer ExternalStorageDriver.S3(config: S3Config): temporal.ExternalStorageDriver
+    needs { std.sys.Net, std.sys.Clock }
+{
+    fn driver_name() -> str {
+        config.driver_name.clone()
+    }
+
+    fn store(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.ExternalStorageClaim> fails { temporal.ExternalStorageError } {
+        s3_store_payloads(config, context, move payloads)?
+    }
+
+    fn retrieve(
+        _context: temporal.SerializationContext,
+        claims: Vec<temporal.ExternalStorageClaim>,
+    ) -> Vec<temporal.Payload> fails { temporal.ExternalStorageError } {
+        s3_retrieve_payloads(config, claims)?
+    }
+}

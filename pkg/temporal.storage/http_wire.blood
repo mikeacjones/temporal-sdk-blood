@@ -1,0 +1,820 @@
+/// Pure-Blood HTTP/1.1 wire framing, IPv4 endpoint parsing, URI/key encoding,
+/// and shared content-addressed claim helpers for `temporal.storage`.
+///
+/// Built directly over `std.sys.Net` (zero FFI, zero external dependencies,
+/// `BLOOD_OFFLINE=1` safe). Plaintext TCP only; `https://` endpoints are
+/// explicitly rejected with a diagnostic explaining that TLS requires an
+/// external TLS proxy or sidecar.
+namespace temporal.storage
+
+priv const CLAIM_BUCKET: str = "bucket"
+priv const CLAIM_KEY: str = "key"
+priv const CLAIM_HASH_ALGORITHM: str = "hash_algorithm"
+priv const CLAIM_HASH_VALUE: str = "hash_value"
+priv const HASH_ALGORITHM_SHA256: str = "sha256"
+priv const NULL_SEGMENT: str = "null"
+
+/// Internal wire/transport error mapped by drivers to `ExternalStorageError`.
+@derive(Eq, Show)
+priv struct HttpWireError {
+    pub detail: str
+}
+
+/// Parsed plaintext HTTP/1.1 endpoint (`host_header`, `ip`, `port`, `base_path`).
+@derive(Eq, Show)
+priv struct ParsedEndpoint {
+    pub host_header: str
+    pub ip: std.sys.Ipv4Addr
+    pub port: u16
+    pub base_path: str
+}
+
+/// Minimal HTTP/1.1 response returned by [[send_http_request]].
+@derive(Eq, Show)
+priv struct HttpResponse {
+    pub status: u16
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+}
+
+/// Validated content-addressed object claim fields extracted from `ExternalStorageClaim`.
+@derive(Eq, Show)
+priv struct ValidatedClaim {
+    pub bucket: str
+    pub key: str
+    pub hash_value: str
+}
+
+/// Prepared payload object ready for upload and claim emission.
+priv struct PreparedObject {
+    pub bucket: str
+    pub key: str
+    pub hash_value: str
+    pub data: Vec<u8>
+}
+
+priv fn ascii_lower(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let raw: [u8] = input
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match try { out.to_str()? } {
+        .Ok(text) => move text,
+        .Err(_) => input.clone(),
+    }
+}
+
+priv fn hex_upper_nibble(nibble: u8) -> u8 {
+    if nibble < 10u8 {
+        '0' + nibble
+    } else {
+        'A' + (nibble - 10u8)
+    }
+}
+
+priv fn push_percent_encoded_byte(mut out: std.bytes.Bytes, byte: u8) {
+    out.push_byte('%')
+    out.push_byte(hex_upper_nibble((byte >> 4) & 0x0fu8))
+    out.push_byte(hex_upper_nibble(byte & 0x0fu8))
+}
+
+priv fn is_ascii_alnum(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9')
+        || (byte >= 'A' && byte <= 'Z')
+        || (byte >= 'a' && byte <= 'z')
+}
+
+priv fn is_s3_key_safe_special(byte: u8) -> bool {
+    byte == '!'
+        || byte == '-'
+        || byte == '_'
+        || byte == '.'
+        || byte == '*'
+        || byte == '\''
+        || byte == '('
+        || byte == ')'
+}
+
+priv fn is_rfc3986_unreserved(byte: u8) -> bool {
+    is_ascii_alnum(byte) || byte == '-' || byte == '_' || byte == '.' || byte == '~'
+}
+
+/// Percent-encode a context segment using S3's safe character set (matching
+/// `sdk-rust/contrib/aws-s3driver`). Empty segments encode as `"null"`.
+priv fn encode_key_segment(value: str) -> str {
+    if value.is_empty() {
+        return NULL_SEGMENT
+    }
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let raw: [u8] = value
+    for byte in raw {
+        if is_ascii_alnum(byte) || is_s3_key_safe_special(byte) {
+            out.push_byte(byte)
+        } else {
+            push_percent_encoded_byte(mut out, byte)
+        }
+    }
+    match try { out.to_str()? } {
+        .Ok(text) => move text,
+        .Err(_) => NULL_SEGMENT,
+    }
+}
+
+/// Format the context-specific key prefix matching `sdk-rust/contrib/aws-s3driver`.
+priv fn context_key_segments(context: temporal.SerializationContext) -> str {
+    match context {
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            let ns = encode_key_segment(namespace_name)
+            let wt = encode_key_segment(workflow_type)
+            let wi = encode_key_segment(workflow_id)
+            "/ns/${ns}/wt/${wt}/wi/${wi}/ri/${NULL_SEGMENT}"
+        },
+        .Activity { namespace_name, activity_id, activity_type, .. } => {
+            let ns = encode_key_segment(namespace_name)
+            let at = encode_key_segment(activity_type)
+            let ai = encode_key_segment(activity_id)
+            "/ns/${ns}/at/${at}/ai/${ai}/ri/${NULL_SEGMENT}"
+        },
+        .Nexus { .. } | .Unspecified => "/ns/${NULL_SEGMENT}",
+    }
+}
+
+/// Build the canonical content-addressed object key `v0{context}/d/sha256/{hash}`.
+priv fn build_object_key(context: temporal.SerializationContext, hash_value: str) -> str {
+    let segments = context_key_segments(context)
+    "v0${segments}/d/${HASH_ALGORITHM_SHA256}/${hash_value}"
+}
+
+/// RFC 3986 URI percent-encoding for HTTP paths and query parameters.
+///
+/// When `encode_slash` is `false`, `'/'` is preserved (for S3 canonical URI paths);
+/// when `encode_slash` is `true`, `'/'` is encoded as `%2F` (for query params and
+/// GCS object path segments).
+priv fn uri_encode(input: str, encode_slash: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let raw: [u8] = input
+    for byte in raw {
+        if is_rfc3986_unreserved(byte) || (!encode_slash && byte == '/') {
+            out.push_byte(byte)
+        } else {
+            push_percent_encoded_byte(mut out, byte)
+        }
+    }
+    match try { out.to_str()? } {
+        .Ok(text) => move text,
+        .Err(_) => "",
+    }
+}
+
+/// Compute lowercase hexadecimal SHA-256 digest of `data`.
+priv fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// Prepare a batch of payloads: serialize via protobuf, enforce `max_payload_size`,
+/// hash with SHA-256, and build object keys and claims before any network I/O.
+priv fn prepare_batch(
+    bucket: str,
+    max_payload_size: u64,
+    context: temporal.SerializationContext,
+    move payloads: Vec<temporal.Payload>,
+) -> (Vec<PreparedObject>, Vec<temporal.ExternalStorageClaim>) fails { temporal.ExternalStorageError } {
+    let objects: Vec<PreparedObject> = Vec.with_capacity(payloads.len())
+    let claims: Vec<temporal.ExternalStorageClaim> = Vec.with_capacity(payloads.len())
+    for payload in move payloads {
+        let data = temporal.proto.encode_payload(payload)
+        if max_payload_size > 0 && data.len() > max_payload_size {
+            fail temporal.ExternalStorageError.PayloadTooLarge {
+                actual: data.len(),
+                limit: max_payload_size,
+            }
+        }
+        let hash_value = sha256_hex(data.view_of())
+        let key = build_object_key(context, hash_value)
+        let claim_data: Map<str, str> = Map.new()
+        claim_data.insert(CLAIM_BUCKET.clone(), bucket.clone())
+        claim_data.insert(CLAIM_KEY.clone(), key.clone())
+        claim_data.insert(CLAIM_HASH_ALGORITHM.clone(), HASH_ALGORITHM_SHA256.clone())
+        claim_data.insert(CLAIM_HASH_VALUE.clone(), hash_value.clone())
+        claims.push(temporal.ExternalStorageClaim { claim_data: move claim_data })
+        objects.push(PreparedObject {
+            bucket: bucket.clone(),
+            key: move key,
+            hash_value: move hash_value,
+            data: move data,
+        })
+    }
+    (move objects, move claims)
+}
+
+/// Validate required claim fields (`bucket`, `key`, `hash_algorithm == "sha256"`,
+/// `hash_value`) before attempting object retrieval.
+priv fn validate_claim(
+    driver_label: str,
+    claim: temporal.ExternalStorageClaim,
+) -> ValidatedClaim fails { temporal.ExternalStorageError } {
+    let bucket_opt = claim.claim_data.get_cloned(CLAIM_BUCKET)
+    let key_opt = claim.claim_data.get_cloned(CLAIM_KEY)
+    let .Some(bucket) = move bucket_opt else {
+        fail temporal.ExternalStorageError.InvalidReference {
+            detail: "${driver_label} claim missing required '${CLAIM_BUCKET}' entry",
+        }
+    }
+    let .Some(key) = move key_opt else {
+        fail temporal.ExternalStorageError.InvalidReference {
+            detail: "${driver_label} claim missing required '${CLAIM_KEY}' entry",
+        }
+    }
+    if bucket.is_empty() || key.is_empty() {
+        fail temporal.ExternalStorageError.InvalidReference {
+            detail: "${driver_label} claim has empty '${CLAIM_BUCKET}' or '${CLAIM_KEY}' entry",
+        }
+    }
+    let algo_opt = claim.claim_data.get_cloned(CLAIM_HASH_ALGORITHM)
+    let hash_opt = claim.claim_data.get_cloned(CLAIM_HASH_VALUE)
+    let .Some(hash_algorithm) = move algo_opt else {
+        fail temporal.ExternalStorageError.InvalidReference {
+            detail: "${driver_label} claim missing required '${CLAIM_HASH_ALGORITHM}' entry for key '${key}'",
+        }
+    }
+    let .Some(hash_value) = move hash_opt else {
+        fail temporal.ExternalStorageError.InvalidReference {
+            detail: "${driver_label} claim missing required '${CLAIM_HASH_VALUE}' entry for key '${key}'",
+        }
+    }
+    if hash_algorithm != HASH_ALGORITHM_SHA256 {
+        fail temporal.ExternalStorageError.InvalidReference {
+            detail: "${driver_label} unsupported hash algorithm '${hash_algorithm}' for key '${key}'; expected '${HASH_ALGORITHM_SHA256}'",
+        }
+    }
+    if hash_value.is_empty() {
+        fail temporal.ExternalStorageError.InvalidReference {
+            detail: "${driver_label} claim has empty '${CLAIM_HASH_VALUE}' entry for key '${key}'",
+        }
+    }
+    ValidatedClaim {
+        bucket: move bucket,
+        key: move key,
+        hash_value: move hash_value,
+    }
+}
+
+/// Verify SHA-256 integrity of downloaded bytes and decode the protobuf `Payload`.
+priv fn verify_and_decode_payload(
+    driver_name: str,
+    claim: ValidatedClaim,
+    raw: [u8],
+) -> temporal.Payload fails { temporal.ExternalStorageError } {
+    let actual_sha256 = sha256_hex(raw)
+    if actual_sha256 != claim.hash_value {
+        fail temporal.ExternalStorageError.IntegrityCheckFailed {
+            driver: driver_name.clone(),
+            key: claim.key.clone(),
+            expected_sha256: claim.hash_value.clone(),
+            actual_sha256: move actual_sha256,
+        }
+    }
+    try { temporal.proto.decode_payload(raw)? } catch {
+        err => fail temporal.ExternalStorageError.RetrieveFailed {
+            driver: driver_name.clone(),
+            detail: "failed to decode protobuf payload for key '${claim.key}': ${std.text.show(err)}",
+        },
+    }
+}
+
+// ============================================================================
+// HTTP/1.1 endpoint parsing & wire framing
+// ============================================================================
+
+priv fn is_ascii_digits(text: view str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let raw: [u8] = text
+    for byte in raw {
+        if byte < '0' || byte > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_ipv4(host: str) -> std.sys.Ipv4Addr fails { HttpWireError } {
+    if host == "localhost" {
+        return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+    }
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        fail HttpWireError {
+            detail: "plaintext std.sys.Net HTTP transport requires an IPv4 address or localhost (got '${host}')",
+        }
+    }
+    let acc: u32 = 0
+    for part in parts {
+        if !is_ascii_digits(part) {
+            fail HttpWireError {
+                detail: "invalid IPv4 octet '${part}' in host '${host}'",
+            }
+        }
+        let octet = try { std.num.parse_u64(part)? } catch {
+            std.Malformed { .. } | std.Overflow => fail HttpWireError {
+                detail: "invalid IPv4 octet '${part}' in host '${host}'",
+            },
+        }
+        if octet > 255 {
+            fail HttpWireError {
+                detail: "IPv4 octet out of range (${octet}) in host '${host}'",
+            }
+        }
+        acc = (acc << 8) | octet.to_u32()
+    }
+    std.sys.Ipv4Addr { addr: acc }
+}
+
+priv fn parse_http_endpoint(endpoint: str) -> ParsedEndpoint fails { HttpWireError } {
+    let trimmed_endpoint = endpoint.trim()
+    if trimmed_endpoint.is_empty() {
+        fail HttpWireError {
+            detail: "storage endpoint URL must not be empty",
+        }
+    }
+    let lower_endpoint = ascii_lower(trimmed_endpoint)
+    if lower_endpoint.starts_with("https://") {
+        fail HttpWireError {
+            detail: "https:// endpoints are not supported by temporal.storage because Blood std.sys.Net is plaintext TCP without native TLS; route TLS through an external TLS proxy or sidecar and configure its http:// endpoint",
+        }
+    }
+    let rest = if lower_endpoint.starts_with("http://") {
+        let slice: view str = trimmed_endpoint[7..trimmed_endpoint.len()]
+        slice.to_owned()
+    } else if trimmed_endpoint.contains("://") {
+        fail HttpWireError {
+            detail: "unsupported URL scheme in endpoint '${endpoint}'; expected http://",
+        }
+    } else {
+        trimmed_endpoint.clone()
+    }
+
+    let raw: [u8] = rest
+    let slash_idx = rest.len()
+    for i in 0..raw.len() {
+        let byte = raw[i]
+        if byte <= 0x20u8 || byte == 0x7fu8 {
+            fail HttpWireError {
+                detail: "whitespace and control characters are not permitted in storage endpoint '${endpoint}'",
+            }
+        }
+        if byte == '?' || byte == '#' {
+            fail HttpWireError {
+                detail: "query strings and fragments are not permitted in storage endpoint '${endpoint}'",
+            }
+        }
+        if slash_idx == rest.len() && byte == '/' {
+            slash_idx = i
+        }
+    }
+    let authority: view str = rest[0..slash_idx]
+    if authority.is_empty() {
+        fail HttpWireError {
+            detail: "missing host in endpoint '${endpoint}'",
+        }
+    }
+    if authority.contains("@") {
+        fail HttpWireError {
+            detail: "userinfo ('@') is not permitted in storage endpoint '${endpoint}'",
+        }
+    }
+    let base_path = if slash_idx < rest.len() {
+        let path_end = rest.len()
+        while path_end > slash_idx && raw[path_end - 1] == '/' {
+            path_end -= 1
+        }
+        for i in slash_idx..path_end {
+            if raw[i] >= 0x80u8 {
+                fail HttpWireError {
+                    detail: "non-ASCII characters in storage endpoint path must be percent-encoded ('${endpoint}')",
+                }
+            }
+        }
+        if path_end == slash_idx {
+            ""
+        } else {
+            let path_slice: view str = rest[slash_idx..path_end]
+            path_slice.to_owned()
+        }
+    } else {
+        ""
+    }
+
+    let colon_idx = authority.len()
+    let auth_bytes: [u8] = authority
+    for i in 0..auth_bytes.len() {
+        if auth_bytes[i] == ':' {
+            colon_idx = i
+            break
+        }
+    }
+    let host_part: view str = authority[0..colon_idx]
+    let port: u16 = if colon_idx < authority.len() {
+        let port_str: view str = authority[colon_idx + 1..authority.len()]
+        if !is_ascii_digits(port_str) {
+            fail HttpWireError {
+                detail: "invalid port in endpoint '${endpoint}'",
+            }
+        }
+        let parsed = try { std.num.parse_u64(port_str)? } catch {
+            std.Malformed { .. } | std.Overflow => fail HttpWireError {
+                detail: "invalid port in endpoint '${endpoint}'",
+            },
+        }
+        if parsed == 0 || parsed > 65_535 {
+            fail HttpWireError {
+                detail: "port out of range (${parsed}) in endpoint '${endpoint}'",
+            }
+        }
+        parsed.to_u16()
+    } else {
+        80u16
+    }
+
+    let ip = parse_ipv4(host_part)?
+    ParsedEndpoint {
+        host_header: authority.to_owned(),
+        ip,
+        port,
+        base_path: move base_path,
+    }
+}
+
+priv fn find_header_end(buffer: [u8]) -> Option<u64> {
+    if buffer.len() < 4 {
+        return .None
+    }
+    let limit = buffer.len() - 3
+    for i in 0..limit {
+        if buffer[i] == 13u8
+            && buffer[i + 1] == 10u8
+            && buffer[i + 2] == 13u8
+            && buffer[i + 3] == 10u8
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_headers_block(
+    lines: [str],
+) -> (Map<str, str>, Option<u64>, bool) fails { HttpWireError } {
+    let headers: Map<str, str> = Map.new()
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.len()
+        let raw: [u8] = line
+        for j in 0..raw.len() {
+            if raw[j] == ':' {
+                colon = j
+                break
+            }
+        }
+        if colon == 0 || colon >= line.len() {
+            fail HttpWireError {
+                detail: "malformed HTTP header line '${line}'",
+            }
+        }
+        let key_view: view str = line[0..colon]
+        let val_view: view str = line[colon + 1..line.len()]
+        let key = key_view.trim()
+        let val = val_view.trim()
+        if key.is_empty() {
+            fail HttpWireError {
+                detail: "empty HTTP header field name in '${line}'",
+            }
+        }
+        let lower_key = ascii_lower(key)
+        if lower_key == "content-length" {
+            if !is_ascii_digits(val) {
+                fail HttpWireError {
+                    detail: "invalid HTTP Content-Length '${val}'",
+                }
+            }
+            let parsed = try { std.num.parse_u64(val)? } catch {
+                std.Malformed { .. } | std.Overflow => fail HttpWireError {
+                    detail: "invalid HTTP Content-Length '${val}'",
+                },
+            }
+            if content_length is .Some(existing) {
+                if existing != parsed {
+                    fail HttpWireError {
+                        detail: "conflicting HTTP Content-Length headers (${existing} vs ${parsed})",
+                    }
+                }
+            }
+            content_length = .Some(parsed)
+        } else if lower_key == "transfer-encoding" {
+            if ascii_lower(val).contains("chunked") {
+                is_chunked = true
+            }
+        }
+        headers.insert(move key, move val)
+    }
+    (move headers, content_length, is_chunked)
+}
+
+priv fn parse_hex_u64(slice: [u8]) -> u64 fails { HttpWireError } {
+    let acc: u64 = 0
+    let saw_digit = false
+    let index: u64 = 0
+    while index < slice.len() {
+        let byte = slice[index]
+        let digit: u64 = if byte >= '0' && byte <= '9' {
+            (byte - '0').to_u64()
+        } else if byte >= 'a' && byte <= 'f' {
+            (byte - 'a' + 10u8).to_u64()
+        } else if byte >= 'A' && byte <= 'F' {
+            (byte - 'A' + 10u8).to_u64()
+        } else {
+            break
+        }
+        saw_digit = true
+        if acc > (std.u64.MAX >> 4) {
+            fail HttpWireError { detail: "HTTP chunk length overflows u64" }
+        }
+        acc = (acc << 4) | digit
+        index += 1
+    }
+    if !saw_digit {
+        fail HttpWireError { detail: "missing hex digits in HTTP chunk length" }
+    }
+    while index < slice.len() && (slice[index] == ' ' || slice[index] == '\t') {
+        index += 1
+    }
+    if index < slice.len() {
+        if slice[index] != ';' {
+            fail HttpWireError { detail: "invalid character after HTTP chunk length" }
+        }
+        for ext_index in (index + 1)..slice.len() {
+            let ext_byte = slice[ext_index]
+            if (ext_byte < 0x20u8 && ext_byte != '\t') || ext_byte == 0x7fu8 {
+                fail HttpWireError { detail: "invalid control byte in HTTP chunk extension" }
+            }
+        }
+    }
+    acc
+}
+
+priv fn validate_chunk_trailers(raw_trailers: [u8]) fails { HttpWireError } {
+    let trailer_text = try { std.text.from_utf8_slice(raw_trailers)? } catch {
+        std.Malformed { .. } => fail HttpWireError {
+            detail: "non-UTF-8 HTTP chunk trailer section",
+        },
+    }
+    for line in trailer_text.split("\r\n") {
+        if line.is_empty() {
+            fail HttpWireError { detail: "unexpected empty line inside HTTP chunk trailers" }
+        }
+        let colon = line.len()
+        let raw: [u8] = line
+        for i in 0..raw.len() {
+            if raw[i] == ':' {
+                colon = i
+                break
+            }
+        }
+        if colon == 0 || colon >= line.len() {
+            fail HttpWireError {
+                detail: "malformed HTTP chunk trailer line '${line}'",
+            }
+        }
+    }
+}
+
+priv fn decode_chunked_body(raw_body: [u8]) -> Vec<u8> fails { HttpWireError } {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    loop {
+        if pos >= raw_body.len() {
+            fail HttpWireError { detail: "truncated chunked HTTP response body" }
+        }
+        let line_end: Option<u64> = .None
+        if raw_body.len() - pos >= 2 {
+            let scan_limit = raw_body.len() - 1
+            for i in pos..scan_limit {
+                if raw_body[i] == 13u8 && raw_body[i + 1] == 10u8 {
+                    line_end = .Some(i)
+                    break
+                }
+            }
+        }
+        let .Some(crlf_pos) = line_end else {
+            fail HttpWireError { detail: "missing CRLF after HTTP chunk size" }
+        }
+        let chunk_len = parse_hex_u64(raw_body[pos..crlf_pos])?
+        let data_start = crlf_pos + 2
+        if chunk_len == 0 {
+            if raw_body.len() - data_start >= 2
+                && raw_body[data_start] == 13u8
+                && raw_body[data_start + 1] == 10u8
+            {
+                break
+            }
+            let .Some(trailer_rel_end) = find_header_end(raw_body[crlf_pos..raw_body.len()]) else {
+                fail HttpWireError {
+                    detail: "missing terminating CRLF after HTTP final chunk",
+                }
+            }
+            let trailer_end = crlf_pos + trailer_rel_end
+            if trailer_end < data_start {
+                fail HttpWireError {
+                    detail: "malformed HTTP final chunk trailer boundary",
+                }
+            }
+            validate_chunk_trailers(raw_body[data_start..trailer_end])?
+            break
+        }
+        if raw_body.len() - data_start < 2 || chunk_len > raw_body.len() - data_start - 2 {
+            fail HttpWireError { detail: "truncated HTTP chunk payload" }
+        }
+        let data_end = data_start + chunk_len
+        if raw_body[data_end] != 13u8 || raw_body[data_end + 1] != 10u8 {
+            fail HttpWireError { detail: "missing trailing CRLF after HTTP chunk payload" }
+        }
+        out.push_bytes(raw_body[data_start..data_end])
+        pos = data_end + 2
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn serialize_http_request(
+    method: str,
+    request_target: str,
+    host_header: str,
+    headers: Map<str, str>,
+    body: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${method} ${request_target} HTTP/1.1\r\n")
+    out.push_str("Host: ${host_header}\r\n")
+    out.push_str("Connection: close\r\n")
+    if !body.is_empty() || method == "PUT" || method == "POST" {
+        out.push_str("Content-Length: ${body.len()}\r\n")
+    }
+    let keys_view = headers.keys_view()
+    let indices: Vec<u64> = Vec.with_capacity(keys_view.len())
+    for i in 0..keys_view.len() {
+        indices.push(i)
+    }
+    indices.sort_by { a, b => std.text.cmp(keys_view[a], keys_view[b]) }
+    for idx in indices {
+        let key = keys_view[idx]
+        let lower_key = ascii_lower(key)
+        if lower_key == "host" || lower_key == "connection" || lower_key == "content-length" {
+            continue
+        }
+        if headers.get_view(key) is .Some(val) {
+            out.push_str("${key}: ${val}\r\n")
+        }
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_http_response(method: str, raw: [u8]) -> HttpResponse fails { HttpWireError } {
+    let .Some(header_end) = find_header_end(raw) else {
+        fail HttpWireError { detail: "incomplete HTTP response headers" }
+    }
+    let header_text = try { std.text.from_utf8_slice(raw[0..header_end])? } catch {
+        std.Malformed { .. } => fail HttpWireError {
+            detail: "non-UTF-8 HTTP response headers",
+        },
+    }
+    let lines = header_text.split("\r\n")
+    if lines.is_empty() {
+        fail HttpWireError { detail: "empty HTTP response" }
+    }
+    let status_parts = lines[0].trim().split(" ")
+    if status_parts.len() < 2 || !status_parts[0].starts_with("HTTP/1.") {
+        fail HttpWireError {
+            detail: "malformed HTTP status line '${lines[0]}'",
+        }
+    }
+    if !is_ascii_digits(status_parts[1]) {
+        fail HttpWireError {
+            detail: "invalid HTTP status code '${status_parts[1]}'",
+        }
+    }
+    let status_u64 = try { std.num.parse_u64(status_parts[1])? } catch {
+        std.Malformed { .. } | std.Overflow => fail HttpWireError {
+            detail: "invalid HTTP status code '${status_parts[1]}'",
+        },
+    }
+    if status_u64 < 100 || status_u64 > 999 {
+        fail HttpWireError {
+            detail: "HTTP status code out of range: ${status_u64}",
+        }
+    }
+    let (headers, content_length, is_chunked) = parse_headers_block(lines.view_of())?
+    let body_start = header_end + 4
+    let body: Vec<u8> = if method == "HEAD" {
+        []
+    } else if is_chunked {
+        decode_chunked_body(raw[body_start..raw.len()])?
+    } else {
+        let available = raw.len() - body_start
+        let body_end = match content_length {
+            .Some(expected_len) => {
+                if expected_len > available {
+                    fail HttpWireError {
+                        detail: "truncated HTTP response body (expected ${expected_len} bytes, got ${available})",
+                    }
+                }
+                body_start + expected_len
+            },
+            .None => raw.len(),
+        }
+        let extracted: Vec<u8> = Vec.with_capacity(body_end - body_start)
+        for i in body_start..body_end {
+            extracted.push(raw[i])
+        }
+        move extracted
+    }
+    HttpResponse {
+        status: status_u64.to_u16(),
+        headers: move headers,
+        body: move body,
+    }
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    match try { std.sys.Net.close(move fd)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+priv fn send_http_request(
+    method: str,
+    endpoint: ParsedEndpoint,
+    request_target: str,
+    headers: Map<str, str>,
+    body: [u8],
+) -> HttpResponse needs { std.sys.Net } fails { HttpWireError } {
+    let addr = std.sys.SocketAddr.V4 { ip: endpoint.ip, port: endpoint.port }
+    let fd = try { std.sys.Net.connect(addr, .None)? } catch {
+        std.sys.IoError { path: err_path, .. } => fail HttpWireError {
+            detail: "failed to connect to storage endpoint '${endpoint.host_header}' (${err_path})",
+        },
+    }
+    defer close_fd_quiet(move fd)
+
+    let wire = serialize_http_request(method, request_target, endpoint.host_header, headers, body)
+    try { std.sys.Net.send(fd, wire.view_of())? } catch {
+        std.sys.IoError { .. } => fail HttpWireError {
+            detail: "failed to write HTTP ${method} request to '${endpoint.host_header}'",
+        },
+    }
+    match try { std.sys.Net.shutdown_write(fd)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+
+    let response_buffer = std.bytes.Bytes.new()
+    loop {
+        let read_count = try { std.sys.Net.recv_upto(fd, mut response_buffer, 65_536)? } catch {
+            std.sys.IoError { .. } => fail HttpWireError {
+                detail: "failed to read HTTP ${method} response from '${endpoint.host_header}'",
+            },
+        }
+        if read_count == 0 {
+            break
+        }
+    }
+    parse_http_response(method, response_buffer.view_of())?
+}
+
+priv fn response_error_excerpt(body: [u8]) -> str {
+    if body.is_empty() {
+        return ""
+    }
+    let slice_len = if body.len() > 256 { 256 } else { body.len() }
+    match try { std.text.from_utf8_slice(body[0..slice_len])? } {
+        .Ok(text) => {
+            let trimmed = text.trim()
+            if trimmed.is_empty() {
+                ""
+            } else {
+                ": ${trimmed}"
+            }
+        },
+        .Err(_) => "",
+    }
+}

@@ -1,0 +1,174 @@
+/// Hermetic tests for `pkg/temporal.env` (`temporal.env.System`).
+///
+/// Exercises `temporal.env.System` against `std.sys.Env.Test` and `std.sys.MemFs()` for
+/// both success paths (TOML files, `TEMPORAL_*` overrides, mTLS `.Path` certificate reads,
+/// and `temporal.Client` env constructors) and failure paths (missing required files,
+/// non-NotFound directory `IoError`, and non-UTF-8 `TEMPORAL_GRPC_META_*` values).
+namespace temporal.env
+
+priv fn write_mem_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_result = try std.path.parent(path)
+    if parent_result is .Ok(parent) {
+        if !parent.is_empty() && parent != "/" && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn expect_io_error<T>(
+    result: Result<T, temporal.EnvConfigError>,
+    expected_path: str,
+) fails { temporal.EnvConfigError } {
+    match result {
+        .Err(temporal.EnvConfigError.IoError { path, detail }) => {
+            assert path == expected_path
+            assert !detail.is_empty()
+        },
+        .Err(other) => fail other.clone(),
+        .Ok(_) => assert false,
+    }
+}
+
+test "temporal.env.System loads TOML, TEMPORAL_* overrides, mTLS .Path certs, and Client.*_from_env hermetically" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide { std.sys.Env.Test, std.sys.MemFs(), System, temporal.SecretResolver.None, temporal.Core.Memory(control) } {
+        // Missing default XDG file yields empty config (NotFound -> .None)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        let empty = temporal.load_client_config()?
+        assert empty.profiles.is_empty()
+
+        // Write default TOML config + mTLS cert/key/CA files into MemFs
+        write_mem_file("/pki/ca.pem", "HOST-CA-PEM")?
+        write_mem_file("/pki/client.pem", "HOST-CERT-PEM")?
+        write_mem_file("/pki/client.key", "HOST-KEY-PEM")?
+        write_mem_file(
+            "/xdg/temporalio/temporal.toml",
+            """
+            [profile.prod]
+            address = "file.temporal.local:7233"
+            namespace = "file-prod-ns"
+            api_key = "file-key"
+
+            [profile.prod.tls]
+            server_ca_cert_path = "/pki/ca.pem"
+            client_cert_path = "/pki/client.pem"
+            client_key_path = "/pki/client.key"
+            server_name = "prod.tmprl.cloud"
+
+            [profile.prod.grpc_meta]
+            Keep_Header = "keep-val"
+            Drop_Header = "bye-val"
+            """,
+        )?
+
+        std.sys.Env.Test.set("TEMPORAL_PROFILE", "prod")
+        std.sys.Env.Test.set("TEMPORAL_ADDRESS", "env.temporal.local:7233")
+        std.sys.Env.Test.set("TEMPORAL_GRPC_META_DROP_HEADER", "")
+        std.sys.Env.Test.set("TEMPORAL_GRPC_META_ADDED_HEADER", "env-val")
+        std.sys.Env.Test.set("TEMPORAL_GRPC_META_TRACE_BIN", "bin-bytes")
+
+        let config = temporal.load_client_config_from_env()?
+        assert config.target_url == "env.temporal.local:7233"
+        assert config.namespace_name == "file-prod-ns"
+        assert config.api_key == "file-key"
+        assert config.headers.get_cloned("keep-header") == .Some("keep-val")
+        assert config.headers.get_cloned("drop-header") == .None
+        assert config.headers.get_cloned("added-header") == .Some("env-val")
+        assert config.binary_headers.get_cloned("trace-bin") == .Some(std.bytes.of_str("bin-bytes"))
+        assert config.tls == .Some(temporal.TlsConfig {
+            server_root_ca_cert: std.bytes.of_str("HOST-CA-PEM"),
+            domain: "prod.tmprl.cloud",
+            client_cert: std.bytes.of_str("HOST-CERT-PEM"),
+            client_private_key: std.bytes.of_str("HOST-KEY-PEM"),
+        })
+
+        // Exercise Client.init_from_env and Client.connect_from_env through System
+        let lazy_client = temporal.Client.init_from_env()?
+        assert !lazy_client.is_connected()
+        assert lazy_client.target_url() == "env.temporal.local:7233"
+        assert lazy_client.namespace_name() == "file-prod-ns"
+        temporal.Client.close(move lazy_client)?
+
+        let eager_client = temporal.Client.connect_from_env()?
+        assert eager_client.is_connected()
+        assert eager_client.target_url() == "env.temporal.local:7233"
+        temporal.Client.close(move eager_client)?
+
+        // Exercise var_bytes path with inline PEM data
+        std.sys.Env.Test.set("TEMPORAL_TLS_CLIENT_CERT_DATA", "INLINE-CERT-DATA")
+        std.sys.Env.Test.set("TEMPORAL_TLS_CLIENT_KEY_DATA", "INLINE-KEY-DATA")
+        let inline_config = temporal.load_client_config_from_env(
+            temporal.LoadClientConfigProfileOptions { disable_file: true },
+        )?
+        assert inline_config.tls == .Some(temporal.TlsConfig {
+            server_root_ca_cert: [],
+            domain: "",
+            client_cert: std.bytes.of_str("INLINE-CERT-DATA"),
+            client_private_key: std.bytes.of_str("INLINE-KEY-DATA"),
+        })
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+test "temporal.env.System surfaces IoError for missing required files and non-NotFound directory paths" {
+    provide { std.sys.Env.Test, std.sys.MemFs(), System, temporal.SecretResolver.None } {
+        // 1. Missing explicit config_source path -> EnvConfigError.IoError
+        expect_io_error(
+            try temporal.load_client_config(temporal.LoadClientConfigOptions {
+                config_source: .Some(.Path("/missing/explicit.toml")),
+            }),
+            "/missing/explicit.toml",
+        )?
+
+        // 2. Missing TEMPORAL_CONFIG_FILE -> EnvConfigError.IoError
+        std.sys.Env.Test.set("TEMPORAL_CONFIG_FILE", "/missing/env-config.toml")
+        expect_io_error(try temporal.load_client_config(), "/missing/env-config.toml")?
+        std.sys.Env.Test.unset("TEMPORAL_CONFIG_FILE")
+
+        // 3. Missing mTLS cert path -> EnvConfigError.IoError
+        let profile_missing_cert = temporal.EnvClientConfigProfile {
+            tls: .Some(temporal.EnvClientConfigTls {
+                server_ca_cert: .Some(.Path("/pki/missing-ca.pem")),
+            }),
+            grpc_meta: Map.new(),
+            ext: Map.new(),
+        }
+        try {
+            let _ = temporal.EnvClientConfigProfile.to_client_config(profile_missing_cert)?
+            assert false
+        } catch {
+            temporal.EnvConfigError.IoError { path, detail } => {
+                assert path == "/pki/missing-ca.pem"
+                assert !detail.is_empty()
+            },
+            _ => ?,
+        }
+
+        // 4. Non-NotFound directory at default config path MUST fail with IoError (not .None)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg-dir")
+        std.sys.Fs.make_dir_all("/xdg-dir/temporalio/temporal.toml")?
+        expect_io_error(
+            try temporal.load_client_config(),
+            "/xdg-dir/temporalio/temporal.toml",
+        )?
+
+        // 5. Invalid UTF-8 in TEMPORAL_GRPC_META_* surfaces InvalidConfig via vars_bytes()
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.set_bytes("TEMPORAL_GRPC_META_BAD_UTF8", [0xFFu8, 0xFEu8])?
+        try {
+            let _ = temporal.load_client_config_profile(
+                temporal.LoadClientConfigProfileOptions { disable_file: true },
+            )?
+            assert false
+        } catch {
+            temporal.EnvConfigError.InvalidConfig { detail } => {
+                assert detail.contains("TEMPORAL_GRPC_META_BAD_UTF8")
+            },
+            _ => ?,
+        }
+    }
+}

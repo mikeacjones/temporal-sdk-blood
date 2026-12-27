@@ -1,0 +1,195 @@
+/// Google Cloud Storage (GCS) HTTP REST `temporal.ExternalStorageDriver` layer
+/// with OAuth2 Bearer authentication over `std.sys.Net`.
+namespace temporal.storage
+
+/// Default GCS external storage driver name written into Temporal history references.
+pub const DEFAULT_GCS_DRIVER_NAME: str = "gcp.gcsdriver"
+
+/// Configuration for [[ExternalStorageDriver.Gcs]].
+///
+/// Endpoints must use plaintext `http://` because Blood `std.sys.Net` does not
+/// provide native TLS; connect to TLS-only GCS endpoints via an external TLS
+/// proxy or sidecar.
+@derive(Eq, Show)
+pub struct GcsConfig {
+    pub endpoint: str
+    pub bucket: str
+    pub bearer_token: str
+    pub driver_name: str = DEFAULT_GCS_DRIVER_NAME
+    pub max_payload_size: u64 = temporal.DEFAULT_EXTERNAL_STORAGE_MAX_PAYLOAD_BYTES
+}
+
+priv fn gcs_auth_headers(bearer_token: str, content_type: Option<str>) -> Map<str, str> {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "Bearer ${bearer_token}")
+    if content_type is .Some(media_type) {
+        headers.insert("Content-Type", media_type.clone())
+    }
+    move headers
+}
+
+priv fn gcs_object_metadata_path(endpoint: ParsedEndpoint, bucket: str, key: str) -> str {
+    let encoded_bucket = uri_encode(bucket, true)
+    let encoded_key = uri_encode(key, true)
+    "${endpoint.base_path}/storage/v1/b/${encoded_bucket}/o/${encoded_key}"
+}
+
+priv fn gcs_object_upload_path(endpoint: ParsedEndpoint, bucket: str, key: str) -> str {
+    let encoded_bucket = uri_encode(bucket, true)
+    let encoded_key = uri_encode(key, true)
+    "${endpoint.base_path}/upload/storage/v1/b/${encoded_bucket}/o?uploadType=media&name=${encoded_key}"
+}
+
+priv fn gcs_object_download_path(endpoint: ParsedEndpoint, bucket: str, key: str) -> str {
+    let encoded_bucket = uri_encode(bucket, true)
+    let encoded_key = uri_encode(key, true)
+    "${endpoint.base_path}/storage/v1/b/${encoded_bucket}/o/${encoded_key}?alt=media"
+}
+
+priv fn gcs_store_payloads(
+    config: GcsConfig,
+    context: temporal.SerializationContext,
+    move payloads: Vec<temporal.Payload>,
+) -> Vec<temporal.ExternalStorageClaim>
+    needs { std.sys.Net }
+    fails { temporal.ExternalStorageError }
+{
+    let endpoint = try { parse_http_endpoint(config.endpoint)? } catch {
+        HttpWireError { detail } => fail temporal.ExternalStorageError.StoreFailed {
+            driver: config.driver_name.clone(),
+            detail: move detail,
+        },
+    }
+    let (objects, claims) = prepare_batch(
+        config.bucket,
+        config.max_payload_size,
+        context,
+        move payloads,
+    )?
+
+    let seen: Set<str> = Set.new()
+    for object in move objects {
+        let dedup_token = "${object.bucket.len()}:${object.bucket}:${object.key}"
+        if !seen.insert(move dedup_token) {
+            continue
+        }
+
+        let head_path = gcs_object_metadata_path(endpoint, object.bucket, object.key)
+        let head_headers = gcs_auth_headers(config.bearer_token, .None)
+        let head_response = try {
+            send_http_request("HEAD", endpoint, head_path, head_headers, [])?
+        } catch {
+            HttpWireError { detail } => fail temporal.ExternalStorageError.StoreFailed {
+                driver: config.driver_name.clone(),
+                detail: "GCS HEAD failed for bucket '${object.bucket}', key '${object.key}': ${detail}",
+            },
+        }
+        if head_response.status >= 200u16 && head_response.status < 300u16 {
+            continue
+        }
+        if head_response.status != 404u16 && head_response.status != 405u16 {
+            let excerpt = response_error_excerpt(head_response.body.view_of())
+            fail temporal.ExternalStorageError.StoreFailed {
+                driver: config.driver_name.clone(),
+                detail: "GCS HEAD failed for bucket '${object.bucket}', key '${object.key}' with HTTP ${head_response.status}${excerpt}",
+            }
+        }
+
+        let upload_path = gcs_object_upload_path(endpoint, object.bucket, object.key)
+        let upload_headers = gcs_auth_headers(config.bearer_token, .Some("application/octet-stream"))
+        let upload_response = try {
+            send_http_request(
+                "POST",
+                endpoint,
+                upload_path,
+                upload_headers,
+                object.data.view_of(),
+            )?
+        } catch {
+            HttpWireError { detail } => fail temporal.ExternalStorageError.StoreFailed {
+                driver: config.driver_name.clone(),
+                detail: "GCS upload failed for bucket '${object.bucket}', key '${object.key}': ${detail}",
+            },
+        }
+        if upload_response.status < 200u16 || upload_response.status >= 300u16 {
+            let excerpt = response_error_excerpt(upload_response.body.view_of())
+            fail temporal.ExternalStorageError.StoreFailed {
+                driver: config.driver_name.clone(),
+                detail: "GCS upload failed for bucket '${object.bucket}', key '${object.key}' with HTTP ${upload_response.status}${excerpt}",
+            }
+        }
+    }
+    move claims
+}
+
+priv fn gcs_retrieve_payloads(
+    config: GcsConfig,
+    claims: Vec<temporal.ExternalStorageClaim>,
+) -> Vec<temporal.Payload>
+    needs { std.sys.Net }
+    fails { temporal.ExternalStorageError }
+{
+    let endpoint = try { parse_http_endpoint(config.endpoint)? } catch {
+        HttpWireError { detail } => fail temporal.ExternalStorageError.RetrieveFailed {
+            driver: config.driver_name.clone(),
+            detail: move detail,
+        },
+    }
+
+    let validated: Vec<ValidatedClaim> = Vec.with_capacity(claims.len())
+    for claim in claims {
+        validated.push(validate_claim("GcsStorageDriver", claim)?)
+    }
+
+    let out: Vec<temporal.Payload> = Vec.with_capacity(validated.len())
+    for claim in move validated {
+        let download_path = gcs_object_download_path(endpoint, claim.bucket, claim.key)
+        let headers = gcs_auth_headers(config.bearer_token, .None)
+        let get_response = try {
+            send_http_request("GET", endpoint, download_path, headers, [])?
+        } catch {
+            HttpWireError { detail } => fail temporal.ExternalStorageError.RetrieveFailed {
+                driver: config.driver_name.clone(),
+                detail: "GCS GET failed for bucket '${claim.bucket}', key '${claim.key}': ${detail}",
+            },
+        }
+        if get_response.status < 200u16 || get_response.status >= 300u16 {
+            let excerpt = response_error_excerpt(get_response.body.view_of())
+            fail temporal.ExternalStorageError.RetrieveFailed {
+                driver: config.driver_name.clone(),
+                detail: "GCS GET failed for bucket '${claim.bucket}', key '${claim.key}' with HTTP ${get_response.status}${excerpt}",
+            }
+        }
+        let decoded = verify_and_decode_payload(
+            config.driver_name,
+            claim,
+            get_response.body.view_of(),
+        )?
+        out.push(move decoded)
+    }
+    move out
+}
+
+/// Google Cloud Storage (GCS) HTTP REST [[temporal.ExternalStorageDriver]] layer
+/// authenticating with `Authorization: Bearer <token>` over `std.sys.Net`.
+pub layer ExternalStorageDriver.Gcs(config: GcsConfig): temporal.ExternalStorageDriver
+    needs { std.sys.Net }
+{
+    fn driver_name() -> str {
+        config.driver_name.clone()
+    }
+
+    fn store(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.ExternalStorageClaim> fails { temporal.ExternalStorageError } {
+        gcs_store_payloads(config, context, move payloads)?
+    }
+
+    fn retrieve(
+        _context: temporal.SerializationContext,
+        claims: Vec<temporal.ExternalStorageClaim>,
+    ) -> Vec<temporal.Payload> fails { temporal.ExternalStorageError } {
+        gcs_retrieve_payloads(config, claims)?
+    }
+}

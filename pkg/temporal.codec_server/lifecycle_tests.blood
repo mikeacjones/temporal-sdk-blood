@@ -1,0 +1,271 @@
+/// Tests for scoped [[with_server]] lifecycle: disabled mode, ephemeral bind,
+/// HTTP round-trip preserving caller-provided `PayloadCodec`, callback failure
+/// cleanup, bind failure, and listener release on exit.
+namespace temporal.codec_server
+
+priv fn dx3_parse_port_from_url(url: str) -> u16 {
+    let bytes = std.bytes.of_str(url)
+    let last_colon: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 58u8 {
+            last_colon = i
+        }
+    }
+    let acc: u64 = 0
+    let idx = last_colon + 1
+    while idx < bytes.len() {
+        let b = bytes[idx]
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        acc = acc * 10 + (b - 48u8).to_u64()
+        idx += 1
+    }
+    acc.to_u16()
+}
+
+priv layer Dx3TagCodec: temporal.PayloadCodec {
+    fn encode(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for p in payloads {
+            let metadata = p.metadata.clone()
+            metadata.insert("dx3-codec", std.bytes.of_str("caller-preserved"))
+            out.push(temporal.Payload {
+                metadata: move metadata,
+                data: p.data.clone(),
+            })
+        }
+        move out
+    }
+
+    fn decode(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        move payloads
+    }
+}
+
+test "DX3 with_server disabled mode invokes callback without binding" {
+    provide {
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+        temporal.PayloadCodec.Identity,
+    } {
+        let value = with_server(.None, temporal.CodecServerConfig {}) { endpoint =>
+            assert endpoint.is_none()
+            42u64
+        }?
+        assert value == 42u64
+    }
+}
+
+test "DX3 with_server ephemeral endpoint serves HTTP round-trip and preserves caller codec" {
+    provide {
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+        Dx3TagCodec,
+    } {
+        let captured_port: u16 = 0u16
+        with_server(.Some(0u16), temporal.CodecServerConfig {}) { endpoint =>
+            let .Some(url) = endpoint else {
+                assert false
+                return
+            }
+            assert url.starts_with("http://127.0.0.1:")
+            captured_port = dx3_parse_port_from_url(url)
+            assert captured_port > 0u16
+
+            let context = temporal.SerializationContext.Workflow {
+                namespace_name: "default",
+                workflow_id: "wf-dx3",
+                workflow_type: "Dx3Wf",
+            }
+            let payload = temporal.Payload.from_json("dx3-secret")
+            provide {
+                RemoteCodecTransport.Http,
+                temporal.PayloadCodec.Remote(temporal.RemoteCodecConfig {
+                    endpoint: url.clone(),
+                    auth: "",
+                }),
+            } {
+                let encoded = temporal.PayloadCodec.encode(context, [payload.clone()])?
+                assert encoded.len() == 1
+                assert encoded[0].metadata.lookup("dx3-codec") == .Some(std.bytes.of_str("caller-preserved"))
+
+                let decoded = temporal.PayloadCodec.decode(context, move encoded)?
+                assert decoded.len() == 1
+                assert decoded[0].data == payload.data
+            }
+        }?
+
+        // Listener must be closed immediately once with_server returns: rebinding succeeds.
+        let rebound = CodecServer.bind("127.0.0.1", captured_port, temporal.CodecServerConfig {})?
+        CodecServer.close(move rebound)
+    }
+}
+
+test "DX3 with_server shuts down and releases listener when callback fails" {
+    provide {
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+        temporal.PayloadCodec.Identity,
+    } {
+        let captured_port: u16 = 0u16
+        let failed = try {
+            with_server(.Some(0u16), temporal.CodecServerConfig {}) { endpoint =>
+                let .Some(url) = endpoint else {
+                    assert false
+                    return
+                }
+                captured_port = dx3_parse_port_from_url(url)
+                fail temporal.PayloadError.CodecError {
+                    codec: "dx3-test",
+                    detail: "callback boom",
+                }
+            }?
+            false
+        } catch {
+            temporal.PayloadError.CodecError { detail, .. } => detail == "callback boom",
+            _ => ?,
+        }
+        assert failed
+        assert captured_port > 0u16
+
+        let rebound = CodecServer.bind("127.0.0.1", captured_port, temporal.CodecServerConfig {})?
+        CodecServer.close(move rebound)
+    }
+}
+
+test "DX3 with_server propagates bind failure without invoking callback" {
+    provide {
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+        temporal.PayloadCodec.Identity,
+    } {
+        let occupied = CodecServer.bind("127.0.0.1", 0u16, temporal.CodecServerConfig {})?
+        defer CodecServer.close(move occupied)
+        let busy_port = occupied.local_port()
+
+        let called = false
+        let failed = try {
+            with_server(.Some(busy_port), temporal.CodecServerConfig {}) { _endpoint =>
+                called = true
+            }?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        assert !called
+    }
+}
+
+priv layer NotifyAcceptNet(accepted_tx: std.sync.Sink<()>): std.sys.Net needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.socket(family, kind)?
+    }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.listen(addr, options)?
+    }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let conn = std.sys.Net.accept(listener)?
+        let _ = accepted_tx.send(())
+        move conn
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let conn = std.sys.Net.accept_nonblocking(listener)?
+        let _ = accepted_tx.send(())
+        move conn
+    }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.connect(addr, timeout)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sys.Net.connect_start(addr)?
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.connect_finish(fd)?
+    }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        std.sys.Net.set_nonblocking(fd, on)?
+    }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        std.sys.Net.local_port(fd)?
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Net.send(fd, bytes)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
+        std.sys.Net.try_sendfile_os(fd, file, offset, len)?
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        std.sys.Net.native_fd(fd)
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.readable(fd)?
+    }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.shutdown_write(fd)?
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        std.sys.Net.bind(fd, addr)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+    }
+}
+
+test "DX3 with_server shuts down cleanly with an idle open TCP connection" {
+    let accepted_rx = std.sync.Channel.new<()>(1)
+    let accepted_tx = accepted_rx.sink()
+    defer std.sync.Channel.release(move accepted_rx)
+    defer std.sync.Sink.release(move accepted_tx)
+
+    provide {
+        std.sys.Net.Live,
+        NotifyAcceptNet(accepted_tx),
+        std.tasks.PoolTasks,
+        temporal.PayloadCodec.Identity,
+    } {
+        let captured_port: u16 = 0u16
+        with_server(.Some(0u16), temporal.CodecServerConfig {}) { endpoint =>
+            let .Some(url) = endpoint else {
+                assert false
+                return
+            }
+            captured_port = dx3_parse_port_from_url(url)
+            let addr = std.sys.SocketAddr.V4 {
+                ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+                port: captured_port,
+            }
+            // Open a TCP connection and send NO bytes; keep it open across shutdown.
+            let idle_conn = std.sys.Net.connect(addr, .None)?
+            defer close_fd_quiet(move idle_conn)
+            // Deterministically wait until the server task accepted the idle connection.
+            let _ = accepted_rx.recv()?
+        }?
+
+        let rebound = CodecServer.bind("127.0.0.1", captured_port, temporal.CodecServerConfig {})?
+        CodecServer.close(move rebound)
+    }
+}

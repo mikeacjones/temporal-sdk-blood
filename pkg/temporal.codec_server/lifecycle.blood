@@ -1,0 +1,135 @@
+/// Scoped structured-concurrency lifecycle helper (`with_server`) for running a
+/// linear [[CodecServer]] around a caller callback while keeping host capabilities
+/// inside `temporal.codec_server`.
+namespace temporal.codec_server
+
+priv fn close_codec_server_channel(move channel: std.sync.Channel<CodecServer>)
+    needs { std.sys.Net }
+{
+    std.sync.Channel.close_drain(move channel) { move server =>
+        CodecServer.close(move server)
+    }
+}
+
+priv fn open_optional_server(
+    port: Option<u16>,
+    config: temporal.CodecServerConfig,
+) -> (
+    Option<std.sync.Channel<CodecServer>>,
+    Option<std.sync.Channel<()>>,
+    Option<std.sync.Sink<()>>,
+    Option<str>,
+)
+    needs { std.sys.Net }
+    fails { temporal.PayloadError, std.sys.IoError }
+{
+    let .Some(bind_port) = port else {
+        return (.None, .None, .None, .None)
+    }
+    let server = CodecServer.bind("127.0.0.1", bind_port, config)?
+    let endpoint = server.endpoint_url()
+    let server_channel = std.sync.Channel.new<CodecServer>(1)
+    match server_channel.send(move server) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            CodecServer.close(move item)
+            close_codec_server_channel(move server_channel)
+            fail temporal.PayloadError.CodecError {
+                codec: "codec_server",
+                detail: "failed to transfer CodecServer ownership into server task",
+            }
+        },
+    }
+    let shutdown_rx = std.sync.Channel.new<()>(1)
+    let shutdown_tx = shutdown_rx.sink()
+    (
+        .Some(move server_channel),
+        .Some(move shutdown_rx),
+        .Some(move shutdown_tx),
+        .Some(move endpoint),
+    )
+}
+
+priv fn close_optional_server_handles(
+    move server_channel: Option<std.sync.Channel<CodecServer>>,
+    move shutdown_rx: Option<std.sync.Channel<()>>,
+    move shutdown_tx: Option<std.sync.Sink<()>>,
+) needs { std.sys.Net } {
+    if move server_channel is .Some(channel) {
+        close_codec_server_channel(move channel)
+    }
+    if move shutdown_rx is .Some(channel) {
+        std.sync.Channel.release(move channel)
+    }
+    if move shutdown_tx is .Some(sink) {
+        std.sync.Sink.release(move sink)
+    }
+}
+
+priv fn close_optional_shutdown_sink(shutdown_tx: view Option<std.sync.Sink<()>>) {
+    if shutdown_tx is .Some(sink) {
+        std.sync.Sink.close(sink)
+    }
+}
+
+priv fn join_optional_server_task(
+    move task: Option<std.tasks.Task<(), std.tasks.NoError>>,
+) needs { std.tasks.Tasks } {
+    if move task is .Some(server_task) {
+        server_task.join_ok()
+    }
+}
+
+priv fn serve_optional_server(
+    server_channel: view Option<std.sync.Channel<CodecServer>>,
+    shutdown_rx: view Option<std.sync.Channel<()>>,
+) needs { std.sys.Net, std.tasks.Tasks, temporal.PayloadCodec } {
+    if server_channel is .Some(channel) {
+        if shutdown_rx is .Some(shut_channel) {
+            if try { channel.recv()? } is .Ok(owned_server) {
+                defer CodecServer.close(move owned_server)
+                owned_server.serve_until_shutdown(shut_channel)
+            }
+        }
+    }
+}
+
+/// Bind a loopback [[CodecServer]] for the dynamic extent of `body` when `port` is
+/// `.Some(...)`, or invoke `body(.None)` without allocating channels, binding a
+/// socket, or forking a background task when `port` is `.None`.
+///
+/// The server runs on a forked task under the caller-provided `PayloadCodec` while
+/// `body` runs on the calling task. Whether `body` returns normally or fails, the
+/// shutdown sink is closed, the server task is joined, and all channel and listener
+/// ownership is released exactly once.
+@inline
+pub fn with_server<R: ?Discard>(
+    port: Option<u16>,
+    config: temporal.CodecServerConfig,
+    body: (Option<str>) -> R fails E,
+) -> R
+    needs { std.sys.Net, std.tasks.Tasks, temporal.PayloadCodec }
+    fails { temporal.PayloadError, std.sys.IoError, E }
+{
+    let (server_channel_opt, shutdown_rx_opt, shutdown_tx_opt, endpoint) =
+        open_optional_server(port, config)?
+    defer close_optional_server_handles(
+        move server_channel_opt,
+        move shutdown_rx_opt,
+        move shutdown_tx_opt,
+    )
+
+    scope {
+        let server_task_opt: Option<std.tasks.Task<(), std.tasks.NoError>> =
+            if endpoint.is_some() {
+                .Some(fork {
+                    serve_optional_server(server_channel_opt, shutdown_rx_opt)
+                })
+            } else {
+                .None
+            }
+        defer join_optional_server_task(move server_task_opt)
+        defer close_optional_shutdown_sink(shutdown_tx_opt)
+        body(endpoint)?
+    }
+}

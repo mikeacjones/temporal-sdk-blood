@@ -1,0 +1,166 @@
+/// Live HTTP/1.1 Temporal Codec Server (`linear struct CodecServer`) listening on
+/// `std.sys.Net` TCP and dispatching to `temporal.CodecServerHandler` with graceful
+/// shutdown (`caps: [.Net, .Scheduler]`, zero external dependencies).
+namespace temporal.codec_server
+
+/// Linear handle to a bound HTTP/1.1 Temporal Codec Server listening on TCP.
+///
+/// Must be consumed via [[CodecServer.close]].
+pub linear struct CodecServer {
+    priv listener: std.os.Fd
+    priv bind_host: str
+    priv bound_port: u16
+    priv handler: temporal.CodecServerHandler
+}
+
+/// Bind a new [[CodecServer]] on `host:port` (`port == 0` picks an ephemeral OS port).
+pub fn CodecServer.bind(
+    host: str = "127.0.0.1",
+    port: u16 = 0u16,
+    config: temporal.CodecServerConfig = temporal.CodecServerConfig {},
+) -> CodecServer needs { std.sys.Net } fails { temporal.PayloadError, std.sys.IoError } {
+    let ip = parse_ipv4(host)?
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let actual_port = match try { std.sys.Net.local_port(listener)? } {
+        .Ok(p) => p,
+        .Err(err) => {
+            close_fd_quiet(move listener)
+            fail move err
+        },
+    }
+    if try { std.sys.Net.set_nonblocking(listener, true)? } is .Err(err) {
+        close_fd_quiet(move listener)
+        fail move err
+    }
+    CodecServer {
+        listener: move listener,
+        bind_host: host.clone(),
+        bound_port: actual_port,
+        handler: temporal.CodecServerHandler.new(config),
+    }
+}
+
+/// Return the bound TCP port (useful when binding on port `0`).
+pub fn CodecServer.local_port(server: CodecServer) -> u16 {
+    server.bound_port
+}
+
+/// Return the HTTP base URL (`"http://<host>:<port>"`) for this [[CodecServer]].
+pub fn CodecServer.endpoint_url(server: CodecServer) -> str {
+    "http://${server.bind_host}:${server.bound_port}"
+}
+
+priv fn wait_for_readable_or_shutdown(
+    conn: view std.os.Fd,
+    shutdown_rx: view std.sync.Channel<()>,
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    // Bound idle/EOF waits (FIONREAD reports 0 for both idle open sockets and
+    // peer-closed TCP probes) so a silent connection can neither hang shutdown
+    // nor starve subsequent requests on the single-threaded accept loop.
+    let idle_polls: u64 = 0
+    loop {
+        if shutdown_rx.is_closed() || std.tasks.scope_cancelled() {
+            return false
+        }
+        if shutdown_rx.try_recv() is .Ok(()) {
+            return false
+        }
+        match try { std.sys.Net.readable(conn)? } {
+            .Ok(available) => {
+                if available > 0 {
+                    return true
+                }
+            },
+            .Err(_) => return false,
+        }
+        idle_polls += 1
+        if idle_polls >= 100 {
+            return false
+        }
+        match try { std.tasks.sleep(temporal.duration_from_ms(2))? } {
+            .Ok(()) => {},
+            .Err(_) => return false,
+        }
+    }
+}
+
+priv fn handle_connection(
+    handler: temporal.CodecServerHandler,
+    move conn: std.os.Fd,
+    shutdown_rx: view std.sync.Channel<()>,
+) needs { std.sys.Net, std.tasks.Tasks, temporal.PayloadCodec } {
+    defer close_fd_quiet(move conn)
+    let buf = std.bytes.Bytes.new()
+    let parsed_req: Option<temporal.CodecHttpRequest> = .None
+    loop {
+        if !wait_for_readable_or_shutdown(conn, shutdown_rx) {
+            return
+        }
+        let n = match try { std.sys.Net.recv_upto(conn, mut buf, 65_536)? } {
+            .Ok(read) => read,
+            .Err(_) => return,
+        }
+        if parse_http_request(buf.view_of()) is .Some(req) {
+            parsed_req = .Some(move req)
+            break
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let resp = match move parsed_req {
+        .Some(req) => handler.handle_request(req),
+        .None => temporal.CodecHttpResponse {
+            status: 400u16,
+            headers: Map.new(),
+            body: std.bytes.of_str("{\"error\":\"malformed http request\"}"),
+        },
+    }
+    let wire = serialize_http_response(resp)
+    match try { std.sys.Net.send(conn, wire.view_of())? } {
+        .Ok(()) | .Err(_) => {},
+    }
+    match try { std.sys.Net.shutdown_write(conn)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+/// Poll and serve connections until `shutdown_rx` receives a signal or closes.
+pub fn CodecServer.serve_until_shutdown(
+    server: CodecServer,
+    shutdown_rx: view std.sync.Channel<()>,
+) needs { std.sys.Net, std.tasks.Tasks, temporal.PayloadCodec } {
+    loop {
+        if shutdown_rx.is_closed() || std.tasks.scope_cancelled() {
+            break
+        }
+        if shutdown_rx.try_recv() is .Ok(()) {
+            break
+        }
+        match try { std.sys.Net.accept(server.listener)? } {
+            .Ok(conn) => {
+                // `server.listener` is non-blocking so `accept` returns WouldBlock
+                // while idle; ensure the accepted connection itself is blocking on
+                // both Linux and BSD/macOS before blocking recv/send in handle_connection.
+                if try { std.sys.Net.set_nonblocking(conn, false)? } is .Err(_) {
+                    close_fd_quiet(move conn)
+                } else {
+                    handle_connection(server.handler, move conn, shutdown_rx)
+                }
+            },
+            .Err(_) => {
+                match try { std.tasks.sleep(temporal.duration_from_ms(2))? } {
+                    .Ok(()) => {},
+                    .Err(_) => break,
+                }
+            },
+        }
+    }
+}
+
+/// Close the underlying TCP listener socket cleanly.
+pub fn CodecServer.close(move server: CodecServer) needs { std.sys.Net } {
+    let CodecServer { listener, .. } = move server
+    close_fd_quiet(move listener)
+}
