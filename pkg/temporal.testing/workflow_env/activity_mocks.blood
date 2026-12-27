@@ -1,0 +1,449 @@
+/// Keyed static, delayed, and callback-based activity test doubles for [[WorkflowEnvironment]].
+namespace temporal.testing
+
+/// Decoded activity invocation metadata passed to [[WorkflowEnvironment.mock_activity_callback]].
+@derive(Eq, Show)
+pub struct ActivityMockInput {
+    pub activity_type: str
+    pub activity_id: str
+    pub workflow_id: str
+    pub run_id: str
+    pub attempt: u32
+    pub is_local: bool
+    pub arguments: Vec<temporal.PayloadValue>
+}
+
+/// Outcome returned by an activity mock callback (supporting optional virtual-time delay).
+@derive(Eq, Show)
+pub enum ActivityMockOutcome {
+    Completed {
+        value: temporal.PayloadValue,
+        delay: std.time.Duration = temporal.ZERO_DURATION,
+    },
+    Failed {
+        failure: temporal.Failure,
+        delay: std.time.Duration = temporal.ZERO_DURATION,
+    },
+}
+
+/// Mocked activity outcome keyed by activity type name.
+priv enum ActivityMock {
+    Value { payload: temporal.PayloadValue, delay: std.time.Duration },
+    Fail { failure: temporal.Failure, delay: std.time.Duration },
+    Callback { callback: fn(ActivityMockInput) -> ActivityMockOutcome },
+    Manual,
+}
+
+/// Delayed activity resolution queued on a simulated workflow run until `ready_at_ms`.
+priv struct PendingActivityResolution {
+    pub seq: u32
+    pub ready_at_ms: u64
+    pub result: temporal.activation.ActivityResolution
+}
+
+/// Result of evaluating a simulated activity invocation: ready immediately,
+/// scheduled for deterministic virtual-clock delivery at `ready_at_ms`, or held
+/// pending manual resolution.
+priv enum SimActivityDispatchResult {
+    Immediate { result: temporal.activation.ActivityResolution },
+    Delayed { ready_at_ms: u64, result: temporal.activation.ActivityResolution },
+    Manual,
+}
+
+/// Unencoded attempt outcome produced by evaluating a mock or `ActivityDispatch`
+/// before retry classification and wire serialization.
+priv enum SimAttemptOutcome {
+    Completed { value: temporal.PayloadValue, delay_ms: u64 },
+    Failed { failure: temporal.Failure, delay_ms: u64 },
+    Manual,
+}
+
+/// Register a keyed mock return value for `activity` (accepting a generated `.target()`,
+/// a typed `ActivityRef` such as `BillingActivities.charge`, or a dynamic `str` name),
+/// optionally delayed by virtual-clock `delay`.
+pub fn WorkflowEnvironment.mock_activity_value<
+    Req,
+    Resp,
+    A: temporal.ActivityTarget<Req, Resp>,
+>(
+    mut env: WorkflowEnvironment,
+    activity: A,
+    output: Resp,
+    delay: std.time.Duration = temporal.ZERO_DURATION,
+) {
+    let name = temporal.ActivityTarget.activity_type<A>(activity)
+    match temporal.ActivityTarget.resolution_codec<A>(activity) {
+        .Some(codec) => {
+            let encode_output = codec.encode_output
+            let encoded = encode_output(output).clone()
+            env.activity_mocks.insert(
+                move name,
+                .Value { payload: move encoded, delay },
+            )
+        }
+        .None => {
+            env.activity_mocks.insert(
+                move name,
+                .Fail {
+                    failure: temporal.Failure.non_retryable(
+                        "activity target has no resolution codec for mock_activity_value; use a derived .target() or ActivityRef",
+                        "MissingActivityResolutionCodec",
+                    ),
+                    delay,
+                },
+            )
+        }
+    }
+}
+
+/// Register a keyed mock failure for `activity` (accepting a generated `.target()`,
+/// a typed `ActivityRef`, or a dynamic `str` name), optionally delayed by virtual-clock `delay`.
+pub fn WorkflowEnvironment.mock_activity_failure<
+    Req,
+    Resp,
+    A: temporal.ActivityTarget<Req, Resp>,
+>(
+    mut env: WorkflowEnvironment,
+    activity: A,
+    failure: temporal.Failure,
+    delay: std.time.Duration = temporal.ZERO_DURATION,
+) {
+    let name = temporal.ActivityTarget.activity_type<A>(activity)
+    env.activity_mocks.insert(
+        move name,
+        .Fail { failure: failure.clone(), delay },
+    )
+}
+
+/// Register a keyed callback mock for `activity` receiving decoded
+/// [[ActivityMockInput]] and returning an [[ActivityMockOutcome]] (immediate or delayed).
+pub fn WorkflowEnvironment.mock_activity_callback<
+    Req,
+    Resp,
+    A: temporal.ActivityTarget<Req, Resp>,
+>(
+    mut env: WorkflowEnvironment,
+    activity: A,
+    callback: fn(ActivityMockInput) -> ActivityMockOutcome,
+) {
+    let name = temporal.ActivityTarget.activity_type<A>(activity)
+    env.activity_mocks.insert(move name, .Callback { callback })
+}
+
+priv fn finalize_mock_outcome(
+    env: WorkflowEnvironment,
+    context: temporal.SerializationContext,
+    move outcome: ActivityMockOutcome,
+) -> SimActivityDispatchResult
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    let converter = env.config.data_converter
+    let (resolution, delay): (temporal.activation.ActivityResolution, std.time.Duration) = match move outcome {
+        .Completed { value, delay } => {
+            if delay.ns < 0 {
+                return .Immediate {
+                    result: .Failed {
+                        failure: temporal.Failure.non_retryable(
+                            "activity mock delay must not be negative",
+                            "InvalidMockDelay",
+                        ),
+                    },
+                }
+            }
+            let res: temporal.activation.ActivityResolution = match try {
+                converter.to_payload(context, value)?
+            } {
+                .Ok(wire) => .Completed { result: move wire },
+                .Err(err) => .Failed {
+                    failure: temporal.workflow.TaskFailure.codec_error(
+                        std.text.show(err),
+                    ).to_failure(),
+                },
+            }
+            (move res, delay)
+        },
+        .Failed { failure, delay } => {
+            if delay.ns < 0 {
+                return .Immediate {
+                    result: .Failed {
+                        failure: temporal.Failure.non_retryable(
+                            "activity mock delay must not be negative",
+                            "InvalidMockDelay",
+                        ),
+                    },
+                }
+            }
+            let encoded = match try { converter.encode_failure(context, failure)? } {
+                .Ok(enc) => move enc,
+                .Err(_) => move failure,
+            }
+            (.Failed { failure: move encoded }, delay)
+        },
+    }
+    if delay.ns == 0 {
+        .Immediate { result: move resolution }
+    } else {
+        .Delayed {
+            ready_at_ms: env.clock_ms + temporal.duration_to_ms_ceil(delay),
+            result: move resolution,
+        }
+    }
+}
+
+priv fn outcome_to_attempt_outcome(move outcome: ActivityMockOutcome) -> SimAttemptOutcome {
+    match move outcome {
+        .Completed { value, delay } => {
+            if delay.ns < 0 {
+                .Failed {
+                    failure: temporal.Failure.non_retryable(
+                        "activity mock delay must not be negative",
+                        "InvalidMockDelay",
+                    ),
+                    delay_ms: 0,
+                }
+            } else {
+                .Completed {
+                    value: move value,
+                    delay_ms: temporal.duration_to_ms_ceil(delay),
+                }
+            }
+        },
+        .Failed { failure, delay } => {
+            if delay.ns < 0 {
+                .Failed {
+                    failure: temporal.Failure.non_retryable(
+                        "activity mock delay must not be negative",
+                        "InvalidMockDelay",
+                    ),
+                    delay_ms: 0,
+                }
+            } else {
+                .Failed {
+                    failure: move failure,
+                    delay_ms: temporal.duration_to_ms_ceil(delay),
+                }
+            }
+        },
+    }
+}
+
+/// Evaluate a single activity attempt (mocks first, then `ActivityDispatch`)
+/// without wire-encoding the result or failure, so retry simulation can classify
+/// failures before terminal encoding.
+priv fn evaluate_sim_activity_attempt(
+    env: WorkflowEnvironment,
+    activity_type: str,
+    activity_id: str,
+    workflow_id: str,
+    run_id: str,
+    attempt: u32,
+    is_local: bool,
+    arguments: Vec<temporal.Payload>,
+    context: temporal.SerializationContext,
+) -> SimAttemptOutcome
+    needs {
+        temporal.ActivityDispatch,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+    }
+{
+    let converter = env.config.data_converter
+    if env.activity_mocks.get_cloned(activity_type) is .Some(mock) {
+        match move mock {
+            .Manual => {
+                if !is_local {
+                    return .Manual
+                }
+            },
+            .Value { payload, delay } => {
+                return outcome_to_attempt_outcome(.Completed { value: move payload, delay })
+            },
+            .Fail { failure, delay } => {
+                return outcome_to_attempt_outcome(.Failed { failure: move failure, delay })
+            },
+            .Callback { callback } => {
+                let decoded = match try {
+                    converter.from_payloads<temporal.Arguments>(context, arguments.clone())?
+                } {
+                    .Ok(args) => temporal.Arguments.into_values(move args),
+                    .Err(err) => {
+                        return .Failed {
+                            failure: temporal.workflow.TaskFailure.codec_error(
+                                std.text.show(err),
+                            ).to_failure(),
+                            delay_ms: 0,
+                        }
+                    },
+                }
+                let input = ActivityMockInput {
+                    activity_type: activity_type.clone(),
+                    activity_id: activity_id.clone(),
+                    workflow_id: workflow_id.clone(),
+                    run_id: run_id.clone(),
+                    attempt,
+                    is_local,
+                    arguments: move decoded,
+                }
+                let outcome = callback(input).clone()
+                return outcome_to_attempt_outcome(move outcome)
+            },
+        }
+    }
+
+    let decoded = match try { converter.from_payloads<temporal.Arguments>(context, arguments.clone())? } {
+        .Ok(args) => temporal.Arguments.into_values(move args),
+        .Err(err) => {
+            return .Failed {
+                failure: temporal.workflow.TaskFailure.codec_error(
+                    std.text.show(err),
+                ).to_failure(),
+                delay_ms: 0,
+            }
+        },
+    }
+
+    try {
+        let out_val = temporal.ActivityDispatch.dispatch(activity_type, decoded)?
+        .Completed { value: move out_val, delay_ms: 0 }
+    } catch {
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            .Failed {
+                failure: temporal.Failure {
+                    message: move message,
+                    source: move source,
+                    stack_trace: move stack_trace,
+                    encoded_attributes: move encoded_attributes,
+                    cause: move cause,
+                    info: move info,
+                },
+                delay_ms: 0,
+            }
+        },
+        err => .Failed {
+            failure: temporal.workflow.TaskFailure.codec_error(std.text.show(err)).to_failure(),
+            delay_ms: 0,
+        },
+    }
+}
+
+/// Evaluate an activity (checking keyed static/callback mocks first, then falling
+/// back to `temporal.ActivityDispatch`), returning either an immediate resolution
+/// or a virtual-clock delayed resolution.
+priv fn dispatch_sim_activity(
+    env: WorkflowEnvironment,
+    activity_type: str,
+    activity_id: str,
+    workflow_id: str,
+    run_id: str,
+    attempt: u32,
+    is_local: bool,
+    arguments: Vec<temporal.Payload>,
+    context: temporal.SerializationContext,
+) -> SimActivityDispatchResult
+    needs {
+        temporal.ActivityDispatch,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    let converter = env.config.data_converter
+    if env.activity_mocks.get_cloned(activity_type) is .Some(mock) {
+        match move mock {
+            .Manual => {
+                if !is_local {
+                    return .Manual
+                }
+            },
+            .Value { payload, delay } => {
+                return finalize_mock_outcome(
+                    env,
+                    context,
+                    .Completed { value: move payload, delay },
+                )
+            },
+            .Fail { failure, delay } => {
+                return finalize_mock_outcome(
+                    env,
+                    context,
+                    .Failed { failure: move failure, delay },
+                )
+            },
+            .Callback { callback } => {
+                let decoded = match try {
+                    converter.from_payloads<temporal.Arguments>(context, arguments.clone())?
+                } {
+                    .Ok(args) => temporal.Arguments.into_values(move args),
+                    .Err(err) => {
+                        return .Immediate {
+                            result: .Failed {
+                                failure: temporal.workflow.TaskFailure.codec_error(
+                                    std.text.show(err),
+                                ).to_failure(),
+                            },
+                        }
+                    },
+                }
+                let input = ActivityMockInput {
+                    activity_type: activity_type.clone(),
+                    activity_id: activity_id.clone(),
+                    workflow_id: workflow_id.clone(),
+                    run_id: run_id.clone(),
+                    attempt,
+                    is_local,
+                    arguments: move decoded,
+                }
+                let outcome = callback(input).clone()
+                return finalize_mock_outcome(env, context, move outcome)
+            },
+        }
+    }
+
+    let decoded = match try { converter.from_payloads<temporal.Arguments>(context, arguments.clone())? } {
+        .Ok(args) => temporal.Arguments.into_values(move args),
+        .Err(err) => {
+            return .Immediate {
+                result: .Failed {
+                    failure: temporal.workflow.TaskFailure.codec_error(
+                        std.text.show(err),
+                    ).to_failure(),
+                },
+            }
+        },
+    }
+
+    let res: temporal.activation.ActivityResolution = try {
+        let out_val = temporal.ActivityDispatch.dispatch(activity_type, decoded)?
+        let wire = converter.to_payload(context, out_val)?
+        .Completed { result: move wire }
+    } catch {
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            let f = temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            }
+            let encoded = match try { converter.encode_failure(context, f.clone())? } {
+                .Ok(enc) => move enc,
+                .Err(_) => move f,
+            }
+            .Failed { failure: move encoded }
+        },
+        err => .Failed {
+            failure: temporal.workflow.TaskFailure.codec_error(std.text.show(err)).to_failure(),
+        },
+    }
+    .Immediate { result: move res }
+}

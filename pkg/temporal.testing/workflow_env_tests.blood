@@ -1,0 +1,771 @@
+/// End-to-end tests for [[WorkflowEnvironment]] proving virtual-clock auto-time-skipping,
+/// manual time advancement, real `ActivityDispatch` + keyed activity mocks, interactive
+/// stateful `@derive(temporal.Workflow)` handlers (`signal`, `query`, `"__stack_trace"`,
+/// validated `execute_update`), live & mocked 2-phase Child Workflows + `ParentClosePolicy`,
+/// `ContinueAsNew` chain following, and cancellation with `with_detached_cancellation`.
+namespace temporal.testing
+
+// --- Typed Activities for real ActivityDispatch + keyed override tests ---
+
+@derive(temporal.Data, Eq, Show)
+priv struct EnvChargeReq {
+    pub account: str
+    pub cents: u64
+}
+
+@derive(temporal.Activities)
+priv service EnvBilling {
+    fn charge(req: EnvChargeReq) -> str fails { temporal.Failure }
+    fn refund(account: str) -> str fails { temporal.Failure }
+}
+
+priv layer EnvBillingLive: EnvBilling {
+    fn charge(req: EnvChargeReq) -> str fails { temporal.Failure } {
+        "real-charge:${req.account}:${req.cents}"
+    }
+
+    fn refund(account: str) -> str fails { temporal.Failure } {
+        "real-refund:${account}"
+    }
+}
+
+// --- Workflow 1: 30-day sleep (auto-time-skipping) ---
+
+@derive(temporal.WorkflowFn)
+priv fn long_sleep(_tag: str) -> u64
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let start_ms = temporal.timestamp_to_ms(temporal.workflow.now())
+    temporal.workflow.sleep(std.time.seconds(86_400 * 30))?
+    let end_ms = temporal.timestamp_to_ms(temporal.workflow.now())
+    ((end_ms - start_ms) / 86_400_000).to_u64()
+}
+
+// --- Workflow 2: Multi-step manual clock workflow with query ---
+
+priv struct ClockStageState {
+    pub stage: str = "init"
+}
+
+@derive(temporal.Workflow)
+priv service ClockStageWf {
+    @temporal.Init
+    fn init() -> ClockStageState
+
+    fn run(state: temporal.workflow.State<ClockStageState>) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+
+    @temporal.Query
+    fn stage(state: ClockStageState) -> str
+}
+
+priv layer ClockStageLive: ClockStageWf needs { temporal.workflow.Workflow, temporal.workflow.View } {
+    fn init() -> ClockStageState {
+        ClockStageState { stage: "waiting-1" }
+    }
+
+    fn run(state: temporal.workflow.State<ClockStageState>) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+    {
+        temporal.workflow.sleep(std.time.seconds(10))?
+        state.write { mut s => s.stage = "waiting-2" }
+        temporal.workflow.sleep(std.time.seconds(20))?
+        state.write { mut s => s.stage = "done" }
+        "completed-all-stages"
+    }
+
+    fn stage(state: ClockStageState) -> str {
+        state.stage.clone()
+    }
+}
+
+priv fn serve_clock_stage(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { ClockStageLive } { ClockStageWf.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { ClockStageLive, ClockStageWf.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), ClockStageLive } {
+                        ClockStageWf.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+// --- Workflow 3: Activity dispatch + keyed mock workflow ---
+
+@derive(temporal.WorkflowFn)
+priv fn billing_wf(acct: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let res = try {
+        temporal.workflow.execute_activity(
+            EnvBillingActivities.charge,
+            EnvChargeReq { account: acct.clone(), cents: 500 },
+            temporal.workflow.ActivityOptions { start_to_close_timeout: std.time.seconds(10) },
+        )?
+    } catch {
+        temporal.Failure { message, .. } => "caught:${message}",
+    }
+    let dyn_tag = temporal.workflow.execute_activity<str, str, str>(
+        "DynamicTag",
+        acct,
+        temporal.workflow.ActivityOptions { start_to_close_timeout: std.time.seconds(10) },
+    )?
+    "${res}|${dyn_tag}"
+}
+
+// --- Workflow 4: Interactive stateful workflow (signal, query, validated update, __stack_trace) ---
+
+priv struct CartState {
+    pub items: Vec<str> = []
+    pub checked_out: bool = false
+    pub note: str = ""
+}
+
+@derive(temporal.Workflow)
+priv service EnvCart {
+    @temporal.Init
+    fn init(initial_item: str) -> CartState
+
+    fn run(state: temporal.workflow.State<CartState>, _initial_item: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+
+    @temporal.Signal
+    fn checkout(mut state: CartState, note: str)
+
+    @temporal.Query
+    fn summary(state: CartState) -> str
+
+    @temporal.Update(validator: "validate_add")
+    fn add_item(mut state: CartState, sku: str) -> u64
+        fails { temporal.Failure }
+
+    fn validate_add(state: CartState, sku: str)
+        fails { temporal.Failure }
+}
+
+priv layer EnvCartLive: EnvCart needs { temporal.workflow.Workflow, temporal.workflow.View } {
+    fn init(initial_item: str) -> CartState {
+        CartState { items: [initial_item.clone()], checked_out: false, note: "" }
+    }
+
+    fn run(state: temporal.workflow.State<CartState>, _initial_item: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+    {
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.checked_out }
+        }?
+        state.read { s =>
+            let joined = std.text.join(s.items, ",")
+            "items=[${joined}];note=${s.note}"
+        }
+    }
+
+    fn checkout(mut state: CartState, note: str) {
+        state.checked_out = true
+        state.note = note.clone()
+    }
+
+    fn summary(state: CartState) -> str {
+        let joined = std.text.join(state.items, ",")
+        "count=${state.items.len()};items=${joined};done=${state.checked_out}"
+    }
+
+    fn validate_add(state: CartState, sku: str) fails { temporal.Failure } {
+        if sku == "banned" {
+            fail temporal.Failure.non_retryable("banned sku", "BannedSku")
+        }
+        if state.checked_out {
+            fail temporal.Failure.non_retryable("already checked out", "CartClosed")
+        }
+    }
+
+    fn add_item(mut state: CartState, sku: str) -> u64 fails { temporal.Failure } {
+        state.items.push(sku.clone())
+        state.items.len()
+    }
+}
+
+priv fn serve_env_cart(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { EnvCartLive } { EnvCart.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { EnvCartLive, EnvCart.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), EnvCartLive } {
+                        EnvCart.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+// --- Workflow 5: Live 2-phase Child Workflows + ParentClosePolicy + Mocked Child ---
+
+priv struct LiveChildState {
+    pub prefix: str = ""
+    pub bonus: str = ""
+    pub ready: bool = false
+}
+
+@derive(temporal.Workflow)
+priv service LiveChild {
+    @temporal.Init
+    fn init(prefix: str) -> LiveChildState
+
+    fn run(state: temporal.workflow.State<LiveChildState>, _prefix: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+
+    @temporal.Signal
+    fn deliver(mut state: LiveChildState, bonus: str)
+}
+
+priv layer LiveChildLive: LiveChild needs { temporal.workflow.Workflow, temporal.workflow.View } {
+    fn init(prefix: str) -> LiveChildState {
+        LiveChildState { prefix: prefix.clone(), bonus: "", ready: false }
+    }
+
+    fn run(state: temporal.workflow.State<LiveChildState>, _prefix: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+    {
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.ready }
+        }?
+        state.read { s => "${s.prefix}:${s.bonus}" }
+    }
+
+    fn deliver(mut state: LiveChildState, bonus: str) {
+        state.bonus = bonus.clone()
+        state.ready = true
+    }
+}
+
+priv fn serve_live_child(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { LiveChildLive } { LiveChild.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { LiveChildLive, LiveChild.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), LiveChildLive } {
+                        LiveChild.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn parent_live_child(tag: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let handle = temporal.workflow.start_child_workflow(
+        LiveChildWorkflow.run,
+        tag,
+        temporal.workflow.ChildWorkflowOptions { workflow_id: "live-child-1" },
+    )?
+    let child_exec = handle.execution()
+    assert !child_exec.run_id.is_empty()
+    handle.signal(LiveChildWorkflow.deliver, "gold")?
+    let child_out = handle.result()?
+    "parent(${child_out})"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn parent_mocked_child(arg: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.PayloadError }
+{
+    try {
+        temporal.workflow.execute_child_workflow<str, str, str>("MockedChild", arg)?
+    } catch {
+        temporal.Failure { message, .. } => "child-err:${message}",
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn sleeping_child(_arg: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.seconds(3_600))?
+    "slept"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn parent_close_policies(_arg: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let _c_term = temporal.workflow.start_child_workflow(
+        sleeping_child_workflow,
+        "t",
+        temporal.workflow.ChildWorkflowOptions {
+            workflow_id: "pcp-terminate",
+            parent_close_policy: .Terminate,
+        },
+    )?
+    let _c_cancel = temporal.workflow.start_child_workflow(
+        sleeping_child_workflow,
+        "c",
+        temporal.workflow.ChildWorkflowOptions {
+            workflow_id: "pcp-cancel",
+            parent_close_policy: .RequestCancel,
+        },
+    )?
+    let _c_abandon = temporal.workflow.start_child_workflow(
+        sleeping_child_workflow,
+        "a",
+        temporal.workflow.ChildWorkflowOptions {
+            workflow_id: "pcp-abandon",
+            parent_close_policy: .Abandon,
+        },
+    )?
+    "parent-done"
+}
+
+// --- Workflow 6: ContinueAsNew multi-run chain ---
+
+@derive(temporal.WorkflowFn)
+priv fn can_counter(count: u64) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    if count > 0 {
+        assert temporal.workflow.info().continued_from_execution_run_id.is_some()
+    }
+    if count < 2 {
+        temporal.workflow.continue_as_new<u64, str>(count + 1)?
+    } else {
+        "final:${count}"
+    }
+}
+
+// --- Workflow 7: Cancellation + with_detached_cancellation Saga cleanup ---
+
+@derive(temporal.WorkflowFn)
+priv fn cancel_saga(acct: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    try {
+        temporal.workflow.sleep(std.time.seconds(600))?
+        "completed-normally"
+    } catch {
+        temporal.Failure { info, .. } => {
+            if info is .Canceled { .. } {
+                let refund_res = temporal.workflow.with_detached_cancellation { =>
+                    temporal.workflow.execute_activity(
+                        EnvBillingActivities.refund,
+                        acct.clone(),
+                        temporal.workflow.ActivityOptions { start_to_close_timeout: std.time.seconds(10) },
+                    )?
+                }?
+                "rolled-back:${refund_res}"
+            } else {
+                fail temporal.Failure.non_retryable("unexpected error", "Unexpected")
+            }
+        },
+    }
+}
+
+// --- Tests ---
+
+test "WorkflowEnvironment auto-time-skips 30-day sleep in milliseconds" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(long_sleep_workflow, long_sleep.serve)
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { initial_time_ms: 1_000_000, auto_time_skipping: true },
+        )
+
+        let days = env.execute_workflow(long_sleep_workflow, "go")?
+        assert days == 30
+        assert temporal.timestamp_to_ms(env.now()) == 1_000_000i64 + 86_400_000i64 * 30i64
+    }
+}
+
+test "WorkflowEnvironment manual advance_time drives timers incrementally with mid-flight queries" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(ClockStageWfWorkflow.run, serve_clock_stage)
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { initial_time_ms: 10_000, auto_time_skipping: false },
+        )
+
+        let handle = env.start_workflow(
+            ClockStageWfWorkflow.run,
+            (),
+            StartOptions { workflow_id: "clock-wf-1" },
+        )?
+        assert env.run_status(handle) == .Running
+        assert env.query(handle, ClockStageWfWorkflow.stage, ())? == "waiting-1"
+
+        env.advance_time(std.time.seconds(5))?
+        assert env.query(handle, ClockStageWfWorkflow.stage, ())? == "waiting-1"
+        assert temporal.timestamp_to_ms(env.now()) == 15_000
+
+        env.advance_time(std.time.seconds(5))?
+        assert env.query(handle, ClockStageWfWorkflow.stage, ())? == "waiting-2"
+        assert temporal.timestamp_to_ms(env.now()) == 20_000
+
+        env.advance_time(std.time.seconds(20))?
+        assert env.run_status(handle) == .Completed
+        let final_out = env.result<str>(handle)?
+        assert final_out == "completed-all-stages"
+    }
+}
+
+test "WorkflowEnvironment executes real ActivityDispatch and supports keyed activity mocks" {
+    provide { TestServices, EnvBillingLive, EnvBilling.Dispatch } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(billing_wf_workflow, billing_wf.serve)
+        let env = WorkflowEnvironment.new(reg)
+
+        env.mock_activity_value<str, str, str>("DynamicTag", "tag-1")
+        let real_out = env.execute_workflow(billing_wf_workflow, "acct-1")?
+        assert real_out == "real-charge:acct-1:500|tag-1"
+
+        env.mock_activity_value(EnvBillingActivities.charge, "mocked-charge")
+        let mocked_out = env.execute_workflow(billing_wf_workflow, "acct-2")?
+        assert mocked_out == "mocked-charge|tag-1"
+
+        env.mock_activity_failure(
+            EnvBillingActivities.charge,
+            temporal.Failure.non_retryable("card declined", "CardDeclined"),
+        )
+        let failed_out = env.execute_workflow(billing_wf_workflow, "acct-3")?
+        assert failed_out == "caught:card declined|tag-1"
+    }
+}
+
+test "WorkflowEnvironment drives interactive stateful workflow with query, __stack_trace, validated update, and signal" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(EnvCartWorkflow.run, serve_env_cart)
+        let env = WorkflowEnvironment.new(reg)
+
+        let handle = env.start_workflow(
+            EnvCartWorkflow.run,
+            "book",
+            StartOptions { workflow_id: "cart-1" },
+        )?
+
+        assert env.query(handle, EnvCartWorkflow.summary, ())? == "count=1;items=book;done=false"
+        let trace = env.query<(), str, str, str>(handle, "__stack_trace", ())?
+        assert std.text.contains(trace, "EnvCart")
+
+        let rejected = try {
+            let _ = env.execute_update(handle, EnvCartWorkflow.add_item, "banned")?
+            false
+        } catch {
+            temporal.Failure { message, .. } => std.text.contains(message, "banned sku"),
+            _ => ?,
+        }
+        assert rejected
+        assert env.query(handle, EnvCartWorkflow.summary, ())? == "count=1;items=book;done=false"
+
+        let new_len = env.execute_update(handle, EnvCartWorkflow.add_item, "pen")?
+        assert new_len == 2
+        assert env.query(handle, EnvCartWorkflow.summary, ())? == "count=2;items=book,pen;done=false"
+
+        env.signal(handle, EnvCartWorkflow.checkout, "express")?
+        let receipt = env.result<str>(handle)?
+        assert receipt == "items=[book,pen];note=express"
+        assert env.run_status(handle) == .Completed
+    }
+}
+
+test "WorkflowEnvironment runs live 2-phase child workflows, mocked children, and ParentClosePolicy" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(LiveChildWorkflow.run, serve_live_child)
+            .register_runner(parent_live_child_workflow, parent_live_child.serve)
+            .register_runner(parent_mocked_child_workflow, parent_mocked_child.serve)
+            .register_runner(sleeping_child_workflow, sleeping_child.serve)
+            .register_runner(parent_close_policies_workflow, parent_close_policies.serve)
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { auto_time_skipping: false },
+        )
+
+        let live_out = env.execute_workflow(parent_live_child_workflow, "vip")?
+        assert live_out == "parent(vip:gold)"
+        assert env.status_by_workflow_id("live-child-1") == .Completed
+
+        env.mock_child_value<str, str, str>("MockedChild", "stubbed-child-ok")
+        let mock_val_out = env.execute_workflow(parent_mocked_child_workflow, "in")?
+        assert mock_val_out == "stubbed-child-ok"
+
+        env.mock_child_failure<str, str, str>(
+            "MockedChild",
+            temporal.Failure.non_retryable("child boom", "ChildBoom"),
+        )
+        let mock_err_out = env.execute_workflow(parent_mocked_child_workflow, "in")?
+        assert mock_err_out == "child-err:child boom"
+
+        let pcp_handle = env.start_workflow(
+            parent_close_policies_workflow,
+            "",
+            StartOptions { workflow_id: "pcp-parent" },
+        )?
+        assert env.result<str>(pcp_handle)? == "parent-done"
+        assert env.status_by_workflow_id("pcp-terminate") == .Terminated
+        assert env.status_by_workflow_id("pcp-cancel") == .Canceled
+        assert env.status_by_workflow_id("pcp-abandon") == .Running
+
+        env.advance_time(std.time.seconds(3_600))?
+        assert env.status_by_workflow_id("pcp-abandon") == .Completed
+    }
+}
+
+test "WorkflowEnvironment follows ContinueAsNew chains transparently" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(can_counter_workflow, can_counter.serve)
+        let env = WorkflowEnvironment.new(reg)
+
+        let handle = env.start_workflow(
+            can_counter_workflow,
+            0,
+            StartOptions { workflow_id: "can-wf-1" },
+        )?
+        assert env.run_status(handle) == .Completed
+        assert env.status_by_workflow_id("can-wf-1") == .Completed
+        let out = env.result<str>(handle)?
+        assert out == "final:2"
+    }
+}
+
+test "WorkflowEnvironment cancel triggers with_detached_cancellation Saga cleanup" {
+    provide { TestServices, EnvBillingLive, EnvBilling.Dispatch } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(cancel_saga_workflow, cancel_saga.serve)
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { auto_time_skipping: false },
+        )
+
+        let handle = env.start_workflow(
+            cancel_saga_workflow,
+            "acct-99",
+            StartOptions { workflow_id: "saga-wf-1" },
+        )?
+        assert env.run_status(handle) == .Running
+
+        env.cancel(handle, "user requested cancel")?
+        let out = env.result<str>(handle)?
+        assert out == "rolled-back:real-refund:acct-99"
+        assert env.run_status(handle) == .Completed
+    }
+}
+
+@derive(temporal.WorkflowFn)
+pub fn env_meta_fn(label: str) -> str needs { temporal.workflow.Workflow } fails { temporal.Failure } {
+    temporal.workflow.set_current_details("Running **${label}**")
+    temporal.workflow.sleep_with_options(
+        std.time.seconds(5),
+        temporal.workflow.TimerOptions { summary: "Stage delay", details: "Label=${label}" },
+    )?
+    temporal.workflow.set_current_details("Finished **${label}**")
+    "done:${label}"
+}
+
+test "WorkflowEnvironment serves __temporal_workflow_metadata and __enhanced_stack_trace on running and finished runs" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(EnvCartWorkflow.run, serve_env_cart)
+            .register_runner(env_meta_fn_workflow, env_meta_fn.serve)
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { auto_time_skipping: false },
+        )
+
+        // 1. Stateful workflow: running -> query metadata + enhanced stack trace -> finish -> query again!
+        let cart = env.start_workflow(
+            EnvCartWorkflow.run,
+            "notebook",
+            StartOptions { workflow_id: "env-meta-cart" },
+        )?
+        let cart_meta = env.query<(), temporal.workflow.Metadata, str, str>(
+            cart,
+            temporal.workflow.QUERY_WORKFLOW_METADATA,
+            (),
+        )?
+        assert cart_meta.definition.workflow_type == "EnvCart"
+        assert cart_meta.definition.signal_definitions.len() == 1
+        assert cart_meta.definition.signal_definitions[0].name == "checkout"
+        assert cart_meta.definition.update_definitions.len() == 1
+        assert cart_meta.definition.update_definitions[0].name == "add_item"
+        assert cart_meta.definition.query_definitions.len() == 4
+
+        let cart_est = env.query<(), temporal.workflow.EnhancedStackTrace, str, str>(
+            cart,
+            temporal.workflow.QUERY_ENHANCED_STACK_TRACE,
+            (),
+        )?
+        assert cart_est.sdk.name == "temporal-blood" && cart_est.sdk.version == "0.1.0"
+        assert !cart_est.stacks.is_empty()
+
+        env.signal(cart, EnvCartWorkflow.checkout, "done")?
+        assert env.result<str>(cart)? == "items=[notebook];note=done"
+        let finished_est = env.query<(), temporal.workflow.EnhancedStackTrace, str, str>(
+            cart,
+            temporal.workflow.QUERY_ENHANCED_STACK_TRACE,
+            (),
+        )?
+        assert finished_est.stacks[0].locations[0].function_name.contains("[completed]")
+
+        // 2. Stateless WorkflowFn: replay-safe current_details while sleeping and after completion!
+        let fn_run = env.start_workflow(
+            env_meta_fn_workflow,
+            "alpha",
+            StartOptions { workflow_id: "env-meta-fn" },
+        )?
+        let running_meta = env.query<(), temporal.workflow.Metadata, str, str>(
+            fn_run,
+            temporal.workflow.QUERY_WORKFLOW_METADATA,
+            (),
+        )?
+        assert running_meta.definition.workflow_type == "env_meta_fn"
+        assert running_meta.current_details == "Running **alpha**"
+
+        let running_est = env.query<(), temporal.workflow.EnhancedStackTrace, str, str>(
+            fn_run,
+            temporal.workflow.QUERY_ENHANCED_STACK_TRACE,
+            (),
+        )?
+        assert running_est.stacks[0].locations[0].function_name.contains("awaiting timer(seq=1)")
+        assert running_est.stacks[0].locations[1].function_name == "pending_timer(seq=1)"
+
+        env.advance_time(std.time.seconds(5))?
+        assert env.result<str>(fn_run)? == "done:alpha"
+        let completed_meta = env.query<(), temporal.workflow.Metadata, str, str>(
+            fn_run,
+            temporal.workflow.QUERY_WORKFLOW_METADATA,
+            (),
+        )?
+        assert completed_meta.current_details == "Finished **alpha**"
+    }
+}
+
+@derive(temporal.Workflow)
+pub service EnvSwallowValidatorWf {
+    @temporal.Init
+    fn init() -> u64
+
+    fn run(_state: temporal.workflow.State<u64>) -> u64 fails { temporal.Failure }
+
+    @temporal.Update(validator: "bad_validator")
+    fn bad_update(mut state: u64, delta: u64) -> u64
+
+    fn bad_validator(_state: u64, _delta: u64)
+}
+
+priv layer EnvSwallowValidatorWfLive: EnvSwallowValidatorWf
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init() -> u64 {
+        0u64
+    }
+
+    fn run(_state: temporal.workflow.State<u64>) -> u64 fails { temporal.Failure } {
+        temporal.workflow.set_current_details("env-initial")
+        let _ = try { temporal.workflow.sleep(std.time.seconds(5))? }
+        temporal.workflow.set_current_details("env-after-swallow")
+        1u64
+    }
+
+    fn bad_validator(_state: u64, _delta: u64) {
+        temporal.workflow.set_current_details("env-mutated-in-validator")
+    }
+
+    fn bad_update(mut state: u64, delta: u64) -> u64 {
+        state += delta
+        state
+    }
+}
+
+priv fn serve_env_swallow_validator(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { EnvSwallowValidatorWfLive } { EnvSwallowValidatorWf.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { EnvSwallowValidatorWfLive, EnvSwallowValidatorWf.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), EnvSwallowValidatorWfLive } {
+                        EnvSwallowValidatorWf.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+test "WorkflowEnvironment execute_update surfaces ReadOnlyViolation when validator calls set_current_details even if run swallows Failure" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new().register_runner(
+            EnvSwallowValidatorWfWorkflow.run,
+            serve_env_swallow_validator,
+        )
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { auto_time_skipping: false },
+        )
+        let handle = env.start_workflow(
+            EnvSwallowValidatorWfWorkflow.run,
+            (),
+            StartOptions { workflow_id: "env-swallow-val-1" },
+        )?
+        let saw_ro = try {
+            let _ = env.execute_update(
+                handle,
+                EnvSwallowValidatorWfWorkflow.bad_update,
+                10u64,
+            )?
+            false
+        } catch {
+            temporal.Failure { message, info, .. } => {
+                let err_type = match info {
+                    .Application { error_type, .. } => error_type,
+                    _ => "",
+                }
+                err_type == "ReadOnlyViolation" && message.contains("set_current_details")
+            },
+            _ => ?,
+        }
+        assert saw_ro
+    }
+}

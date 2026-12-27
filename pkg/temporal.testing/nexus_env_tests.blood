@@ -1,0 +1,540 @@
+/// Hermetic tests for Nexus stand-in handlers, workflow-run backing workflows,
+/// cancellation propagation, and keyed Nexus mocks in [[WorkflowEnvironment]].
+namespace temporal.testing
+
+@derive(Eq, Show, temporal.Data)
+priv struct EnvPayReq {
+    pub order_id: str
+    pub amount_cents: i64
+}
+
+@derive(Eq, Show, temporal.Data)
+priv struct EnvPayResp {
+    pub receipt: str
+}
+
+@derive(temporal.WorkflowFn)
+priv fn env_settle(req: EnvPayReq) -> EnvPayResp
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.seconds(30))?
+    EnvPayResp { receipt: "settled:${req.order_id}:${req.amount_cents}" }
+}
+
+@derive(temporal.NexusService)
+priv service EnvPayments {
+    fn authorize(req: EnvPayReq) -> EnvPayResp
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn settle(req: EnvPayReq) -> temporal.nexus.OperationOutcome<EnvPayResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer EnvPaymentsLive: EnvPayments needs { temporal.nexus.Context } {
+    fn authorize(req: EnvPayReq) -> EnvPayResp
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        EnvPayResp { receipt: "auth:${req.order_id}:${req.amount_cents}" }
+    }
+
+    fn settle(req: EnvPayReq) -> temporal.nexus.OperationOutcome<EnvPayResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.start_workflow_run(
+            env_settle_workflow,
+            req.clone(),
+            temporal.StartWorkflowOptions.new("settle-wf-${req.order_id}", "payments-tq"),
+        )?
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn env_caller(req: EnvPayReq) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let payments = temporal.workflow.create_nexus_client("payments-endpoint")
+    let auth = payments.execute_operation(EnvPaymentsNexus.authorize, req.clone())?
+    let settle_handle = payments.start_operation(EnvPaymentsNexus.settle, req)?
+    let has_token = settle_handle.operation_token().is_some()
+    let settled = settle_handle.result()?
+    "${auth.receipt}|token=${has_token}|${settled.receipt}"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn env_cancel_caller(req: EnvPayReq) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let payments = temporal.workflow.create_nexus_client("payments-endpoint")
+    let handle = payments.start_operation(
+        EnvPaymentsNexus.settle,
+        req,
+        temporal.workflow.NexusOperationOptions {
+            cancellation_type: .WaitCancellationCompleted,
+        },
+    )?
+    temporal.workflow.sleep(std.time.seconds(1))?
+    handle.cancel()
+    try {
+        let _ = handle.result()?
+        "unexpected-ok"
+    } catch {
+        temporal.Failure { info: .Canceled { .. }, .. } => "canceled-cleanly",
+        _ => ?,
+    }
+}
+
+test "WorkflowEnvironment executes live stand-in sync and workflow-run Nexus handlers with virtual time" {
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(env_caller_workflow, env_caller.serve)
+        .register_runner(env_settle_workflow, env_settle.serve)
+
+    let host = NexusHost.new()
+    defer NexusHost.release(move host)
+
+    provide {
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        std.tasks.PoolTasks,
+        NexusHost.Context(host),
+        temporal.nexus.Dispatch.Empty,
+        EnvPaymentsLive,
+        EnvPayments.NexusDispatch,
+    } {
+        let env = WorkflowEnvironment.new(reg)
+        env.register_nexus_endpoint("payments-endpoint")
+
+        let out = env.execute_workflow_with_nexus(
+            host,
+            env_caller_workflow,
+            EnvPayReq { order_id: "ord-77", amount_cents: 2_500 },
+        )?
+        assert out == "auth:ord-77:2500|token=true|settled:ord-77:2500"
+    }
+}
+
+test "WorkflowEnvironment supports mock_nexus_value, mock_nexus_failure, and WaitCancellationCompleted" {
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(env_caller_workflow, env_caller.serve)
+        .register_runner(env_cancel_caller_workflow, env_cancel_caller.serve)
+        .register_runner(env_settle_workflow, env_settle.serve)
+
+    let host = NexusHost.new()
+    defer NexusHost.release(move host)
+
+    provide {
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        std.tasks.PoolTasks,
+        NexusHost.Context(host),
+        temporal.nexus.Dispatch.Empty,
+        EnvPaymentsLive,
+        EnvPayments.NexusDispatch,
+    } {
+        // 1. Keyed Nexus mocks override stand-in handlers even with plain execute_workflow!
+        let env1 = WorkflowEnvironment.new(reg)
+        env1.mock_nexus_value(
+            "payments-endpoint",
+            EnvPaymentsNexus.authorize,
+            EnvPayResp { receipt: "mock-auth" },
+        )
+        env1.mock_nexus_value(
+            "payments-endpoint",
+            EnvPaymentsNexus.settle,
+            EnvPayResp { receipt: "mock-settled" },
+        )
+        let out = env1.execute_workflow_with_nexus(
+            host,
+            env_caller_workflow,
+            EnvPayReq { order_id: "ord-1", amount_cents: 100 },
+        )?
+        assert out == "mock-auth|token=false|mock-settled"
+
+        // 2. Keyed mock_nexus_failure propagates typed Failure back to caller workflow.
+        let env2 = WorkflowEnvironment.new(reg)
+        env2.mock_nexus_failure(
+            "payments-endpoint",
+            EnvPaymentsNexus.authorize,
+            temporal.Failure.non_retryable("declined", "PaymentDeclined"),
+        )
+        let failed = try {
+            let _ = env2.execute_workflow_with_nexus(
+                host,
+                env_caller_workflow,
+                EnvPayReq { order_id: "ord-2", amount_cents: 100 },
+            )?
+            false
+        } catch {
+            temporal.Failure { message, .. } => message.contains("declined"),
+            _ => ?,
+        }
+        assert failed
+
+        // 3. Canceling a workflow-run Nexus op cancels the backing workflow and resolves Canceled!
+        let env3 = WorkflowEnvironment.new(reg)
+        env3.register_nexus_endpoint("payments-endpoint")
+        let cancel_out = env3.execute_workflow_with_nexus(
+            host,
+            env_cancel_caller_workflow,
+            EnvPayReq { order_id: "ord-3", amount_cents: 300 },
+        )?
+        assert cancel_out == "canceled-cleanly"
+    }
+}
+
+// ============================================================================
+// Conformance: Simulator Pending Start Binding, Unbacked Tokens & Plain Advance
+// ============================================================================
+
+@derive(temporal.WorkflowFn)
+priv fn env_settle_can(req: EnvPayReq) -> EnvPayResp
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    if req.amount_cents > 0 {
+        temporal.workflow.sleep(std.time.millis(500))?
+        temporal.workflow.continue_as_new<EnvPayReq, EnvPayResp>(EnvPayReq {
+            order_id: req.order_id.clone(),
+            amount_cents: 0,
+        })?
+    } else {
+        temporal.workflow.sleep(std.time.seconds(30))?
+        EnvPayResp { receipt: "settled-can:${req.order_id}" }
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn env_unrelated_sleeper(label: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.seconds(10))?
+    "done:${label}"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn env_raw_op_cancel_caller(op_name: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let client = temporal.workflow.create_nexus_client("probe-ep")
+    let handle = client.start_operation<str, str, (str, str)>(
+        ("ProbeSvc", op_name.clone()),
+        "go",
+        temporal.workflow.NexusOperationOptions {
+            cancellation_type: .WaitCancellationCompleted,
+        },
+    )?
+    temporal.workflow.sleep(std.time.seconds(1))?
+    handle.cancel()
+    try {
+        let out = handle.result()?
+        "completed:${out}"
+    } catch {
+        temporal.Failure { info: .Canceled { .. }, .. } => "canceled",
+        _ => ?,
+    }
+}
+
+priv layer SimProbeDispatch: temporal.nexus.Dispatch needs { temporal.nexus.Context } {
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        _input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        if service_name != "ProbeSvc" {
+            fail temporal.nexus.HandlerError.not_found("unknown service")
+        }
+        if operation_name == "mismatched_start" {
+            let _ = temporal.nexus.Context.start_workflow_run_values(
+                env_unrelated_sleeper_workflow.name,
+                [temporal.Data.to_payload_value<str>("x")],
+                temporal.StartWorkflowOptions {
+                    workflow_id: "mismatched-started-wf",
+                    task_queue: "probe-tq",
+                    request_id: "req-mismatched",
+                },
+                "",
+                Map.new(),
+                [],
+            )?
+            let wrong_token = temporal.nexus.WorkflowOperationToken.new(
+                "default",
+                "different-wf-id",
+            ).encode()?
+            .Async { token: move wrong_token }
+        } else if operation_name == "unbacked_token" {
+            let unbacked = temporal.nexus.WorkflowOperationToken.new(
+                "default",
+                "unrelated-wf",
+            ).encode()?
+            .Async { token: move unbacked }
+        } else if operation_name == "reject_cancel" {
+            let out = temporal.nexus.start_workflow_operation(
+                env_unrelated_sleeper_workflow,
+                "protected",
+                temporal.StartWorkflowOptions.new("protected-wf", "probe-tq"),
+            )?
+            temporal.nexus.encode_nexus_outcome(out)
+        } else {
+            fail temporal.nexus.HandlerError.not_found("unknown op")
+        }
+    }
+
+    fn dispatch_cancel(
+        service_name: str,
+        operation_name: str,
+        _operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        if service_name == "ProbeSvc" && operation_name == "reject_cancel" {
+            fail temporal.nexus.HandlerError.unavailable("cancel rejected by live dispatch")
+        }
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn env_mode_cancel_caller(mode: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let ctype: temporal.workflow.NexusOperationCancellationType = match mode {
+        "abandon" => .Abandon,
+        "try" => .TryCancel,
+        "wait_req" => .WaitCancellationRequested,
+        _ => .WaitCancellationCompleted,
+    }
+    let payments = temporal.workflow.create_nexus_client("payments-endpoint")
+    let handle = payments.start_operation(
+        EnvPaymentsNexus.settle,
+        EnvPayReq { order_id: "mode-${mode}", amount_cents: 100 },
+        temporal.workflow.NexusOperationOptions { cancellation_type: ctype },
+    )?
+    handle.cancel()
+    try {
+        let _ = handle.result()?
+        "unexpected"
+    } catch {
+        temporal.Failure { info: .Canceled { .. }, .. } => "ok:${mode}",
+        _ => ?,
+    }
+}
+
+@tag("conformance")
+test "nexus18_workflow_handler_identity_simulator_binding_unbacked_and_live_rejection" {
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(env_unrelated_sleeper_workflow, env_unrelated_sleeper.serve)
+        .register_runner(env_raw_op_cancel_caller_workflow, env_raw_op_cancel_caller.serve)
+
+    let host = NexusHost.new()
+    defer NexusHost.release(move host)
+
+    provide {
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        std.tasks.PoolTasks,
+        NexusHost.Context(host),
+        SimProbeDispatch,
+    } {
+        // 1. Mismatched pending start fails start and publishes NO backing run.
+        let env1 = WorkflowEnvironment.new(reg)
+        env1.register_nexus_endpoint("probe-ep")
+        let mismatched_failed = try {
+            let _ = env1.execute_workflow_with_nexus(
+                host,
+                env_raw_op_cancel_caller_workflow,
+                "mismatched_start",
+            )?
+            false
+        } catch {
+            temporal.Failure { message, .. } => message.contains("does not match pending start"),
+            _ => ?,
+        }
+        assert mismatched_failed
+        assert env1.status_by_workflow_id("mismatched-started-wf") == .Unspecified
+        assert env1.status_by_workflow_id("different-wf-id") == .Unspecified
+
+        // 2. Unbacked token cannot cancel an unrelated running workflow.
+        let env2 = WorkflowEnvironment.new(reg)
+        env2.register_nexus_endpoint("probe-ep")
+        let unrelated = env2.start_workflow_with_nexus(
+            host,
+            env_unrelated_sleeper_workflow,
+            "keep-alive",
+            StartOptions { workflow_id: "unrelated-wf" },
+        )?
+        let unbacked_caller = env2.start_workflow_with_nexus(
+            host,
+            env_raw_op_cancel_caller_workflow,
+            "unbacked_token",
+            StartOptions { workflow_id: "unbacked-caller-wf" },
+        )?
+        env2.advance_time_with_nexus(host, std.time.seconds(1))?
+        assert env2.result_with_nexus<str>(host, unbacked_caller)? == "canceled"
+        assert env2.result_with_nexus<str>(host, unrelated)? == "done:keep-alive"
+
+        // 3. Live dispatch rejection prevents cancellation of the backing workflow.
+        let env3 = WorkflowEnvironment.new(reg)
+        env3.register_nexus_endpoint("probe-ep")
+        let protected_caller = env3.start_workflow_with_nexus(
+            host,
+            env_raw_op_cancel_caller_workflow,
+            "reject_cancel",
+            StartOptions { workflow_id: "protected-caller-wf" },
+        )?
+        env3.advance_time_with_nexus(host, std.time.seconds(1))?
+        assert env3.status_by_workflow_id("protected-wf") == .Running
+        assert env3.result_with_nexus<str>(host, protected_caller)? == "completed:done:protected"
+    }
+}
+
+@tag("conformance")
+test "nexus18_workflow_handler_identity_simulator_delayed_cancel_duplicate_and_can" {
+    let host = NexusHost.new()
+    defer NexusHost.release(move host)
+
+    // 1. Direct backing run: delayed cancel + duplicate ord-3 caller fails + plain advance_time cancels original once.
+    let reg_direct = temporal.WorkflowRegistry.new()
+        .register_runner(env_cancel_caller_workflow, env_cancel_caller.serve)
+        .register_runner(env_settle_workflow, env_settle.serve)
+        .register_runner(env_mode_cancel_caller_workflow, env_mode_cancel_caller.serve)
+
+    let env_direct = WorkflowEnvironment.new(reg_direct)
+    env_direct.register_nexus_endpoint("payments-endpoint")
+
+    let first_direct = provide {
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        std.tasks.PoolTasks,
+        NexusHost.Context(host),
+        temporal.nexus.Dispatch.Empty,
+        EnvPaymentsLive,
+        EnvPayments.NexusDispatch,
+    } {
+        let h1 = env_direct.start_workflow_with_nexus(
+            host,
+            env_cancel_caller_workflow,
+            EnvPayReq { order_id: "ord-3", amount_cents: 300 },
+            StartOptions { workflow_id: "caller-ord-3-first" },
+        )?
+        assert env_direct.status_by_workflow_id("settle-wf-ord-3") == .Running
+
+        // Second distinct ord-3 caller while settlement is pending fails its backing start.
+        let dup_failed = try {
+            let _ = env_direct.execute_workflow_with_nexus(
+                host,
+                env_cancel_caller_workflow,
+                EnvPayReq { order_id: "ord-3", amount_cents: 300 },
+                StartOptions { workflow_id: "caller-ord-3-second" },
+            )?
+            false
+        } catch {
+            temporal.Failure { message, .. } => message.contains("already running"),
+            _ => ?,
+        }
+        assert dup_failed
+        move h1
+    }
+
+    // Plain advance_time (NO live Nexus dispatch stack!) cancels original settle-wf-ord-3
+    // and resolves WaitCancellationCompleted once.
+    provide {
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        SimNexusContext.None,
+        std.tasks.PoolTasks,
+    } {
+        env_direct.advance_time(std.time.seconds(1))?
+        assert env_direct.result<str>(first_direct)? == "canceled-cleanly"
+        assert env_direct.status_by_workflow_id("settle-wf-ord-3") == .Canceled
+    }
+
+    // 2. Continue-As-New backing run: delayed cancel + duplicate ord-3 fails + plain advance_time follows CAN chain.
+    let reg_can = temporal.WorkflowRegistry.new()
+        .register_runner(env_cancel_caller_workflow, env_cancel_caller.serve)
+        .register_runner(env_settle_workflow, env_settle_can.serve)
+
+    let env_can = WorkflowEnvironment.new(reg_can)
+    env_can.register_nexus_endpoint("payments-endpoint")
+
+    let first_can = provide {
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        std.tasks.PoolTasks,
+        NexusHost.Context(host),
+        temporal.nexus.Dispatch.Empty,
+        EnvPaymentsLive,
+        EnvPayments.NexusDispatch,
+    } {
+        let h1 = env_can.start_workflow_with_nexus(
+            host,
+            env_cancel_caller_workflow,
+            EnvPayReq { order_id: "ord-3", amount_cents: 300 },
+            StartOptions { workflow_id: "caller-can-first" },
+        )?
+        // Advance 500ms so settle-wf-ord-3 performs Continue-As-New while caller is still waiting.
+        env_can.advance_time_with_nexus(host, std.time.millis(500))?
+        assert env_can.status_by_workflow_id("settle-wf-ord-3") == .Running
+
+        // Second distinct ord-3 caller while CAN successor is pending fails its backing start.
+        let dup_can_failed = try {
+            let _ = env_can.execute_workflow_with_nexus(
+                host,
+                env_cancel_caller_workflow,
+                EnvPayReq { order_id: "ord-3", amount_cents: 300 },
+                StartOptions { workflow_id: "caller-can-second" },
+            )?
+            false
+        } catch {
+            temporal.Failure { message, .. } => message.contains("already running"),
+            _ => ?,
+        }
+        assert dup_can_failed
+        move h1
+    }
+
+    // Plain advance_time follows the admitted CAN chain without relying on a live dispatch stack.
+    provide {
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        SimNexusContext.None,
+        std.tasks.PoolTasks,
+    } {
+        env_can.advance_time(std.time.millis(500))?
+        assert env_can.result<str>(first_can)? == "canceled-cleanly"
+        assert env_can.status_by_workflow_id("settle-wf-ord-3") == .Canceled
+    }
+
+    // 3. All four cancellation modes remain covered.
+    provide {
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        std.tasks.PoolTasks,
+        NexusHost.Context(host),
+        temporal.nexus.Dispatch.Empty,
+        EnvPaymentsLive,
+        EnvPayments.NexusDispatch,
+    } {
+        for mode in ["abandon", "try", "wait_req", "wait_done"] {
+            let env_mode = WorkflowEnvironment.new(reg_direct)
+            env_mode.register_nexus_endpoint("payments-endpoint")
+            let out = env_mode.execute_workflow_with_nexus(
+                host,
+                env_mode_cancel_caller_workflow,
+                mode,
+            )?
+            assert out == "ok:${mode}"
+            let expected_status: temporal.WorkflowExecutionStatus = if mode == "abandon" {
+                .Running
+            } else {
+                .Canceled
+            }
+            assert env_mode.status_by_workflow_id("settle-wf-mode-${mode}") == expected_status
+        }
+    }
+}

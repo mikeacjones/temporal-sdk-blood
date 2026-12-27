@@ -1,0 +1,481 @@
+/// Regression tests for `Replayer` auditing of recorded `core_local_activity`
+/// marker `"input"` arguments across `temporal.PayloadCodec` layers:
+/// - `PayloadCodec.ChaCha20Poly1305` with fresh AEAD nonces (`NonceSource.CounterFrom`).
+/// - Zero-downtime key rotation (`ChaCha20KeyRing`) and stacked `PayloadCodec.Zlib` +
+///   `ChaCha20Poly1305` compression-threshold changes.
+/// - Context-bound `SerializationContext.Activity` metadata forwarding (`namespace_name`,
+///   `workflow_id`, `workflow_type`, `activity_id`, `activity_type`, `task_queue`, `is_local`).
+/// - Genuine argument divergence (`ReplayError.NonDeterminism`) vs corrupted ciphertext /
+///   missing historical key (`ReplayError.WorkflowTaskFailed` with `CodecError`).
+namespace temporal.testing
+
+@derive(temporal.WorkflowFn)
+priv fn codec_encrypted_la_wf(arg: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    temporal.workflow.execute_local_activity<str, str, str>(
+        "AuditLocal",
+        arg,
+        temporal.workflow.LocalActivityOptions {
+            start_to_close_timeout: std.time.seconds(5),
+            record_arguments_in_marker: true,
+        },
+    )?
+}
+
+@derive(temporal.WorkflowFn)
+priv fn codec_encrypted_la_toggled_flag_wf(arg: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    temporal.workflow.execute_local_activity<str, str, str>(
+        "AuditLocal",
+        arg,
+        temporal.workflow.LocalActivityOptions {
+            start_to_close_timeout: std.time.seconds(5),
+            record_arguments_in_marker: false,
+        },
+    )?
+}
+
+@derive(temporal.WorkflowFn)
+priv fn codec_encrypted_la_tampered_wf(_arg: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    temporal.workflow.execute_local_activity<str, str, str>(
+        "AuditLocal",
+        "tampered-arg",
+        temporal.workflow.LocalActivityOptions {
+            start_to_close_timeout: std.time.seconds(5),
+            record_arguments_in_marker: true,
+        },
+    )?
+}
+
+priv fn codec_payload_to_history_json(payload: temporal.Payload) -> str {
+    let meta_json = ""
+    let first = true
+    for key in payload.metadata.keys_view() {
+        if payload.metadata.get_view(key) is .Some(val) {
+            let b64 = std.enc.base64_str(val.view_of(), std.enc.Base64.Standard)
+            if !first {
+                meta_json = "${meta_json},"
+            }
+            meta_json = "${meta_json}\"$key\":\"$b64\""
+            first = false
+        }
+    }
+    let data_b64 = std.enc.base64_str(payload.data.view_of(), std.enc.Base64.Standard)
+    "{\"metadata\":{$meta_json},\"data\":\"$data_b64\"}"
+}
+
+priv fn codec_context_tag(context: temporal.SerializationContext) -> str {
+    match context {
+        .Activity {
+            namespace_name,
+            workflow_id,
+            workflow_type,
+            activity_id,
+            activity_type,
+            task_queue,
+            is_local,
+        } => "act:$namespace_name/$workflow_id/$workflow_type/$activity_id/$activity_type/$task_queue/$is_local",
+        .Workflow { namespace_name, workflow_id, workflow_type } =>
+            "wf:$namespace_name/$workflow_id/$workflow_type",
+        _ => "other",
+    }
+}
+
+priv layer ContextBindingTestCodec(): temporal.PayloadCodec needs { temporal.PayloadCodec } {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let inner = temporal.PayloadCodec.encode(context, move payloads)?
+        let tag = std.bytes.of_str(codec_context_tag(context))
+        let out: Vec<temporal.Payload> = Vec.with_capacity(inner.len())
+        for item in move inner {
+            item.metadata.insert("x-test-ctx", tag.clone())
+            out.push(move item)
+        }
+        move out
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let expected_tag = codec_context_tag(context)
+        let stripped: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for item in move payloads {
+            let .Some(actual_bytes) = item.metadata.remove("x-test-ctx") else {
+                fail temporal.PayloadError.MissingMetadata { key: "x-test-ctx" }
+            }
+            if !std.bytes.eq(actual_bytes.view_of(), expected_tag) {
+                let got = std.text.from_utf8(actual_bytes) catch {
+                    std.Malformed { .. } => "<non-utf8>",
+                }
+                fail temporal.PayloadError.CodecError {
+                    codec: "x-test-ctx",
+                    detail: "context mismatch: expected '$expected_tag', got '$got'",
+                }
+            }
+            stripped.push(move item)
+        }
+        temporal.PayloadCodec.decode(context, move stripped)?
+    }
+}
+
+test "Replayer audits local-activity marker arguments under ChaCha20Poly1305 fresh nonces and key rotation" {
+    let key_v1: [u8; 32] = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8,
+        25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+    ]
+    let key_v2: [u8; 32] = [
+        32u8, 31u8, 30u8, 29u8, 28u8, 27u8, 26u8, 25u8,
+        24u8, 23u8, 22u8, 21u8, 20u8, 19u8, 18u8, 17u8,
+        16u8, 15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8,
+        8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8,
+    ]
+    let ring_v1 = temporal.ChaCha20KeyRing.from_key("key-v1", key_v1)?
+    let ring_v2 = temporal.ChaCha20KeyRing.from_key("key-v2", key_v2)?.with_key("key-v1", key_v1)?
+    let ring_v2_only = temporal.ChaCha20KeyRing.from_key("key-v2", key_v2)?
+
+    // Simulate original live execution under Zlib(min_bytes=1024) + ChaCha20Poly1305(key-v1).
+    let (
+        history_without_input,
+        history_with_input,
+        history_corrupted_tag,
+    ) = provide {
+        TestServices,
+        temporal.NonceSource.Counter([0x01u8, 0x02u8, 0x03u8, 0x04u8]),
+        temporal.PayloadCodec.Zlib(temporal.CompressionConfig.default().with_min_bytes(1024)),
+        temporal.PayloadCodec.ChaCha20Poly1305(ring_v1.clone()),
+    } {
+        let converter = temporal.DataConverter.default()
+        let wf_ctx = temporal.SerializationContext.Workflow {
+            namespace_name: "default",
+            workflow_id: "wf-la-enc",
+            workflow_type: "codec_encrypted_la_wf",
+        }
+        let la_ctx = temporal.SerializationContext.Activity {
+            namespace_name: "default",
+            workflow_id: "wf-la-enc",
+            workflow_type: "codec_encrypted_la_wf",
+            activity_id: "1",
+            activity_type: "AuditLocal",
+            task_queue: "",
+            is_local: true,
+        }
+        let enc_wf_in = converter.to_payload<str>(wf_ctx, "hello-encrypted")?
+        let enc_la_in = converter.to_payload<str>(la_ctx, "hello-encrypted")?
+        let enc_la_res = converter.to_payload<str>(la_ctx, "done-encrypted")?
+        let enc_wf_res = converter.to_payload<str>(wf_ctx, "done-encrypted")?
+
+        let corrupted_la_in = enc_la_in.clone()
+        let last_idx = corrupted_la_in.data.len() - 1
+        corrupted_la_in.data[last_idx] = corrupted_la_in.data[last_idx] ^ 0xFFu8
+
+        let prefix = la_started_and_first_wft_prefix(
+            "codec_encrypted_la_wf",
+            "wf-la-enc",
+            "run-la-enc",
+            codec_payload_to_history_json(enc_wf_in),
+        )
+        let marker_data = json_payload(
+            "{\"seq\":1,\"attempt\":1,\"activity_id\":\"1\",\"activity_type\":\"AuditLocal\",\"activation_index\":1}",
+        )
+        let marker_without_input = la_marker_event_json(
+            5,
+            4,
+            marker_data,
+            "",
+            codec_payload_to_history_json(enc_la_res),
+        )
+        let marker_with_input = la_marker_event_json(
+            5,
+            4,
+            marker_data,
+            codec_payload_to_history_json(enc_la_in),
+            codec_payload_to_history_json(enc_la_res),
+        )
+        let marker_corrupted_input = la_marker_event_json(
+            5,
+            4,
+            marker_data,
+            codec_payload_to_history_json(corrupted_la_in),
+            codec_payload_to_history_json(enc_la_res),
+        )
+        let done = la_wf_completed_event_json(6, 4, codec_payload_to_history_json(enc_wf_res))
+        (
+            "{\"events\":[$prefix,$marker_without_input,$done]}",
+            "{\"events\":[$prefix,$marker_with_input,$done]}",
+            "{\"events\":[$prefix,$marker_corrupted_input,$done]}",
+        )
+    }
+
+    // 1. Replay with recorded marker input under same key-v1 and fresh AEAD nonces (CounterFrom 100).
+    provide {
+        TestServices,
+        temporal.NonceSource.CounterFrom([0x01u8, 0x02u8, 0x03u8, 0x04u8], 100),
+        temporal.PayloadCodec.ChaCha20Poly1305(ring_v1.clone()),
+    } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(codec_encrypted_la_wf_workflow, codec_encrypted_la_wf.serve)
+        let replayer = Replayer.new(reg)
+
+        let control = replayer.replay_history_json(history_without_input)?
+        assert control.turns_replayed == 2
+        assert control.commands_matched == 2
+
+        let report = replayer.replay_history_json(history_with_input)?
+        assert report == ReplayReport {
+            workflow_id: "wf-la-enc",
+            run_id: "run-la-enc",
+            workflow_type: "codec_encrypted_la_wf",
+            turns_replayed: 2,
+            commands_matched: 2,
+        }
+
+        // Toggling record_arguments_in_marker on workflow code remains replay-compatible
+        // when recorded marker arguments decode to identical pre-codec payloads.
+        let toggled_reg = temporal.WorkflowRegistry.new().register_runner(
+            temporal.WorkflowRef.new<str, str>("codec_encrypted_la_wf"),
+            codec_encrypted_la_toggled_flag_wf.serve,
+        )
+        let toggled_report = Replayer.new(toggled_reg).replay_history_json(history_with_input)?
+        assert toggled_report.commands_matched == 2
+    }
+
+    // 2. Zero-downtime key rotation (key-v1 -> active key-v2) + stacked Zlib(min_bytes=0) + ChaCha20Poly1305.
+    provide {
+        TestServices,
+        temporal.NonceSource.CounterFrom([0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8], 500),
+        temporal.PayloadCodec.Zlib(temporal.CompressionConfig.default()),
+        temporal.PayloadCodec.ChaCha20Poly1305(ring_v2.clone()),
+    } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(codec_encrypted_la_wf_workflow, codec_encrypted_la_wf.serve)
+        let rotated = Replayer.new(reg).replay_history_json(history_with_input)?
+        assert rotated.turns_replayed == 2
+        assert rotated.commands_matched == 2
+    }
+
+    // 3. Genuine argument divergence ("tampered-arg") under ChaCha20Poly1305 raises ReplayError.NonDeterminism.
+    provide {
+        TestServices,
+        temporal.NonceSource.CounterFrom([0x01u8, 0x02u8, 0x03u8, 0x04u8], 900),
+        temporal.PayloadCodec.Zlib(temporal.CompressionConfig.default()),
+        temporal.PayloadCodec.ChaCha20Poly1305(ring_v2),
+    } {
+        let tampered_reg = temporal.WorkflowRegistry.new().register_runner(
+            temporal.WorkflowRef.new<str, str>("codec_encrypted_la_wf"),
+            codec_encrypted_la_tampered_wf.serve,
+        )
+        let res = try { Replayer.new(tampered_reg).replay_history_json(history_with_input)? }
+        match move res {
+            .Ok(_) => assert false,
+            .Err(.NonDeterminism {
+                workflow_id,
+                run_id,
+                turn_index,
+                command_index,
+                detail,
+                ..
+            }) => {
+                assert workflow_id == "wf-la-enc"
+                assert run_id == "run-la-enc"
+                assert turn_index == 0
+                assert command_index == 0
+                assert detail == "ScheduleLocalActivity recorded marker arguments mismatch"
+            },
+            .Err(_) => assert false,
+        }
+    }
+
+    // 4a. Corrupted AEAD tag on recorded marker input fails the workflow task with CodecError.
+    provide {
+        TestServices,
+        temporal.NonceSource.CounterFrom([0x01u8, 0x02u8, 0x03u8, 0x04u8], 1_200),
+        temporal.PayloadCodec.ChaCha20Poly1305(ring_v1),
+    } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(codec_encrypted_la_wf_workflow, codec_encrypted_la_wf.serve)
+        let res = try { Replayer.new(reg).replay_history_json(history_corrupted_tag)? }
+        match move res {
+            .Ok(_) => assert false,
+            .Err(.WorkflowTaskFailed { workflow_id, run_id, turn_index, failure }) => {
+                assert workflow_id == "wf-la-enc"
+                assert run_id == "run-la-enc"
+                assert turn_index == 0
+                match failure.info {
+                    .Application { error_type, .. } => assert error_type == "CodecError",
+                    _ => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+    }
+
+    // 4b. Missing historical key-v1 on recorded marker input fails with WorkflowTaskFailed(CodecError)
+    //     when workflow start input is unencrypted and only local-activity marker input uses key-v1.
+    let history_unenc_wf_enc_la = provide {
+        TestServices,
+        temporal.NonceSource.Counter([0x10u8, 0x20u8, 0x30u8, 0x40u8]),
+    } {
+        let plain_wf_in = json_payload("\"hello-plain-wf\"")
+        let plain_wf_res = json_payload("\"done-plain-wf\"")
+        let (enc_la_in_v1, enc_la_res_v2) = provide {
+            temporal.PayloadCodec.ChaCha20Poly1305(
+                temporal.ChaCha20KeyRing.from_key("key-v1", key_v1)?,
+            ),
+        } {
+            let la_ctx = temporal.SerializationContext.Activity {
+                namespace_name: "default",
+                workflow_id: "wf-missing-key",
+                workflow_type: "codec_encrypted_la_wf",
+                activity_id: "1",
+                activity_type: "AuditLocal",
+                task_queue: "",
+                is_local: true,
+            }
+            let in_v1 = temporal.DataConverter.default().to_payload<str>(la_ctx, "hello-plain-wf")?
+            let res_v2 = provide {
+                temporal.PayloadCodec.ChaCha20Poly1305(ring_v2_only.clone()),
+            } {
+                temporal.DataConverter.default().to_payload<str>(la_ctx, "done-plain-wf")?
+            }
+            (move in_v1, move res_v2)
+        }
+        let prefix = la_started_and_first_wft_prefix(
+            "codec_encrypted_la_wf",
+            "wf-missing-key",
+            "run-missing-key",
+            plain_wf_in,
+        )
+        let marker = la_marker_event_json(
+            5,
+            4,
+            json_payload(
+                "{\"seq\":1,\"attempt\":1,\"activity_id\":\"1\",\"activity_type\":\"AuditLocal\",\"activation_index\":1}",
+            ),
+            codec_payload_to_history_json(enc_la_in_v1),
+            codec_payload_to_history_json(enc_la_res_v2),
+        )
+        let done = la_wf_completed_event_json(6, 4, plain_wf_res)
+        "{\"events\":[$prefix,$marker,$done]}"
+    }
+
+    provide {
+        TestServices,
+        temporal.NonceSource.CounterFrom([0x10u8, 0x20u8, 0x30u8, 0x40u8], 50),
+        temporal.PayloadCodec.ChaCha20Poly1305(ring_v2_only),
+    } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(codec_encrypted_la_wf_workflow, codec_encrypted_la_wf.serve)
+        let res = try { Replayer.new(reg).replay_history_json(history_unenc_wf_enc_la)? }
+        match move res {
+            .Ok(_) => assert false,
+            .Err(.WorkflowTaskFailed { workflow_id, run_id, turn_index, failure }) => {
+                assert workflow_id == "wf-missing-key"
+                assert run_id == "run-missing-key"
+                assert turn_index == 0
+                assert failure.message.contains("key-v1")
+                match failure.info {
+                    .Application { error_type, .. } => assert error_type == "CodecError",
+                    _ => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "Replayer passes full SerializationContext.Activity metadata when decoding local-activity marker arguments" {
+    provide {
+        TestServices,
+        ContextBindingTestCodec(),
+    } {
+        let converter = temporal.DataConverter.default()
+        let wf_ctx = temporal.SerializationContext.Workflow {
+            namespace_name: "audit-ns",
+            workflow_id: "wf-ctx-audit",
+            workflow_type: "codec_encrypted_la_wf",
+        }
+        let la_ctx = temporal.SerializationContext.Activity {
+            namespace_name: "audit-ns",
+            workflow_id: "wf-ctx-audit",
+            workflow_type: "codec_encrypted_la_wf",
+            activity_id: "1",
+            activity_type: "AuditLocal",
+            task_queue: "audit-tq",
+            is_local: true,
+        }
+        let wf_in = converter.to_payload<str>(wf_ctx, "ctx-bound-arg")?
+        let la_in = converter.to_payload<str>(la_ctx, "ctx-bound-arg")?
+        let la_out = converter.to_payload<str>(la_ctx, "ctx-bound-done")?
+        let wf_out = converter.to_payload<str>(wf_ctx, "ctx-bound-done")?
+
+        let turns: Vec<temporal.history.HistoryTurn> = [
+            temporal.history.HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: "run-ctx-audit",
+                    timestamp_ms: 1_000,
+                    is_replaying: true,
+                    jobs: [
+                        .InitializeWorkflow {
+                            workflow_type: "codec_encrypted_la_wf",
+                            workflow_id: "wf-ctx-audit",
+                            arguments: [move wf_in],
+                            randomness_seed: 99,
+                            headers: Map.new(),
+                            namespace_name: "audit-ns",
+                            task_queue: "audit-tq",
+                        },
+                    ],
+                },
+                expected_commands: [
+                    .ScheduleLocalActivity {
+                        seq: 1,
+                        activity_id: "1",
+                        activity_type: "AuditLocal",
+                        attempt: 1,
+                        arguments: [move la_in],
+                        record_arguments_in_marker: true,
+                    },
+                ],
+            },
+            temporal.history.HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: "run-ctx-audit",
+                    timestamp_ms: 1_500,
+                    is_replaying: true,
+                    jobs: [
+                        .ResolveActivity {
+                            seq: 1,
+                            result: .Completed { result: move la_out },
+                        },
+                    ],
+                },
+                expected_commands: [
+                    .CompleteWorkflowExecution { result: move wf_out },
+                ],
+            },
+        ]
+
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(codec_encrypted_la_wf_workflow, codec_encrypted_la_wf.serve)
+        let report = Replayer.new(reg).replay_activations(turns)?
+        assert report == ReplayReport {
+            workflow_id: "wf-ctx-audit",
+            run_id: "run-ctx-audit",
+            workflow_type: "codec_encrypted_la_wf",
+            turns_replayed: 2,
+            commands_matched: 2,
+        }
+    }
+}

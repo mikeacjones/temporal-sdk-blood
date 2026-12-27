@@ -1,0 +1,646 @@
+/// In-memory virtual-clock, auto-time-skipping `WorkflowEnvironment` driving the
+/// real ADR-0003 `Engine` with zero FFI, zero server startup, keyed activity and
+/// child-workflow test doubles, real `ActivityDispatch` execution, live child
+/// workflows, `ContinueAsNew` chain following, and interactive signals, queries
+/// (including `"__stack_trace"`), validated updates, and cancellation.
+namespace temporal.testing
+
+/// Configuration for [[WorkflowEnvironment]].
+@derive(Eq, Show)
+pub struct TestEnvConfig {
+    pub initial_time_ms: u64 = 1_000_000
+    pub namespace_name: str = "default"
+    pub default_task_queue: str = "test-task-queue"
+    pub auto_time_skipping: bool = true
+    pub simulate_activity_retries: bool = false
+    pub max_auto_steps: u64 = 10_000
+    pub randomness_seed: Option<u64> = .None
+    pub continue_as_new_suggested: bool = false
+    pub data_converter: temporal.DataConverter = temporal.DataConverter.default()
+    pub failure_routing_policy: temporal.workflow.FailureRoutingPolicy =
+        temporal.workflow.FailureRoutingPolicy.default()
+}
+
+/// Construct a default [[TestEnvConfig]] with auto-time-skipping enabled.
+pub fn TestEnvConfig.default() -> TestEnvConfig {
+    TestEnvConfig {}
+}
+
+/// Options passed to [[WorkflowEnvironment.start_workflow]] and
+/// [[WorkflowEnvironment.execute_workflow]] (all fields defaulted for trailing struct labels).
+@derive(Eq, Show)
+pub struct StartOptions {
+    pub workflow_id: str = ""
+    pub task_queue: str = ""
+    pub id_conflict_policy: temporal.WorkflowIdConflictPolicy = .Unspecified
+    pub memo: Vec<temporal.MemoUpdate> = []
+    pub search_attributes: Vec<temporal.SearchAttributeUpdate> = []
+    pub headers: Map<str, temporal.Payload> = Map.new()
+    pub priority: temporal.workflow.Priority = temporal.workflow.Priority.default()
+    pub randomness_seed: Option<u64> = .None
+    pub continue_as_new_suggested: Option<bool> = .None
+}
+
+/// Handle identifying a workflow run started inside [[WorkflowEnvironment]].
+pub struct TestRunHandle<Resp = ()> {
+    pub workflow_id: str
+    pub run_id: str
+    priv environment_id: u64 = 0
+    priv decoder: Option<fn(move temporal.PayloadValue) -> Result<Resp, temporal.PayloadError>> = .None
+}
+
+impl<Resp> Eq for TestRunHandle<Resp> {
+    fn eq(a: TestRunHandle<Resp>, b: TestRunHandle<Resp>) -> bool {
+        a.workflow_id == b.workflow_id
+            && a.run_id == b.run_id
+            && a.environment_id == b.environment_id
+    }
+}
+
+impl<Resp> Show for TestRunHandle<Resp> {
+    fn show(x: TestRunHandle<Resp>, mut s: str) {
+        s.push("TestRunHandle(workflow_id=${x.workflow_id}, run_id=${x.run_id})")
+    }
+}
+
+/// Return the [[temporal.WorkflowExecution]] identifying this simulated run.
+pub fn TestRunHandle.execution<Resp>(
+    handle: TestRunHandle<Resp>,
+) -> temporal.WorkflowExecution {
+    temporal.WorkflowExecution {
+        workflow_id: handle.workflow_id.clone(),
+        run_id: handle.run_id.clone(),
+    }
+}
+
+/// In-memory virtual-clock Temporal workflow test environment backed by the real
+/// ADR-0003 `Engine` (zero FFI, `< 1 ms` per test).
+pub struct WorkflowEnvironment {
+    priv environment_id: u64
+    priv workflows: temporal.WorkflowRegistry
+    priv config: TestEnvConfig
+    priv clock_ms: u64
+    priv next_run_seq: u64
+    priv next_seed: u64
+    priv next_update_seq: u64
+    priv next_query_seq: u64
+    priv activity_mocks: Map<str, ActivityMock>
+    priv child_mocks: Map<str, ChildMock>
+    priv nexus_endpoints: Map<str, str>
+    priv nexus_mocks: Map<str, NexusMock>
+    priv nexus_context: SimNexusContextState
+    priv runs: Map<str, SimRun>
+    priv run_order: Vec<str>
+    priv latest_run_by_workflow_id: Map<str, str>
+}
+
+/// Construct a fresh [[WorkflowEnvironment]] registered with `workflows`.
+pub fn WorkflowEnvironment.new(
+    workflows: temporal.WorkflowRegistry,
+    config: TestEnvConfig = TestEnvConfig.default(),
+) -> WorkflowEnvironment {
+    WorkflowEnvironment {
+        environment_id: std.sync.next_unique_id(),
+        workflows: workflows.clone(),
+        config: config.clone(),
+        clock_ms: config.initial_time_ms,
+        next_run_seq: 0,
+        next_seed: 100,
+        next_update_seq: 0,
+        next_query_seq: 0,
+        activity_mocks: Map.new(),
+        child_mocks: Map.new(),
+        nexus_endpoints: Map.new(),
+        nexus_mocks: Map.new(),
+        nexus_context: default_sim_nexus_context_state(),
+        runs: Map.new(),
+        run_order: [],
+        latest_run_by_workflow_id: Map.new(),
+    }
+}
+
+/// Return the environment's current virtual clock as a `std.time.Timestamp`.
+pub fn WorkflowEnvironment.now(env: WorkflowEnvironment) -> std.time.Timestamp {
+    temporal.timestamp_from_ms(env.clock_ms.to_i64())
+}
+
+/// Advance the virtual clock by `duration`, firing every timer and delayed activity
+/// resolution due `<= now + duration` in chronological order and driving all affected workflows.
+pub fn WorkflowEnvironment.advance_time(
+    mut env: WorkflowEnvironment,
+    duration: std.time.Duration,
+)
+    needs { SimulationEffects }
+    fails { temporal.Failure }
+{
+    advance_clock(mut env, duration)?
+}
+
+/// Advance the virtual clock by `duration` (direct alias for [[WorkflowEnvironment.advance_time]]).
+pub fn WorkflowEnvironment.sleep(
+    mut env: WorkflowEnvironment,
+    duration: std.time.Duration,
+)
+    needs { SimulationEffects }
+    fails { temporal.Failure }
+{
+    env.advance_time(duration)?
+}
+
+/// Register a keyed mock return value for child workflow `workflow` (accepting a
+/// generated `.target()`, a typed `WorkflowRef` such as `ChildWorkflow.run`, or a
+/// dynamic `str` name).
+pub fn WorkflowEnvironment.mock_child_value<
+    Req,
+    Resp,
+    Wf: temporal.WorkflowTarget<Req, Resp>,
+>(
+    mut env: WorkflowEnvironment,
+    workflow: Wf,
+    output: Resp,
+) {
+    let name = temporal.WorkflowTarget.workflow_type<Wf>(workflow)
+    match temporal.WorkflowTarget.output_encoder<Wf>(workflow) {
+        .Some(encode_output) => {
+            let encoded = encode_output(output).clone()
+            env.child_mocks.insert(
+                move name,
+                .Value { payload: move encoded },
+            )
+        }
+        .None => {
+            env.child_mocks.insert(
+                move name,
+                .Fail {
+                    failure: temporal.Failure.non_retryable(
+                        "child workflow target has no output encoder for mock_child_value; use a derived .target() or WorkflowRef",
+                        "MissingWorkflowOutputEncoder",
+                    ),
+                },
+            )
+        }
+    }
+}
+
+/// Register a keyed mock failure for child workflow `workflow`.
+pub fn WorkflowEnvironment.mock_child_failure<
+    Req,
+    Resp,
+    Wf: temporal.WorkflowTarget<Req, Resp>,
+>(
+    mut env: WorkflowEnvironment,
+    workflow: Wf,
+    failure: temporal.Failure,
+) {
+    let name = temporal.WorkflowTarget.workflow_type<Wf>(workflow)
+    env.child_mocks.insert(move name, .Fail { failure: failure.clone() })
+}
+
+/// Start a workflow execution and drive all immediately ready work (without
+/// fast-forwarding future timers), returning a typed [[TestRunHandle]] carrying
+/// the target's response decoder for interactive signals, queries, updates, time
+/// advancement, and result retrieval.
+pub fn WorkflowEnvironment.start_workflow<
+    Req,
+    Resp,
+    Wf: temporal.WorkflowTarget<Req, Resp>,
+>(
+    mut env: WorkflowEnvironment,
+    workflow: Wf,
+    input: Req,
+    options: StartOptions = StartOptions {},
+) -> TestRunHandle<Resp>
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let wf_type = temporal.WorkflowTarget.workflow_type<Wf>(workflow)
+    let encoded = temporal.WorkflowTarget.encode_input<Wf>(workflow, input)?
+    let decoder = temporal.WorkflowTarget.response_decoder<Wf>(workflow)
+    let raw_handle = start_top_level_workflow(mut env, wf_type, move encoded, options)?
+    TestRunHandle<Resp> {
+        workflow_id: move raw_handle.workflow_id,
+        run_id: move raw_handle.run_id,
+        environment_id: raw_handle.environment_id,
+        decoder: .Some(decoder),
+    }
+}
+
+/// Start a typed workflow execution using a `WorkflowRef<Req, Resp>` and return a
+/// `TestRunHandle<Resp>` whose `.result(mut env)` decodes `Resp` without explicit
+/// type arguments.
+pub fn WorkflowEnvironment.start_typed_workflow<
+    Req: temporal.Data,
+    Resp: temporal.Data,
+>(
+    mut env: WorkflowEnvironment,
+    workflow: temporal.WorkflowRef<Req, Resp>,
+    input: Req,
+    options: StartOptions = StartOptions {},
+) -> TestRunHandle<Resp>
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    env.start_workflow(workflow, input, options)?
+}
+
+/// Start a workflow execution and drive it to completion (auto-time-skipping across
+/// durable timers and following `ContinueAsNew` chains), decoding and returning `Resp`.
+pub fn WorkflowEnvironment.execute_workflow<
+    Req,
+    Resp,
+    Wf: temporal.WorkflowTarget<Req, Resp>,
+>(
+    mut env: WorkflowEnvironment,
+    workflow: Wf,
+    input: Req,
+    options: StartOptions = StartOptions {},
+) -> Resp
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let run = env.start_workflow(workflow, input, options)?
+    run.result(mut env)?
+}
+
+/// Drive `handle` (following any `ContinueAsNew` chain) until it reaches a terminal
+/// state, auto-time-skipping virtual timers when `config.auto_time_skipping == true`,
+/// and decode its typed result `Resp` using the handle's stored decoder (or fail
+/// with the workflow's `temporal.Failure`).
+pub fn WorkflowEnvironment.result<Resp>(
+    mut env: WorkflowEnvironment,
+    handle: TestRunHandle<Resp>,
+) -> Resp
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    drive_typed_result<Resp>(mut env, handle, "WorkflowStillRunning", "WorkflowDeadlocked")?
+}
+
+/// Drive `handle` to completion inside `env` and decode its typed `Resp` result.
+pub fn TestRunHandle.result<Resp>(
+    handle: TestRunHandle<Resp>,
+    mut env: WorkflowEnvironment,
+) -> Resp
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    env.result<Resp>(handle)?
+}
+
+/// Deliver a typed or dynamic signal to `handle` inside `env`.
+pub fn TestRunHandle.signal<Resp, Arg, S: temporal.SignalTarget<Arg>>(
+    handle: TestRunHandle<Resp>,
+    mut env: WorkflowEnvironment,
+    signal: S,
+    input: Arg,
+)
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    env.signal(handle, signal, input)?
+}
+
+/// Execute a read-only workflow query against `handle` inside `env`.
+pub fn TestRunHandle.query<
+    Resp,
+    Arg,
+    QueryResp,
+    Q: temporal.QueryTarget<Arg, QueryResp>,
+>(
+    handle: TestRunHandle<Resp>,
+    mut env: WorkflowEnvironment,
+    query: Q,
+    input: Arg,
+) -> QueryResp
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    env.query(handle, query, input)?
+}
+
+/// Execute a workflow update against `handle` inside `env`.
+pub fn TestRunHandle.execute_update<
+    Resp,
+    Arg,
+    UpdResp,
+    U: temporal.UpdateTarget<Arg, UpdResp>,
+>(
+    handle: TestRunHandle<Resp>,
+    mut env: WorkflowEnvironment,
+    update: U,
+    input: Arg,
+) -> UpdResp
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    env.execute_update(handle, update, input)?
+}
+
+/// Request durable cancellation of `handle` inside `env`.
+pub fn TestRunHandle.cancel<Resp>(
+    handle: TestRunHandle<Resp>,
+    mut env: WorkflowEnvironment,
+    reason: str = "",
+)
+    needs { SimulationEffects }
+    fails { temporal.Failure }
+{
+    env.cancel(handle, reason)?
+}
+
+/// Return the current [[temporal.WorkflowExecutionStatus]] of `handle` inside `env`.
+pub fn TestRunHandle.status<Resp>(
+    handle: TestRunHandle<Resp>,
+    env: WorkflowEnvironment,
+) -> temporal.WorkflowExecutionStatus {
+    env.run_status(handle)
+}
+
+/// Deliver a typed or dynamic signal to `handle` and drive any resulting ready work.
+pub fn WorkflowEnvironment.signal<Arg, S: temporal.SignalTarget<Arg>, W>(
+    mut env: WorkflowEnvironment,
+    handle: TestRunHandle<W>,
+    signal: S,
+    input: Arg,
+)
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let signal_name = temporal.SignalTarget.signal_name<S>(signal)
+    let encoded_values = temporal.SignalTarget.encode_arg<S>(signal, input)?
+    let latest_rid = resolve_latest_run_id(env, handle.run_id)
+    let (wf_id, wf_type, status) = match env.runs.get_view(latest_rid) {
+        .Some(run) => (run.spec.workflow_id.clone(), run.spec.workflow_type.clone(), sim_run_status(run)),
+        .None => fail temporal.Failure.non_retryable(
+            "unknown workflow run '${latest_rid}'",
+            "UnknownWorkflowRun",
+        ),
+    }
+    match status {
+        .Completed | .Failed | .Canceled | .Terminated | .TimedOut => {
+            fail temporal.Failure.non_retryable(
+                "cannot signal closed workflow '${wf_id}' (status=${std.text.show(status)})",
+                "WorkflowExecutionAlreadyCompleted",
+            )
+        },
+        _ => {},
+    }
+    let ctx = temporal.SerializationContext.Workflow {
+        namespace_name: env.config.namespace_name.clone(),
+        workflow_id: move wf_id,
+        workflow_type: move wf_type,
+    }
+    let encoded = env.config.data_converter.to_payloads(
+        ctx,
+        temporal.Arguments.from_values(move encoded_values),
+    )?
+    push_job_to_run(
+        mut env,
+        latest_rid,
+        .SignalWorkflow { signal_name: move signal_name, input: move encoded },
+    )
+    drain_handle_jobs(mut env, latest_rid)?
+}
+
+/// Execute a read-only workflow query (including built-in `"__stack_trace"`) against
+/// `handle` without mutating workflow history, returning the decoded `Resp`.
+pub fn WorkflowEnvironment.query<
+    Arg,
+    Resp,
+    Q: temporal.QueryTarget<Arg, Resp>,
+    W,
+>(
+    mut env: WorkflowEnvironment,
+    handle: TestRunHandle<W>,
+    query: Q,
+    input: Arg,
+) -> Resp
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let query_type = temporal.QueryTarget.query_type<Q>(query)
+    let encoded_values = temporal.QueryTarget.encode_arg<Q>(query, input)?
+    let latest_rid = resolve_latest_run_id(env, handle.run_id)
+    let (wf_id, wf_type, runner, prior_turns, hist_len, can_suggested) = match env.runs.get_view(latest_rid) {
+        .Some(run) => (
+            run.spec.workflow_id.clone(),
+            run.spec.workflow_type.clone(),
+            run.spec.runner,
+            run.recorded_turns.clone(),
+            run.history_length,
+            run.continue_as_new_suggested,
+        ),
+        .None => fail temporal.Failure.non_retryable(
+            "unknown workflow run '${latest_rid}'",
+            "UnknownWorkflowRun",
+        ),
+    }
+    let ctx = temporal.SerializationContext.Workflow {
+        namespace_name: env.config.namespace_name.clone(),
+        workflow_id: move wf_id,
+        workflow_type: wf_type.clone(),
+    }
+    let encoded = env.config.data_converter.to_payloads(
+        ctx,
+        temporal.Arguments.from_values(move encoded_values),
+    )?
+    env.next_query_seq += 1
+    let qid = "sim-query-${env.next_query_seq}"
+    let query_act = temporal.activation.WorkflowActivation {
+        run_id: latest_rid,
+        timestamp_ms: env.clock_ms,
+        is_replaying: true,
+        history_length: hist_len,
+        continue_as_new_suggested: can_suggested,
+        jobs: [
+            .QueryWorkflow {
+                query_id: qid.clone(),
+                query_type: move query_type,
+                arguments: move encoded,
+            },
+        ],
+    }
+    let comp = run_engine_tape(runner, env.config, prior_turns, query_act)?
+    match move comp {
+        .Failed { failure, .. } => fail env.config.data_converter.decode_failure(ctx, failure)?,
+        .Successful { commands, .. } => {
+            for cmd in move commands {
+                if cmd is .RespondToQuery { query_id, result } {
+                    if query_id == qid {
+                        match move result {
+                            .Succeeded { response } => {
+                                let val = env.config.data_converter.from_payload<temporal.PayloadValue>(
+                                    ctx,
+                                    response,
+                                )?
+                                return temporal.QueryTarget.decode_result<Q>(query, val)?
+                            },
+                            .Failed { failure } => {
+                                fail env.config.data_converter.decode_failure(ctx, failure)?
+                            },
+                        }
+                    }
+                }
+            }
+            fail temporal.Failure.non_retryable(
+                "workflow produced no RespondToQuery for query '${qid}'",
+                "MissingQueryResponse",
+            )
+        },
+    }
+}
+
+/// Execute a workflow update (running its validator before accepting, and driving any
+/// awaiting update body to completion), returning the decoded `Resp` or failing with
+/// the validator/handler `temporal.Failure`.
+pub fn WorkflowEnvironment.execute_update<
+    Arg,
+    Resp,
+    U: temporal.UpdateTarget<Arg, Resp>,
+    W,
+>(
+    mut env: WorkflowEnvironment,
+    handle: TestRunHandle<W>,
+    update: U,
+    input: Arg,
+) -> Resp
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let update_name = temporal.UpdateTarget.update_name<U>(update)
+    let encoded_values = temporal.UpdateTarget.encode_arg<U>(update, input)?
+    let latest_rid = resolve_latest_run_id(env, handle.run_id)
+    let (wf_id, wf_type) = match env.runs.get_view(latest_rid) {
+        .Some(run) => (run.spec.workflow_id.clone(), run.spec.workflow_type.clone()),
+        .None => fail temporal.Failure.non_retryable(
+            "unknown workflow run '${latest_rid}'",
+            "UnknownWorkflowRun",
+        ),
+    }
+    let ctx = temporal.SerializationContext.Workflow {
+        namespace_name: env.config.namespace_name.clone(),
+        workflow_id: move wf_id,
+        workflow_type: move wf_type,
+    }
+    let encoded = env.config.data_converter.to_payloads(
+        ctx,
+        temporal.Arguments.from_values(move encoded_values),
+    )?
+    env.next_update_seq += 1
+    let uid = "sim-upd-${env.next_update_seq}"
+    let proto_id = "sim-proto-${env.next_update_seq}"
+    let proto_id_for_map = proto_id.clone()
+    let _ = env.runs.modify(latest_rid) { mut run =>
+        run.update_states.insert(proto_id_for_map.clone(), .Pending)
+    }
+    push_job_to_run(
+        mut env,
+        latest_rid,
+        .DoUpdate {
+            id: move uid,
+            protocol_instance_id: proto_id.clone(),
+            name: move update_name,
+            input: move encoded,
+            run_validator: true,
+        },
+    )
+
+    let steps: u64 = 0
+    while steps < env.config.max_auto_steps {
+        drain_handle_jobs(mut env, latest_rid)?
+        let .Some(run) = env.runs.get_view(latest_rid) else { break }
+        let st_opt = run.update_states.get_cloned(proto_id)
+        match move st_opt {
+            .Some(.Completed { result }) => {
+                let val = env.config.data_converter.from_payload<temporal.PayloadValue>(ctx, result)?
+                return temporal.UpdateTarget.decode_result<U>(update, val)?
+            },
+            .Some(.Rejected { failure }) => {
+                fail env.config.data_converter.decode_failure(ctx, failure)?
+            },
+            _ => {
+                match run.state {
+                    .TaskFailed { failure } => fail env.config.data_converter.decode_failure(ctx, failure)?,
+                    .Closed { outcome } => {
+                        if close_failure(outcome) is .Some(failure) {
+                            fail env.config.data_converter.decode_failure(ctx, failure)?
+                        }
+                    },
+                    .Open | .Rejected { .. } => {},
+                }
+                if !env.config.auto_time_skipping {
+                    break
+                }
+                let .Some(next_event_ms) = earliest_pending_event_ms(env) else {
+                    break
+                }
+                if next_event_ms > env.clock_ms {
+                    env.clock_ms = next_event_ms
+                }
+                steps += 1
+            },
+        }
+    }
+    fail temporal.Failure.non_retryable(
+        "update '${proto_id}' did not complete",
+        "UpdateIncomplete",
+    )
+}
+
+/// Request durable cancellation of `handle` and drive any resulting cleanup work.
+pub fn WorkflowEnvironment.cancel<W>(
+    mut env: WorkflowEnvironment,
+    handle: TestRunHandle<W>,
+    reason: str = "",
+)
+    needs { SimulationEffects }
+    fails { temporal.Failure }
+{
+    let latest_rid = resolve_latest_run_id(env, handle.run_id)
+    push_job_to_run(mut env, latest_rid, .CancelWorkflow { reason: reason.clone() })
+    drain_handle_jobs(mut env, latest_rid)?
+}
+
+/// Return the current [[temporal.WorkflowExecutionStatus]] of `handle` (following
+/// any `ContinueAsNew` chain) or by `workflow_id`.
+pub fn WorkflowEnvironment.run_status<W>(
+    env: WorkflowEnvironment,
+    handle: TestRunHandle<W>,
+) -> temporal.WorkflowExecutionStatus {
+    let latest_rid = resolve_latest_run_id(env, handle.run_id)
+    match env.runs.get_view(latest_rid) {
+        .Some(run) => sim_run_status(run),
+        .None => .Unspecified,
+    }
+}
+
+/// Return the current [[temporal.WorkflowExecutionStatus]] of the latest run with
+/// `workflow_id` (useful for verifying child workflow `ParentClosePolicy` outcomes).
+pub fn WorkflowEnvironment.status_by_workflow_id(
+    env: WorkflowEnvironment,
+    workflow_id: str,
+) -> temporal.WorkflowExecutionStatus {
+    let .Some(rid) = find_target_run_id(env, workflow_id, "") else {
+        return .Unspecified
+    }
+    match env.runs.get_view(rid) {
+        .Some(run) => sim_run_status(run),
+        .None => .Unspecified,
+    }
+}

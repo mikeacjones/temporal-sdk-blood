@@ -1,0 +1,695 @@
+/// Stand-in Nexus endpoints, keyed Nexus mocks, and live in-memory
+/// `temporal.nexus.Dispatch` / workflow-run execution inside [[WorkflowEnvironment]].
+namespace temporal.testing
+
+/// Keyed mock outcome for a Nexus operation `(endpoint, service, operation)`.
+priv enum NexusMock {
+    Value { payload: temporal.PayloadValue },
+    Fail { failure: temporal.Failure },
+}
+
+/// Active Nexus operation tracked on a simulated caller workflow run.
+priv struct SimNexusOp {
+    pub endpoint: str
+    pub namespace_name: str
+    pub task_queue: str
+    pub service: str
+    pub operation: str
+    pub operation_token: Option<str>
+    pub backed_run_id: Option<str>
+    pub cancellation_type: temporal.workflow.NexusOperationCancellationType
+    pub resolved: bool
+}
+
+/// Legacy compatibility host bridging [[temporal.nexus.Context]] (including live
+/// `start_workflow_run`) between `@derive(temporal.NexusService)` layers and
+/// [[WorkflowEnvironment]].
+///
+/// New tests should prefer `provide { temporal.testing.TestServices, MyServiceLive,
+/// MyService.NexusDispatch }` with canonical `WorkflowEnvironment` methods instead of
+/// managing a separate `NexusHost`.
+pub linear struct NexusHost {
+    priv state: Shared<Mutex<SimNexusContextState>>
+}
+
+/// Construct a fresh [[NexusHost]] for legacy stand-in Nexus handler execution inside [[WorkflowEnvironment]].
+pub fn NexusHost.new() -> NexusHost {
+    NexusHost {
+        state: Shared.new_mutex(default_sim_nexus_context_state()),
+    }
+}
+
+/// Release a [[NexusHost]] cleanly.
+pub fn NexusHost.release(move host: NexusHost) {
+    let NexusHost { state } = move host
+    Shared.release_mutex(move state)
+}
+
+/// [[temporal.nexus.Context]] layer backed by `host` for legacy [[WorkflowEnvironment]] stand-in handlers.
+pub layer NexusHost.Context(host: NexusHost): temporal.nexus.Context {
+    fn current() -> temporal.nexus.OperationContext {
+        Shared.with_mutex(host.state) { mut st => st.current_ctx.clone() }
+    }
+
+    fn is_canceled() -> bool {
+        false
+    }
+
+    fn start_workflow_run_values(
+        workflow_type: str,
+        input: Vec<temporal.PayloadValue>,
+        options: temporal.StartWorkflowOptions,
+        callback_url: str,
+        callback_headers: Map<str, str>,
+        links: Vec<temporal.nexus.Link>,
+    ) -> temporal.WorkflowExecution fails { temporal.nexus.HandlerError, temporal.Failure } {
+        Shared.with_mutex(host.state) { mut st =>
+            record_pending_nexus_start_in_state(
+                mut st,
+                workflow_type,
+                input,
+                options,
+                callback_url,
+                callback_headers,
+                links,
+            )
+        }
+    }
+}
+
+/// Legacy compatibility adapter binding an explicit [[NexusHost]] to [[SimNexusContext]].
+priv layer SimNexusContext.FromHost(host: NexusHost): SimNexusContext {
+    fn is_live() -> bool { true }
+
+    fn prepare_call(context: temporal.nexus.OperationContext, run_id: str) {
+        Shared.with_mutex(host.state) { mut st =>
+            st.current_ctx = context.clone()
+            st.allocated_run_id = run_id.clone()
+            st.started = .None
+        }
+    }
+
+    fn take_started_workflow() -> Option<PendingNexusWorkflowStart> {
+        Shared.with_mutex(host.state) { mut st =>
+            std.mem.replace(mut st.started, .None)
+        }
+    }
+
+    fn current_context() -> temporal.nexus.OperationContext {
+        Shared.with_mutex(host.state) { mut st => st.current_ctx.clone() }
+    }
+
+    fn record_workflow_start(
+        workflow_type: str,
+        input: Vec<temporal.PayloadValue>,
+        options: temporal.StartWorkflowOptions,
+        callback_url: str,
+        callback_headers: Map<str, str>,
+        links: Vec<temporal.nexus.Link>,
+    ) -> temporal.WorkflowExecution fails { temporal.nexus.HandlerError, temporal.Failure } {
+        Shared.with_mutex(host.state) { mut st =>
+            record_pending_nexus_start_in_state(
+                mut st,
+                workflow_type,
+                input,
+                options,
+                callback_url,
+                callback_headers,
+                links,
+            )
+        }
+    }
+}
+
+priv fn nexus_mock_key(endpoint: str, service: str, operation: str) -> str {
+    "${endpoint}/${service}/${operation}"
+}
+
+/// Register a stand-in Nexus `endpoint` inside `env` so `ScheduleNexusOperation`
+/// commands targeting `endpoint` dispatch through the lexically provided
+/// `temporal.nexus.Dispatch` stack (including live workflow-run operations!).
+pub fn WorkflowEnvironment.register_nexus_endpoint(
+    mut env: WorkflowEnvironment,
+    endpoint: str,
+    task_queue: str = "",
+) {
+    let resolved_tq = if task_queue.is_empty() {
+        env.config.default_task_queue.clone()
+    } else {
+        task_queue.clone()
+    }
+    env.nexus_endpoints.insert(endpoint.clone(), move resolved_tq)
+}
+
+/// Register a keyed mock return value for Nexus `operation` on `endpoint`
+/// (accepting either a typed `OperationRef` such as `PaymentsNexus.authorize`
+/// or a dynamic `(service, operation)` tuple).
+pub fn WorkflowEnvironment.mock_nexus_value<
+    Req: temporal.Data,
+    Resp: temporal.Data,
+    Op: temporal.nexus.OperationTarget<Req, Resp>,
+>(
+    mut env: WorkflowEnvironment,
+    endpoint: str,
+    operation: Op,
+    output: Resp,
+) {
+    let service = temporal.nexus.OperationTarget.service_name<Op>(operation)
+    let op_name = temporal.nexus.OperationTarget.operation_name<Op>(operation)
+    env.nexus_mocks.insert(
+        nexus_mock_key(endpoint, service, op_name),
+        .Value { payload: Resp.to_payload_value(output) },
+    )
+}
+
+/// Register a keyed mock failure for Nexus `operation` on `endpoint`.
+pub fn WorkflowEnvironment.mock_nexus_failure<
+    Req: temporal.Data,
+    Resp: temporal.Data,
+    Op: temporal.nexus.OperationTarget<Req, Resp>,
+>(
+    mut env: WorkflowEnvironment,
+    endpoint: str,
+    operation: Op,
+    failure: temporal.Failure,
+) {
+    let service = temporal.nexus.OperationTarget.service_name<Op>(operation)
+    let op_name = temporal.nexus.OperationTarget.operation_name<Op>(operation)
+    env.nexus_mocks.insert(
+        nexus_mock_key(endpoint, service, op_name),
+        .Fail { failure: failure.clone() },
+    )
+}
+
+/// Legacy compatibility adapter forwarding to [[WorkflowEnvironment.start_workflow]]
+/// with `host` bound as the active [[SimNexusContext]].
+pub fn WorkflowEnvironment.start_workflow_with_nexus<
+    Req,
+    Resp,
+    Wf: temporal.WorkflowTarget<Req, Resp>,
+>(
+    mut env: WorkflowEnvironment,
+    host: NexusHost,
+    workflow: Wf,
+    input: Req,
+    options: StartOptions = StartOptions {},
+) -> TestRunHandle<Resp>
+    needs {
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    provide { SimNexusContext.FromHost(host) } {
+        env.start_workflow(workflow, input, options)?
+    }
+}
+
+/// Legacy compatibility adapter forwarding to [[WorkflowEnvironment.result]]
+/// with `host` bound as the active [[SimNexusContext]].
+pub fn WorkflowEnvironment.result_with_nexus<Resp>(
+    mut env: WorkflowEnvironment,
+    host: NexusHost,
+    handle: TestRunHandle<Resp>,
+) -> Resp
+    needs {
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    provide { SimNexusContext.FromHost(host) } {
+        env.result<Resp>(handle)?
+    }
+}
+
+/// Legacy compatibility adapter forwarding to [[WorkflowEnvironment.execute_workflow]]
+/// with `host` bound as the active [[SimNexusContext]].
+pub fn WorkflowEnvironment.execute_workflow_with_nexus<
+    Req: temporal.Data,
+    Resp: temporal.Data,
+    Wf: temporal.WorkflowTarget<Req, Resp>,
+>(
+    mut env: WorkflowEnvironment,
+    host: NexusHost,
+    workflow: Wf,
+    input: Req,
+    options: StartOptions = StartOptions {},
+) -> Resp
+    needs {
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    provide { SimNexusContext.FromHost(host) } {
+        env.execute_workflow(workflow, input, options)?
+    }
+}
+
+/// Legacy compatibility adapter forwarding to [[WorkflowEnvironment.advance_time]]
+/// with `host` bound as the active [[SimNexusContext]].
+pub fn WorkflowEnvironment.advance_time_with_nexus(
+    mut env: WorkflowEnvironment,
+    host: NexusHost,
+    duration: std.time.Duration,
+)
+    needs {
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure }
+{
+    provide { SimNexusContext.FromHost(host) } {
+        env.advance_time(duration)?
+    }
+}
+
+// ============================================================================
+// Internal Nexus Simulation Driver Helpers
+// ============================================================================
+
+/// Notify a caller workflow when a Nexus-backed workflow run closes.
+priv fn notify_parent_nexus_closed(
+    mut env: WorkflowEnvironment,
+    parent_run_id: str,
+    seq: u32,
+    move resolution: temporal.activation.NexusOperationResolution,
+) {
+    let should_emit = false
+    let _ = env.runs.modify(parent_run_id) { mut parent =>
+        let _ = parent.active_nexus_ops.modify(seq) { mut op =>
+            if !op.resolved {
+                op.resolved = true
+                should_emit = true
+            }
+        }
+    }
+    if should_emit {
+        push_job_to_run(mut env, parent_run_id, .ResolveNexusOperation { seq, result: move resolution })
+    }
+}
+
+priv fn encode_sim_nexus_value(
+    converter: temporal.DataConverter,
+    value: temporal.PayloadValue,
+) -> temporal.Payload
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    match try { converter.to_payload(.Unspecified, value)? } {
+        .Ok(p) => move p,
+        .Err(_) => temporal.Payload.null(),
+    }
+}
+
+priv fn decode_sim_nexus_input(
+    converter: temporal.DataConverter,
+    input: temporal.Payload,
+) -> temporal.PayloadValue
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+    }
+{
+    match try { converter.from_payloads<temporal.Arguments>(.Unspecified, [input.clone()])? } {
+        .Ok(args) => {
+            let vals = temporal.Arguments.into_values(move args)
+            if vals.is_empty() { .Null } else { vals[0].clone() }
+        },
+        .Err(_) => .Null,
+    }
+}
+
+/// Validate a pending workflow start captured by [[NexusHost]] against the returned
+/// canonical [[temporal.nexus.WorkflowOperationToken]] and admit its backing run.
+///
+/// - Unbacked tokens (`started_wf == .None`) return `.None` without targeting any run.
+/// - Mismatched or invalid tokens with a pending start fail before publishing any run.
+priv fn validate_and_bind_pending_nexus_start(
+    mut env: WorkflowEnvironment,
+    caller_run_id: str,
+    seq: u32,
+    default_task_queue: str,
+    operation_token: str,
+    move started_wf: Option<PendingNexusWorkflowStart>,
+) -> Option<str>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+    fails { temporal.Failure }
+{
+    let .Some(wf_start) = move started_wf else {
+        return .None
+    }
+    let decoded = match try { temporal.nexus.WorkflowOperationToken.decode(operation_token)? } {
+        .Ok(tok) => move tok,
+        .Err(err) => fail err.to_failure(),
+    }
+    if decoded.namespace_name != env.config.namespace_name {
+        fail temporal.nexus.HandlerError.bad_request(
+            "Nexus operation token namespace '${decoded.namespace_name}' does not match simulator namespace '${env.config.namespace_name}'",
+        ).to_failure()
+    }
+    if decoded.workflow_id != wf_start.options.workflow_id {
+        fail temporal.nexus.HandlerError.bad_request(
+            "Nexus operation token workflow_id '${decoded.workflow_id}' does not match pending start '${wf_start.options.workflow_id}'",
+        ).to_failure()
+    }
+    let spawned_rid = admit_nexus_backing_run(
+        mut env,
+        caller_run_id,
+        seq,
+        default_task_queue,
+        move wf_start,
+    )?
+    .Some(move spawned_rid)
+}
+
+/// Handle `WorkflowCommand.ScheduleNexusOperation` inside [[WorkflowEnvironment]].
+priv fn schedule_nexus_operation_sim(
+    mut env: WorkflowEnvironment,
+    caller_spec: SimRunSpec,
+    seq: u32,
+    move endpoint: str,
+    move service: str,
+    move operation: str,
+    move input: temporal.Payload,
+    move nexus_header: Map<str, str>,
+    cancellation_type: temporal.workflow.NexusOperationCancellationType,
+)
+    needs {
+        temporal.nexus.Dispatch,
+        SimNexusContext,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    let caller_run_id = caller_spec.run_id
+    let key = nexus_mock_key(endpoint, service, operation)
+
+    // 1. Keyed mock override takes precedence.
+    let mock_opt = env.nexus_mocks.get_cloned(key)
+    match move mock_opt {
+        .Some(.Value { payload }) => {
+            let wire = encode_sim_nexus_value(env.config.data_converter, payload)
+            push_job_to_run(mut env, caller_run_id, .ResolveNexusOperationStart { seq, status: .StartedSync })
+            push_job_to_run(
+                mut env,
+                caller_run_id,
+                .ResolveNexusOperation { seq, result: .Completed { result: move wire } },
+            )
+            return
+        },
+        .Some(.Fail { failure }) => {
+            push_job_to_run(mut env, caller_run_id, .ResolveNexusOperationStart { seq, status: .StartedSync })
+            push_job_to_run(
+                mut env,
+                caller_run_id,
+                .ResolveNexusOperation { seq, result: .Failed { failure: move failure } },
+            )
+            return
+        },
+        .None => {},
+    }
+
+    // 2. Registered stand-in endpoint -> dispatch through live `temporal.nexus.Dispatch`.
+    let .Some(ep_tq) = env.nexus_endpoints.get_cloned(endpoint) else {
+        let not_found = temporal.nexus.HandlerError.not_found(
+            "Nexus endpoint '${endpoint}' is not registered in WorkflowEnvironment",
+        )
+        push_job_to_run(
+            mut env,
+            caller_run_id,
+            .ResolveNexusOperationStart { seq, status: .Failed { failure: not_found.to_failure() } },
+        )
+        return
+    }
+
+    let decoded_input = decode_sim_nexus_input(env.config.data_converter, input)
+    let candidate_run_id = "sim-nexus-run-${env.next_run_seq + 1}"
+
+    let context = temporal.nexus.OperationContext {
+        endpoint: endpoint.clone(),
+        namespace_name: env.config.namespace_name.clone(),
+        task_queue: ep_tq.clone(),
+        service: service.clone(),
+        operation: operation.clone(),
+        request_id: "sim-req-${seq}",
+        headers: move nexus_header,
+        callback_url: "sim://callback/${caller_run_id}/${seq}",
+        callback_headers: Map.new(),
+        links: [],
+    }
+    env.nexus_context.current_ctx = context.clone()
+    env.nexus_context.allocated_run_id = candidate_run_id.clone()
+    env.nexus_context.started = .None
+    SimNexusContext.prepare_call(context, candidate_run_id)
+
+    let dispatch_res: Result<temporal.nexus.DispatchOutcome, temporal.Failure> = try {
+        let out = temporal.nexus.Dispatch.dispatch_start(service, operation, decoded_input)?
+        .Ok(move out)
+    } catch {
+        temporal.nexus.HandlerError { error_type, message, retry_behavior, stack_trace } =>
+            .Err(temporal.nexus.HandlerError {
+                error_type,
+                message: move message,
+                retry_behavior,
+                stack_trace: move stack_trace,
+            }.to_failure()),
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+            .Err(temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            }),
+        payload_err => .Err(temporal.Failure.non_retryable(
+            "Nexus payload error: ${std.text.show(payload_err)}",
+            "PayloadError",
+        )),
+    }
+
+    let started_wf = SimNexusContext.take_started_workflow()
+    env.nexus_context.started = .None
+
+    match move dispatch_res {
+        .Err(failure) => {
+            push_job_to_run(
+                mut env,
+                caller_run_id,
+                .ResolveNexusOperationStart { seq, status: .Failed { failure: move failure } },
+            )
+        },
+        .Ok(.Sync { value, .. }) => {
+            let wire = encode_sim_nexus_value(env.config.data_converter, value)
+            push_job_to_run(mut env, caller_run_id, .ResolveNexusOperationStart { seq, status: .StartedSync })
+            push_job_to_run(
+                mut env,
+                caller_run_id,
+                .ResolveNexusOperation { seq, result: .Completed { result: move wire } },
+            )
+        },
+        .Ok(.OperationFailed { failure }) => {
+            push_job_to_run(mut env, caller_run_id, .ResolveNexusOperationStart { seq, status: .StartedSync })
+            push_job_to_run(
+                mut env,
+                caller_run_id,
+                .ResolveNexusOperation { seq, result: .Failed { failure: move failure } },
+            )
+        },
+        .Ok(.OperationCanceled { failure }) => {
+            push_job_to_run(mut env, caller_run_id, .ResolveNexusOperationStart { seq, status: .StartedSync })
+            push_job_to_run(
+                mut env,
+                caller_run_id,
+                .ResolveNexusOperation { seq, result: .Cancelled { failure: move failure } },
+            )
+        },
+        .Ok(.Async { token, .. }) => {
+            let backed_run_id: Option<str> = match try {
+                validate_and_bind_pending_nexus_start(
+                    mut env,
+                    caller_run_id,
+                    seq,
+                    ep_tq,
+                    token,
+                    move started_wf,
+                )?
+            } {
+                .Ok(rid) => move rid,
+                .Err(failure) => {
+                    push_job_to_run(
+                        mut env,
+                        caller_run_id,
+                        .ResolveNexusOperationStart {
+                            seq,
+                            status: .Failed { failure: move failure },
+                        },
+                    )
+                    return
+                },
+            }
+
+            let op_entry = SimNexusOp {
+                endpoint: move endpoint,
+                namespace_name: env.config.namespace_name.clone(),
+                task_queue: move ep_tq,
+                service: move service,
+                operation: move operation,
+                operation_token: .Some(token.clone()),
+                backed_run_id: move backed_run_id,
+                cancellation_type,
+                resolved: false,
+            }
+            let pending_entry: Option<SimNexusOp> = .Some(move op_entry)
+            let _ = env.runs.modify(caller_run_id) { mut run =>
+                if std.mem.replace(mut pending_entry, .None) is .Some(entry) {
+                    run.active_nexus_ops.insert(seq, move entry)
+                }
+            }
+            push_job_to_run(
+                mut env,
+                caller_run_id,
+                .ResolveNexusOperationStart { seq, status: .OperationToken { token: move token } },
+            )
+        },
+    }
+}
+
+/// Validate live `CancelOperation` dispatch when a live Nexus dispatch stack is active.
+/// Returns `true` if cancellation should proceed, or `false` if live dispatch rejected it.
+priv fn validate_live_nexus_cancel(
+    env: WorkflowEnvironment,
+    op: SimNexusOp,
+) -> bool needs { temporal.nexus.Dispatch, SimNexusContext, std.Log } {
+    if !SimNexusContext.is_live() {
+        return true
+    }
+    let .Some(tok) = op.operation_token else {
+        return true
+    }
+    let cancel_context = temporal.nexus.OperationContext {
+        endpoint: op.endpoint.clone(),
+        namespace_name: op.namespace_name.clone(),
+        task_queue: op.task_queue.clone(),
+        service: op.service.clone(),
+        operation: op.operation.clone(),
+        headers: Map.new(),
+        callback_headers: Map.new(),
+    }
+    SimNexusContext.prepare_call(cancel_context, "")
+    let dispatched_ok = try {
+        temporal.nexus.Dispatch.dispatch_cancel(op.service, op.operation, tok)?
+        true
+    } catch {
+        temporal.nexus.HandlerError { message, .. } => {
+            std.Log.warn("stand-in nexus cancel handler rejected: ${message}")
+            false
+        },
+        temporal.Failure { message, .. } => {
+            std.Log.warn("stand-in nexus cancel failure: ${message}")
+            false
+        },
+    }
+    if !dispatched_ok {
+        return false
+    }
+    match try { temporal.nexus.WorkflowOperationToken.decode(tok)? } {
+        .Ok(decoded) => decoded.namespace_name == env.config.namespace_name,
+        .Err(err) => {
+            std.Log.warn("stand-in nexus cancel invalid token: ${err.message}")
+            false
+        },
+    }
+}
+
+/// Handle `WorkflowCommand.RequestCancelNexusOperation` inside [[WorkflowEnvironment]].
+priv fn cancel_nexus_operation_sim(
+    mut env: WorkflowEnvironment,
+    caller_run_id: str,
+    seq: u32,
+) needs { temporal.nexus.Dispatch, SimNexusContext, std.Log } {
+    let op_opt: Option<SimNexusOp> = match env.runs.get_view(caller_run_id) {
+        .Some(run) => run.active_nexus_ops.get_cloned(seq),
+        .None => .None,
+    }
+    let .Some(op) = op_opt else {
+        return
+    }
+    if op.resolved {
+        return
+    }
+    if !validate_live_nexus_cancel(env, op) {
+        return
+    }
+    if op.backed_run_id is .Some(backed_rid) {
+        let target_rid = resolve_latest_run_id(env, backed_rid)
+        push_job_to_run(mut env, target_rid, .CancelWorkflow { reason: "nexus operation canceled" })
+    }
+    let resolve_now = match op.cancellation_type {
+        .WaitCancellationCompleted => op.backed_run_id.is_none(),
+        .Abandon | .TryCancel | .WaitCancellationRequested => true,
+    }
+    if resolve_now {
+        let should_emit = false
+        let _ = env.runs.modify(caller_run_id) { mut run =>
+            let _ = run.active_nexus_ops.modify(seq) { mut entry =>
+                if !entry.resolved {
+                    entry.resolved = true
+                    should_emit = true
+                }
+            }
+        }
+        if should_emit {
+            push_job_to_run(
+                mut env,
+                caller_run_id,
+                .ResolveNexusOperation {
+                    seq,
+                    result: .Cancelled { failure: temporal.Failure.canceled("nexus operation canceled") },
+                },
+            )
+        }
+    }
+}

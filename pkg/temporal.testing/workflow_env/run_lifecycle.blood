@@ -1,0 +1,115 @@
+/// Run closure and turn eligibility in the virtual-clock simulator.
+namespace temporal.testing
+
+/// A chain has at most one upstream waiter. Its identity survives every handoff.
+priv enum RunParent {
+    None,
+    Child { run_id: str, seq: u32, policy: temporal.workflow.ParentClosePolicy },
+    Nexus { run_id: str, seq: u32 },
+}
+
+/// All three open states retain ownership. A failed task can receive new jobs.
+/// A rejected activation stays intact and cannot be scheduled again.
+priv enum RunState {
+    Open,
+    TaskFailed { failure: temporal.Failure },
+    Rejected { failure: temporal.Failure },
+    Closed { outcome: RunClose },
+}
+
+priv enum RunClose {
+    ContinuedAsNew { run_id: str },
+    Completed { result: temporal.Payload },
+    Failed { failure: temporal.Failure },
+    Canceled { failure: temporal.Failure },
+    Terminated { failure: temporal.Failure },
+}
+
+priv fn sim_run_status(run: SimRun) -> temporal.WorkflowExecutionStatus {
+    let .Closed { outcome } = run.state else { return .Running }
+    match outcome {
+        .ContinuedAsNew { .. } => .ContinuedAsNew,
+        .Completed { .. } => .Completed,
+        .Failed { .. } => .Failed,
+        .Canceled { .. } => .Canceled,
+        .Terminated { .. } => .Terminated,
+    }
+}
+
+priv fn accepts_activation(run: SimRun) -> bool {
+    match run.state {
+        .Open | .TaskFailed { .. } => true,
+        .Rejected { .. } | .Closed { .. } => false,
+    }
+}
+
+/// Close exactly one run. Its children belong to this run, even when its own
+/// caller will keep waiting on a successor. Follow original child handles so
+/// a later unrelated reuse of a child's workflow ID can never be affected.
+priv fn close_run(mut env: WorkflowEnvironment, run_id: str, outcome: RunClose) {
+    let .Some(run) = env.runs.get_view(run_id) else { return }
+    if run.state is .Closed { .. } { return }
+    let parent = run.spec.parent.clone()
+    let children: Map<u32, str> = Map.new()
+    let _ = env.runs.modify(run_id) { mut closing =>
+        closing.state = .Closed { outcome: outcome.clone() }
+        closing.active_timers = Map.new()
+        closing.pending_activity_resolutions = []
+        closing.pending_manual_activities = []
+        closing.pending_activity_retries = []
+        closing.pending_jobs = []
+        closing.active_nexus_ops = Map.new()
+        children = std.mem.replace(mut closing.child_seq_to_run_id, Map.new())
+    }
+    for seq in children.keys() {
+        let .Some(start_id) = children.get_cloned(seq) else { continue }
+        let child_id = resolve_latest_run_id(env, start_id)
+        let .Some(child) = env.runs.get_view(child_id) else { continue }
+        if child.state is .Closed { .. } { continue }
+        let .Child { policy, .. } = child.spec.parent else { continue }
+        match policy {
+            .Terminate => close_run(mut env, child_id, .Terminated {
+                failure: temporal.Failure.terminated("parent workflow closed"),
+            }),
+            .RequestCancel => push_job_to_run(
+                mut env, child_id, .CancelWorkflow { reason: "parent workflow closed" },
+            ),
+            .Abandon => {},
+        }
+    }
+    if parent is .None { return }
+    resolve_caller(mut env, parent, outcome)
+}
+
+priv fn resolve_caller(mut env: WorkflowEnvironment, parent: RunParent, outcome: RunClose) {
+    let resolution: temporal.activation.ChildWorkflowResolution = match outcome {
+        .ContinuedAsNew { .. } => return,
+        .Completed { result } => .Completed { result: result.clone() },
+        .Failed { failure } => .Failed { failure: failure.clone() },
+        .Terminated { failure } => .Failed { failure: failure.clone() },
+        .Canceled { failure } => .Cancelled { failure: failure.clone() },
+    }
+    match parent {
+        .None => {},
+        .Child { run_id, seq, .. } => push_job_to_run(
+            mut env, run_id, .ResolveChildWorkflowExecution { seq, result: move resolution },
+        ),
+        .Nexus { run_id, seq } => {
+            let result: temporal.activation.NexusOperationResolution = match move resolution {
+                .Completed { result } => .Completed { result: move result },
+                .Failed { failure } => .Failed { failure: move failure },
+                .Cancelled { failure } => .Cancelled { failure: move failure },
+            }
+            notify_parent_nexus_closed(mut env, run_id, seq, move result)
+        },
+    }
+}
+
+priv fn close_failure(outcome: RunClose) -> Option<temporal.Failure> {
+    match outcome {
+        .Failed { failure } => .Some(failure.clone()),
+        .Canceled { failure } => .Some(failure.clone()),
+        .Terminated { failure } => .Some(failure.clone()),
+        .Completed { .. } | .ContinuedAsNew { .. } => .None,
+    }
+}

@@ -1,0 +1,320 @@
+/// Deterministic virtual-time remote activity retry simulation for [[WorkflowEnvironment]].
+///
+/// Reuses `temporal.RetryPolicy` (`should_retry`, `next_delay`) so remote
+/// activity attempts execute on the simulator's virtual clock while preserving
+/// a single workflow-visible `ScheduleActivity` command and a single terminal
+/// `.ResolveActivity` resolution.
+namespace temporal.testing
+
+/// In-flight remote activity attempt metadata tracked across retries.
+priv struct SimActivityAttempt {
+    pub seq: u32
+    pub activity_id: str
+    pub activity_type: str
+    pub workflow_id: str
+    pub run_id: str
+    pub arguments: Vec<temporal.Payload>
+    pub context: temporal.SerializationContext
+    pub attempt: u32
+    pub retry_policy: temporal.RetryPolicy
+    pub deadline_ms: Option<u64>
+}
+
+/// Scheduled virtual-time redispatch for a remote activity retry attempt.
+priv struct PendingActivityRetry {
+    pub seq: u32
+    pub ready_at_ms: u64
+    pub invocation: SimActivityAttempt
+}
+
+/// Pure retry classification outcome after a remote activity attempt fails.
+@derive(Copy)
+priv enum RetryDecision {
+    Stop,
+    Retry { ready_at_ms: u64 },
+    Timeout { deadline_ms: u64 },
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    try { std.u64.checked_add(a, b)? } catch {
+        std.Overflow => std.u64.MAX,
+    }
+}
+
+/// Pure retry classifier reusing `temporal.RetryPolicy.should_retry` and
+/// `temporal.RetryPolicy.next_delay`, bounded by the optional schedule-to-close
+/// `deadline_ms`.
+priv fn activity_retry_decision(
+    invocation: SimActivityAttempt,
+    failure: temporal.Failure,
+    now_ms: u64,
+) -> RetryDecision {
+    if !invocation.retry_policy.should_retry(invocation.attempt, failure) {
+        return .Stop
+    }
+    let delay_ms = match failure.next_retry_delay_ms() {
+        .Some(override_ms) => override_ms,
+        .None => {
+            let delay = invocation.retry_policy.next_delay(invocation.attempt)
+            temporal.duration_to_ms_ceil(delay)
+        },
+    }
+    let next_at_ms = saturating_add_u64(now_ms, delay_ms)
+    if invocation.deadline_ms is .Some(deadline_ms) {
+        if next_at_ms >= deadline_ms {
+            return .Timeout { deadline_ms }
+        }
+    }
+    .Retry { ready_at_ms: next_at_ms }
+}
+
+priv fn schedule_to_close_timeout_failure() -> temporal.Failure {
+    temporal.Failure.timeout("activity schedule-to-close expired", .ScheduleToClose)
+}
+
+priv fn encode_sim_failure(
+    env: WorkflowEnvironment,
+    context: temporal.SerializationContext,
+    move failure: temporal.Failure,
+) -> temporal.Failure
+    needs {
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    match try { env.config.data_converter.encode_failure(context, failure)? } {
+        .Ok(encoded) => move encoded,
+        .Err(err) => temporal.workflow.TaskFailure.codec_error(std.text.show(err)).to_failure(),
+    }
+}
+
+priv fn enqueue_activity_retry(
+    mut env: WorkflowEnvironment,
+    run_id: str,
+    ready_at_ms: u64,
+    move invocation: SimActivityAttempt,
+) {
+    let slot: Option<PendingActivityRetry> = .Some(PendingActivityRetry {
+        seq: invocation.seq,
+        ready_at_ms,
+        invocation: move invocation,
+    })
+    let _ = env.runs.modify(run_id) { mut run =>
+        if run.state is .Closed { .. } { return }
+        if std.mem.replace(mut slot, .None) is .Some(item) {
+            run.pending_activity_retries.push(move item)
+        }
+    }
+}
+
+priv fn remove_pending_activity_retry(
+    mut pending_activity_retries: Vec<PendingActivityRetry>,
+    seq: u32,
+) -> bool {
+    if pending_activity_retries.is_empty() {
+        return false
+    }
+    let removed = false
+    let remaining: Vec<PendingActivityRetry> = []
+    let old_pending = std.mem.replace(mut pending_activity_retries, [])
+    for item in move old_pending {
+        if item.seq == seq {
+            removed = true
+        } else {
+            remaining.push(move item)
+        }
+    }
+    pending_activity_retries = move remaining
+    removed
+}
+
+priv fn enqueue_timeout_resolution_encoded(
+    mut env: WorkflowEnvironment,
+    run_id: str,
+    seq: u32,
+    move encoded: temporal.Failure,
+    deadline_ms: u64,
+) {
+    if deadline_ms <= env.clock_ms {
+        push_job_to_run(
+            mut env,
+            run_id,
+            .ResolveActivity { seq, result: .Failed { failure: move encoded } },
+        )
+    } else {
+        enqueue_activity_dispatch_result(
+            mut env,
+            run_id,
+            seq,
+            .Delayed {
+                ready_at_ms: deadline_ms,
+                result: .Failed { failure: move encoded },
+            },
+        )
+    }
+}
+
+priv fn schedule_timeout_resolution(
+    mut env: WorkflowEnvironment,
+    run_id: str,
+    seq: u32,
+    context: temporal.SerializationContext,
+    deadline_ms: u64,
+)
+    needs {
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    let encoded = encode_sim_failure(env, context, schedule_to_close_timeout_failure())
+    enqueue_timeout_resolution_encoded(mut env, run_id, seq, move encoded, deadline_ms)
+}
+
+/// Apply the retry decision for a failed remote activity attempt whose failure
+/// becomes due at `fail_at_ms` (`>= env.clock_ms`).
+priv fn apply_failed_activity_attempt(
+    mut env: WorkflowEnvironment,
+    move invocation: SimActivityAttempt,
+    move failure: temporal.Failure,
+    fail_at_ms: u64,
+)
+    needs {
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    let run_id = invocation.run_id.clone()
+    let seq = invocation.seq
+    let context = invocation.context.clone()
+    if invocation.deadline_ms is .Some(deadline_ms) {
+        if fail_at_ms >= deadline_ms && (fail_at_ms > env.clock_ms || env.clock_ms >= deadline_ms) {
+            schedule_timeout_resolution(mut env, run_id, seq, context, deadline_ms)
+            return
+        }
+    }
+    match activity_retry_decision(invocation, failure, fail_at_ms) {
+        .Stop => {
+            let encoded = encode_sim_failure(env, context, move failure)
+            if fail_at_ms <= env.clock_ms {
+                push_job_to_run(
+                    mut env,
+                    run_id,
+                    .ResolveActivity { seq, result: .Failed { failure: move encoded } },
+                )
+            } else {
+                enqueue_activity_dispatch_result(
+                    mut env,
+                    run_id,
+                    seq,
+                    .Delayed {
+                        ready_at_ms: fail_at_ms,
+                        result: .Failed { failure: move encoded },
+                    },
+                )
+            }
+        },
+        .Timeout { deadline_ms } => {
+            schedule_timeout_resolution(mut env, run_id, seq, context, deadline_ms)
+        },
+        .Retry { ready_at_ms } => {
+            let next_invocation = invocation
+            next_invocation.attempt += 1
+            enqueue_activity_retry(mut env, run_id, ready_at_ms, move next_invocation)
+        },
+    }
+}
+
+/// Dispatch a single remote activity attempt under retry simulation.
+priv fn dispatch_remote_activity_attempt(
+    mut env: WorkflowEnvironment,
+    move invocation: SimActivityAttempt,
+)
+    needs {
+        temporal.ActivityDispatch,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    let run_id = invocation.run_id.clone()
+    let seq = invocation.seq
+    let context = invocation.context.clone()
+    if invocation.deadline_ms is .Some(deadline_ms) {
+        if env.clock_ms >= deadline_ms {
+            schedule_timeout_resolution(mut env, run_id, seq, context, deadline_ms)
+            return
+        }
+    }
+    let outcome = evaluate_sim_activity_attempt(
+        env,
+        invocation.activity_type,
+        invocation.activity_id,
+        invocation.workflow_id,
+        invocation.run_id,
+        invocation.attempt,
+        false,
+        invocation.arguments,
+        invocation.context,
+    )
+    match move outcome {
+        .Manual => {
+            hold_pending_manual_activity(
+                mut env,
+                run_id,
+                SimPendingActivity {
+                    seq,
+                    activity_id: move invocation.activity_id,
+                    activity_type: move invocation.activity_type,
+                    workflow_id: move invocation.workflow_id,
+                    run_id: move invocation.run_id,
+                    attempt: invocation.attempt,
+                    arguments: move invocation.arguments,
+                    context: move invocation.context,
+                    retry_policy: .Some(move invocation.retry_policy),
+                    deadline_ms: invocation.deadline_ms,
+                },
+            )
+        },
+        .Completed { value, delay_ms } => {
+            let ready_at_ms = saturating_add_u64(env.clock_ms, delay_ms)
+            if invocation.deadline_ms is .Some(deadline_ms) {
+                if ready_at_ms >= deadline_ms && delay_ms > 0 {
+                    schedule_timeout_resolution(mut env, run_id, seq, context, deadline_ms)
+                    return
+                }
+            }
+            let res: temporal.activation.ActivityResolution = match try {
+                env.config.data_converter.to_payload(context, value)?
+            } {
+                .Ok(wire) => .Completed { result: move wire },
+                .Err(err) => .Failed {
+                    failure: temporal.workflow.TaskFailure.codec_error(
+                        std.text.show(err),
+                    ).to_failure(),
+                },
+            }
+            if delay_ms == 0 {
+                push_job_to_run(mut env, run_id, .ResolveActivity { seq, result: move res })
+            } else {
+                enqueue_activity_dispatch_result(
+                    mut env,
+                    run_id,
+                    seq,
+                    .Delayed { ready_at_ms, result: move res },
+                )
+            }
+        },
+        .Failed { failure, delay_ms } => {
+            let fail_at_ms = saturating_add_u64(env.clock_ms, delay_ms)
+            apply_failed_activity_attempt(mut env, move invocation, move failure, fail_at_ms)
+        },
+    }
+}

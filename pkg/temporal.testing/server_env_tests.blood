@@ -1,0 +1,219 @@
+/// Hermetic tests for [[ServerEnvironment]] over deterministic `temporal.Core.Memory`
+/// verifying `start_local`, `start_time_skipping` + `TestService` RPCs (`sleep`, `now`,
+/// `lock_time_skipping`, `unlock_time_skipping`), `from_client`, and `with_worker`.
+namespace temporal.testing
+
+@derive(temporal.Activities)
+priv service EchoService {
+    fn echo(msg: str) -> str fails { temporal.Failure }
+}
+
+priv layer EchoServiceLive: EchoService {
+    fn echo(msg: str) -> str fails { temporal.Failure } {
+        "echo:${msg}"
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn server_echo_wf(name: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    temporal.workflow.execute_activity(
+        EchoServiceActivities.echo,
+        name.clone(),
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(10),
+        },
+    )?
+}
+
+priv fn encode_get_current_time_response(seconds: i64, nanos: i32) -> Vec<u8> {
+    let ts = temporal.proto.ProtoWriter.new()
+    if seconds != 0 {
+        ts.write_tag(1, .Varint)
+        ts.write_i64(seconds)
+    }
+    if nanos != 0 {
+        ts.write_tag(2, .Varint)
+        ts.write_i32(nanos)
+    }
+    let ts_bytes = ts.finish()
+    let resp = temporal.proto.ProtoWriter.new()
+    resp.write_message_field(1, ts_bytes.view_of())
+    resp.finish()
+}
+
+test "ServerEnvironment.start_local starts dev server, connects client, and releases all handles" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide { temporal.Core.Memory(control) } {
+        let env = ServerEnvironment.start_local(temporal.DevServerConfig {
+            port: 7400u16,
+            namespace_name: "staging",
+        })?
+        defer ServerEnvironment.close(move env)?
+        assert env.target_url() == "127.0.0.1:7400"
+        assert !env.supports_time_skipping()
+        assert env.client().namespace_name() == "staging"
+        assert control.allocated_runtime_count() == 1
+        assert control.allocated_ephemeral_server_count() == 1
+        assert control.allocated_client_count() == 1
+
+        // now() is rejected cleanly on a non-time-skipping dev server.
+        let now_rejected = try {
+            let _ = env.now()?
+            false
+        } catch {
+            temporal.ClientError.InvalidConfig { .. } => true,
+            _ => ?,
+        }
+        assert now_rejected
+    }
+    assert control.allocated_runtime_count() == 0
+    assert control.allocated_ephemeral_server_count() == 0
+    assert control.allocated_client_count() == 0
+}
+
+test "ServerEnvironment.start_time_skipping wires TestService sleep, now, lock, and unlock RPCs" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(.Test, "UnlockTimeSkippingWithSleep", [])
+    control.script_rpc_response(
+        .Test,
+        "GetCurrentTime",
+        encode_get_current_time_response(1_700_000_045, 500_000_000),
+    )
+    control.script_rpc_response(.Test, "LockTimeSkipping", [])
+    control.script_rpc_response(.Test, "UnlockTimeSkipping", [])
+
+    provide { temporal.Core.Memory(control), std.tasks.PoolTasks } {
+        let env = ServerEnvironment.start_time_skipping(temporal.TestServerConfig {
+            port: 7401u16,
+        })?
+        defer ServerEnvironment.close(move env)?
+        assert env.target_url() == "127.0.0.1:7401"
+        assert env.supports_time_skipping()
+
+        env.sleep(std.time.seconds(45))?
+        let current = env.now()?
+        assert temporal.timestamp_to_ms(current) == 1_700_000_045_500
+        env.lock_time_skipping()?
+        env.unlock_time_skipping()?
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 4
+    assert calls[0].service == .Test
+    assert calls[0].rpc == "UnlockTimeSkippingWithSleep"
+    assert !calls[0].request_bytes.is_empty()
+    assert calls[1].service == .Test
+    assert calls[1].rpc == "GetCurrentTime"
+    assert calls[2].rpc == "LockTimeSkipping"
+    assert calls[3].rpc == "UnlockTimeSkipping"
+    assert control.allocated_runtime_count() == 0
+    assert control.allocated_ephemeral_server_count() == 0
+    assert control.allocated_client_count() == 0
+}
+
+test "ServerEnvironment.from_client wraps existing client without shutting down external server" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide { temporal.Core.Memory(control) } {
+        let rt = temporal.Core.create_runtime(temporal.RuntimeConfig {})?
+        defer temporal.Core.shutdown_runtime(move rt)?
+        let (srv, info) = temporal.Core.start_dev_server(rt, temporal.DevServerConfig { port: 7402u16 })?
+        defer temporal.Core.shutdown_ephemeral_server(move srv)?
+
+        let client = temporal.Client.connect_with_runtime(
+            rt,
+            temporal.ClientConfig.from_target(info.target),
+        )?
+        let env = ServerEnvironment.from_client(move client)
+        assert env.target_url() == "127.0.0.1:7402"
+        assert !env.supports_time_skipping()
+
+        ServerEnvironment.close(move env)?
+        // External ephemeral server and runtime must still be alive after env.close.
+        assert control.allocated_ephemeral_server_count() == 1
+        assert control.allocated_runtime_count() == 1
+        assert control.allocated_client_count() == 0
+    }
+    assert control.allocated_ephemeral_server_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+priv fn wait_for_activity_completion(
+    control: view temporal.MemoryCoreControl,
+    wid: u64,
+) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..400 {
+        if !control.activity_completions(wid).is_empty() {
+            return true
+        }
+        match try { std.tasks.sleep(temporal.duration_from_ms(2))? } {
+            .Ok(()) | .Err(_) => {},
+        }
+    }
+    false
+}
+
+test "ServerEnvironment.with_worker runs Worker in background, executes activity and workflow, and shuts down cleanly" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        temporal.ActivityDispatch.Empty,
+        EchoServiceLive,
+        EchoService.Dispatch,
+    } {
+        let env = ServerEnvironment.start_local(temporal.DevServerConfig { port: 7403u16 })?
+        defer ServerEnvironment.close(move env)?
+
+        // Pre-seed a workflow activation and an activity task once the worker is created
+        // by using a simple body that polls until worker_id appears, enqueues work, and returns.
+        let body_value = env.with_worker(
+            temporal.WorkerConfig { task_queue: "server-env-q" },
+            { => temporal.WorkflowRegistry.new().register_runner(server_echo_wf_workflow, server_echo_wf.serve) },
+        ) { client =>
+            assert client.namespace_name() == "default"
+            // Wait briefly for Worker.new (already complete before body runs!) and find worker id.
+            let wid: u64 = 0
+            for candidate in 1u64..20u64 {
+                if control.worker_config(candidate) is .Some(cfg) {
+                    if cfg.task_queue == "server-env-q" {
+                        wid = candidate
+                        break
+                    }
+                }
+            }
+            assert wid != 0
+
+            // Enqueue a single-turn activity task and wait until its completion is recorded.
+            let act_bytes = temporal.proto.encode_activity_task(temporal.activity.Task.Start {
+                task_token: [9u8, 8u8, 7u8],
+                workflow_namespace: "default",
+                workflow_type: "server_echo_wf",
+                activity_id: "act-1",
+                activity_type: EchoServiceActivities.echo.name,
+                input: [temporal.Payload.from_json("world")],
+            })
+            let _ = try control.enqueue_activity_task(wid, move act_bytes)
+
+            assert wait_for_activity_completion(control, wid)
+            "worker-ran-ok"
+        }?
+        assert body_value == "worker-ran-ok"
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+    assert control.allocated_ephemeral_server_count() == 0
+    assert control.allocated_runtime_count() == 0
+}

@@ -1,0 +1,629 @@
+/// `temporalio/features`-aligned Conformance Suite (Families 1–4, `@tag("conformance")`):
+/// 1. Data Converter encodings (`binary/null`, `binary/plain`, `json/plain`, `json/protobuf`
+///    <-> `binary/protobuf`, `Raw`, `Zlib`/`Gzip`, `HeaderCodec`) & cross-SDK History JSON replay.
+/// 2. Activity & Local Activity lifecycle (`TryCancel`/`WaitCancellationCompleted`/`Abandon`,
+///    local-activity backoff retries + mid-backoff cancel, heartbeat checkpoint resume,
+///    `route_failure` & `FailureRoutingPolicy`).
+/// 3. Stateful Handlers & Update validation (`@Init` -> Turn-1 handlers -> `run`, read-only
+///    validator rejection, awaiting updates + `@Query` + `"__stack_trace"`, `[TMPRL1102]`).
+/// 4. Timers, Biased deterministic `select` without auto-cancelling losers,
+///    `wait_condition_timeout`, and multi-day virtual-clock auto-time-skipping.
+namespace temporal.testing
+
+// ============================================================================
+// Family 1: Data Converter & Cross-SDK History JSON Replay
+// ============================================================================
+
+@derive(temporal.Data, Eq, Show)
+priv struct ConfJsonRecord {
+    pub id: str
+    pub count: i64
+}
+
+@derive(temporal.ProtoData, Eq, Show)
+priv struct ConfProtoEvent {
+    pub seq: i64
+    pub label: str
+}
+
+impl temporal.ProtoMessage for ConfProtoEvent {
+    fn message_type(_value: ConfProtoEvent) -> str {
+        "temporal.conformance.v1.ConfProtoEvent"
+    }
+
+    fn encode_proto(value: ConfProtoEvent) -> Vec<u8> {
+        let w = temporal.proto.ProtoWriter.new()
+        if value.seq != 0 {
+            w.write_tag(1, .Varint)
+            w.write_i64(value.seq)
+        }
+        if !value.label.is_empty() {
+            w.write_string_field(2, value.label)
+        }
+        w.finish()
+    }
+
+    fn decode_proto(bytes: [u8]) -> ConfProtoEvent fails { temporal.PayloadError } {
+        let r = temporal.proto.ProtoReader.new(bytes)
+        let seq: i64 = 0
+        let label: str = ""
+        while !r.is_eof() {
+            let (f, w) = r.read_tag()?
+            match f {
+                1 => seq = r.read_i64()?,
+                2 => label = r.read_string()?,
+                _ => r.skip_field(w)?,
+            }
+        }
+        ConfProtoEvent { seq, label: move label }
+    }
+
+    fn encode_proto_json(value: ConfProtoEvent) -> str {
+        let s = std.json.encode(temporal.proto.encode_proto_i64_json(value.seq))
+        let l = std.json.encode(value.label)
+        "{\"seq\":${s},\"label\":${l}}"
+    }
+
+    fn decode_proto_json(json: str) -> ConfProtoEvent fails { temporal.PayloadError } {
+        let obj = try { std.json.decode<Map<str, std.json.Value>>(json)? } catch {
+            _ => fail temporal.PayloadError.InvalidProtobuf { detail: "invalid ConfProtoEvent json" },
+        }
+        let seq: i64 = match obj.get_view("seq") {
+            .Some(v) => temporal.proto.decode_proto_i64_json(v)?,
+            .None => 0,
+        }
+        let label: str = match obj.get_view("label") {
+            .Some(.Str(s)) => s.clone(),
+            _ => "",
+        }
+        ConfProtoEvent { seq, label: move label }
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn conf_history_wf(name: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.seconds(5))?
+    "replayed:${name}"
+}
+
+@tag("conformance")
+test "conformance_1 DataConverter encodings ProtoData HeaderCodec and cross-SDK History JSON replay" {
+    let dc = temporal.DataConverter.default()
+
+    // 1. Default encodings: binary/null, binary/plain, json/plain, json/protobuf, binary/protobuf, Raw.
+    provide { temporal.DataServices } {
+        let p_null = dc.to_payload(.Unspecified, ())?
+        assert p_null.encoding()? == .Some("binary/null")
+
+        let raw_bytes: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        let p_bin = dc.to_payload(.Unspecified, temporal.PayloadValue.Bytes(raw_bytes.clone()))?
+        assert p_bin.encoding()? == .Some("binary/plain")
+        assert dc.from_payload<temporal.PayloadValue>(.Unspecified, move p_bin)?
+            == temporal.PayloadValue.Bytes(raw_bytes)
+
+        let rec = ConfJsonRecord { id: "r-1", count: 99 }
+        let p_json = dc.to_payload(.Unspecified, rec.clone())?
+        assert p_json.encoding()? == .Some("json/plain")
+        assert dc.from_payload<ConfJsonRecord>(.Unspecified, move p_json)? == rec
+
+        let ev = ConfProtoEvent { seq: 42, label: "shipped" }
+        let p_proto_json = dc.to_payload(.Unspecified, ev.clone())?
+        assert p_proto_json.encoding()? == .Some("json/protobuf")
+        assert dc.from_payload<ConfProtoEvent>(.Unspecified, move p_proto_json)? == ev
+
+        // Also decode wire binary/protobuf seamlessly into the exact same @derive(ProtoData) type!
+        let wire_proto_meta: Map<str, Vec<u8>> = Map.new()
+        wire_proto_meta.insert("encoding", std.bytes.of_str("binary/protobuf"))
+        wire_proto_meta.insert("messageType", std.bytes.of_str("temporal.conformance.v1.ConfProtoEvent"))
+        let p_proto_bin = temporal.Payload {
+            metadata: move wire_proto_meta,
+            data: temporal.ProtoMessage.encode_proto(ev),
+        }
+        assert dc.from_payload<ConfProtoEvent>(.Unspecified, move p_proto_bin)? == ev
+
+        // Raw pass-through preserves custom encoding untouched.
+        let custom_meta: Map<str, Vec<u8>> = Map.new()
+        custom_meta.insert("encoding", std.bytes.of_str("application/x-raw-custom"))
+        let raw_in = temporal.Payload { metadata: move custom_meta, data: [1u8, 2u8, 3u8] }
+        let raw_out = dc.to_payload(.Unspecified, raw_in.clone())?
+        assert raw_out == raw_in
+    }
+
+    // 2. Zlib & Gzip compression codecs + HeaderCodec keeping "_tracer-data" readable!
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.PayloadCodec.Zlib(temporal.CompressionConfig.default()),
+        temporal.FailureConverter.Default,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        temporal.HeaderCodec.FromPayloadCodecDefault,
+    } {
+        let headers: Map<str, temporal.Payload> = Map.new()
+        headers.insert("x-secret", temporal.Payload.from_json("sensitive-token-sensitive-token"))
+        headers.insert(
+            temporal.tracing.TRACER_HEADER_KEY.clone(),
+            temporal.tracing.TraceContext {
+                traceparent: "00-11111111111111111111111111111111-2222222222222222-01",
+            }.to_payload(),
+        )
+        let enc_headers = temporal.encode_headers(.Unspecified, headers)?
+        assert enc_headers.get_view("x-secret").get()?.to_owned().encoding()? == .Some("binary/zlib")
+        assert enc_headers.get_view(temporal.tracing.TRACER_HEADER_KEY).get()?.to_owned().encoding()? == .Some("json/plain")
+        let dec_headers = temporal.decode_headers(.Unspecified, enc_headers)?
+        assert dec_headers.get_view("x-secret").get()?.to_owned()
+            == temporal.Payload.from_json("sensitive-token-sensitive-token")
+    }
+
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.PayloadCodec.Gzip(temporal.CompressionConfig.default()),
+        temporal.FailureConverter.Default,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let p_gz = dc.to_payload(.Unspecified, "repeat-repeat-repeat-repeat-repeat")?
+        assert p_gz.encoding()? == .Some("binary/gzip")
+        assert dc.from_payload<str>(.Unspecified, move p_gz)? == "repeat-repeat-repeat-repeat-repeat"
+    }
+
+    // 3. Cross-SDK Protobuf History JSON replay via Replayer.replay_history_json.
+    let enc_json = std.enc.base64_str("json/plain", std.enc.Base64.Standard)
+    let arg_data = std.enc.base64_str("\"world\"", std.enc.Base64.Standard)
+    let res_data = std.enc.base64_str("\"replayed:world\"", std.enc.Base64.Standard)
+    let hist_wf_type = conf_history_wf_workflow.name.clone()
+    let history_json = "{\"events\":[{\"eventId\":\"1\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_STARTED\",\"workflowExecutionStartedEventAttributes\":{\"workflowType\":{\"name\":\"${hist_wf_type}\"},\"taskQueue\":{\"name\":\"conf-tq\"},\"input\":{\"payloads\":[{\"metadata\":{\"encoding\":\"${enc_json}\"},\"data\":\"${arg_data}\"}]}}},{\"eventId\":\"2\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"},{\"eventId\":\"3\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\"},{\"eventId\":\"4\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\"},{\"eventId\":\"5\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_TIMER_STARTED\",\"timerStartedEventAttributes\":{\"timerId\":\"1\",\"startToFireTimeout\":\"5s\"}},{\"eventId\":\"6\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_TIMER_FIRED\",\"timerFiredEventAttributes\":{\"timerId\":\"1\",\"startedEventId\":\"5\"}},{\"eventId\":\"7\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\"},{\"eventId\":\"8\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\"},{\"eventId\":\"9\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\"},{\"eventId\":\"10\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED\",\"workflowExecutionCompletedEventAttributes\":{\"result\":{\"payloads\":[{\"metadata\":{\"encoding\":\"${enc_json}\"},\"data\":\"${res_data}\"}]}}}]}"
+
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(conf_history_wf_workflow, conf_history_wf.serve)
+    provide { TestServices } {
+        let replayer = Replayer.new(reg)
+        let report = replayer.replay_history_json(history_json)?
+        assert report.turns_replayed == 2
+        assert report.commands_matched == 2
+    }
+}
+
+// ============================================================================
+// Family 2: Activity & Local Activity Lifecycle
+// ============================================================================
+
+priv fn expected_schedule_activity(
+    seq: u32,
+    activity_type: str,
+) -> temporal.activation.WorkflowCommand {
+    .ScheduleActivity {
+        seq,
+        activity_id: "${seq}",
+        activity_type: activity_type.clone(),
+        task_queue: "",
+        arguments: [],
+        headers: Map.new(),
+        schedule_to_close_timeout_ms: 0,
+        schedule_to_start_timeout_ms: 0,
+        start_to_close_timeout_ms: 0,
+        heartbeat_timeout_ms: 0,
+        retry_policy: .None,
+        do_not_eagerly_execute: false,
+        cancellation_type: .TryCancel,
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn conf_cancel_modes_wf(mode: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let ctype: temporal.activation.ActivityCancellationType = match mode {
+        "try" => .TryCancel,
+        "wait" => .WaitCancellationCompleted,
+        _ => .Abandon,
+    }
+    let handle = temporal.workflow.start_activity<str, str, str>(
+        "SlowTask",
+        "arg",
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(30),
+            cancellation_type: ctype,
+        },
+    )?
+    handle.cancel()
+    try {
+        let _ = handle.result()?
+        "unexpected"
+    } catch {
+        temporal.Failure { info: .Canceled { .. }, .. } => "canceled:${mode}",
+        _ => ?,
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn conf_local_backoff_wf(_arg: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    temporal.workflow.execute_local_activity<str, str, str>(
+        "LocalCheck",
+        "in",
+        temporal.workflow.LocalActivityOptions {
+            start_to_close_timeout: std.time.seconds(5),
+        },
+    )?
+}
+
+@tag("conformance")
+test "conformance_2 Activity cancellation modes, LocalActivity backoff retry, heartbeats, and route_failure" {
+    // 1. TryCancel / Abandon resolve immediately upon cancel; WaitCancellationCompleted waits for server ResolveActivity.
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(conf_cancel_modes_wf_workflow, conf_cancel_modes_wf.serve)
+        .register_runner(conf_local_backoff_wf_workflow, conf_local_backoff_wf.serve)
+
+    provide { TestServices } {
+        let replayer = Replayer.new(reg)
+
+        // TryCancel: emits ScheduleActivity + RequestCancelActivity and resolves on ResolveActivity.Cancelled.
+        let try_report = replayer.replay_activations([
+            temporal.history.HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: "run-try",
+                    timestamp_ms: 1_000,
+                    is_replaying: false,
+                    jobs: [.InitializeWorkflow {
+                        workflow_type: conf_cancel_modes_wf_workflow.name.clone(),
+                        workflow_id: "wf-try",
+                        arguments: [temporal.Payload.from_json("try")],
+                        randomness_seed: 1,
+                        headers: Map.new(),
+                    }],
+                },
+                expected_commands: [
+                    expected_schedule_activity(1, "SlowTask"),
+                    .RequestCancelActivity { seq: 1 },
+                ],
+            },
+            temporal.history.HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: "run-try",
+                    timestamp_ms: 1_100,
+                    is_replaying: false,
+                    jobs: [.ResolveActivity {
+                        seq: 1,
+                        result: .Cancelled { failure: temporal.Failure.canceled("try-cancel") },
+                    }],
+                },
+                expected_commands: [
+                    .CompleteWorkflowExecution { result: temporal.Payload.from_json("canceled:try") },
+                ],
+            },
+        ])?
+        assert try_report.commands_matched == 3
+
+        // Abandon: does NOT emit RequestCancelActivity and completes immediately!
+        let abandon_report = replayer.replay_activations([
+            temporal.history.HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: "run-ab",
+                    timestamp_ms: 1_000,
+                    is_replaying: false,
+                    jobs: [.InitializeWorkflow {
+                        workflow_type: conf_cancel_modes_wf_workflow.name.clone(),
+                        workflow_id: "wf-ab",
+                        arguments: [temporal.Payload.from_json("abandon")],
+                        randomness_seed: 2,
+                        headers: Map.new(),
+                    }],
+                },
+                expected_commands: [
+                    expected_schedule_activity(1, "SlowTask"),
+                    .CompleteWorkflowExecution { result: temporal.Payload.from_json("canceled:abandon") },
+                ],
+            },
+        ])?
+        assert abandon_report.commands_matched == 2
+
+        // WaitCancellationCompleted: emits RequestCancelActivity, waits for ResolveActivity.Cancelled!
+        let wait_report = replayer.replay_activations([
+            temporal.history.HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: "run-wait",
+                    timestamp_ms: 1_000,
+                    is_replaying: false,
+                    jobs: [.InitializeWorkflow {
+                        workflow_type: conf_cancel_modes_wf_workflow.name.clone(),
+                        workflow_id: "wf-wait",
+                        arguments: [temporal.Payload.from_json("wait")],
+                        randomness_seed: 3,
+                        headers: Map.new(),
+                    }],
+                },
+                expected_commands: [
+                    expected_schedule_activity(1, "SlowTask"),
+                    .RequestCancelActivity { seq: 1 },
+                ],
+            },
+            temporal.history.HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: "run-wait",
+                    timestamp_ms: 2_000,
+                    is_replaying: false,
+                    jobs: [.ResolveActivity {
+                        seq: 1,
+                        result: .Cancelled { failure: temporal.Failure.canceled("done") },
+                    }],
+                },
+                expected_commands: [
+                    .CompleteWorkflowExecution { result: temporal.Payload.from_json("canceled:wait") },
+                ],
+            },
+        ])?
+        assert wait_report.commands_matched == 3
+
+        // 2. LocalActivity Backoff timer retry -> reschedule -> complete!
+        let la_report = replayer.replay_activations([
+            temporal.history.HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: "run-la",
+                    timestamp_ms: 1_000,
+                    is_replaying: false,
+                    jobs: [.InitializeWorkflow {
+                        workflow_type: conf_local_backoff_wf_workflow.name.clone(),
+                        workflow_id: "wf-la",
+                        arguments: [temporal.Payload.from_json("go")],
+                        randomness_seed: 4,
+                        headers: Map.new(),
+                    }],
+                },
+                expected_commands: [
+                    .ScheduleLocalActivity { seq: 1, activity_id: "1", activity_type: "LocalCheck" },
+                ],
+            },
+            temporal.history.HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: "run-la",
+                    timestamp_ms: 2_000,
+                    is_replaying: false,
+                    jobs: [.ResolveActivity {
+                        seq: 1,
+                        result: .Backoff {
+                            attempt: 2,
+                            backoff_duration_ms: 500,
+                            original_schedule_time_ms: 1_000,
+                        },
+                    }],
+                },
+                expected_commands: [
+                    .StartTimer { seq: 1, start_to_fire_timeout_ms: 500 },
+                ],
+            },
+            temporal.history.HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: "run-la",
+                    timestamp_ms: 2_500,
+                    is_replaying: false,
+                    jobs: [.FireTimer { seq: 1 }],
+                },
+                expected_commands: [
+                    .ScheduleLocalActivity {
+                        seq: 2,
+                        activity_id: "1",
+                        activity_type: "LocalCheck",
+                        attempt: 2,
+                    },
+                ],
+            },
+            temporal.history.HistoryTurn {
+                activation: temporal.activation.WorkflowActivation {
+                    run_id: "run-la",
+                    timestamp_ms: 2_600,
+                    is_replaying: false,
+                    jobs: [.ResolveActivity {
+                        seq: 2,
+                        result: .Completed { result: temporal.Payload.from_json("la-ok") },
+                    }],
+                },
+                expected_commands: [
+                    .CompleteWorkflowExecution { result: temporal.Payload.from_json("la-ok") },
+                ],
+            },
+        ])?
+        assert la_report.turns_replayed == 4
+        assert la_report.commands_matched == 4
+    }
+
+    // 3. Activity heartbeat checkpoint resume + route_failure + FailureRoutingPolicy.
+    let act_env = temporal.activity.TestEnvironment.new().with_heartbeat_details<i64>(5)
+    defer temporal.activity.TestEnvironment.close(move act_env)
+    provide { temporal.activity.Activity.Live(act_env.session()) } {
+        let prev = temporal.activity.heartbeat_details<i64>()?
+        assert prev == .Some(5)
+        temporal.activity.heartbeat(6i64)
+    }
+    assert act_env.decoded_heartbeats<i64>()? == [6]
+
+    // Canceled failure WITHOUT cancel request -> Failed; WITH cancel request -> Canceled!
+    assert temporal.activity.route_failure(temporal.Failure.canceled("spurious"), false) is .Failed { .. }
+    assert temporal.activity.route_failure(temporal.Failure.canceled("requested"), true) is .Canceled { .. }
+
+    let policy = temporal.workflow.FailureRoutingPolicy {
+        workflow_failure_error_types: ["DomainFatal"],
+        task_failure_error_types: ["TransientBug"],
+    }
+    assert policy.classify(temporal.Failure.canceled("c"), false) == .FailTask
+    assert policy.classify(temporal.Failure.canceled("c"), true) == .CancelWorkflow
+    assert policy.classify(temporal.Failure.application("x", "DomainFatal"), false) == .FailWorkflow
+    assert policy.classify(temporal.Failure.application("x", "TransientBug"), false) == .FailTask
+}
+
+// ============================================================================
+// Family 3: Stateful Handlers, Update Validation & Stack Trace
+// ============================================================================
+
+priv struct ConfOrderState {
+    pub log: Vec<str> = []
+    pub release_update: bool = false
+    pub done: bool = false
+}
+
+@derive(temporal.Workflow)
+priv service ConfStateful {
+    @temporal.Init
+    fn init(initial_tag: str) -> ConfOrderState
+
+    fn run(state: temporal.workflow.State<ConfOrderState>, _initial_tag: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+
+    @temporal.Signal
+    fn note(mut state: ConfOrderState, msg: str)
+
+    @temporal.Signal
+    fn complete_order(mut state: ConfOrderState)
+
+    @temporal.Query
+    fn snapshot(state: ConfOrderState) -> str
+
+    @temporal.Update(validator: "validate_step")
+    fn record_step(mut state: ConfOrderState, label: str) -> u64
+        fails { temporal.Failure }
+
+    fn validate_step(state: ConfOrderState, label: str)
+        fails { temporal.Failure }
+}
+
+priv layer ConfStatefulLive: ConfStateful
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(initial_tag: str) -> ConfOrderState {
+        ConfOrderState { log: ["init:${initial_tag}"], release_update: false, done: false }
+    }
+
+    fn run(state: temporal.workflow.State<ConfOrderState>, _initial_tag: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+    {
+        state.write { mut s => s.log.push("run-start") }
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.done } && temporal.workflow.all_handlers_finished()
+        }?
+        state.read { s => std.text.join(s.log, "|") }
+    }
+
+    fn note(mut state: ConfOrderState, msg: str) {
+        state.log.push("sig:${msg}")
+    }
+
+    fn complete_order(mut state: ConfOrderState) {
+        state.done = true
+    }
+
+    fn snapshot(state: ConfOrderState) -> str {
+        std.text.join(state.log, ",")
+    }
+
+    fn validate_step(_state: ConfOrderState, label: str) fails { temporal.Failure } {
+        if label.is_empty() {
+            fail temporal.Failure.non_retryable("label must not be empty", "BadStep")
+        }
+    }
+
+    fn record_step(mut state: ConfOrderState, label: str) -> u64 fails { temporal.Failure } {
+        state.log.push("upd:${label}")
+        state.log.len()
+    }
+}
+
+priv fn serve_conf_stateful(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { ConfStatefulLive } { ConfStateful.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { ConfStatefulLive, ConfStateful.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), ConfStatefulLive } {
+                        ConfStateful.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@tag("conformance")
+test "conformance_3 Stateful handlers Init ordering, read-only validator rejection, Query, and __stack_trace" {
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(ConfStatefulWorkflow.run, serve_conf_stateful)
+
+    provide { TestServices } {
+        let env = WorkflowEnvironment.new(reg)
+        let handle = env.start_workflow(ConfStatefulWorkflow.run, "seed")?
+
+        // Read-only validator rejection mutates ZERO state.
+        let rejected = try {
+            let _ = env.execute_update(handle, ConfStatefulWorkflow.record_step, "")?
+            false
+        } catch {
+            temporal.Failure { message, .. } => message.contains("label"),
+            _ => ?,
+        }
+        assert rejected
+        assert env.query(handle, ConfStatefulWorkflow.snapshot, ())? == "init:seed,run-start"
+
+        // Built-in "__stack_trace" query succeeds while parked.
+        let stack = env.query<(), str, str, str>(handle, "__stack_trace", ())?
+        assert !stack.is_empty()
+
+        // Valid update + signal + finish complete in deterministic order.
+        let count = env.execute_update(handle, ConfStatefulWorkflow.record_step, "s1")?
+        assert count == 3
+        env.signal(handle, ConfStatefulWorkflow.note, "n1")?
+        env.signal(handle, ConfStatefulWorkflow.complete_order, ())?
+
+        let final_out = env.result<str>(handle)?
+        assert final_out == "init:seed|run-start|upd:s1|sig:n1"
+    }
+}
+
+// ============================================================================
+// Family 4: Timers, Biased Deterministic Select & Virtual Clock
+// ============================================================================
+
+@derive(temporal.WorkflowFn)
+priv fn conf_biased_select_wf(_arg: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let t0 = temporal.workflow.start_timer(std.time.seconds(5))
+    let t1 = temporal.workflow.start_timer(std.time.seconds(5))
+    let winner = match temporal.workflow.select2(t0, t1)? {
+        .First(()) => "first",
+        .Second(()) => "second",
+    }
+    // Loser t1 was NOT auto-cancelled and still resolves cleanly!
+    t1.wait()?
+    let timed_out = !temporal.workflow.wait_condition_timeout(std.time.seconds(2)) { => false }?
+    temporal.workflow.sleep(std.time.seconds(86_400 * 14))?
+    "${winner}:timed_out=${timed_out}"
+}
+
+@tag("conformance")
+test "conformance_4 Biased top-to-bottom select without loser auto-cancel, wait_condition_timeout, and 14-day virtual clock" {
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(conf_biased_select_wf_workflow, conf_biased_select_wf.serve)
+
+    provide { TestServices } {
+        let env = WorkflowEnvironment.new(reg)
+        let start_ms = temporal.timestamp_to_ms(env.now())
+        let result = env.execute_workflow(conf_biased_select_wf_workflow, "go")?
+        let elapsed_ms = temporal.timestamp_to_ms(env.now()) - start_ms
+
+        assert result == "first:timed_out=true"
+        assert elapsed_ms >= 86_400_000 * 14 + 7_000
+    }
+}

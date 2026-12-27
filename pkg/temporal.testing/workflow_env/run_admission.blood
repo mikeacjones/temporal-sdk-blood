@@ -1,0 +1,506 @@
+/// Exclusive run-registration and Continue-As-New succession module for [[WorkflowEnvironment]].
+///
+/// Enforces Temporal's single-running-execution-per-workflow-ID invariant across
+/// `runs`, `run_order`, and `latest_run_by_workflow_id` for top-level starts,
+/// live child workflows, Nexus-backed workflow runs, and Continue-As-New handoffs.
+namespace temporal.testing
+
+/// Follow only the `continued_as_new_run_id` successor chain starting at `start_run_id`.
+priv fn resolve_latest_run_id(env: WorkflowEnvironment, start_run_id: str) -> str {
+    let current = start_run_id.clone()
+    // Every handoff links to a fresh run, so this chain cannot cycle.
+    while true {
+        let .Some(run) = env.runs.get_view(current) else { break }
+        let .Closed { outcome: .ContinuedAsNew { run_id: next_id } } = run.state else { break }
+        current = next_id.clone()
+    }
+    move current
+}
+
+/// Find the active/latest `run_id` matching `(workflow_id, optional run_id)`.
+priv fn find_target_run_id(
+    env: WorkflowEnvironment,
+    workflow_id: str,
+    run_id: str,
+) -> Option<str> {
+    if !run_id.is_empty() && env.runs.contains(run_id) {
+        return .Some(run_id.clone())
+    }
+    env.latest_run_by_workflow_id.get_cloned(workflow_id)
+}
+
+/// Find the currently `.Running` `run_id` for `workflow_id`, if any.
+priv fn find_running_run_id(
+    env: WorkflowEnvironment,
+    workflow_id: str,
+) -> Option<str> {
+    let .Some(latest_rid) = find_target_run_id(env, workflow_id, "") else {
+        return .None
+    }
+    let .Some(run) = env.runs.get_view(latest_rid) else { return .None }
+    if run.state is .Closed { .. } { return .None }
+    .Some(move latest_rid)
+}
+
+/// Identity & lineage parameters for creating or driving a simulated workflow run.
+priv struct SimRunSpec {
+    pub workflow_id: str
+    pub run_id: str
+    pub first_execution_run_id: str
+    pub workflow_type: str
+    pub runner: fn(move temporal.workflow.CarrierSession)
+    pub task_queue: str
+    pub parent: RunParent
+}
+
+/// Encoded data for initialization only. Keep the three payload maps named
+/// and separate from the identity inherited across Continue-As-New.
+priv struct SimRunInput {
+    pub arguments: Vec<temporal.Payload>
+    pub headers: Map<str, temporal.Payload> = Map.new()
+    pub memo: Map<str, temporal.Payload> = Map.new()
+    pub search_attributes: Map<str, temporal.Payload> = Map.new()
+    pub priority: temporal.workflow.Priority = temporal.workflow.Priority.default()
+    pub workflow_execution_timeout_ms: Option<u64> = .None
+    pub workflow_run_timeout_ms: Option<u64> = .None
+    pub workflow_task_timeout_ms: Option<u64> = .None
+}
+
+/// Commit a prepared run. Its first activation and registry entries share the
+/// same identity. All fallible preparation must precede this step.
+priv fn publish_admitted_run(
+    mut env: WorkflowEnvironment,
+    move spec: SimRunSpec,
+    move input: SimRunInput,
+    move continued_from: Option<str> = .None,
+    randomness_seed: Option<u64> = .None,
+    continue_as_new_suggested: Option<bool> = .None,
+    move nexus_start_options: Option<temporal.StartWorkflowOptions> = .None,
+) {
+    env.next_run_seq += 1
+    let resolved_seed = match randomness_seed {
+        .Some(seed) => seed,
+        .None => match env.config.randomness_seed {
+            .Some(seed) => seed,
+            .None => {
+                env.next_seed += 1
+                env.next_seed
+            },
+        },
+    }
+    let resolved_can_suggested = match continue_as_new_suggested {
+        .Some(flag) => flag,
+        .None => env.config.continue_as_new_suggested,
+    }
+    let run_id = spec.run_id.clone()
+    let wf_id = spec.workflow_id.clone()
+    let init_job = temporal.activation.ActivationJob.InitializeWorkflow {
+        workflow_type: spec.workflow_type.clone(),
+        workflow_id: wf_id.clone(),
+        arguments: move input.arguments,
+        randomness_seed: resolved_seed,
+        headers: move input.headers,
+        continued_from_execution_run_id: move continued_from,
+        first_execution_run_id: spec.first_execution_run_id.clone(),
+        namespace_name: env.config.namespace_name.clone(),
+        task_queue: spec.task_queue.clone(),
+        workflow_execution_timeout_ms: input.workflow_execution_timeout_ms,
+        workflow_run_timeout_ms: input.workflow_run_timeout_ms,
+        workflow_task_timeout_ms: input.workflow_task_timeout_ms,
+        memo: move input.memo,
+        search_attributes: move input.search_attributes,
+        priority: move input.priority,
+    }
+    let sim = SimRun {
+        spec: move spec,
+        state: .Open,
+        continue_as_new_suggested: resolved_can_suggested,
+        recorded_turns: [],
+        pending_jobs: [move init_job],
+        active_timers: Map.new(),
+        pending_activity_resolutions: [],
+        pending_manual_activities: [],
+        pending_activity_retries: [],
+        active_nexus_ops: Map.new(),
+        child_seq_to_run_id: Map.new(),
+        update_states: Map.new(),
+        history_length: 0,
+        nexus_start_options: move nexus_start_options,
+    }
+    env.runs.insert(run_id.clone(), move sim)
+    env.run_order.push(run_id.clone())
+    env.latest_run_by_workflow_id.insert(move wf_id, move run_id)
+}
+
+priv fn require_workflow_runner(
+    env: WorkflowEnvironment,
+    workflow_type: str,
+) -> fn(move temporal.workflow.CarrierSession) fails { temporal.Failure } {
+    let .Some(runner) = env.workflows.lookup(workflow_type) else {
+        fail temporal.Failure.non_retryable(
+            "unknown workflow type '${workflow_type}' in WorkflowEnvironment",
+            "UnknownWorkflowType",
+        )
+    }
+    runner
+}
+
+/// An occupied ID short-circuits runner lookup unless the caller requests
+/// replacement. In that case the owner remains live until encoding succeeds.
+priv enum RunStart {
+    Occupied { run_id: str },
+    Ready { runner: fn(move temporal.workflow.CarrierSession), terminate_target: Option<str> },
+}
+
+priv fn prepare_run_start(
+    env: WorkflowEnvironment,
+    workflow_id: str,
+    workflow_type: str,
+    policy: temporal.WorkflowIdConflictPolicy = .Fail,
+) -> RunStart fails { temporal.Failure } {
+    let owner = match find_running_run_id(env, workflow_id) {
+        .Some(run_id) if policy != .TerminateExisting => return .Occupied { run_id: move run_id },
+        other => move other,
+    }
+    .Ready {
+        runner: require_workflow_runner(env, workflow_type)?,
+        terminate_target: move owner,
+    }
+}
+
+priv fn already_started(workflow_id: str, run_id: str) -> temporal.Failure {
+    temporal.Failure.non_retryable(
+        "workflow execution '${workflow_id}' is already running (run_id='${run_id}')",
+        "WorkflowExecutionAlreadyStarted",
+    )
+}
+
+/// Reuse returns immediately, even if the existing run has pending work.
+/// Both public starts provide their own Nexus dispatch for the initial drain.
+priv fn start_top_level_workflow(
+    mut env: WorkflowEnvironment,
+    wf_type: str,
+    move input_values: Vec<temporal.PayloadValue>,
+    options: StartOptions,
+) -> TestRunHandle
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let wf_id = if options.workflow_id.is_empty() {
+        "sim-wf-${env.next_run_seq + 1}"
+    } else {
+        options.workflow_id.clone()
+    }
+    let start = prepare_run_start(env, wf_id, wf_type, options.id_conflict_policy)?
+    let (runner, terminate_target) = match move start {
+        .Occupied { run_id } => {
+            if options.id_conflict_policy == .UseExisting {
+                return TestRunHandle {
+                    workflow_id: move wf_id,
+                    run_id: move run_id,
+                    environment_id: env.environment_id,
+                }
+            }
+            fail already_started(wf_id, run_id)
+        },
+        .Ready { runner, terminate_target } => (runner, move terminate_target),
+    }
+    let task_queue = if options.task_queue.is_empty() {
+        env.config.default_task_queue.clone()
+    } else {
+        options.task_queue.clone()
+    }
+    let context = temporal.SerializationContext.Workflow {
+        namespace_name: env.config.namespace_name.clone(),
+        workflow_id: wf_id.clone(),
+        workflow_type: wf_type.clone(),
+    }
+    let converter = env.config.data_converter
+    let encoded_args = converter.to_payloads(
+        context,
+        temporal.Arguments.from_values(move input_values),
+    )?
+    let encoded_memo: Map<str, temporal.Payload> = Map.new()
+    for m in options.memo {
+        let pv = match m.value {
+            .Some(v) => v.clone(),
+            .None => temporal.PayloadValue.null(),
+        }
+        let wire = converter.to_payload(context, pv)?
+        encoded_memo.insert(m.key.clone(), move wire)
+    }
+    let encoded_sa: Map<str, temporal.Payload> = Map.new()
+    for sa in options.search_attributes {
+        if !sa.is_unset {
+            encoded_sa.insert(sa.key.clone(), sa.payload.clone())
+        }
+    }
+
+    if move terminate_target is .Some(running_rid) {
+        close_run(mut env, running_rid, .Terminated {
+            failure: temporal.Failure.terminated("terminated by WorkflowIdConflictPolicy.TerminateExisting"),
+        })
+    }
+
+    let run_id = "sim-run-${env.next_run_seq + 1}"
+    publish_admitted_run(
+        mut env,
+        SimRunSpec {
+            workflow_id: wf_id.clone(),
+            run_id: run_id.clone(),
+            first_execution_run_id: run_id.clone(),
+            runner,
+            workflow_type: wf_type.clone(),
+            task_queue: move task_queue,
+            parent: .None,
+        },
+        SimRunInput {
+            arguments: move encoded_args,
+            headers: options.headers.clone(),
+            memo: move encoded_memo,
+            search_attributes: move encoded_sa,
+            priority: options.priority.clone(),
+        },
+        .None,
+        options.randomness_seed,
+        options.continue_as_new_suggested,
+    )
+    let _ = drain_ready_turns(mut env)?
+    TestRunHandle {
+        workflow_id: move wf_id,
+        run_id: move run_id,
+        environment_id: env.environment_id,
+    }
+}
+
+/// Validate and admit a real (non-mocked) child workflow execution.
+///
+/// Rejects conflicting running workflow IDs with `.WorkflowAlreadyExists` before
+/// publishing any run or mutating lookup state.
+priv fn admit_child_workflow_run(
+    mut env: WorkflowEnvironment,
+    parent_spec: SimRunSpec,
+    seq: u32,
+    child_wf_id: str,
+    child_wf_type: str,
+    child_tq: str,
+    move input: SimRunInput,
+    parent_close_policy: temporal.workflow.ParentClosePolicy,
+) -> str fails { temporal.activation.StartChildWorkflowFailedCause } {
+    let resolved_wf_id = if child_wf_id.is_empty() {
+        "sim-child-${env.next_run_seq + 1}"
+    } else {
+        child_wf_id.clone()
+    }
+    let runner = match try prepare_run_start(env, resolved_wf_id, child_wf_type) {
+        .Ok(.Occupied { .. }) => fail .WorkflowAlreadyExists,
+        .Err(_) => fail .Unspecified,
+        .Ok(.Ready { runner, .. }) => runner,
+    }
+    let effective_tq = if child_tq.is_empty() {
+        parent_spec.task_queue.clone()
+    } else {
+        child_tq.clone()
+    }
+    let child_run_id = "sim-run-${env.next_run_seq + 1}"
+    publish_admitted_run(
+        mut env,
+        SimRunSpec {
+            workflow_id: move resolved_wf_id,
+            run_id: child_run_id.clone(),
+            first_execution_run_id: child_run_id.clone(),
+            runner,
+            workflow_type: child_wf_type.clone(),
+            task_queue: move effective_tq,
+            parent: .Child { run_id: parent_spec.run_id.clone(), seq, policy: parent_close_policy },
+        },
+        move input,
+    )
+    move child_run_id
+}
+
+/// Fallible private admission path for a pending Nexus backing workflow start.
+///
+/// Validates single-running-execution-per-ID, workflow registration, and payload
+/// encoding before publishing the run into `runs`, `run_order`, and
+/// `latest_run_by_workflow_id`.
+priv fn admit_nexus_backing_run(
+    mut env: WorkflowEnvironment,
+    caller_run_id: str,
+    seq: u32,
+    default_task_queue: str,
+    move wf_start: PendingNexusWorkflowStart,
+) -> str
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+    fails { temporal.Failure }
+{
+    let wf_id = wf_start.options.workflow_id.clone()
+    let conflict_policy = wf_start.options.id_conflict_policy
+    let start = prepare_run_start(env, wf_id, wf_start.workflow_type, conflict_policy)?
+    let (runner, terminate_target) = match move start {
+        .Occupied { run_id } => {
+            if conflict_policy == .UseExisting {
+                return move run_id
+            }
+            fail already_started(wf_id, run_id)
+        },
+        .Ready { runner, terminate_target } => (runner, move terminate_target),
+    }
+    let resolved_tq = if wf_start.options.task_queue.is_empty() {
+        default_task_queue.clone()
+    } else {
+        wf_start.options.task_queue.clone()
+    }
+    let wf_context = temporal.SerializationContext.Workflow {
+        namespace_name: env.config.namespace_name.clone(),
+        workflow_id: wf_id.clone(),
+        workflow_type: wf_start.workflow_type.clone(),
+    }
+    let converter = env.config.data_converter
+    let enc_args = match try {
+        converter.to_payloads(
+            wf_context,
+            temporal.Arguments.from_values(move wf_start.input),
+        )?
+    } {
+        .Ok(args) => move args,
+        .Err(err) => fail temporal.Failure.non_retryable(
+            "Nexus backing workflow payload error: ${std.text.show(err)}",
+            "PayloadError",
+        ),
+    }
+    let enc_memo: Map<str, temporal.Payload> = Map.new()
+    for key in wf_start.options.memo.keys() {
+        if wf_start.options.memo.get_cloned(key) is .Some(val) {
+            let wire = match try { converter.to_payload(wf_context, val)? } {
+                .Ok(w) => move w,
+                .Err(err) => fail temporal.Failure.non_retryable(
+                    "Nexus backing workflow memo payload error: ${std.text.show(err)}",
+                    "PayloadError",
+                ),
+            }
+            enc_memo.insert(key.clone(), move wire)
+        }
+    }
+    if move terminate_target is .Some(running_rid) {
+        close_run(mut env, running_rid, .Terminated {
+            failure: temporal.Failure.terminated("terminated by WorkflowIdConflictPolicy.TerminateExisting"),
+        })
+    }
+    let spawned_rid = if wf_start.run_id.is_empty() || env.runs.contains(wf_start.run_id) {
+        "sim-nexus-run-${env.next_run_seq + 1}"
+    } else {
+        move wf_start.run_id
+    }
+    let exec_timeout_ms = wf_start.options.execution_timeout.map { move d =>
+        temporal.duration_to_ms_ceil(d)
+    }
+    let run_timeout_ms = wf_start.options.run_timeout.map { move d =>
+        temporal.duration_to_ms_ceil(d)
+    }
+    let task_timeout_ms = wf_start.options.task_timeout.map { move d =>
+        temporal.duration_to_ms_ceil(d)
+    }
+    let retained_options = wf_start.options.clone()
+    publish_admitted_run(
+        mut env,
+        SimRunSpec {
+            workflow_id: move wf_id,
+            run_id: spawned_rid.clone(),
+            first_execution_run_id: spawned_rid.clone(),
+            runner,
+            workflow_type: move wf_start.workflow_type,
+            task_queue: move resolved_tq,
+            parent: .Nexus { run_id: caller_run_id.clone(), seq },
+        },
+        SimRunInput {
+            arguments: move enc_args,
+            headers: wf_start.options.header.clone(),
+            memo: move enc_memo,
+            search_attributes: wf_start.options.search_attributes.clone(),
+            priority: wf_start.options.priority.clone(),
+            workflow_execution_timeout_ms: exec_timeout_ms,
+            workflow_run_timeout_ms: run_timeout_ms,
+            workflow_task_timeout_ms: task_timeout_ms,
+        },
+        .None,
+        .None,
+        .None,
+        .Some(move retained_options),
+    )
+    move spawned_rid
+}
+
+/// The engine appends Continue-As-New last. Separate it from the commands
+/// that can be applied immediately, without changing the live run or its jobs.
+priv fn prepare_continue_as_new(
+    env: WorkflowEnvironment,
+    predecessor_run_id: str,
+    mut commands: Vec<temporal.activation.WorkflowCommand>,
+) -> Option<(SimRunSpec, SimRunInput)> fails { temporal.Failure } {
+    let command = commands.pop() catch {
+        NotFound {} => return .None,
+    }
+    let (next_wf_type, next_tq, input) = match move command {
+        .ContinueAsNewWorkflowExecution {
+            workflow_type, task_queue, arguments, memo, headers, search_attributes, ..
+        } => (move workflow_type, move task_queue, SimRunInput {
+            arguments: move arguments,
+            headers: move headers,
+            memo: move memo,
+            search_attributes: move search_attributes,
+        }),
+        other => {
+            commands.push(move other)
+            return .None
+        },
+    }
+    let .Some(predecessor) = env.runs.get_view(predecessor_run_id) else {
+        fail temporal.Failure.non_retryable(
+            "cannot continue-as-new unknown run '${predecessor_run_id}'",
+            "UnknownWorkflowRun",
+        )
+    }
+    if predecessor.state is .Closed { .. } {
+        fail temporal.Failure.non_retryable(
+            "cannot continue-as-new non-running predecessor '${predecessor_run_id}' (status=${std.text.show(sim_run_status(predecessor))})",
+            "StaleContinueAsNewPredecessor",
+        )
+    }
+    let workflow_id = predecessor.spec.workflow_id
+    if env.latest_run_by_workflow_id.get_cloned(workflow_id) != .Some(predecessor_run_id.clone()) {
+        fail temporal.Failure.non_retryable(
+            "stale predecessor '${predecessor_run_id}' is not the active owner for workflow '${workflow_id}'",
+            "StaleContinueAsNewPredecessor",
+        )
+    }
+
+    // Inherit the whole lineage, changing only the new execution's identity and target.
+    let successor = predecessor.spec.clone()
+    if !next_wf_type.is_empty() {
+        successor.workflow_type = move next_wf_type
+    }
+    successor.runner = require_workflow_runner(env, successor.workflow_type)?
+    if !next_tq.is_empty() {
+        successor.task_queue = move next_tq
+    }
+    .Some((move successor, move input))
+}
+
+/// Earlier commands may have allocated run IDs. Assign the successor its own
+/// ID only here, retaining the predecessor ID for both sides of the link.
+priv fn commit_continue_as_new(
+    mut env: WorkflowEnvironment,
+    move successor: SimRunSpec,
+    move input: SimRunInput,
+) {
+    let new_run_id = "sim-run-${env.next_run_seq + 1}"
+    let predecessor_run_id = std.mem.replace(mut successor.run_id, new_run_id.clone())
+    close_run(mut env, predecessor_run_id, .ContinuedAsNew { run_id: move new_run_id })
+    publish_admitted_run(mut env, move successor, move input, .Some(move predecessor_run_id))
+}

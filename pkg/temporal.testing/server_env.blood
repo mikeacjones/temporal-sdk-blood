@@ -1,0 +1,564 @@
+/// Ephemeral-server and external-client test environment (`ServerEnvironment`) for
+/// driving real `temporal.Client` and `temporal.worker.Worker` instances against a
+/// local Temporal dev server, a time-skipping Temporal test server (`TestService`),
+/// an existing client, or deterministic `temporal.Core.Memory` (`caps: [.Scheduler]`,
+/// zero FFI).
+namespace temporal.testing
+
+/// Linear test environment owning a connected `temporal.Client` and optional
+/// ephemeral server (`DevServer` or time-skipping `TestServer`) + `RuntimeHandle`.
+///
+/// Must be consumed via [[ServerEnvironment.close]].
+pub linear struct ServerEnvironment {
+    priv client: temporal.Client
+    priv owned_server: Option<temporal.EphemeralServerHandle>
+    priv owned_runtime: Option<temporal.RuntimeHandle>
+    priv target_url: str
+    priv time_skipping: bool
+}
+
+priv fn map_core_err(move err: temporal.CoreError) -> temporal.ClientError {
+    match move err {
+        .InvalidConfig { detail } => .InvalidConfig { detail: move detail },
+        other => .Core(move other),
+    }
+}
+
+priv fn best_effort_shutdown_runtime(move rt: temporal.RuntimeHandle) needs { temporal.Core } {
+    match try { temporal.Core.shutdown_runtime(move rt)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+priv fn best_effort_shutdown_server(
+    move srv: temporal.EphemeralServerHandle,
+) needs { temporal.Core } {
+    match try { temporal.Core.shutdown_ephemeral_server(move srv)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+priv fn encode_sleep_request(duration: std.time.Duration) -> Vec<u8> fails { temporal.PayloadError } {
+    let dur_bytes = temporal.encode_duration(duration)?
+    let writer = temporal.proto.ProtoWriter.new()
+    writer.write_message_field(1, dur_bytes.view_of())
+    writer.finish()
+}
+
+priv fn decode_timestamp_bytes(bytes: [u8]) -> std.time.Timestamp fails { temporal.PayloadError } {
+    let reader = temporal.proto.ProtoReader.new(bytes)
+    let seconds: i64 = 0
+    let nanos: i32 = 0
+    while !reader.is_eof() {
+        let (field_number, wire_type) = reader.read_tag()?
+        match field_number {
+            1 => {
+                if wire_type != .Varint {
+                    fail temporal.PayloadError.InvalidProtobuf {
+                        detail: "Timestamp.seconds must have varint wire type",
+                    }
+                }
+                seconds = reader.read_i64()?
+            },
+            2 => {
+                if wire_type != .Varint {
+                    fail temporal.PayloadError.InvalidProtobuf {
+                        detail: "Timestamp.nanos must have varint wire type",
+                    }
+                }
+                nanos = reader.read_i32()?
+            },
+            _ => reader.skip_field(wire_type)?,
+        }
+    }
+    temporal.timestamp_from_proto(temporal.proto.Timestamp { seconds, nanos })?
+}
+
+priv fn decode_get_current_time_response(
+    bytes: [u8],
+) -> std.time.Timestamp fails { temporal.PayloadError } {
+    let reader = temporal.proto.ProtoReader.new(bytes)
+    let out = temporal.timestamp_from_ms(0)
+    while !reader.is_eof() {
+        let (field_number, wire_type) = reader.read_tag()?
+        match field_number {
+            1 => {
+                if wire_type != .LengthDelimited {
+                    fail temporal.PayloadError.InvalidProtobuf {
+                        detail: "GetCurrentTimeResponse.time must be length-delimited",
+                    }
+                }
+                let sub = reader.read_bytes()?
+                out = decode_timestamp_bytes(sub.view_of())?
+            },
+            _ => reader.skip_field(wire_type)?,
+        }
+    }
+    out
+}
+
+/// Start a local Temporal dev server (`Core.start_dev_server`) and connect a
+/// [[temporal.Client]] to it.
+pub fn ServerEnvironment.start_local(
+    config: temporal.DevServerConfig = temporal.DevServerConfig {},
+    data_converter: temporal.DataConverter = temporal.DataConverter.default(),
+) -> ServerEnvironment needs { temporal.Core } fails { temporal.ClientError } {
+    let runtime = match try { temporal.Core.create_runtime(temporal.RuntimeConfig {})? } {
+        .Ok(rt) => move rt,
+        .Err(err) => fail map_core_err(move err),
+    }
+
+    let started = match try { temporal.Core.start_dev_server(runtime, config)? } {
+        .Ok(pair) => move pair,
+        .Err(err) => {
+            best_effort_shutdown_runtime(move runtime)
+            fail map_core_err(move err)
+        },
+    }
+    let (server, info) = move started
+
+    let ns = if config.namespace_name.is_empty() {
+        "default"
+    } else {
+        config.namespace_name.clone()
+    }
+    let client_cfg = temporal.ClientConfig.from_target(info.target)
+        .with_namespace(ns)
+        .with_data_converter(data_converter)
+    let client = match try { temporal.Client.connect_with_runtime(runtime, move client_cfg)? } {
+        .Ok(c) => move c,
+        .Err(err) => {
+            best_effort_shutdown_server(move server)
+            best_effort_shutdown_runtime(move runtime)
+            fail move err
+        },
+    }
+
+    ServerEnvironment {
+        client: move client,
+        owned_server: .Some(move server),
+        owned_runtime: .Some(move runtime),
+        target_url: info.target.clone(),
+        time_skipping: info.has_test_service,
+    }
+}
+
+/// Start a local time-skipping Temporal test server (`Core.start_test_server`,
+/// exposing `TestService` RPCs) and connect a [[temporal.Client]] to it.
+pub fn ServerEnvironment.start_time_skipping(
+    config: temporal.TestServerConfig = temporal.TestServerConfig {},
+    data_converter: temporal.DataConverter = temporal.DataConverter.default(),
+) -> ServerEnvironment needs { temporal.Core } fails { temporal.ClientError } {
+    let runtime = match try { temporal.Core.create_runtime(temporal.RuntimeConfig {})? } {
+        .Ok(rt) => move rt,
+        .Err(err) => fail map_core_err(move err),
+    }
+
+    let started = match try { temporal.Core.start_test_server(runtime, config)? } {
+        .Ok(pair) => move pair,
+        .Err(err) => {
+            best_effort_shutdown_runtime(move runtime)
+            fail map_core_err(move err)
+        },
+    }
+    let (server, info) = move started
+
+    let client_cfg = temporal.ClientConfig.from_target(info.target)
+        .with_data_converter(data_converter)
+    let client = match try { temporal.Client.connect_with_runtime(runtime, move client_cfg)? } {
+        .Ok(c) => move c,
+        .Err(err) => {
+            best_effort_shutdown_server(move server)
+            best_effort_shutdown_runtime(move runtime)
+            fail move err
+        },
+    }
+
+    ServerEnvironment {
+        client: move client,
+        owned_server: .Some(move server),
+        owned_runtime: .Some(move runtime),
+        target_url: info.target.clone(),
+        time_skipping: info.has_test_service,
+    }
+}
+
+/// Wrap an existing connected or lazy [[temporal.Client]] without starting or
+/// owning an ephemeral server.
+pub fn ServerEnvironment.from_client(move client: temporal.Client) -> ServerEnvironment {
+    let target_url = client.target_url()
+    ServerEnvironment {
+        client: move client,
+        owned_server: .None,
+        owned_runtime: .None,
+        target_url: move target_url,
+        time_skipping: false,
+    }
+}
+
+/// Borrow the [[temporal.Client]] connected to this test server environment.
+pub fn ServerEnvironment.client(env: ServerEnvironment) -> view temporal.Client from { env } {
+    env.client
+}
+
+/// Return the target server address (`host:port` or URL) for this environment.
+pub fn ServerEnvironment.target_url(env: ServerEnvironment) -> str {
+    env.target_url.clone()
+}
+
+/// Return whether this environment is backed by a time-skipping `TestService`.
+pub fn ServerEnvironment.supports_time_skipping(env: ServerEnvironment) -> bool {
+    env.time_skipping
+}
+
+/// Advance test server time via `TestService.UnlockTimeSkippingWithSleep` when
+/// time-skipping is enabled, or sleep via `std.tasks.sleep` otherwise.
+pub fn ServerEnvironment.sleep(
+    env: ServerEnvironment,
+    duration: std.time.Duration,
+) needs { temporal.Core, std.tasks.Tasks } fails { temporal.ClientError } {
+    if duration.ns < 0 {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "ServerEnvironment.sleep duration must be non-negative",
+        }
+    }
+    if env.time_skipping {
+        let req_bytes = match try { encode_sleep_request(duration)? } {
+            .Ok(b) => move b,
+            .Err(err) => fail temporal.ClientError.Payload(move err),
+        }
+        let _ = env.client.call_test_service("UnlockTimeSkippingWithSleep", move req_bytes)?
+    } else {
+        match try { std.tasks.sleep(duration)? } {
+            .Ok(()) => {},
+            .Err(_) => fail temporal.ClientError.Core(.Cancelled),
+        }
+    }
+}
+
+/// Query the current virtual timestamp via `TestService.GetCurrentTime` on a
+/// time-skipping server environment.
+pub fn ServerEnvironment.now(
+    env: ServerEnvironment,
+) -> std.time.Timestamp needs { temporal.Core } fails { temporal.ClientError } {
+    if !env.time_skipping {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "ServerEnvironment.now requires a time-skipping server (start_time_skipping)",
+        }
+    }
+    let resp_bytes = env.client.call_test_service("GetCurrentTime", [])?
+    match try { decode_get_current_time_response(resp_bytes.view_of())? } {
+        .Ok(ts) => ts,
+        .Err(err) => fail temporal.ClientError.Payload(move err),
+    }
+}
+
+/// Lock automatic time skipping on a time-skipping test server (`TestService.LockTimeSkipping`).
+pub fn ServerEnvironment.lock_time_skipping(
+    env: ServerEnvironment,
+) needs { temporal.Core } fails { temporal.ClientError } {
+    if !env.time_skipping {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "lock_time_skipping requires a time-skipping server (start_time_skipping)",
+        }
+    }
+    let _ = env.client.call_test_service("LockTimeSkipping", [])?
+}
+
+/// Unlock automatic time skipping on a time-skipping test server (`TestService.UnlockTimeSkipping`).
+pub fn ServerEnvironment.unlock_time_skipping(
+    env: ServerEnvironment,
+) needs { temporal.Core } fails { temporal.ClientError } {
+    if !env.time_skipping {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "unlock_time_skipping requires a time-skipping server (start_time_skipping)",
+        }
+    }
+    let _ = env.client.call_test_service("UnlockTimeSkipping", [])?
+}
+
+priv fn release_ready_channel(
+    move ch: std.sync.Channel<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+) {
+    std.sync.Channel.close_drain(move ch) { move item =>
+        if move item is .Ok(shut) {
+            temporal.worker.ShutdownHandle.release(move shut)
+        }
+    }
+}
+
+priv fn release_client_channel(
+    move ch: std.sync.Channel<temporal.Client>,
+) needs { temporal.Core } {
+    std.sync.Channel.close_drain(move ch) { move c =>
+        match try { temporal.Client.close(move c)? } {
+            .Ok(()) | .Err(_) => {},
+        }
+    }
+}
+
+priv fn send_ready_err(
+    tx: view std.sync.Sink<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+    move err: temporal.worker.Error,
+) {
+    match tx.send(.Err(move err)) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            if move item is .Ok(s) {
+                temporal.worker.ShutdownHandle.release(move s)
+            }
+        },
+    }
+}
+
+priv fn close_client_best_effort(move client: temporal.Client) needs { temporal.Core } {
+    match try { temporal.Client.close(move client)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+/// Start a [[temporal.worker.Worker]] using a per-attempt [[temporal.worker.ActivityHandler]]
+/// in a background task, run `body(client)`, trigger graceful shutdown via
+/// `ShutdownHandle.shutdown()`, join the worker cleanly, and propagate any error.
+///
+/// `make_workflows` constructs the worker's [[temporal.WorkflowRegistry]] inside the
+/// worker task (required because `WorkflowRegistry` holds non-`Shareable` function pointers).
+@inline
+pub fn ServerEnvironment.with_worker_handler<R>(
+    env: ServerEnvironment,
+    config: temporal.WorkerConfig,
+    make_workflows: () -> temporal.WorkflowRegistry,
+    body: (temporal.Client) -> R fails E,
+) -> R
+    needs {
+        temporal.worker.WorkerEffects,
+        temporal.worker.ActivityHandler,
+    }
+    fails { temporal.worker.Error, E }
+{
+    let worker_client = match try { env.client.for_namespace(env.client.namespace_name())? } {
+        .Ok(c) => move c,
+        .Err(err) => fail temporal.worker.Error.Client { error: move err },
+    }
+    let client_ch = std.sync.Channel.new<temporal.Client>(1)
+    defer release_client_channel(move client_ch)
+    match client_ch.send(move worker_client) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            close_client_best_effort(move item)
+            fail temporal.worker.Error.Shutdown {
+                detail: "failed to transfer client into worker task",
+            }
+        },
+    }
+
+    let ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+    let ready_tx = ready_ch.sink()
+    defer release_ready_channel(move ready_ch)
+    defer std.sync.Sink.release(move ready_tx)
+
+    let worker_res: Result<(), temporal.worker.Error> = .Ok(())
+    let body_value = scope {
+        let worker_task = fork {
+            let res: Result<(), temporal.worker.Error> = match try { client_ch.recv()? } {
+                .Ok(wc) => {
+                    defer close_client_best_effort(move wc)
+                    let reg = make_workflows()
+                    match try { temporal.worker.Worker.new(wc, config, reg)? } {
+                        .Ok(w) => {
+                            let shut = w.shutdown_handle()
+                            match ready_tx.send(.Ok(move shut)) {
+                                .Ok(()) => provide {
+                                    temporal.worker.WorkflowHandler.Empty,
+                                    temporal.worker.NexusHandler.Empty,
+                                } {
+                                    try w.run_with_handlers()
+                                },
+                                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                    if move item is .Ok(s) {
+                                        temporal.worker.ShutdownHandle.release(move s)
+                                    }
+                                    try temporal.worker.Worker.close(move w)
+                                },
+                            }
+                        },
+                        .Err(err) => {
+                            send_ready_err(ready_tx, err.clone())
+                            .Err(move err)
+                        },
+                    }
+                },
+                .Err(_) => .Err(temporal.worker.Error.Shutdown {
+                    detail: "worker client channel closed before startup",
+                }),
+            }
+            move res
+        }
+
+        let shut = match try { ready_ch.recv()? } {
+            .Ok(.Ok(s)) => move s,
+            .Ok(.Err(err)) => {
+                let _ = worker_task.join_ok()
+                fail move err
+            },
+            .Err(_) => {
+                let _ = worker_task.join_ok()
+                fail temporal.worker.Error.Shutdown {
+                    detail: "worker task exited before reporting readiness",
+                }
+            },
+        }
+        defer {
+            shut.shutdown()
+            temporal.worker.ShutdownHandle.release(move shut)
+            worker_res = worker_task.join_ok()
+        }
+        body(env.client)?
+    }
+
+    match move worker_res {
+        .Ok(()) => move body_value,
+        .Err(err) => fail move err,
+    }
+}
+
+/// Start a [[temporal.worker.Worker]] using a plain [[temporal.ActivityDispatch]] stack
+/// in a background task, run `body(client)`, trigger graceful shutdown via
+/// `ShutdownHandle.shutdown()`, join the worker cleanly, and propagate any error.
+///
+/// `make_workflows` constructs the worker's [[temporal.WorkflowRegistry]] inside the
+/// worker task.
+@inline
+pub fn ServerEnvironment.with_worker<R>(
+    env: ServerEnvironment,
+    config: temporal.WorkerConfig,
+    make_workflows: () -> temporal.WorkflowRegistry,
+    body: (temporal.Client) -> R fails E,
+) -> R
+    needs {
+        temporal.worker.WorkerEffects,
+        temporal.ActivityDispatch,
+    }
+    fails { temporal.worker.Error, E }
+{
+    let worker_client = match try { env.client.for_namespace(env.client.namespace_name())? } {
+        .Ok(c) => move c,
+        .Err(err) => fail temporal.worker.Error.Client { error: move err },
+    }
+    let client_ch = std.sync.Channel.new<temporal.Client>(1)
+    defer release_client_channel(move client_ch)
+    match client_ch.send(move worker_client) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            close_client_best_effort(move item)
+            fail temporal.worker.Error.Shutdown {
+                detail: "failed to transfer client into worker task",
+            }
+        },
+    }
+
+    let ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+    let ready_tx = ready_ch.sink()
+    defer release_ready_channel(move ready_ch)
+    defer std.sync.Sink.release(move ready_tx)
+
+    let worker_res: Result<(), temporal.worker.Error> = .Ok(())
+    let body_value = scope {
+        let worker_task = fork {
+            let res: Result<(), temporal.worker.Error> = match try { client_ch.recv()? } {
+                .Ok(wc) => {
+                    defer close_client_best_effort(move wc)
+                    let reg = make_workflows()
+                    match try { temporal.worker.Worker.new(wc, config, reg)? } {
+                        .Ok(w) => {
+                            let shut = w.shutdown_handle()
+                            match ready_tx.send(.Ok(move shut)) {
+                                .Ok(()) => provide {
+                                    temporal.worker.WorkflowHandler.Empty,
+                                    temporal.worker.ActivityHandler.FromDispatch,
+                                    temporal.worker.NexusHandler.Empty,
+                                } {
+                                    try w.run_with_handlers()
+                                },
+                                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                    if move item is .Ok(s) {
+                                        temporal.worker.ShutdownHandle.release(move s)
+                                    }
+                                    try temporal.worker.Worker.close(move w)
+                                },
+                            }
+                        },
+                        .Err(err) => {
+                            send_ready_err(ready_tx, err.clone())
+                            .Err(move err)
+                        },
+                    }
+                },
+                .Err(_) => .Err(temporal.worker.Error.Shutdown {
+                    detail: "worker client channel closed before startup",
+                }),
+            }
+            move res
+        }
+
+        let shut = match try { ready_ch.recv()? } {
+            .Ok(.Ok(s)) => move s,
+            .Ok(.Err(err)) => {
+                let _ = worker_task.join_ok()
+                fail move err
+            },
+            .Err(_) => {
+                let _ = worker_task.join_ok()
+                fail temporal.worker.Error.Shutdown {
+                    detail: "worker task exited before reporting readiness",
+                }
+            },
+        }
+        defer {
+            shut.shutdown()
+            temporal.worker.ShutdownHandle.release(move shut)
+            worker_res = worker_task.join_ok()
+        }
+        body(env.client)?
+    }
+
+    match move worker_res {
+        .Ok(()) => move body_value,
+        .Err(err) => fail move err,
+    }
+}
+
+/// Close the owned `Client`, shut down any owned ephemeral server, and shut down
+/// any owned `RuntimeHandle`, always cleaning up all resources even on error.
+pub fn ServerEnvironment.close(
+    move env: ServerEnvironment,
+) needs { temporal.Core } fails { temporal.ClientError } {
+    let ServerEnvironment {
+        client,
+        owned_server,
+        owned_runtime,
+        ..
+    } = move env
+
+    let first_err: Option<temporal.ClientError> = .None
+    if try { temporal.Client.close(move client)? } is .Err(err) {
+        first_err = .Some(move err)
+    }
+    if move owned_server is .Some(srv) {
+        if try { temporal.Core.shutdown_ephemeral_server(move srv)? } is .Err(err) {
+            if first_err.is_none() {
+                first_err = .Some(map_core_err(move err))
+            }
+        }
+    }
+    if move owned_runtime is .Some(rt) {
+        if try { temporal.Core.shutdown_runtime(move rt)? } is .Err(err) {
+            if first_err.is_none() {
+                first_err = .Some(map_core_err(move err))
+            }
+        }
+    }
+    if move first_err is .Some(err) {
+        fail move err
+    }
+}

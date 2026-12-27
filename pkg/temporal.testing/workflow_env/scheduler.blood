@@ -1,0 +1,468 @@
+/// Deterministic scheduling shared by plain and Nexus-enabled environments.
+namespace temporal.testing
+
+/// Effect bundle required by [[WorkflowEnvironment]] operations that execute or
+/// advance simulated workflow turns.
+pub bundle SimulationEffects = {
+    temporal.ActivityDispatch,
+    temporal.nexus.Dispatch,
+    SimNexusContext,
+    temporal.PayloadConverter,
+    temporal.PayloadCodec,
+    temporal.FailureConverter,
+    temporal.ExternalStorageDriver,
+    temporal.WorkflowInbound,
+    std.Log,
+    std.tasks.Tasks,
+}
+
+/// Extracted due activity work for one run at `now_ms`, processed outside `Map.modify`
+/// so effectful retry redispatch and timeout failure encoding run with full `SimulationEffects`.
+priv enum DueActivityEvent {
+    Resolution { seq: u32, result: temporal.activation.ActivityResolution },
+    Retry { seq: u32, invocation: SimActivityAttempt },
+    ManualExpired { seq: u32, context: temporal.SerializationContext },
+}
+
+priv fn due_activity_event_seq(event: DueActivityEvent) -> u32 {
+    match event {
+        .Resolution { seq, .. } => seq,
+        .Retry { seq, .. } => seq,
+        .ManualExpired { seq, .. } => seq,
+    }
+}
+
+/// Pure per-run deterministic event-extraction step used by [[release_due_events]].
+///
+/// Deterministic tie-breaking order within a run:
+/// 1. Event category: due timers (`FireTimer`) pushed directly into `pending_jobs`
+///    in ascending `seq` order before any activity event.
+/// 2. Due activity events (delayed resolutions, retry attempts, and expired manual
+///    activities) returned sorted by ascending `seq`.
+priv fn extract_due_events_for_run(
+    now_ms: u64,
+    mut active_timers: Map<u32, u64>,
+    mut pending_activity_resolutions: Vec<PendingActivityResolution>,
+    mut pending_activity_retries: Vec<PendingActivityRetry>,
+    mut pending_manual_activities: Vec<SimPendingActivity>,
+    mut pending_jobs: Vec<temporal.activation.ActivationJob>,
+    mut out_events: Vec<DueActivityEvent>,
+) {
+    // Category 1: due timers sorted by ascending seq.
+    let due_timer_seqs: Vec<u32> = []
+    for seq in active_timers.keys() {
+        if active_timers.lookup(seq) is .Some(fire_at) {
+            if fire_at <= now_ms {
+                due_timer_seqs.push(seq)
+            }
+        }
+    }
+    due_timer_seqs.sort()
+    for seq in due_timer_seqs {
+        let _ = active_timers.remove(seq)
+        pending_jobs.push(.FireTimer { seq })
+    }
+
+    // Category 2: due activity resolutions, retries, and expired manual activities.
+    let unsorted_events: Vec<DueActivityEvent> = []
+
+    if !pending_activity_resolutions.is_empty() {
+        let remaining_res: Vec<PendingActivityResolution> = []
+        let old_res = std.mem.replace(mut pending_activity_resolutions, [])
+        for item in move old_res {
+            if item.ready_at_ms <= now_ms {
+                unsorted_events.push(.Resolution { seq: item.seq, result: move item.result })
+            } else {
+                remaining_res.push(move item)
+            }
+        }
+        pending_activity_resolutions = move remaining_res
+    }
+
+    if !pending_activity_retries.is_empty() {
+        let remaining_retries: Vec<PendingActivityRetry> = []
+        let old_retries = std.mem.replace(mut pending_activity_retries, [])
+        for item in move old_retries {
+            if item.ready_at_ms <= now_ms {
+                unsorted_events.push(.Retry { seq: item.seq, invocation: move item.invocation })
+            } else {
+                remaining_retries.push(move item)
+            }
+        }
+        pending_activity_retries = move remaining_retries
+    }
+
+    if !pending_manual_activities.is_empty() {
+        let remaining_manual: Vec<SimPendingActivity> = []
+        let old_manual = std.mem.replace(mut pending_manual_activities, [])
+        for item in move old_manual {
+            if item.deadline_ms is .Some(dl) {
+                if dl <= now_ms {
+                    unsorted_events.push(.ManualExpired { seq: item.seq, context: move item.context })
+                    continue
+                }
+            }
+            remaining_manual.push(move item)
+        }
+        pending_manual_activities = move remaining_manual
+    }
+
+    if unsorted_events.is_empty() {
+        return
+    }
+
+    let seqs: Vec<u32> = Vec.with_capacity(unsorted_events.len())
+    for event in unsorted_events {
+        seqs.push(due_activity_event_seq(event))
+    }
+    seqs.sort()
+
+    for target_seq in seqs {
+        let i: u64 = 0
+        while i < unsorted_events.len() {
+            if due_activity_event_seq(unsorted_events[i]) == target_seq {
+                out_events.push(unsorted_events[i].clone())
+                break
+            }
+            i += 1
+        }
+    }
+}
+
+/// Pure per-run earliest deadline helper used by [[earliest_pending_event_ms]].
+priv fn earliest_deadline_for_run(
+    active_timers: Map<u32, u64>,
+    pending_activity_resolutions: Vec<PendingActivityResolution>,
+    pending_activity_retries: Vec<PendingActivityRetry>,
+    pending_manual_activities: Vec<SimPendingActivity>,
+) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for seq in active_timers.keys() {
+        if active_timers.lookup(seq) is .Some(fire_at) {
+            earliest = match earliest {
+                .None => .Some(fire_at),
+                .Some(prev) => if fire_at < prev { .Some(fire_at) } else { .Some(prev) },
+            }
+        }
+    }
+    for pending in pending_activity_resolutions {
+        let ready_at = pending.ready_at_ms
+        earliest = match earliest {
+            .None => .Some(ready_at),
+            .Some(prev) => if ready_at < prev { .Some(ready_at) } else { .Some(prev) },
+        }
+    }
+    for retry in pending_activity_retries {
+        let ready_at = retry.ready_at_ms
+        earliest = match earliest {
+            .None => .Some(ready_at),
+            .Some(prev) => if ready_at < prev { .Some(ready_at) } else { .Some(prev) },
+        }
+    }
+    for manual in pending_manual_activities {
+        if manual.deadline_ms is .Some(deadline_ms) {
+            earliest = match earliest {
+                .None => .Some(deadline_ms),
+                .Some(prev) => if deadline_ms < prev { .Some(deadline_ms) } else { .Some(prev) },
+            }
+        }
+    }
+    earliest
+}
+
+/// Pure per-run cancellation helper removing a pending delayed activity resolution.
+priv fn remove_pending_activity_resolution(
+    mut pending_activity_resolutions: Vec<PendingActivityResolution>,
+    seq: u32,
+) -> bool {
+    if pending_activity_resolutions.is_empty() {
+        return false
+    }
+    let removed = false
+    let remaining: Vec<PendingActivityResolution> = []
+    let old_pending = std.mem.replace(mut pending_activity_resolutions, [])
+    for item in move old_pending {
+        if item.seq == seq {
+            removed = true
+        } else {
+            remaining.push(move item)
+        }
+    }
+    pending_activity_resolutions = move remaining
+    removed
+}
+
+/// Release any due timers, delayed activity resolutions, expired manual activities,
+/// and retry attempts across schedulable workflows whose deadline is `<= env.clock_ms`.
+///
+/// Deterministic tie-breaking order:
+/// 1. Run order (`env.run_order`).
+/// 2. Event category: due timers (`FireTimer`) before due activity events.
+/// 3. Ascending sequence number (`seq`) within each category.
+///
+/// Returns the number of effectful retry redispatches performed so `drain_ready_turns`
+/// bounds zero-delay retry loops with `max_auto_steps`.
+priv fn release_due_events(mut env: WorkflowEnvironment, rids: Vec<str>) -> u64
+    needs { SimulationEffects }
+{
+    let now_ms = env.clock_ms
+    let dispatched_retries: u64 = 0
+    for rid in rids {
+        let due_events: Vec<DueActivityEvent> = []
+        let _ = env.runs.modify(rid) { mut run =>
+            if !accepts_activation(run) {
+                return
+            }
+            extract_due_events_for_run(
+                now_ms,
+                mut run.active_timers,
+                mut run.pending_activity_resolutions,
+                mut run.pending_activity_retries,
+                mut run.pending_manual_activities,
+                mut run.pending_jobs,
+                mut due_events,
+            )
+        }
+
+        let idx: u64 = 0
+        while idx < due_events.len() {
+            match due_events[idx].clone() {
+                .Resolution { seq, result } => {
+                    push_job_to_run(mut env, rid, .ResolveActivity { seq, result: move result })
+                },
+                .ManualExpired { seq, context } => {
+                    let encoded = encode_sim_failure(
+                        env,
+                        context,
+                        schedule_to_close_timeout_failure(),
+                    )
+                    push_job_to_run(
+                        mut env,
+                        rid,
+                        .ResolveActivity { seq, result: .Failed { failure: move encoded } },
+                    )
+                },
+                .Retry { invocation, .. } => {
+                    dispatch_remote_activity_attempt(mut env, move invocation)
+                    dispatched_retries += 1
+                },
+            }
+            idx += 1
+        }
+    }
+    dispatched_retries
+}
+
+/// Return whether the run addressed by `root_run_id` or any live child/Nexus
+/// dependency run in its execution subtree currently has a manually held activity.
+priv fn run_subtree_has_pending_manual_activity(
+    env: WorkflowEnvironment,
+    root_run_id: str,
+) -> bool {
+    let queue: Vec<str> = [root_run_id.clone()]
+    let visited: Vec<str> = []
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let rid = queue[cursor].clone()
+        cursor += 1
+        if visited.contains(rid) {
+            continue
+        }
+        visited.push(rid.clone())
+        let .Some(run) = env.runs.get_view(rid) else { continue }
+        if !accepts_activation(run) {
+            continue
+        }
+        if !run.pending_manual_activities.is_empty() {
+            return true
+        }
+        for seq in run.child_seq_to_run_id.keys() {
+            if run.child_seq_to_run_id.get_cloned(seq) is .Some(child_start_rid) {
+                queue.push(resolve_latest_run_id(env, child_start_rid))
+            }
+        }
+        for candidate_rid in env.run_order {
+            if env.runs.get_view(candidate_rid) is .Some(candidate) {
+                if candidate.spec.parent is .Nexus { run_id: parent_rid, .. } {
+                    if parent_rid == rid {
+                        queue.push(resolve_latest_run_id(env, candidate_rid))
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Find the earliest pending timer, delayed-activity, retry, or manual-expiration
+/// deadline across schedulable workflows, if any.
+priv fn earliest_pending_event_ms(env: WorkflowEnvironment) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for rid in env.run_order {
+        if env.runs.get_view(rid) is .Some(run) {
+            if !accepts_activation(run) {
+                continue
+            }
+            if earliest_deadline_for_run(
+                run.active_timers,
+                run.pending_activity_resolutions,
+                run.pending_activity_retries,
+                run.pending_manual_activities,
+            ) is .Some(next) {
+                earliest = match earliest {
+                    .None => .Some(next),
+                    .Some(prev) => if next < prev { .Some(next) } else { .Some(prev) },
+                }
+            }
+        }
+    }
+    earliest
+}
+
+/// Signals, updates and cancellation drive ready turns using the ambient
+/// [[SimulationEffects]] and observe admission rejections on the addressed chain only.
+priv fn drain_handle_jobs(mut env: WorkflowEnvironment, run_id: str)
+    needs { SimulationEffects }
+    fails { temporal.Failure }
+{
+    let _ = drain_ready_turns(mut env)?
+    let latest = resolve_latest_run_id(env, run_id)
+    if env.runs.get_view(latest) is .Some(run) {
+        if run.state is .Rejected { failure } { fail failure.clone() }
+    }
+}
+
+/// Drain the current instant to quiescence. Explicit clock advancement reports
+/// the first new rejection. Handle operations observe only their own chain.
+priv fn drain_ready_turns(mut env: WorkflowEnvironment) -> Option<temporal.Failure>
+    needs { SimulationEffects }
+    fails { temporal.Failure }
+{
+    let rejection: Option<temporal.Failure> = .None
+    let steps: u64 = 0
+    while steps < env.config.max_auto_steps {
+        let before = steps
+        let rids = env.run_order.clone()
+        steps += release_due_events(mut env, rids)
+        for rid in rids {
+            let .Some(run) = env.runs.get_view(rid) else { continue }
+            if !accepts_activation(run) || run.pending_jobs.is_empty() { continue }
+            let failure = step_single_run(mut env, rid)?
+            if rejection.is_none() {
+                rejection = move failure
+            }
+            steps += 1
+        }
+        if steps == before { return move rejection }
+    }
+    fail temporal.Failure.non_retryable(
+        "WorkflowEnvironment exceeded max_auto_steps (${env.config.max_auto_steps})",
+        "TestEnvStepLimitExceeded",
+    )
+}
+
+priv fn advance_clock(mut env: WorkflowEnvironment, duration: std.time.Duration)
+    needs { SimulationEffects }
+    fails { temporal.Failure }
+{
+    let target_ms = env.clock_ms + temporal.duration_to_ms_ceil(duration)
+    while true {
+        if drain_ready_turns(mut env)? is .Some(failure) {
+            fail move failure
+        }
+        let .Some(next) = earliest_pending_event_ms(env) else { break }
+        if next > target_ms { break }
+        env.clock_ms = next
+    }
+    env.clock_ms = target_ms
+    if drain_ready_turns(mut env)? is .Some(failure) {
+        fail move failure
+    }
+}
+
+priv fn drive_result_value<W>(
+    mut env: WorkflowEnvironment,
+    handle: TestRunHandle<W>,
+    running_error: str,
+    deadlock_error: str,
+) -> temporal.PayloadValue
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    if handle.environment_id != 0 && handle.environment_id != env.environment_id {
+        fail temporal.Failure.non_retryable(
+            "workflow run '${handle.run_id}' belongs to a different WorkflowEnvironment",
+            "UnknownWorkflowRun",
+        )
+    }
+    for _ in 0..env.config.max_auto_steps {
+        let _ = drain_ready_turns(mut env)?
+        let latest = resolve_latest_run_id(env, handle.run_id)
+        let .Some(run) = env.runs.get_view(latest) else {
+            fail temporal.Failure.non_retryable("unknown workflow run '${latest}'", "UnknownWorkflowRun")
+        }
+        match run.state {
+            .Closed { outcome } => {
+                let context = temporal.SerializationContext.Workflow {
+                    namespace_name: env.config.namespace_name.clone(),
+                    workflow_id: run.spec.workflow_id.clone(),
+                    workflow_type: run.spec.workflow_type.clone(),
+                }
+                if close_failure(outcome) is .Some(failure) {
+                    fail env.config.data_converter.decode_failure(context, failure)?
+                }
+                if outcome is .Completed { result } {
+                    return env.config.data_converter.from_payload<temporal.PayloadValue>(
+                        context,
+                        result.clone(),
+                    )?
+                }
+                // resolve_latest_run_id already followed every continuation.
+                assert false
+            },
+            .Rejected { failure } => fail failure.clone(),
+            .Open | .TaskFailed { .. } => {},
+        }
+        if !env.config.auto_time_skipping {
+            fail temporal.Failure.non_retryable(
+                "workflow '${run.spec.workflow_id}' is still running and auto_time_skipping is disabled",
+                running_error,
+            )
+        }
+        let .Some(next) = earliest_pending_event_ms(env) else {
+            if run_subtree_has_pending_manual_activity(env, latest) {
+                fail temporal.Failure.non_retryable(
+                    "workflow '${run.spec.workflow_id}' is waiting on manual activity completion",
+                    running_error,
+                )
+            }
+            fail temporal.Failure.non_retryable(
+                "workflow '${run.spec.workflow_id}' is blocked with no pending timers or events",
+                deadlock_error,
+            )
+        }
+        env.clock_ms = next
+    }
+    fail temporal.Failure.non_retryable(
+        "WorkflowEnvironment.result exceeded max_auto_steps",
+        "TestEnvStepLimitExceeded",
+    )
+}
+
+priv fn drive_typed_result<Resp>(
+    mut env: WorkflowEnvironment,
+    handle: TestRunHandle<Resp>,
+    running_error: str,
+    deadlock_error: str,
+) -> Resp
+    needs { SimulationEffects }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let raw = drive_result_value(mut env, handle, running_error, deadlock_error)?
+    let .Some(decode_fn) = handle.decoder else {
+        fail temporal.PayloadError.InvalidJson {
+            detail: "TestRunHandle for '${handle.workflow_id}' has no response decoder; start the workflow with a typed target or .target()",
+        }
+    }
+    temporal.auto_unwrap_result(decode_fn(move raw))?
+}

@@ -1,0 +1,658 @@
+/// Apply one admitted activation at a time to the in-memory simulator.
+/// The scheduler owns virtual time and readiness, and close_run owns all exits.
+namespace temporal.testing
+
+/// Mocked child workflow outcome keyed by child workflow type name.
+priv enum ChildMock {
+    Value { payload: temporal.PayloadValue },
+    Fail { failure: temporal.Failure },
+}
+
+/// Outcome recorded for a `DoUpdate` protocol instance driven by `execute_update`.
+priv enum SimUpdateState {
+    Pending,
+    Accepted,
+    Completed { result: temporal.Payload },
+    Rejected { failure: temporal.Failure },
+}
+
+/// Pending remote activity held for manual inspection and resolution.
+priv struct SimPendingActivity {
+    pub seq: u32
+    pub activity_id: str
+    pub activity_type: str
+    pub workflow_id: str
+    pub run_id: str
+    pub attempt: u32
+    pub arguments: Vec<temporal.Payload>
+    pub context: temporal.SerializationContext
+    pub retry_policy: Option<temporal.RetryPolicy> = .None
+    pub deadline_ms: Option<u64> = .None
+}
+
+/// Simulated workflow run tracked inside [[WorkflowEnvironment]].
+priv struct SimRun {
+    pub spec: SimRunSpec
+    pub state: RunState
+    pub continue_as_new_suggested: bool
+    pub recorded_turns: Vec<temporal.history.HistoryTurn>
+    pub pending_jobs: Vec<temporal.activation.ActivationJob>
+    pub active_timers: Map<u32, u64>
+    pub pending_activity_resolutions: Vec<PendingActivityResolution>
+    pub pending_manual_activities: Vec<SimPendingActivity>
+    pub pending_activity_retries: Vec<PendingActivityRetry>
+    pub active_nexus_ops: Map<u32, SimNexusOp>
+    pub child_seq_to_run_id: Map<u32, str>
+    pub update_states: Map<str, SimUpdateState>
+    pub history_length: u32
+    pub nexus_start_options: Option<temporal.StartWorkflowOptions> = .None
+}
+
+priv fn push_job_to_run(
+    mut env: WorkflowEnvironment,
+    run_id: str,
+    move job: temporal.activation.ActivationJob,
+) {
+    let pending: Option<temporal.activation.ActivationJob> = .Some(move job)
+    let _ = env.runs.modify(run_id) { mut run =>
+        if run.state is .Closed { .. } { return }
+        if std.mem.replace(mut pending, .None) is .Some(j) {
+            run.pending_jobs.push(move j)
+        }
+    }
+}
+
+priv fn start_child_workflow_sim(
+    mut env: WorkflowEnvironment,
+    parent_spec: SimRunSpec,
+    wf_context: temporal.SerializationContext,
+    seq: u32,
+    move child_wf_id: str,
+    move child_wf_type: str,
+    move child_tq: str,
+    move input: SimRunInput,
+    parent_close_policy: temporal.workflow.ParentClosePolicy,
+)
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    if env.child_mocks.get_cloned(child_wf_type) is .Some(mock) {
+        env.next_run_seq += 1
+        let child_run_id = "sim-run-${env.next_run_seq}"
+        push_job_to_run(
+            mut env,
+            parent_spec.run_id,
+            .ResolveChildWorkflowExecutionStart {
+                seq,
+                status: .Succeeded { run_id: move child_run_id },
+            },
+        )
+        let child_res: temporal.activation.ChildWorkflowResolution = match move mock {
+            .Value { payload } => {
+                match try { env.config.data_converter.to_payload(wf_context, payload)? } {
+                    .Ok(wire) => .Completed { result: move wire },
+                    .Err(err) => .Failed {
+                        failure: temporal.workflow.TaskFailure.codec_error(
+                            std.text.show(err),
+                        ).to_failure(),
+                    },
+                }
+            },
+            .Fail { failure } => {
+                let enc = match try {
+                    env.config.data_converter.encode_failure(wf_context, failure)?
+                } {
+                    .Ok(e) => move e,
+                    .Err(_) => move failure,
+                }
+                .Failed { failure: move enc }
+            },
+        }
+        push_job_to_run(
+            mut env,
+            parent_spec.run_id,
+            .ResolveChildWorkflowExecution { seq, result: move child_res },
+        )
+        return
+    }
+    match try admit_child_workflow_run(
+        mut env,
+        parent_spec,
+        seq,
+        child_wf_id,
+        child_wf_type,
+        child_tq,
+        move input,
+        parent_close_policy,
+    ) {
+        .Err(cause) => {
+            push_job_to_run(
+                mut env,
+                parent_spec.run_id,
+                .ResolveChildWorkflowExecutionStart {
+                    seq,
+                    status: .Failed {
+                        workflow_id: move child_wf_id,
+                        workflow_type: move child_wf_type,
+                        cause,
+                    },
+                },
+            )
+        },
+        .Ok(run_id) => {
+            let child_rid_for_parent = run_id.clone()
+            let _ = env.runs.modify(parent_spec.run_id) { mut parent =>
+                parent.child_seq_to_run_id.insert(seq, child_rid_for_parent.clone())
+            }
+            push_job_to_run(
+                mut env,
+                parent_spec.run_id,
+                .ResolveChildWorkflowExecutionStart {
+                    seq,
+                    status: .Succeeded { run_id: move run_id },
+                },
+            )
+        },
+    }
+}
+
+priv fn enqueue_activity_dispatch_result(
+    mut env: WorkflowEnvironment,
+    run_id: str,
+    seq: u32,
+    move dispatched: SimActivityDispatchResult,
+) {
+    match move dispatched {
+        .Immediate { result } => {
+            push_job_to_run(mut env, run_id, .ResolveActivity { seq, result: move result })
+        },
+        .Delayed { ready_at_ms, result } => {
+            let pending: Option<PendingActivityResolution> = .Some(PendingActivityResolution {
+                seq,
+                ready_at_ms,
+                result: move result,
+            })
+            let _ = env.runs.modify(run_id) { mut run =>
+                if run.state is .Closed { .. } { return }
+                if std.mem.replace(mut pending, .None) is .Some(item) {
+                    run.pending_activity_resolutions.push(move item)
+                }
+            }
+        },
+        .Manual => {},
+    }
+}
+
+priv fn hold_pending_manual_activity(
+    mut env: WorkflowEnvironment,
+    run_id: str,
+    move pending_activity: SimPendingActivity,
+) {
+    let slot: Option<SimPendingActivity> = .Some(move pending_activity)
+    let _ = env.runs.modify(run_id) { mut run =>
+        if run.state is .Closed { .. } { return }
+        if std.mem.replace(mut slot, .None) is .Some(item) {
+            run.pending_manual_activities.push(move item)
+        }
+    }
+}
+
+priv fn remove_pending_manual_activity(
+    mut pending_manual_activities: Vec<SimPendingActivity>,
+    seq: u32,
+) -> bool {
+    if pending_manual_activities.is_empty() {
+        return false
+    }
+    let removed = false
+    let remaining: Vec<SimPendingActivity> = []
+    let old_pending = std.mem.replace(mut pending_manual_activities, [])
+    for item in move old_pending {
+        if item.seq == seq {
+            removed = true
+        } else {
+            remaining.push(move item)
+        }
+    }
+    pending_manual_activities = move remaining
+    removed
+}
+
+priv fn cancel_pending_activity_sim(
+    mut env: WorkflowEnvironment,
+    run_id: str,
+    wf_context: temporal.SerializationContext,
+    seq: u32,
+)
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    let removed = false
+    let _ = env.runs.modify(run_id) { mut run =>
+        let removed_delayed = remove_pending_activity_resolution(
+            mut run.pending_activity_resolutions,
+            seq,
+        )
+        let removed_manual = remove_pending_manual_activity(
+            mut run.pending_manual_activities,
+            seq,
+        )
+        let removed_retry = remove_pending_activity_retry(
+            mut run.pending_activity_retries,
+            seq,
+        )
+        removed = removed_delayed || removed_manual || removed_retry
+    }
+    if removed {
+        let cancel_failure = temporal.Failure.canceled("activity canceled")
+        let encoded = match try {
+            env.config.data_converter.encode_failure(wf_context, cancel_failure.clone())?
+        } {
+            .Ok(enc) => move enc,
+            .Err(_) => move cancel_failure,
+        }
+        push_job_to_run(
+            mut env,
+            run_id,
+            .ResolveActivity { seq, result: .Cancelled { failure: move encoded } },
+        )
+    }
+}
+
+/// Apply one ordinary command from an admitted turn.
+priv fn process_single_command(
+    mut env: WorkflowEnvironment,
+    spec: SimRunSpec,
+    wf_context: temporal.SerializationContext,
+    move cmd: temporal.activation.WorkflowCommand,
+)
+    needs {
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        SimNexusContext,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    let run_id = spec.run_id
+    match move cmd {
+            .StartTimer { seq, start_to_fire_timeout_ms, .. } => {
+                if start_to_fire_timeout_ms == 0 {
+                    push_job_to_run(mut env, run_id, .FireTimer { seq })
+                } else {
+                    let fire_at = env.clock_ms + start_to_fire_timeout_ms
+                    let _ = env.runs.modify(run_id) { mut run =>
+                        run.active_timers.insert(seq, fire_at)
+                    }
+                }
+            },
+            .CancelTimer { seq } => {
+                let _ = env.runs.modify(run_id) { mut run =>
+                    let _ = run.active_timers.remove(seq)
+                }
+            },
+            .ScheduleActivity {
+                seq,
+                activity_id,
+                activity_type,
+                task_queue: atq,
+                arguments,
+                schedule_to_close_timeout_ms,
+                retry_policy,
+                ..
+            } => {
+                let act_ctx = temporal.SerializationContext.Activity {
+                    namespace_name: env.config.namespace_name.clone(),
+                    workflow_id: spec.workflow_id.clone(),
+                    workflow_type: spec.workflow_type.clone(),
+                    activity_id: activity_id.clone(),
+                    activity_type: activity_type.clone(),
+                    task_queue: move atq,
+                    is_local: false,
+                }
+                if env.config.simulate_activity_retries {
+                    let effective_policy = match move retry_policy {
+                        .Some(policy) => move policy,
+                        .None => temporal.RetryPolicy.default(),
+                    }
+                    let deadline_ms: Option<u64> = if schedule_to_close_timeout_ms > 0 {
+                        .Some(saturating_add_u64(env.clock_ms, schedule_to_close_timeout_ms))
+                    } else {
+                        .None
+                    }
+                    dispatch_remote_activity_attempt(
+                        mut env,
+                        SimActivityAttempt {
+                            seq,
+                            activity_id: move activity_id,
+                            activity_type: move activity_type,
+                            workflow_id: spec.workflow_id.clone(),
+                            run_id: run_id.clone(),
+                            arguments: move arguments,
+                            context: move act_ctx,
+                            attempt: 1,
+                            retry_policy: move effective_policy,
+                            deadline_ms,
+                        },
+                    )
+                } else {
+                    let dispatched = dispatch_sim_activity(
+                        env,
+                        activity_type,
+                        activity_id,
+                        spec.workflow_id,
+                        run_id,
+                        1,
+                        false,
+                        arguments,
+                        act_ctx,
+                    )
+                    if dispatched is .Manual {
+                        hold_pending_manual_activity(
+                            mut env,
+                            run_id,
+                            SimPendingActivity {
+                                seq,
+                                activity_id: move activity_id,
+                                activity_type: move activity_type,
+                                workflow_id: spec.workflow_id.clone(),
+                                run_id: run_id.clone(),
+                                attempt: 1,
+                                arguments: move arguments,
+                                context: move act_ctx,
+                            },
+                        )
+                    } else {
+                        enqueue_activity_dispatch_result(mut env, run_id, seq, move dispatched)
+                    }
+                }
+            },
+            .ScheduleLocalActivity { seq, activity_id, activity_type, attempt, arguments, .. } => {
+                let act_ctx = temporal.SerializationContext.Activity {
+                    namespace_name: env.config.namespace_name.clone(),
+                    workflow_id: spec.workflow_id.clone(),
+                    workflow_type: spec.workflow_type.clone(),
+                    activity_id: activity_id.clone(),
+                    activity_type: activity_type.clone(),
+                    task_queue: spec.task_queue.clone(),
+                    is_local: true,
+                }
+                let dispatched = dispatch_sim_activity(
+                    env,
+                    activity_type,
+                    activity_id,
+                    spec.workflow_id,
+                    run_id,
+                    attempt,
+                    true,
+                    arguments,
+                    act_ctx,
+                )
+                enqueue_activity_dispatch_result(mut env, run_id, seq, move dispatched)
+            },
+            .StartChildWorkflowExecution {
+                seq,
+                workflow_id: child_wf_id,
+                workflow_type: child_wf_type,
+                task_queue: child_tq,
+                input,
+                parent_close_policy,
+                memo,
+                headers,
+                search_attributes,
+                priority,
+                ..
+            } => {
+                start_child_workflow_sim(
+                    mut env,
+                    spec,
+                    wf_context,
+                    seq,
+                    move child_wf_id,
+                    move child_wf_type,
+                    move child_tq,
+                    SimRunInput {
+                        arguments: move input,
+                        memo: move memo,
+                        headers: move headers,
+                        search_attributes: move search_attributes,
+                        priority: move priority,
+                    },
+                    parent_close_policy,
+                )
+            },
+            .CancelChildWorkflowExecution { child_workflow_seq, reason } => {
+                let child_rid_opt: Option<str> = match env.runs.get_view(run_id) {
+                    .Some(parent) => parent.child_seq_to_run_id.get_cloned(child_workflow_seq),
+                    .None => .None,
+                }
+                if child_rid_opt is .Some(child_rid) {
+                    let target_rid = resolve_latest_run_id(env, child_rid)
+                    push_job_to_run(mut env, target_rid, .CancelWorkflow { reason: move reason })
+                }
+            },
+            .SignalExternalWorkflowExecution {
+                seq,
+                workflow_id: target_wf_id,
+                run_id: target_run_id,
+                child_workflow_id,
+                signal_name,
+                args,
+                headers,
+                ..
+            } => {
+                let lookup_wf = if !child_workflow_id.is_empty() {
+                    child_workflow_id
+                } else {
+                    target_wf_id
+                }
+                match find_target_run_id(env, lookup_wf, target_run_id) {
+                    .Some(resolved_rid) => {
+                        push_job_to_run(
+                            mut env,
+                            resolved_rid,
+                            .SignalWorkflow {
+                                signal_name: move signal_name,
+                                input: move args,
+                                headers: move headers,
+                            },
+                        )
+                        push_job_to_run(
+                            mut env,
+                            run_id,
+                            .ResolveSignalExternalWorkflow { seq, failure: .None },
+                        )
+                    },
+                    .None => {
+                        push_job_to_run(
+                            mut env,
+                            run_id,
+                            .ResolveSignalExternalWorkflow {
+                                seq,
+                                failure: .Some(temporal.Failure.non_retryable(
+                                    "external workflow '${lookup_wf}' not found",
+                                    "ExternalWorkflowNotFound",
+                                )),
+                            },
+                        )
+                    },
+                }
+            },
+            .CancelExternalWorkflowExecution {
+                seq,
+                workflow_id: target_wf_id,
+                run_id: target_run_id,
+                reason,
+                ..
+            } => {
+                match find_target_run_id(env, target_wf_id, target_run_id) {
+                    .Some(resolved_rid) => {
+                        push_job_to_run(
+                            mut env,
+                            resolved_rid,
+                            .CancelWorkflow { reason: move reason },
+                        )
+                        push_job_to_run(
+                            mut env,
+                            run_id,
+                            .ResolveRequestCancelExternalWorkflow { seq, failure: .None },
+                        )
+                    },
+                    .None => {
+                        push_job_to_run(
+                            mut env,
+                            run_id,
+                            .ResolveRequestCancelExternalWorkflow {
+                                seq,
+                                failure: .Some(temporal.Failure.non_retryable(
+                                    "external workflow '${target_wf_id}' not found",
+                                    "ExternalWorkflowNotFound",
+                                )),
+                            },
+                        )
+                    },
+                }
+            },
+            .UpdateResponse { protocol_instance_id, response } => {
+                let next_state: Option<SimUpdateState> = match move response {
+                    .Accepted => .Some(.Accepted),
+                    .Rejected { failure } => .Some(.Rejected { failure: move failure }),
+                    .Completed { result } => .Some(.Completed { result: move result }),
+                }
+                let _ = env.runs.modify(run_id) { mut run =>
+                    if std.mem.replace(mut next_state, .None) is .Some(st) {
+                        run.update_states.insert(protocol_instance_id.clone(), move st)
+                    }
+                }
+            },
+            .CompleteWorkflowExecution { result } => {
+                close_run(mut env, run_id, .Completed { result: move result })
+            },
+            .FailWorkflowExecution { failure } => {
+                close_run(mut env, run_id, .Failed { failure: move failure })
+            },
+            .CancelWorkflowExecution => {
+                close_run(mut env, run_id, .Canceled {
+                    failure: temporal.Failure.canceled("workflow canceled"),
+                })
+            },
+            // Extracted by prepare_continue_as_new before applying the turn.
+            .ContinueAsNewWorkflowExecution { .. } => assert false,
+            .ScheduleNexusOperation {
+                seq,
+                endpoint,
+                service,
+                operation,
+                input,
+                nexus_header,
+                cancellation_type,
+                ..
+            } => {
+                schedule_nexus_operation_sim(
+                    mut env,
+                    spec,
+                    seq,
+                    move endpoint,
+                    move service,
+                    move operation,
+                    move input,
+                    move nexus_header,
+                    cancellation_type,
+                )
+            },
+            .RequestCancelNexusOperation { seq } => {
+                cancel_nexus_operation_sim(mut env, run_id, seq)
+            },
+            .RequestCancelActivity { seq } | .RequestCancelLocalActivity { seq } => {
+                cancel_pending_activity_sim(mut env, run_id, wf_context, seq)
+            },
+            .SetPatchMarker { .. }
+            | .ModifyWorkflowProperties { .. }
+            | .UpsertWorkflowSearchAttributes { .. }
+            | .RespondToQuery { .. } => {},
+    }
+}
+
+/// Run a ready turn. Return a new admission rejection to the clock driver
+/// without aborting turns belonging to other workflows.
+priv fn step_single_run(
+    mut env: WorkflowEnvironment,
+    rid: str,
+) -> Option<temporal.Failure>
+    needs { SimulationEffects }
+    fails { temporal.Failure }
+{
+    let .Some(run) = env.runs.get_view(rid) else { return .None }
+    let spec = run.spec.clone()
+    let live_act = temporal.activation.WorkflowActivation {
+        run_id: rid.clone(),
+        timestamp_ms: env.clock_ms,
+        is_replaying: false,
+        history_length: run.history_length + 1 + run.pending_jobs.len().to_u32(),
+        continue_as_new_suggested: run.continue_as_new_suggested,
+        jobs: run.pending_jobs.clone(),
+    }
+    let comp = run_engine_tape(spec.runner, env.config, run.recorded_turns, live_act)?
+    match move comp {
+        .Failed { failure, .. } => {
+            // ADR 0005: WorkflowActivationCompletion.Failed represents a Workflow Task
+            // failure (e.g. PayloadError, codec error, panic, nondeterminism). It fails
+            // only the task and leaves the Workflow Execution open (.Running).
+            let _ = env.runs.modify(rid) { mut run =>
+                run.pending_jobs = []
+                run.history_length = live_act.history_length
+                run.state = .TaskFailed { failure: failure.clone() }
+            }
+        },
+        .Successful { commands, .. } => {
+            let committed_commands = commands.clone()
+            let handoff = match try prepare_continue_as_new(env, rid, mut commands) {
+                .Ok(planned) => move planned,
+                .Err(failure) => {
+                    let _ = env.runs.modify(rid) { mut current =>
+                        current.state = .Rejected { failure: failure.clone() }
+                    }
+                    return .Some(move failure)
+                },
+            }
+            let _ = env.runs.modify(rid) { mut current =>
+                current.state = .Open
+                current.pending_jobs = []
+            }
+            live_act.record_committed_commands(committed_commands)
+            let turn = temporal.history.HistoryTurn {
+                activation: live_act.clone(),
+                expected_commands: move committed_commands,
+            }
+            let wf_context = temporal.SerializationContext.Workflow {
+                namespace_name: env.config.namespace_name.clone(),
+                workflow_id: spec.workflow_id.clone(),
+                workflow_type: spec.workflow_type.clone(),
+            }
+            for cmd in move commands {
+                process_single_command(mut env, spec, wf_context, move cmd)
+            }
+            if move handoff is .Some((successor, input)) {
+                commit_continue_as_new(mut env, move successor, move input)
+            }
+            let _ = env.runs.modify(rid) { mut run =>
+                run.history_length = live_act.history_length
+                run.recorded_turns.push(turn.clone())
+            }
+        },
+    }
+    .None
+}

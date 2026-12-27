@@ -1,0 +1,362 @@
+/// Migrated `WorkflowEnvironment` and `ServerEnvironment.with_worker` tests from the
+/// retired `worker_lifecycle` and `workflow_metadata_and_ui_details` samples.
+namespace temporal.testing
+
+@derive(temporal.Data, Eq, Show)
+priv struct SampleLifecycleOrder {
+    pub order_id: str
+    pub sku: str
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct SampleLifecycleReceipt {
+    pub order_id: str
+    pub reservation_id: str
+}
+
+@derive(temporal.Activities)
+priv service SampleInventory {
+    fn reserve(sku: str) -> str fails { temporal.Failure }
+}
+
+priv layer SampleInventoryLive: SampleInventory needs { temporal.activity.Activity } {
+    fn reserve(sku: str) -> str fails { temporal.Failure } {
+        let act_info = temporal.activity.info()
+        temporal.activity.heartbeat("reserving:${sku}:attempt=${act_info.attempt}")
+        "rsv-${sku}"
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn sample_fulfill_order(order: SampleLifecycleOrder) -> SampleLifecycleReceipt
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let reservation_id = temporal.workflow.execute_activity(
+        SampleInventoryActivities.reserve,
+        order.sku.clone(),
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(10),
+            activity_id: "reserve-${order.order_id}",
+        },
+    )?
+    SampleLifecycleReceipt {
+        order_id: order.order_id.clone(),
+        reservation_id: move reservation_id,
+    }
+}
+
+priv layer SampleInventoryHandler: temporal.worker.ActivityHandler {
+    fn execute(
+        move session: temporal.activity.Session,
+        activity_type: str,
+        input: Vec<temporal.PayloadValue>,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        provide {
+            temporal.activity.Activity.Live(move session),
+            temporal.ActivityDispatch.Empty,
+            SampleInventoryLive,
+            SampleInventory.Dispatch,
+        } {
+            temporal.ActivityDispatch.dispatch(activity_type, input)?
+        }
+    }
+}
+
+priv fn find_sample_worker_id(control: view temporal.MemoryCoreControl, task_queue: str) -> u64 {
+    for candidate in 1u64..32u64 {
+        if control.worker_config(candidate) is .Some(config) {
+            if config.task_queue == task_queue {
+                return candidate
+            }
+        }
+    }
+    0
+}
+
+priv fn wait_sample_turn_counts(
+    control: view temporal.MemoryCoreControl,
+    wid: u64,
+    min_wf: u64,
+    min_act: u64,
+) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..400 {
+        if control.workflow_completions(wid).len() >= min_wf
+            && control.activity_completions(wid).len() >= min_act
+        {
+            return true
+        }
+        match try { std.tasks.sleep(temporal.duration_from_ms(2))? } {
+            .Ok(()) | .Err(_) => {},
+        }
+    }
+    false
+}
+
+test "migrated worker_lifecycle: ServerEnvironment.with_worker drives workflow activation, heartbeat, and graceful shutdown" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        SampleInventoryHandler,
+    } {
+        let env = ServerEnvironment.start_local(temporal.DevServerConfig { port: 7501u16 })?
+        defer ServerEnvironment.close(move env)?
+
+        let worker_config = temporal.WorkerConfig {
+            task_queue: "orders-lifecycle-q",
+            max_cached_workflows: 64,
+            workflow_task_poller_behavior: .Autoscaling { minimum: 1, maximum: 16, initial: 2 },
+            activity_task_poller_behavior: .Autoscaling { minimum: 1, maximum: 16, initial: 2 },
+            deployment_options: .Some(temporal.DeploymentOptions {
+                version: temporal.WorkerDeploymentVersion {
+                    deployment_name: "orders-worker",
+                    build_id: "2026.12",
+                },
+                use_worker_versioning: true,
+                default_versioning_behavior: .Pinned,
+            }),
+        }
+
+        let summary = env.with_worker_handler(worker_config, { =>
+            temporal.WorkflowRegistry.new()
+                .register_runner(sample_fulfill_order_workflow, sample_fulfill_order.serve)
+        }) { _client =>
+            let wid = find_sample_worker_id(control, "orders-lifecycle-q")
+            assert wid != 0
+
+            let order_payload = temporal.DataConverter.default().to_payload(
+                .Unspecified,
+                SampleLifecycleOrder { order_id: "ord-1", sku: "SKU-42" },
+            )?
+            let init_wire = temporal.proto.encode_workflow_activation(
+                temporal.activation.WorkflowActivation {
+                    run_id: "run-ord-1",
+                    timestamp_ms: 1_000,
+                    is_replaying: false,
+                    jobs: [
+                        .InitializeWorkflow {
+                            workflow_type: sample_fulfill_order_workflow.name,
+                            workflow_id: "wf-ord-1",
+                            arguments: [move order_payload],
+                            randomness_seed: 7,
+                            headers: Map.new(),
+                            task_queue: "orders-lifecycle-q",
+                        },
+                    ],
+                },
+            )
+            control.enqueue_workflow_activation(wid, move init_wire)?
+
+            let act_wire = temporal.proto.encode_activity_task(temporal.activity.Task.Start {
+                task_token: [1u8, 2u8, 3u8],
+                workflow_namespace: "default",
+                workflow_type: sample_fulfill_order_workflow.name,
+                activity_id: "reserve-ord-1",
+                activity_type: SampleInventoryActivities.reserve.name,
+                input: [temporal.Payload.from_json("SKU-42")],
+            })
+            control.enqueue_activity_task(wid, move act_wire)?
+
+            assert wait_sample_turn_counts(control, wid, 1, 1)
+            let act_comps = control.activity_completions(wid)
+            let decoded_act = temporal.proto.decode_activity_task_completion(
+                act_comps[0].view_of(),
+            )?
+            let act_result_payload = match move decoded_act.result {
+                .Completed { result } => move result,
+                _ => fail temporal.Failure.non_retryable("activity did not complete", "TestFailure"),
+            }
+            assert !control.activity_heartbeats(wid).is_empty()
+
+            let resolve_wire = temporal.proto.encode_workflow_activation(
+                temporal.activation.WorkflowActivation {
+                    run_id: "run-ord-1",
+                    timestamp_ms: 2_000,
+                    is_replaying: false,
+                    jobs: [
+                        .ResolveActivity {
+                            seq: 1,
+                            result: .Completed { result: move act_result_payload },
+                        },
+                    ],
+                },
+            )
+            control.enqueue_workflow_activation(wid, move resolve_wire)?
+
+            assert wait_sample_turn_counts(control, wid, 2, 1)
+            let wf_comps = control.workflow_completions(wid)
+            let decoded_wf = temporal.proto.decode_workflow_activation_completion(
+                wf_comps[1].view_of(),
+            )?
+            let completed_receipt: Option<SampleLifecycleReceipt> = .None
+            if decoded_wf is .Successful { commands, .. } {
+                for cmd in commands {
+                    if cmd is .CompleteWorkflowExecution { result } {
+                        completed_receipt = .Some(
+                            temporal.DataConverter.default().from_payload<SampleLifecycleReceipt>(
+                                .Unspecified,
+                                result.clone(),
+                            )?,
+                        )
+                    }
+                }
+            }
+            match move completed_receipt {
+                .Some(receipt) => move receipt,
+                .None => fail temporal.Failure.non_retryable("workflow did not complete", "TestTimeout"),
+            }
+        }?
+
+        assert summary == SampleLifecycleReceipt { order_id: "ord-1", reservation_id: "rsv-SKU-42" }
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+    assert control.allocated_ephemeral_server_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct SampleUiReleaseRequest {
+    pub version: str
+    pub environment: str
+}
+
+priv struct SampleUiReleaseState {
+    pub version: str = ""
+    pub approved: bool = false
+}
+
+@derive(temporal.Workflow)
+@temporal.Workflow(description: "Coordinates staged software releases with live UI status")
+priv service SampleUiReleaseRollout {
+    @temporal.Init
+    fn init(request: SampleUiReleaseRequest) -> SampleUiReleaseState
+
+    fn run(
+        state: temporal.workflow.State<SampleUiReleaseState>,
+        request: SampleUiReleaseRequest,
+    ) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+
+    @temporal.Signal(description: "Approve rollout after soak verification")
+    fn approve(mut state: SampleUiReleaseState)
+
+    @temporal.Query(description: "Read current release status and Markdown details")
+    fn status(state: SampleUiReleaseState) -> str
+
+    @temporal.Query(dynamic: true, description: "Inspect arbitrary release diagnostic keys")
+    fn on_query(
+        state: SampleUiReleaseState,
+        name: str,
+        _args: temporal.Arguments,
+    ) -> temporal.PayloadValue
+        fails { temporal.Failure }
+}
+
+priv layer SampleUiReleaseRolloutLive: SampleUiReleaseRollout
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(request: SampleUiReleaseRequest) -> SampleUiReleaseState {
+        SampleUiReleaseState { version: request.version.clone(), approved: false }
+    }
+
+    fn run(
+        state: temporal.workflow.State<SampleUiReleaseState>,
+        request: SampleUiReleaseRequest,
+    ) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+    {
+        temporal.workflow.set_current_details("## Release ${request.version}\n- Stage: **soak timer**")
+        temporal.workflow.sleep_with_options(
+            std.time.seconds(10),
+            temporal.workflow.TimerOptions { summary: "Canary soak window" },
+        )?
+        temporal.workflow.set_current_details("## Release ${request.version}\n- Stage: **awaiting approval**")
+        temporal.workflow.wait_condition { => state.read { s => s.approved } }?
+        temporal.workflow.set_current_details("## Release ${request.version}\n- Stage: **completed**")
+        "released:${request.version}"
+    }
+
+    fn approve(mut state: SampleUiReleaseState) {
+        state.approved = true
+    }
+
+    fn status(state: SampleUiReleaseState) -> str {
+        let details = temporal.workflow.View.current_details()
+        "${state.version}|approved=${state.approved}|${details}"
+    }
+
+    fn on_query(
+        state: SampleUiReleaseState,
+        name: str,
+        _args: temporal.Arguments,
+    ) -> temporal.PayloadValue fails { temporal.Failure } {
+        temporal.Data.to_payload_value<str>("diag:${name}:${state.version}")
+    }
+}
+
+priv fn serve_sample_ui_rollout(move session: temporal.workflow.CarrierSession) {
+    let (run_state, wake_rx, turn_tx, driver) = temporal.workflow.CarrierSession.split(move session)
+    let view_state = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_state, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_state),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { SampleUiReleaseRolloutLive } { SampleUiReleaseRollout.start(move d) } },
+            { move context, wf_state, run_ref, move wh_ref =>
+                provide { SampleUiReleaseRolloutLive, SampleUiReleaseRollout.Handlers(wf_state, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), SampleUiReleaseRolloutLive } {
+                        SampleUiReleaseRollout.finish(move context)
+                    }
+                }
+            },
+        )
+    }
+}
+
+test "migrated workflow_metadata: handler descriptions, current_details, and __enhanced_stack_trace" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(SampleUiReleaseRolloutWorkflow.run, serve_sample_ui_rollout)
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { auto_time_skipping: false },
+        )
+        let handle = env.start_workflow(
+            SampleUiReleaseRolloutWorkflow.run,
+            SampleUiReleaseRequest { version: "2.4.0", environment: "prod" },
+            StartOptions { workflow_id: "rel-2-4-0" },
+        )?
+
+        let soak_meta = env.query<(), temporal.workflow.Metadata, str, str>(
+            handle,
+            temporal.workflow.QUERY_WORKFLOW_METADATA,
+            (),
+        )?
+        assert soak_meta.definition.workflow_type == "SampleUiReleaseRollout"
+        assert soak_meta.current_details == "## Release 2.4.0\n- Stage: **soak timer**"
+        assert env.query<(), str, str, str>(handle, "build_tag", ())? == "diag:build_tag:2.4.0"
+
+        let soak_est = env.query<(), temporal.workflow.EnhancedStackTrace, str, str>(
+            handle,
+            temporal.workflow.QUERY_ENHANCED_STACK_TRACE,
+            (),
+        )?
+        assert soak_est.sdk.name == "temporal-blood"
+        assert soak_est.stacks[0].locations[0].function_name.contains("awaiting timer(seq=1)")
+
+        env.advance_time(std.time.seconds(10))?
+        assert env.query(handle, SampleUiReleaseRolloutWorkflow.status, ())?
+            == "2.4.0|approved=false|## Release 2.4.0\n- Stage: **awaiting approval**"
+
+        env.signal(handle, SampleUiReleaseRolloutWorkflow.approve, ())?
+        assert env.result<str>(handle)? == "released:2.4.0"
+    }
+}

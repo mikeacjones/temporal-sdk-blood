@@ -1,0 +1,302 @@
+/// Tests for callback-based and virtual-time-delayed activity mocks, deterministic
+/// timer/activity tie-breaking, and cancellation of pending delayed activities.
+namespace temporal.testing
+
+@derive(temporal.WorkflowFn)
+priv fn p3_4_act_echo_wf(arg: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    temporal.workflow.execute_activity<str, str, str>(
+        "EchoMock",
+        arg,
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(10),
+            activity_id: "act-echo-1",
+        },
+    )?
+}
+
+@derive(temporal.WorkflowFn)
+priv fn p3_4_delayed_act_wf(arg: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    temporal.workflow.execute_activity<str, str, str>(
+        "SlowMock",
+        arg,
+        temporal.workflow.ActivityOptions { start_to_close_timeout: std.time.seconds(10) },
+    )?
+}
+
+@derive(temporal.WorkflowFn)
+priv fn p3_4_tie_race_wf(_arg: ()) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let act = temporal.workflow.start_activity<str, str, str>(
+        "TieAct",
+        "go",
+        temporal.workflow.ActivityOptions { start_to_close_timeout: std.time.seconds(10) },
+    )?
+    let t = temporal.workflow.start_timer(std.time.millis(500))
+    let first_winner = match temporal.workflow.select2<str, (), temporal.workflow.ActivityHandle<str>, temporal.workflow.TimerHandle>(act, t)? {
+        .First(v) => "act:${v}",
+        .Second(()) => "timer",
+    }
+    // Wait for both to settle so recorded commands capture the full deterministic trace.
+    let act_val = act.result()?
+    t.wait()?
+    "${first_winner}|${act_val}"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn p3_4_cancel_delayed_wf(_arg: ()) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let act = temporal.workflow.start_activity<str, str, str>(
+        "SlowCancelAct",
+        "work",
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(30),
+            cancellation_type: .WaitCancellationCompleted,
+        },
+    )?
+    temporal.workflow.sleep(std.time.millis(200))?
+    act.cancel()
+    let canceled = try {
+        let _ = act.result()?
+        false
+    } catch {
+        temporal.Failure { info: .Canceled { .. }, .. } => true,
+        _ => ?,
+    }
+    // Advance past the original delayed completion time (1000ms) to ensure no stale resolution arrives.
+    temporal.workflow.sleep(std.time.seconds(2))?
+    "canceled=${canceled}"
+}
+
+priv fn echo_mock_callback(input: ActivityMockInput) -> ActivityMockOutcome {
+    let arg_str = if input.arguments.is_empty() {
+        ""
+    } else {
+        match try { temporal.Data.from_payload_value<str>(input.arguments[0].clone())? } {
+            .Ok(s) => move s,
+            .Err(_) => "bad-arg",
+        }
+    }
+    let summary = "${input.activity_type}|${input.activity_id}|${input.workflow_id}|${input.attempt}|${input.is_local}|${arg_str}"
+    .Completed { value: temporal.Data.to_payload_value(summary) }
+}
+
+priv fn delayed_callback(input: ActivityMockInput) -> ActivityMockOutcome {
+    let arg_str = if input.arguments.is_empty() {
+        ""
+    } else {
+        match try { temporal.Data.from_payload_value<str>(input.arguments[0].clone())? } {
+            .Ok(s) => move s,
+            .Err(_) => "",
+        }
+    }
+    .Completed {
+        value: temporal.Data.to_payload_value("delayed:${arg_str}"),
+        delay: std.time.millis(500),
+    }
+}
+
+test "p3_4 callback receives decoded activity arguments" {
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(p3_4_act_echo_wf_workflow, p3_4_act_echo_wf.serve)
+
+    provide { TestServices } {
+        let env = WorkflowEnvironment.new(reg)
+        env.mock_activity_callback<str, str, str>("EchoMock", echo_mock_callback)
+
+        let out = env.execute_workflow(
+            p3_4_act_echo_wf_workflow,
+            "payload-42",
+            StartOptions { workflow_id: "wf-cb-1" },
+        )?
+        assert out == "EchoMock|act-echo-1|wf-cb-1|1|false|payload-42"
+    }
+}
+
+test "p3_4 delayed mock advances virtual time" {
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(p3_4_delayed_act_wf_workflow, p3_4_delayed_act_wf.serve)
+
+    provide { TestServices } {
+        // Manual clock: pending at 499ms, completed at 500ms.
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { auto_time_skipping: false },
+        )
+        env.mock_activity_callback<str, str, str>("SlowMock", delayed_callback)
+        let handle = env.start_workflow(p3_4_delayed_act_wf_workflow, "item")?
+        assert env.run_status(handle) == .Running
+
+        env.advance_time(std.time.millis(499))?
+        assert env.run_status(handle) == .Running
+
+        env.advance_time(std.time.millis(1))?
+        assert env.run_status(handle) == .Completed
+        assert env.result<str>(handle)? == "delayed:item"
+
+        // Auto-time-skipping advances virtual time automatically for static delayed mocks too.
+        let env_auto = WorkflowEnvironment.new(reg)
+        env_auto.mock_activity_value<str, str, str>(
+            "SlowMock",
+            "static-delayed",
+            std.time.millis(500),
+        )
+        let start_ms = temporal.timestamp_to_ms(env_auto.now())
+        let auto_out = env_auto.execute_workflow(p3_4_delayed_act_wf_workflow, "item")?
+        assert auto_out == "static-delayed"
+        assert temporal.timestamp_to_ms(env_auto.now()) == start_ms + 500
+    }
+}
+
+test "p3_4 delayed mock and timer tie is deterministic" {
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(p3_4_tie_race_wf_workflow, p3_4_tie_race_wf.serve)
+
+    provide { TestServices } {
+        let env1 = WorkflowEnvironment.new(reg)
+        env1.mock_activity_value<str, str, str>("TieAct", "done", std.time.millis(500))
+        let h1 = env1.start_workflow(p3_4_tie_race_wf_workflow, ())?
+        let out1 = env1.result<str>(h1)?
+        let cmds1 = env1.recorded_commands(h1)?
+
+        let env2 = WorkflowEnvironment.new(reg)
+        env2.mock_activity_value<str, str, str>("TieAct", "done", std.time.millis(500))
+        let h2 = env2.start_workflow(p3_4_tie_race_wf_workflow, ())?
+        let out2 = env2.result<str>(h2)?
+        let cmds2 = env2.recorded_commands(h2)?
+
+        assert out1 == out2
+        assert cmds1 == cmds2
+    }
+}
+
+test "p3_4 canceled delayed activity cannot complete later" {
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(p3_4_cancel_delayed_wf_workflow, p3_4_cancel_delayed_wf.serve)
+
+    provide { TestServices } {
+        let env = WorkflowEnvironment.new(reg)
+        env.mock_activity_value<str, str, str>(
+            "SlowCancelAct",
+            "should-never-arrive",
+            std.time.seconds(1),
+        )
+        let handle = env.start_workflow(p3_4_cancel_delayed_wf_workflow, ())?
+        let out = env.result<str>(handle)?
+        assert out == "canceled=true"
+
+        let turns = env.history_turns(handle)?
+        let report = Replayer.new(reg).replay_activations(turns)?
+        assert report.turns_replayed == turns.len()
+    }
+}
+
+@tag("property")
+test "p3_4 property delayed activity timer ordering and cancellation across virtual-time steps"(_seed: u64, mut tape: std.Tape) {
+    let base_ms: u64 = 1_000_000
+    let timer_delay = tape.uint_span(1, 500)
+    let act_delay = tape.uint_span(1, 500)
+    let cancel_act = tape.bool()
+    let step1 = tape.uint_span(0, 250)
+
+    let timers: Map<u32, u64> = Map.new()
+    timers.insert(2, base_ms + timer_delay)
+    timers.insert(1, base_ms + timer_delay)
+
+    let pending_acts: Vec<PendingActivityResolution> = [
+        PendingActivityResolution {
+            seq: 4,
+            ready_at_ms: base_ms + act_delay,
+            result: .Completed { result: temporal.Payload.from_json("a4") },
+        },
+        PendingActivityResolution {
+            seq: 3,
+            ready_at_ms: base_ms + act_delay,
+            result: .Completed { result: temporal.Payload.from_json("a3") },
+        },
+    ]
+    let pending_retries: Vec<PendingActivityRetry> = []
+    let pending_manuals: Vec<SimPendingActivity> = []
+    let jobs: Vec<temporal.activation.ActivationJob> = []
+
+    if cancel_act {
+        let removed = remove_pending_activity_resolution(mut pending_acts, 3)
+        assert removed
+        assert !remove_pending_activity_resolution(mut pending_acts, 3)
+    }
+
+    let expected_min = if timer_delay <= act_delay {
+        base_ms + timer_delay
+    } else {
+        base_ms + act_delay
+    }
+    assert earliest_deadline_for_run(timers, pending_acts, pending_retries, pending_manuals) == .Some(expected_min)
+
+    // Advance by generated step1, then to max(timer_delay, act_delay).
+    let due1: Vec<DueActivityEvent> = []
+    extract_due_events_for_run(
+        base_ms + step1,
+        mut timers,
+        mut pending_acts,
+        mut pending_retries,
+        mut pending_manuals,
+        mut jobs,
+        mut due1,
+    )
+    for event in due1 {
+        if event is .Resolution { seq, result } {
+            jobs.push(.ResolveActivity { seq, result: result.clone() })
+        }
+    }
+    let max_delay = if timer_delay >= act_delay { timer_delay } else { act_delay }
+    if max_delay > step1 {
+        let due2: Vec<DueActivityEvent> = []
+        extract_due_events_for_run(
+            base_ms + max_delay,
+            mut timers,
+            mut pending_acts,
+            mut pending_retries,
+            mut pending_manuals,
+            mut jobs,
+            mut due2,
+        )
+        for event in due2 {
+            if event is .Resolution { seq, result } {
+                jobs.push(.ResolveActivity { seq, result: result.clone() })
+            }
+        }
+    }
+
+    assert earliest_deadline_for_run(timers, pending_acts, pending_retries, pending_manuals).is_none()
+    let expected_count: u64 = if cancel_act { 3 } else { 4 }
+    assert jobs.len() == expected_count
+
+    // Verify deterministic tie-breaker when timers and activities become due together.
+    if timer_delay == act_delay {
+        assert jobs[0] is .FireTimer { seq: 1 }
+        assert jobs[1] is .FireTimer { seq: 2 }
+        if cancel_act {
+            assert jobs[2] is .ResolveActivity { seq: 4, .. }
+        } else {
+            assert jobs[2] is .ResolveActivity { seq: 3, .. }
+            assert jobs[3] is .ResolveActivity { seq: 4, .. }
+        }
+    }
+    // Canceled seq 3 must never produce a stale Completed resolution.
+    if cancel_act {
+        for job in jobs {
+            if job is .ResolveActivity { seq: 3, .. } {
+                assert false
+            }
+        }
+    }
+}

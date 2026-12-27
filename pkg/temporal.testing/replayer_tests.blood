@@ -1,0 +1,517 @@
+/// End-to-end tests for [[Replayer]] and [[TestServices]] covering clean multi-turn
+/// History Protobuf JSON replay, patch replay, strict non-determinism detection,
+/// and batch history replay.
+namespace temporal.testing
+
+priv fn enc_b64(text: str) -> str {
+    std.enc.base64_str(text, std.enc.Base64.Standard)
+}
+
+priv fn json_payload(json_body: str) -> str {
+    let enc = enc_b64("json/plain")
+    let data = enc_b64(json_body)
+    "{\"metadata\":{\"encoding\":\"$enc\"},\"data\":\"$data\"}"
+}
+
+priv struct ReplayOrderState {
+    pub order_id: str = ""
+    pub priority: str = "normal"
+    pub approved: bool = false
+}
+
+@derive(temporal.Workflow)
+priv service ReplayOrder {
+    @temporal.Init
+    fn init(order_id: str) -> ReplayOrderState
+
+    fn run(state: temporal.workflow.State<ReplayOrderState>, order_id: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+
+    @temporal.Signal
+    fn approve(mut state: ReplayOrderState, who: str)
+
+    @temporal.Update
+    fn set_priority(mut state: ReplayOrderState, prio: str) -> str
+        fails { temporal.Failure }
+}
+
+priv layer ReplayOrderLive: ReplayOrder needs { temporal.workflow.Workflow, temporal.workflow.View } {
+    fn init(order_id: str) -> ReplayOrderState {
+        ReplayOrderState { order_id: order_id.clone(), priority: "normal", approved: false }
+    }
+
+    fn run(state: temporal.workflow.State<ReplayOrderState>, order_id: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+    {
+        let tag = if temporal.workflow.patched("order-v2") { "v2" } else { "v1" }
+        temporal.workflow.sleep(std.time.seconds(5))?
+        let charged = temporal.workflow.execute_activity<str, str, str>(
+            "ChargeCard",
+            order_id.clone(),
+            temporal.workflow.ActivityOptions { start_to_close_timeout: std.time.seconds(10) },
+        )?
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.approved }
+        }?
+        state.read { s => "${s.order_id}:${tag}:${charged}:${s.priority}" }
+    }
+
+    fn approve(mut state: ReplayOrderState, _who: str) {
+        state.approved = true
+    }
+
+    fn set_priority(mut state: ReplayOrderState, prio: str) -> str fails { temporal.Failure } {
+        state.priority = prio.clone()
+        "prio:${prio}"
+    }
+}
+
+priv fn serve_replay_order(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { ReplayOrderLive } { ReplayOrder.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { ReplayOrderLive, ReplayOrder.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), ReplayOrderLive } {
+                        ReplayOrder.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+/// Build a realistic 3-turn Temporal History Protobuf JSON matching `ReplayOrder`:
+/// Turn 1: InitializeWorkflow + NotifyHasPatch("order-v2") -> SetPatchMarker("order-v2") + StartTimer(5s)
+/// Turn 2: FireTimer(1) -> ScheduleActivity("ChargeCard")
+/// Turn 3: ResolveActivity(1, "charged-ok") + Signal("approve") + Update("set_priority") -> UpdateResponse + CompleteWorkflowExecution
+priv fn build_replay_order_history_json(workflow_id: str, run_id: str) -> str {
+    let wf_in = json_payload("\"ord-42\"")
+    let patch_id = json_payload("\"order-v2\"")
+    let patch_dep = json_payload("false")
+    let act_in = json_payload("\"ord-42\"")
+    let act_out = json_payload("\"charged-ok\"")
+    let sig_in = json_payload("\"alice\"")
+    let upd_in = json_payload("\"rush\"")
+    let upd_out = json_payload("\"prio:rush\"")
+    let wf_out = json_payload("\"ord-42:v2:charged-ok:rush\"")
+
+    """
+    {
+      "events": [
+        {
+          "eventId": "1",
+          "eventTime": "2025-01-10T10:00:00Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+          "workflowExecutionStartedEventAttributes": {
+            "workflowType": { "name": "ReplayOrder" },
+            "workflowId": "$workflow_id",
+            "originalExecutionRunId": "$run_id",
+            "taskQueue": { "name": "orders" },
+            "input": { "payloads": [$wf_in] }
+          }
+        },
+        {
+          "eventId": "2",
+          "eventTime": "2025-01-10T10:00:00.010Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED"
+        },
+        {
+          "eventId": "3",
+          "eventTime": "2025-01-10T10:00:00.050Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+          "workflowTaskStartedEventAttributes": { "scheduledEventId": "2" }
+        },
+        {
+          "eventId": "4",
+          "eventTime": "2025-01-10T10:00:00.100Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+          "workflowTaskCompletedEventAttributes": { "scheduledEventId": "2", "startedEventId": "3" }
+        },
+        {
+          "eventId": "5",
+          "eventTime": "2025-01-10T10:00:00.101Z",
+          "eventType": "EVENT_TYPE_MARKER_RECORDED",
+          "markerRecordedEventAttributes": {
+            "markerName": "core_patch",
+            "details": {
+              "patch_id": { "payloads": [$patch_id] },
+              "deprecated": { "payloads": [$patch_dep] }
+            },
+            "workflowTaskCompletedEventId": "4"
+          }
+        },
+        {
+          "eventId": "6",
+          "eventTime": "2025-01-10T10:00:00.102Z",
+          "eventType": "EVENT_TYPE_TIMER_STARTED",
+          "timerStartedEventAttributes": {
+            "timerId": "1",
+            "startToFireTimeout": "5s",
+            "workflowTaskCompletedEventId": "4"
+          }
+        },
+        {
+          "eventId": "7",
+          "eventTime": "2025-01-10T10:00:05.102Z",
+          "eventType": "EVENT_TYPE_TIMER_FIRED",
+          "timerFiredEventAttributes": { "timerId": "1", "startedEventId": "6" }
+        },
+        {
+          "eventId": "8",
+          "eventTime": "2025-01-10T10:00:05.110Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED"
+        },
+        {
+          "eventId": "9",
+          "eventTime": "2025-01-10T10:00:05.150Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+          "workflowTaskStartedEventAttributes": { "scheduledEventId": "8" }
+        },
+        {
+          "eventId": "10",
+          "eventTime": "2025-01-10T10:00:05.200Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+          "workflowTaskCompletedEventAttributes": { "scheduledEventId": "8", "startedEventId": "9" }
+        },
+        {
+          "eventId": "11",
+          "eventTime": "2025-01-10T10:00:05.201Z",
+          "eventType": "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED",
+          "activityTaskScheduledEventAttributes": {
+            "activityId": "1",
+            "activityType": { "name": "ChargeCard" },
+            "taskQueue": { "name": "orders" },
+            "input": { "payloads": [$act_in] },
+            "workflowTaskCompletedEventId": "10"
+          }
+        },
+        {
+          "eventId": "12",
+          "eventTime": "2025-01-10T10:00:05.300Z",
+          "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
+          "activityTaskStartedEventAttributes": { "scheduledEventId": "11" }
+        },
+        {
+          "eventId": "13",
+          "eventTime": "2025-01-10T10:00:05.500Z",
+          "eventType": "EVENT_TYPE_ACTIVITY_TASK_COMPLETED",
+          "activityTaskCompletedEventAttributes": {
+            "result": { "payloads": [$act_out] },
+            "scheduledEventId": "11",
+            "startedEventId": "12"
+          }
+        },
+        {
+          "eventId": "14",
+          "eventTime": "2025-01-10T10:00:05.600Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED",
+          "workflowExecutionSignaledEventAttributes": {
+            "signalName": "approve",
+            "input": { "payloads": [$sig_in] }
+          }
+        },
+        {
+          "eventId": "15",
+          "eventTime": "2025-01-10T10:00:05.610Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED"
+        },
+        {
+          "eventId": "16",
+          "eventTime": "2025-01-10T10:00:05.650Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+          "workflowTaskStartedEventAttributes": { "scheduledEventId": "15" }
+        },
+        {
+          "eventId": "17",
+          "eventTime": "2025-01-10T10:00:05.700Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+          "workflowTaskCompletedEventAttributes": { "scheduledEventId": "15", "startedEventId": "16" }
+        },
+        {
+          "eventId": "18",
+          "eventTime": "2025-01-10T10:00:05.701Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED",
+          "workflowExecutionUpdateAcceptedEventAttributes": {
+            "protocolInstanceId": "upd-proto-1",
+            "acceptedRequestMessageId": "msg-1",
+            "acceptedRequestSequencingEventId": "15",
+            "acceptedRequest": {
+              "meta": { "updateId": "upd-1" },
+              "input": {
+                "name": "set_priority",
+                "args": { "payloads": [$upd_in] }
+              }
+            }
+          }
+        },
+        {
+          "eventId": "19",
+          "eventTime": "2025-01-10T10:00:05.702Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED",
+          "workflowExecutionUpdateCompletedEventAttributes": {
+            "meta": { "updateId": "upd-1" },
+            "acceptedEventId": "18",
+            "outcome": {
+              "success": { "payloads": [$upd_out] }
+            }
+          }
+        },
+        {
+          "eventId": "20",
+          "eventTime": "2025-01-10T10:00:05.703Z",
+          "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED",
+          "workflowExecutionCompletedEventAttributes": {
+            "result": { "payloads": [$wf_out] },
+            "workflowTaskCompletedEventId": "17"
+          }
+        }
+      ]
+    }
+    """
+}
+
+// --- Divergent @derive(temporal.WorkflowFn) implementations to test strict NDE ---
+
+@derive(temporal.WorkflowFn)
+priv fn nde_kind_mismatch(_order_id: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let _ = temporal.workflow.patched("order-v2")
+    let _ = temporal.workflow.execute_activity<str, str, str>(
+        "ChargeCard",
+        "ord-42",
+        temporal.workflow.ActivityOptions { start_to_close_timeout: std.time.seconds(10) },
+    )?
+    "diverged"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn nde_activity_type_mismatch(_order_id: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let _ = temporal.workflow.patched("order-v2")
+    temporal.workflow.sleep(std.time.seconds(5))?
+    let _ = temporal.workflow.execute_activity<str, str, str>(
+        "RefundCard",
+        "ord-42",
+        temporal.workflow.ActivityOptions { start_to_close_timeout: std.time.seconds(10) },
+    )?
+    "diverged"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn nde_extra_command(_order_id: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let _ = temporal.workflow.patched("order-v2")
+    let t1 = temporal.workflow.start_timer(std.time.seconds(5))
+    let _t2 = temporal.workflow.start_timer(std.time.seconds(10))
+    t1.wait()?
+    "diverged"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn nde_missing_command(_order_id: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let _ = temporal.workflow.patched("order-v2")
+    temporal.workflow.sleep(std.time.seconds(5))?
+    "early-complete"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn nde_patch_mismatch(_order_id: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let _ = temporal.workflow.patched("order-v99")
+    temporal.workflow.sleep(std.time.seconds(5))?
+    "diverged"
+}
+
+test "replayer cleanly replays multi-turn History JSON with patch, timer, activity, signal, and update" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(ReplayOrderWorkflow.run, serve_replay_order)
+        let replayer = Replayer.new(reg)
+
+        let json = build_replay_order_history_json("wf-replay-1", "run-replay-1")
+        let report = replayer.replay_history_json(json)?
+
+        assert report.workflow_id == "wf-replay-1"
+        assert report.run_id == "run-replay-1"
+        assert report.workflow_type == "ReplayOrder"
+        assert report.turns_replayed == 3
+        assert report.commands_matched >= 5
+    }
+}
+
+test "replayer catches non-determinism on command kind mismatch" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(ReplayOrderWorkflow.run, nde_kind_mismatch.serve)
+        let replayer = Replayer.new(reg)
+        let json = build_replay_order_history_json("wf-nde-kind", "run-nde-kind")
+
+        let caught = try {
+            let _ = replayer.replay_history_json(json)?
+            false
+        } catch {
+            ReplayError.NonDeterminism { turn_index, command_index, expected, actual, .. } => {
+                assert turn_index == 0
+                assert command_index == 1
+                assert std.text.contains(expected, "StartTimer")
+                assert std.text.contains(actual, "ScheduleActivity")
+                true
+            },
+            _ => ?,
+        }
+        assert caught
+    }
+}
+
+test "replayer catches non-determinism on modified activity type" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(ReplayOrderWorkflow.run, nde_activity_type_mismatch.serve)
+        let replayer = Replayer.new(reg)
+        let json = build_replay_order_history_json("wf-nde-act", "run-nde-act")
+
+        let caught = try {
+            let _ = replayer.replay_history_json(json)?
+            false
+        } catch {
+            ReplayError.NonDeterminism { turn_index, command_index, expected, actual, .. } => {
+                assert turn_index == 1
+                assert command_index == 0
+                assert std.text.contains(expected, "ChargeCard")
+                assert std.text.contains(actual, "RefundCard")
+                true
+            },
+            _ => ?,
+        }
+        assert caught
+    }
+}
+
+test "replayer catches non-determinism on extra and missing commands" {
+    provide { TestServices } {
+        let json = build_replay_order_history_json("wf-nde-count", "run-nde-count")
+
+        let extra_reg = temporal.WorkflowRegistry.new()
+            .register_runner(ReplayOrderWorkflow.run, nde_extra_command.serve)
+        let extra_replayer = Replayer.new(extra_reg)
+        let caught_extra = try {
+            let _ = extra_replayer.replay_history_json(json)?
+            false
+        } catch {
+            ReplayError.NonDeterminism { turn_index, command_index, expected, actual, .. } => {
+                assert turn_index == 0
+                assert command_index == 2
+                assert expected == "<end of turn commands>"
+                assert std.text.contains(actual, "StartTimer")
+                true
+            },
+            _ => ?,
+        }
+        assert caught_extra
+
+        let missing_reg = temporal.WorkflowRegistry.new()
+            .register_runner(ReplayOrderWorkflow.run, nde_missing_command.serve)
+        let missing_replayer = Replayer.new(missing_reg)
+        let caught_missing = try {
+            let _ = missing_replayer.replay_history_json(json)?
+            false
+        } catch {
+            ReplayError.NonDeterminism { turn_index, command_index, expected, actual, .. } => {
+                assert turn_index == 1
+                assert command_index == 0
+                assert std.text.contains(expected, "ScheduleActivity")
+                assert std.text.contains(actual, "CompleteWorkflowExecution")
+                true
+            },
+            _ => ?,
+        }
+        assert caught_missing
+    }
+}
+
+test "replayer catches non-determinism on modified patch id" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(ReplayOrderWorkflow.run, nde_patch_mismatch.serve)
+        let replayer = Replayer.new(reg)
+        let json = build_replay_order_history_json("wf-nde-patch", "run-nde-patch")
+
+        let caught = try {
+            let _ = replayer.replay_history_json(json)?
+            false
+        } catch {
+            ReplayError.NonDeterminism { turn_index, command_index, expected, actual, .. } => {
+                assert turn_index == 0
+                assert command_index == 0
+                assert std.text.contains(expected, "order-v2")
+                assert std.text.contains(actual, "StartTimer")
+                true
+            },
+            _ => ?,
+        }
+        assert caught
+    }
+}
+
+test "replayer batch replay_histories_json and error handling" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(ReplayOrderWorkflow.run, serve_replay_order)
+        let replayer = Replayer.new(reg)
+
+        let good_a = build_replay_order_history_json("wf-batch-1", "run-batch-1")
+        let good_b = build_replay_order_history_json("wf-batch-2", "run-batch-2")
+        let bad_json = "{not valid json"
+
+        let ok_reports = replayer.replay_histories_json([good_a.clone(), good_b.clone()])?
+        assert ok_reports.len() == 2
+        assert ok_reports[0].workflow_id == "wf-batch-1"
+        assert ok_reports[1].workflow_id == "wf-batch-2"
+
+        let failed_fast = try {
+            let _ = replayer.replay_histories_json([bad_json.clone(), good_a.clone()], true)?
+            false
+        } catch {
+            ReplayError.HistoryParse { .. } => true,
+            _ => ?,
+        }
+        assert failed_fast
+
+        let partial_failed = try {
+            let _ = replayer.replay_histories_json([bad_json, good_a], false)?
+            false
+        } catch {
+            ReplayError.HistoryParse { .. } => true,
+            _ => ?,
+        }
+        assert partial_failed
+
+        let empty_replayer = Replayer.new(temporal.WorkflowRegistry.new())
+        let unknown_caught = try {
+            let _ = empty_replayer.replay_history_json(good_b)?
+            false
+        } catch {
+            ReplayError.UnknownWorkflowType { workflow_type } => workflow_type == "ReplayOrder",
+            _ => ?,
+        }
+        assert unknown_caught
+    }
+}

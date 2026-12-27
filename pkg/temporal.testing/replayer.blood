@@ -1,0 +1,896 @@
+/// Pure-Blood, zero-FFI `WorkflowReplayer` (`Replayer`) driving the real ADR-0003
+/// parked-carrier `Engine` + `WorkflowRegistry` over Temporal History JSON and
+/// `HistoryTurn` activation sequences with strict non-determinism detection.
+namespace temporal.testing
+
+/// Convenience bundle wiring `PoolTasks`, `temporal.DataServices`, base
+/// `ActivityDispatch.Empty` / `nexus.Dispatch.Empty`, and the scoped simulation
+/// `SimNexusContext` + `temporal.nexus.Context` adapter so tests write
+/// `provide { temporal.testing.TestServices }` (optionally stacking custom codecs,
+/// `{Service}.Dispatch`, or `{Service}.NexusDispatch` layers afterward).
+pub bundle TestServices = {
+    std.tasks.PoolTasks,
+    temporal.DataServices,
+    temporal.ActivityDispatch.Empty,
+    temporal.nexus.Dispatch.Empty,
+    SimNexusContext.Scoped,
+    SimNexusContext.NexusContext,
+}
+
+/// Configuration controlling `Replayer` data conversion and failure routing.
+@derive(Eq, Show)
+pub struct ReplayConfig {
+    pub data_converter: temporal.DataConverter = temporal.DataConverter.default()
+    pub failure_routing_policy: temporal.workflow.FailureRoutingPolicy =
+        temporal.workflow.FailureRoutingPolicy.default()
+}
+
+/// Construct a default [[ReplayConfig]].
+pub fn ReplayConfig.default() -> ReplayConfig {
+    ReplayConfig {}
+}
+
+/// Summary produced after a workflow history replays cleanly with zero non-determinism.
+@derive(Eq, Show)
+pub struct ReplayReport {
+    pub workflow_id: str
+    pub run_id: str
+    pub workflow_type: str
+    pub turns_replayed: u64
+    pub commands_matched: u64
+}
+
+/// Structured error raised when history parsing, workflow lookup, or replay fails.
+@derive(Eq, Show)
+pub enum ReplayError {
+    HistoryParse { detail: str },
+    UnknownWorkflowType { workflow_type: str },
+    WorkflowTaskFailed {
+        workflow_id: str,
+        run_id: str,
+        turn_index: u64,
+        failure: temporal.Failure,
+    },
+    NonDeterminism {
+        workflow_id: str,
+        run_id: str,
+        turn_index: u64,
+        command_index: u64,
+        expected: str,
+        actual: str,
+        detail: str,
+    },
+}
+
+/// Deterministic workflow history replayer backed by the production ADR-0003 `Engine`.
+pub struct Replayer {
+    priv workflows: temporal.WorkflowRegistry
+    priv config: ReplayConfig
+}
+
+/// Construct a [[Replayer]] configured with `workflows` and optional `config`.
+pub fn Replayer.new(
+    workflows: temporal.WorkflowRegistry,
+    config: ReplayConfig = ReplayConfig.default(),
+) -> Replayer {
+    Replayer {
+        workflows: workflows.clone(),
+        config: config.clone(),
+    }
+}
+
+/// Replay a single Temporal History Protobuf JSON document against `replayer`'s
+/// registered workflows, failing with [[ReplayError.NonDeterminism]] on any
+/// command divergence.
+pub fn Replayer.replay_history_json(
+    replayer: Replayer,
+    history_json: str,
+) -> ReplayReport
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { ReplayError }
+{
+    let translated = try {
+        temporal.history.parse_history_json(history_json)?
+    } catch {
+        err => fail ReplayError.HistoryParse { detail: err.message },
+    }
+    replayer.replay_activations(translated.turns)?
+}
+
+/// Replay a batch of Temporal History Protobuf JSON documents.
+///
+/// When `fail_fast == true` (default), fails immediately on the first divergent
+/// history. When `fail_fast == false`, replays every history and fails with the
+/// first encountered [[ReplayError]] if any failed, or returns all [[ReplayReport]]s.
+pub fn Replayer.replay_histories_json(
+    replayer: Replayer,
+    histories: Vec<str>,
+    fail_fast: bool = true,
+) -> Vec<ReplayReport>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { ReplayError }
+{
+    let reports: Vec<ReplayReport> = Vec.with_capacity(histories.len())
+    let first_error: Option<ReplayError> = .None
+    for history_json in histories {
+        match try { replayer.replay_history_json(history_json)? } {
+            .Ok(report) => reports.push(move report),
+            .Err(err) => {
+                if fail_fast {
+                    fail move err
+                }
+                if first_error.is_none() {
+                    first_error = .Some(move err)
+                }
+            },
+        }
+    }
+    if move first_error is .Some(err) {
+        fail move err
+    }
+    move reports
+}
+
+priv fn extract_workflow_meta(
+    turns: Vec<temporal.history.HistoryTurn>,
+) -> temporal.workflow.Info fails { ReplayError } {
+    if turns.is_empty() {
+        fail ReplayError.HistoryParse { detail: "activation turns list is empty" }
+    }
+    for job in turns[0].activation.jobs {
+        if job is .InitializeWorkflow {
+            workflow_type,
+            workflow_id,
+            namespace_name,
+            task_queue,
+            ..
+        } {
+            return temporal.workflow.Info {
+                workflow_id: workflow_id.clone(),
+                run_id: turns[0].activation.run_id.clone(),
+                workflow_type: workflow_type.clone(),
+                task_queue: task_queue.clone(),
+                namespace_name: namespace_name.clone(),
+                is_replaying: true,
+                is_continue_as_new_suggested: turns[0].activation.continue_as_new_suggested,
+            }
+        }
+    }
+    fail ReplayError.HistoryParse {
+        detail: "first activation turn must contain InitializeWorkflow",
+    }
+}
+
+priv fn describe_command(cmd: temporal.activation.WorkflowCommand) -> str {
+    match cmd {
+        .StartTimer { seq, .. } => "StartTimer(seq=${seq})",
+        .CancelTimer { seq } => "CancelTimer(seq=${seq})",
+        .ScheduleActivity { seq, activity_type, .. } =>
+            "ScheduleActivity(seq=${seq}, type=${activity_type})",
+        .RequestCancelActivity { seq } => "RequestCancelActivity(seq=${seq})",
+        .ScheduleLocalActivity { seq, activity_type, .. } =>
+            "ScheduleLocalActivity(seq=${seq}, type=${activity_type})",
+        .RequestCancelLocalActivity { seq } => "RequestCancelLocalActivity(seq=${seq})",
+        .SetPatchMarker { patch_id, deprecated } =>
+            "SetPatchMarker(patch_id=${patch_id}, deprecated=${deprecated})",
+        .ModifyWorkflowProperties { .. } => "ModifyWorkflowProperties",
+        .UpsertWorkflowSearchAttributes { .. } => "UpsertWorkflowSearchAttributes",
+        .RespondToQuery { query_id, .. } => "RespondToQuery(query_id=${query_id})",
+        .UpdateResponse { protocol_instance_id, response } => {
+            let tag = match response {
+                .Accepted => "Accepted",
+                .Rejected { .. } => "Rejected",
+                .Completed { .. } => "Completed",
+            }
+            "UpdateResponse(proto=${protocol_instance_id}, ${tag})"
+        },
+        .CompleteWorkflowExecution { .. } => "CompleteWorkflowExecution",
+        .FailWorkflowExecution { .. } => "FailWorkflowExecution",
+        .CancelWorkflowExecution => "CancelWorkflowExecution",
+        .ContinueAsNewWorkflowExecution { workflow_type, .. } =>
+            "ContinueAsNewWorkflowExecution(type=${workflow_type})",
+        .StartChildWorkflowExecution { seq, workflow_type, .. } =>
+            "StartChildWorkflowExecution(seq=${seq}, type=${workflow_type})",
+        .CancelChildWorkflowExecution { child_workflow_seq, .. } =>
+            "CancelChildWorkflowExecution(seq=${child_workflow_seq})",
+        .SignalExternalWorkflowExecution { seq, signal_name, .. } =>
+            "SignalExternalWorkflowExecution(seq=${seq}, signal=${signal_name})",
+        .CancelExternalWorkflowExecution { seq, .. } =>
+            "CancelExternalWorkflowExecution(seq=${seq})",
+        .ScheduleNexusOperation { seq, endpoint, service, operation, .. } =>
+            "ScheduleNexusOperation(seq=${seq}, endpoint=${endpoint}, op=${service}/${operation})",
+        .RequestCancelNexusOperation { seq } =>
+            "RequestCancelNexusOperation(seq=${seq})",
+    }
+}
+
+priv fn audit_recorded_local_activity_args(
+    workflow_meta: temporal.workflow.Info,
+    turn_index: u64,
+    expected_activity_id: str,
+    expected_activity_type: str,
+    expected_args: Vec<temporal.Payload>,
+    actual_activity_id: str,
+    actual_activity_type: str,
+    actual_args: Vec<temporal.Payload>,
+) -> Option<str>
+    needs { temporal.PayloadCodec }
+    fails { ReplayError }
+{
+    if expected_args.is_empty() && actual_args.is_empty() {
+        return .None
+    }
+    let expected_context = temporal.SerializationContext.Activity {
+        namespace_name: workflow_meta.namespace_name.clone(),
+        workflow_id: workflow_meta.workflow_id.clone(),
+        workflow_type: workflow_meta.workflow_type.clone(),
+        activity_id: if expected_activity_id.is_empty() {
+            actual_activity_id.clone()
+        } else {
+            expected_activity_id.clone()
+        },
+        activity_type: if expected_activity_type.is_empty() {
+            actual_activity_type.clone()
+        } else {
+            expected_activity_type.clone()
+        },
+        task_queue: workflow_meta.task_queue.clone(),
+        is_local: true,
+    }
+    let actual_context = temporal.SerializationContext.Activity {
+        namespace_name: workflow_meta.namespace_name.clone(),
+        workflow_id: workflow_meta.workflow_id.clone(),
+        workflow_type: workflow_meta.workflow_type.clone(),
+        activity_id: actual_activity_id.clone(),
+        activity_type: actual_activity_type.clone(),
+        task_queue: workflow_meta.task_queue.clone(),
+        is_local: true,
+    }
+    let (decoded_expected, decoded_actual) = try {
+        let dec_exp = if expected_args.is_empty() {
+            []
+        } else {
+            temporal.PayloadCodec.decode(expected_context, expected_args.clone())?
+        }
+        let dec_act = if actual_args.is_empty() {
+            []
+        } else {
+            temporal.PayloadCodec.decode(actual_context, actual_args.clone())?
+        }
+        (move dec_exp, move dec_act)
+    } catch {
+        err => fail ReplayError.WorkflowTaskFailed {
+            workflow_id: workflow_meta.workflow_id.clone(),
+            run_id: workflow_meta.run_id.clone(),
+            turn_index,
+            failure: temporal.workflow.TaskFailure.codec_error(std.text.show(err)).to_failure(),
+        },
+    }
+    if decoded_expected != decoded_actual {
+        .Some("ScheduleLocalActivity recorded marker arguments mismatch")
+    } else {
+        .None
+    }
+}
+
+priv fn commands_match(
+    workflow_meta: temporal.workflow.Info,
+    turn_index: u64,
+    expected: temporal.activation.WorkflowCommand,
+    actual: temporal.activation.WorkflowCommand,
+) -> Option<str>
+    needs { temporal.PayloadCodec }
+    fails { ReplayError }
+{
+    if expected.kind() != actual.kind() {
+        return .Some("command kind mismatch")
+    }
+    match (expected, actual) {
+        (.StartTimer { seq: es, .. }, .StartTimer { seq: a_s, .. }) =>
+            if es != a_s { .Some("StartTimer seq mismatch") } else { .None },
+        (.CancelTimer { seq: es }, .CancelTimer { seq: a_s }) =>
+            if es != a_s { .Some("CancelTimer seq mismatch") } else { .None },
+        (
+            .ScheduleActivity { seq: es, activity_type: et, .. },
+            .ScheduleActivity { seq: a_s, activity_type: at, .. },
+        ) => {
+            if es != a_s {
+                .Some("ScheduleActivity seq mismatch")
+            } else if !et.is_empty() && et != at {
+                .Some("ScheduleActivity activity_type mismatch: expected '${et}', got '${at}'")
+            } else {
+                .None
+            }
+        },
+        (.RequestCancelActivity { seq: es }, .RequestCancelActivity { seq: a_s }) =>
+            if es != a_s { .Some("RequestCancelActivity seq mismatch") } else { .None },
+        (
+            .ScheduleLocalActivity {
+                seq: es,
+                activity_id: e_id,
+                activity_type: et,
+                attempt: e_attempt,
+                arguments: eargs,
+                record_arguments_in_marker: erec,
+                ..
+            },
+            .ScheduleLocalActivity {
+                seq: a_s,
+                activity_id: a_id,
+                activity_type: at,
+                attempt: a_attempt,
+                arguments: aargs,
+                ..
+            },
+        ) => {
+            if es != a_s {
+                .Some("ScheduleLocalActivity seq mismatch")
+            } else if !et.is_empty() && et != at {
+                .Some("ScheduleLocalActivity activity_type mismatch: expected '${et}', got '${at}'")
+            } else if e_attempt > 0 && a_attempt > e_attempt {
+                .Some("ScheduleLocalActivity attempt mismatch: scheduled ${a_attempt} exceeds recorded marker attempt ${e_attempt}")
+            } else if erec {
+                audit_recorded_local_activity_args(
+                    workflow_meta,
+                    turn_index,
+                    e_id,
+                    et,
+                    eargs,
+                    a_id,
+                    at,
+                    aargs,
+                )?
+            } else {
+                .None
+            }
+        },
+        (.RequestCancelLocalActivity { seq: es }, .RequestCancelLocalActivity { seq: a_s }) =>
+            if es != a_s { .Some("RequestCancelLocalActivity seq mismatch") } else { .None },
+        (
+            .SetPatchMarker { patch_id: ep, .. },
+            .SetPatchMarker { patch_id: ap, .. },
+        ) => if ep != ap { .Some("SetPatchMarker patch_id mismatch") } else { .None },
+        (
+            .UpdateResponse { protocol_instance_id: epid, response: er },
+            .UpdateResponse { protocol_instance_id: apid, response: ar },
+        ) => {
+            if epid != apid {
+                return .Some("UpdateResponse protocol_instance_id mismatch")
+            }
+            let same_variant = match (er, ar) {
+                (.Accepted, .Accepted) => true,
+                (.Rejected { .. }, .Rejected { .. }) => true,
+                (.Completed { .. }, .Completed { .. }) => true,
+                _ => false,
+            }
+            if !same_variant {
+                .Some("UpdateResponse outcome variant mismatch")
+            } else {
+                .None
+            }
+        },
+        (
+            .ContinueAsNewWorkflowExecution { workflow_type: et, .. },
+            .ContinueAsNewWorkflowExecution { workflow_type: at, .. },
+        ) => {
+            if !et.is_empty() && et != at {
+                .Some("ContinueAsNew workflow_type mismatch")
+            } else {
+                .None
+            }
+        },
+        (
+            .StartChildWorkflowExecution { seq: es, workflow_type: et, .. },
+            .StartChildWorkflowExecution { seq: a_s, workflow_type: at, .. },
+        ) => {
+            if es != a_s {
+                .Some("StartChildWorkflowExecution seq mismatch")
+            } else if !et.is_empty() && et != at {
+                .Some("StartChildWorkflowExecution workflow_type mismatch")
+            } else {
+                .None
+            }
+        },
+        (
+            .CancelChildWorkflowExecution { child_workflow_seq: es, .. },
+            .CancelChildWorkflowExecution { child_workflow_seq: a_s, .. },
+        ) => if es != a_s { .Some("CancelChildWorkflowExecution seq mismatch") } else { .None },
+        (
+            .SignalExternalWorkflowExecution { seq: es, signal_name: en, .. },
+            .SignalExternalWorkflowExecution { seq: a_s, signal_name: an, .. },
+        ) => {
+            if es != a_s {
+                .Some("SignalExternalWorkflowExecution seq mismatch")
+            } else if !en.is_empty() && en != an {
+                .Some("SignalExternalWorkflowExecution signal_name mismatch")
+            } else {
+                .None
+            }
+        },
+        (
+            .CancelExternalWorkflowExecution { seq: es, .. },
+            .CancelExternalWorkflowExecution { seq: a_s, .. },
+        ) => if es != a_s { .Some("CancelExternalWorkflowExecution seq mismatch") } else { .None },
+        (
+            .ScheduleNexusOperation { seq: es, endpoint: ee, service: esvc, operation: eop, .. },
+            .ScheduleNexusOperation { seq: a_s, endpoint: ae, service: asvc, operation: aop, .. },
+        ) => {
+            if es != a_s {
+                .Some("ScheduleNexusOperation seq mismatch")
+            } else if !ee.is_empty() && ee != ae {
+                .Some("ScheduleNexusOperation endpoint mismatch")
+            } else if !esvc.is_empty() && esvc != asvc {
+                .Some("ScheduleNexusOperation service mismatch")
+            } else if !eop.is_empty() && eop != aop {
+                .Some("ScheduleNexusOperation operation mismatch")
+            } else {
+                .None
+            }
+        },
+        (
+            .RequestCancelNexusOperation { seq: es },
+            .RequestCancelNexusOperation { seq: a_s },
+        ) => if es != a_s { .Some("RequestCancelNexusOperation seq mismatch") } else { .None },
+        _ => .None,
+    }
+}
+
+priv struct ExpectedLocalActivity {
+    pub command: temporal.activation.WorkflowCommand
+    pub latest_schedule_turn: u64
+    pub matched: bool
+}
+
+priv struct ReplayExpectations {
+    pub expected_server_commands: Vec<Vec<temporal.activation.WorkflowCommand>>
+    pub turn_has_expected_cancel_la: Vec<bool>
+    pub expected_la_by_seq: Map<u32, ExpectedLocalActivity>
+    pub expected_la_seqs_sorted: Vec<u32>
+}
+
+priv fn partition_replay_expectations(
+    turns: Vec<temporal.history.HistoryTurn>,
+) -> ReplayExpectations {
+    let resolve_turn_by_seq: Map<u32, u64> = Map.new()
+    for turn_idx in 0..turns.len() {
+        for job in turns[turn_idx].activation.jobs {
+            if job is .ResolveActivity { seq, .. } {
+                if !resolve_turn_by_seq.contains(seq) {
+                    resolve_turn_by_seq.insert(seq, turn_idx)
+                }
+            }
+        }
+    }
+
+    let expected_server_commands: Vec<Vec<temporal.activation.WorkflowCommand>> =
+        Vec.with_capacity(turns.len())
+    let turn_has_expected_cancel_la: Vec<bool> = Vec.with_capacity(turns.len())
+    let expected_la_by_seq: Map<u32, ExpectedLocalActivity> = Map.new()
+
+    for turn_idx in 0..turns.len() {
+        let server_commands: Vec<temporal.activation.WorkflowCommand> = []
+        let has_cancel_la = false
+        for cmd in turns[turn_idx].expected_commands {
+            if cmd is .RespondToQuery { .. } {
+                continue
+            }
+            if cmd is .ScheduleLocalActivity { seq, .. } {
+                let latest_schedule_turn = match resolve_turn_by_seq.lookup(seq) {
+                    .Some(resolve_turn) if resolve_turn > 0 => resolve_turn - 1,
+                    _ => turn_idx,
+                }
+                expected_la_by_seq.insert(
+                    seq,
+                    ExpectedLocalActivity {
+                        command: cmd.clone(),
+                        latest_schedule_turn,
+                        matched: false,
+                    },
+                )
+            } else {
+                if cmd is .RequestCancelLocalActivity { .. } {
+                    has_cancel_la = true
+                }
+                server_commands.push(cmd.clone())
+            }
+        }
+        expected_server_commands.push(move server_commands)
+        turn_has_expected_cancel_la.push(has_cancel_la)
+    }
+
+    let expected_la_seqs_sorted = expected_la_by_seq.keys()
+    expected_la_seqs_sorted.sort()
+
+    ReplayExpectations {
+        expected_server_commands: move expected_server_commands,
+        turn_has_expected_cancel_la: move turn_has_expected_cancel_la,
+        expected_la_by_seq: move expected_la_by_seq,
+        expected_la_seqs_sorted: move expected_la_seqs_sorted,
+    }
+}
+
+priv fn first_unmatched_la_due_on_turn(
+    expected_la_by_seq: Map<u32, ExpectedLocalActivity>,
+    expected_la_seqs_sorted: Vec<u32>,
+    turn_index: u64,
+) -> Option<str> {
+    for seq in expected_la_seqs_sorted {
+        if expected_la_by_seq.get_view(seq) is .Some(entry) {
+            if entry.latest_schedule_turn == turn_index && !entry.matched {
+                return .Some(describe_command(entry.command))
+            }
+        }
+    }
+    .None
+}
+
+priv fn verify_turn_commands(
+    workflow_meta: temporal.workflow.Info,
+    turn_index: u64,
+    expected_server: Vec<temporal.activation.WorkflowCommand>,
+    turn_has_expected_cancel_la: bool,
+    mut expected_la_by_seq: Map<u32, ExpectedLocalActivity>,
+    expected_la_seqs_sorted: Vec<u32>,
+    actual_all: Vec<temporal.activation.WorkflowCommand>,
+) -> u64
+    needs { temporal.PayloadCodec }
+    fails { ReplayError }
+{
+    let workflow_id = workflow_meta.workflow_id
+    let run_id = workflow_meta.run_id
+    let actual_server: Vec<temporal.activation.WorkflowCommand> = []
+    let la_matched_this_turn: u64 = 0
+    let filtered_cmd_index: u64 = 0
+
+    for cmd in actual_all {
+        if cmd is .RespondToQuery { .. } {
+            continue
+        }
+        if cmd is .RequestCancelLocalActivity { seq } {
+            if !turn_has_expected_cancel_la {
+                let is_matched_la = match expected_la_by_seq.get_view(seq) {
+                    .Some(entry) => entry.matched,
+                    .None => false,
+                }
+                if is_matched_la {
+                    continue
+                }
+            }
+        }
+        if cmd is .ScheduleLocalActivity { seq, .. } {
+            if expected_la_by_seq.get_view(seq) is .Some(entry) {
+                if entry.matched {
+                    fail ReplayError.NonDeterminism {
+                        workflow_id: workflow_id.clone(),
+                        run_id: run_id.clone(),
+                        turn_index,
+                        command_index: filtered_cmd_index,
+                        expected: "<already scheduled ScheduleLocalActivity(seq=${seq})>",
+                        actual: describe_command(cmd),
+                        detail: "duplicate ScheduleLocalActivity(seq=${seq}) emitted during replay",
+                    }
+                }
+                if turn_index > entry.latest_schedule_turn {
+                    let expected_desc = describe_command(entry.command)
+                    let latest = entry.latest_schedule_turn
+                    fail ReplayError.NonDeterminism {
+                        workflow_id: workflow_id.clone(),
+                        run_id: run_id.clone(),
+                        turn_index,
+                        command_index: filtered_cmd_index,
+                        expected: move expected_desc,
+                        actual: describe_command(cmd),
+                        detail: "ScheduleLocalActivity(seq=${seq}) scheduled on turn ${turn_index} after latest valid turn ${latest}",
+                    }
+                }
+                if commands_match(workflow_meta, turn_index, entry.command, cmd)? is .Some(detail) {
+                    let expected_desc = describe_command(entry.command)
+                    fail ReplayError.NonDeterminism {
+                        workflow_id: workflow_id.clone(),
+                        run_id: run_id.clone(),
+                        turn_index,
+                        command_index: filtered_cmd_index,
+                        expected: move expected_desc,
+                        actual: describe_command(cmd),
+                        detail: move detail,
+                    }
+                }
+            } else {
+                let expected_desc = if actual_server.len() < expected_server.len() {
+                    describe_command(expected_server[actual_server.len()])
+                } else {
+                    "<end of turn commands>"
+                }
+                fail ReplayError.NonDeterminism {
+                    workflow_id: workflow_id.clone(),
+                    run_id: run_id.clone(),
+                    turn_index,
+                    command_index: filtered_cmd_index,
+                    expected: move expected_desc,
+                    actual: describe_command(cmd),
+                    detail: "unexpected ScheduleLocalActivity(seq=${seq}): no matching local activity marker in history",
+                }
+            }
+            let _ = expected_la_by_seq.modify(seq) { mut tracked =>
+                tracked.matched = true
+            }
+            la_matched_this_turn += 1
+            filtered_cmd_index += 1
+            continue
+        }
+        actual_server.push(cmd.clone())
+        filtered_cmd_index += 1
+    }
+
+    let exp_idx: u64 = 0
+    let act_idx: u64 = 0
+    let matched_server: u64 = 0
+    while exp_idx < expected_server.len() && act_idx < actual_server.len() {
+        if expected_server[exp_idx] is .SetPatchMarker { patch_id: ep, deprecated: true } {
+            if actual_server[act_idx] is .SetPatchMarker { patch_id: ap, .. } && ep == ap {
+                exp_idx += 1
+                act_idx += 1
+                matched_server += 1
+            } else {
+                // ADR 0006 step 3: workflow code may remove a previously deprecated patch marker.
+                exp_idx += 1
+            }
+            continue
+        }
+        if commands_match(
+            workflow_meta,
+            turn_index,
+            expected_server[exp_idx],
+            actual_server[act_idx],
+        )? is .Some(detail) {
+            fail ReplayError.NonDeterminism {
+                workflow_id: workflow_id.clone(),
+                run_id: run_id.clone(),
+                turn_index,
+                command_index: act_idx,
+                expected: describe_command(expected_server[exp_idx]),
+                actual: describe_command(actual_server[act_idx]),
+                detail: move detail,
+            }
+        }
+        exp_idx += 1
+        act_idx += 1
+        matched_server += 1
+    }
+
+    while exp_idx < expected_server.len()
+        && expected_server[exp_idx] is .SetPatchMarker { deprecated: true, .. }
+    {
+        exp_idx += 1
+    }
+
+    if act_idx < actual_server.len() {
+        if first_unmatched_la_due_on_turn(
+            expected_la_by_seq,
+            expected_la_seqs_sorted,
+            turn_index,
+        ) is .Some(due_la_desc) {
+            fail ReplayError.NonDeterminism {
+                workflow_id: workflow_id.clone(),
+                run_id: run_id.clone(),
+                turn_index,
+                command_index: act_idx,
+                expected: move due_la_desc,
+                actual: describe_command(actual_server[act_idx]),
+                detail: "command kind mismatch",
+            }
+        }
+        fail ReplayError.NonDeterminism {
+            workflow_id: workflow_id.clone(),
+            run_id: run_id.clone(),
+            turn_index,
+            command_index: act_idx,
+            expected: "<end of turn commands>",
+            actual: describe_command(actual_server[act_idx]),
+            detail: "workflow emitted extra command during replay (expected ${expected_server.len()}, got ${actual_server.len()})",
+        }
+    }
+    if exp_idx < expected_server.len() {
+        fail ReplayError.NonDeterminism {
+            workflow_id: workflow_id.clone(),
+            run_id: run_id.clone(),
+            turn_index,
+            command_index: act_idx,
+            expected: describe_command(expected_server[exp_idx]),
+            actual: "<end of turn commands>",
+            detail: "workflow missed expected command during replay (expected ${expected_server.len()}, got ${actual_server.len()})",
+        }
+    }
+
+    for seq in expected_la_seqs_sorted {
+        if expected_la_by_seq.get_view(seq) is .Some(entry) {
+            if entry.latest_schedule_turn == turn_index && !entry.matched {
+                fail ReplayError.NonDeterminism {
+                    workflow_id: workflow_id.clone(),
+                    run_id: run_id.clone(),
+                    turn_index,
+                    command_index: filtered_cmd_index,
+                    expected: describe_command(entry.command),
+                    actual: "<end of turn commands>",
+                    detail: "workflow missed expected local activity ScheduleLocalActivity(seq=${seq}) before resolution",
+                }
+            }
+        }
+    }
+
+    la_matched_this_turn + matched_server
+}
+
+priv fn drive_replay_engine(
+    move engine: temporal.workflow.Engine,
+    workflow_meta: temporal.workflow.Info,
+    turns_in: Vec<temporal.history.HistoryTurn>,
+) -> Result<ReplayReport, ReplayError>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+    }
+{
+    defer temporal.workflow.Engine.close(move engine)
+    let expectations = partition_replay_expectations(turns_in)
+    let expected_server_commands = move expectations.expected_server_commands
+    let turn_has_expected_cancel_la = move expectations.turn_has_expected_cancel_la
+    let expected_la_by_seq = move expectations.expected_la_by_seq
+    let expected_la_seqs_sorted = move expectations.expected_la_seqs_sorted
+    let matched: u64 = 0
+    for turn_index in 0..turns_in.len() {
+        let act = temporal.activation.WorkflowActivation {
+            is_replaying: true,
+            ..turns_in[turn_index].activation.clone()
+        }
+        let completion = engine.replay_with_storage(act)
+        match move completion {
+            .Failed { failure, .. } => {
+                return .Err(ReplayError.WorkflowTaskFailed {
+                    workflow_id: workflow_meta.workflow_id.clone(),
+                    run_id: workflow_meta.run_id.clone(),
+                    turn_index,
+                    failure: move failure,
+                })
+            },
+            .Successful { commands, .. } => {
+                match try {
+                    verify_turn_commands(
+                        workflow_meta,
+                        turn_index,
+                        expected_server_commands[turn_index],
+                        turn_has_expected_cancel_la[turn_index],
+                        mut expected_la_by_seq,
+                        expected_la_seqs_sorted,
+                        commands,
+                    )?
+                } {
+                    .Ok(n) => matched += n,
+                    .Err(err) => return .Err(move err),
+                }
+            },
+        }
+    }
+    .Ok(ReplayReport {
+        workflow_id: workflow_meta.workflow_id.clone(),
+        run_id: workflow_meta.run_id.clone(),
+        workflow_type: workflow_meta.workflow_type.clone(),
+        turns_replayed: turns_in.len(),
+        commands_matched: matched,
+    })
+}
+
+/// Replay a sequence of `HistoryTurn`s directly against `replayer`'s registered
+/// workflows, driving the real ADR-0003 `Engine` on a scoped task while running the
+/// workflow carrier on the calling thread.
+pub fn Replayer.replay_activations(
+    replayer: Replayer,
+    turns: Vec<temporal.history.HistoryTurn>,
+) -> ReplayReport
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { ReplayError }
+{
+    let workflow_meta = extract_workflow_meta(turns)?
+    let .Some(runner) = replayer.workflows.lookup(workflow_meta.workflow_type) else {
+        fail ReplayError.UnknownWorkflowType {
+            workflow_type: workflow_meta.workflow_type.clone(),
+        }
+    }
+
+    let engine_config = temporal.workflow.EngineConfig {
+        data_converter: replayer.config.data_converter,
+        failure_routing_policy: replayer.config.failure_routing_policy.clone(),
+        max_cached_workflows: 1,
+    }
+    let (engine, handoff) = temporal.workflow.Engine.new(engine_config)
+    defer temporal.workflow.release_carrier_handoff(move handoff)
+
+    let engine_ch = std.sync.Channel.new<temporal.workflow.Engine>(1)
+    let turns_ch = std.sync.Channel.new<Vec<temporal.history.HistoryTurn>>(1)
+    let meta_ch = std.sync.Channel.new<temporal.workflow.Info>(1)
+    let result_ch = std.sync.Channel.new<Result<ReplayReport, ReplayError>>(1)
+
+    match engine_ch.send(move engine) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => temporal.workflow.Engine.close(move item),
+        .Err(.Full { item }) => temporal.workflow.Engine.close(move item),
+    }
+    let _ = turns_ch.send(turns.clone())
+    let _ = meta_ch.send(move workflow_meta)
+
+    scope {
+        let driver = fork {
+            match try { engine_ch.recv()? } {
+                .Ok(eng) => {
+                    let turns_opt = try { turns_ch.recv()? }
+                    let meta_opt = try { meta_ch.recv()? }
+                    match (move turns_opt, move meta_opt) {
+                        (.Ok(turn_list), .Ok(meta)) => {
+                            let res = drive_replay_engine(
+                                move eng,
+                                meta,
+                                turn_list,
+                            )
+                            let _ = result_ch.send(move res)
+                        },
+                        _ => temporal.workflow.Engine.close(move eng),
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+
+        match try { temporal.workflow.take_carrier(handoff)? } {
+            .Ok(session) => runner(move session),
+            .Err(_) => {},
+        }
+        let _ = driver.join()
+    }
+
+    std.sync.Channel.close_drain(move engine_ch) { move eng =>
+        temporal.workflow.Engine.close(move eng)
+    }
+    std.sync.Channel.release(move turns_ch)
+    std.sync.Channel.release(move meta_ch)
+
+    let final_res: Result<ReplayReport, ReplayError> = match try { result_ch.recv()? } {
+        .Ok(outcome) => move outcome,
+        .Err(_) => .Err(ReplayError.HistoryParse {
+            detail: "replay driver exited without producing a report",
+        }),
+    }
+    std.sync.Channel.release(move result_ch)
+
+    match move final_res {
+        .Ok(report) => move report,
+        .Err(err) => fail move err,
+    }
+}
