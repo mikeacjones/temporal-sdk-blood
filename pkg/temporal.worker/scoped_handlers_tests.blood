@@ -1,0 +1,360 @@
+/// Concurrent isolation, cancellation, and failure cleanup tests for
+/// [[ActivityContext]], [[NexusContext]], and [[Worker.run]]'s
+/// `new_with_workflow_handler` guard.
+namespace temporal.worker
+
+@derive(temporal.Activities)
+priv service ScopedActProbe {
+    fn inspect_and_heartbeat(tag: str) -> str fails { temporal.Failure }
+    fn fail_after_heartbeat(tag: str) -> str fails { temporal.Failure }
+}
+
+priv layer ScopedActProbeLive: ScopedActProbe needs { temporal.activity.Activity } {
+    fn inspect_and_heartbeat(tag: str) -> str fails { temporal.Failure } {
+        let info = temporal.activity.info()
+        temporal.activity.heartbeat("hb:${tag}:${info.activity_id}")
+        if temporal.activity.is_canceled() {
+            fail temporal.Failure.canceled("probe canceled ${tag}")
+        }
+        "${tag}:${info.activity_id}"
+    }
+
+    fn fail_after_heartbeat(tag: str) -> str fails { temporal.Failure } {
+        let info = temporal.activity.info()
+        temporal.activity.heartbeat("fail-hb:${tag}:${info.activity_id}")
+        fail temporal.Failure.non_retryable("boom:${tag}", "ProbeBoom")
+    }
+}
+
+@derive(temporal.NexusService)
+priv service ScopedNexusProbe {
+    fn echo_ctx(tag: str) -> str fails { temporal.nexus.HandlerError, temporal.Failure }
+    fn fail_ctx(tag: str) -> str fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer ScopedNexusProbeLive: ScopedNexusProbe needs { temporal.nexus.Context } {
+    fn echo_ctx(tag: str) -> str fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let ctx = temporal.nexus.Context.current()
+        if temporal.nexus.Context.is_canceled() {
+            fail temporal.Failure.canceled("nexus canceled ${tag}")
+        }
+        "${tag}:${ctx.endpoint}:${ctx.task_queue}:${ctx.namespace_name}"
+    }
+
+    fn fail_ctx(tag: str) -> str fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let _ = temporal.nexus.Context.current()
+        fail temporal.nexus.HandlerError.bad_request("nexus bad:${tag}")
+    }
+}
+
+test "ActivityContext isolates concurrent attempts, cancellation, and failure cleanup" {
+    provide {
+        std.tasks.PoolTasks,
+        temporal.ScopedActivityContext.None,
+        ActivityContext,
+        temporal.ActivityDispatch.Empty,
+        ScopedActProbeLive,
+        ScopedActProbe.Dispatch,
+    } {
+        provide { ScopedActivityHandler } {
+            let env_a = temporal.activity.TestEnvironment.new().with_info(
+                temporal.activity.Info {
+                    activity_id: "act-a",
+                    activity_type: "inspect_and_heartbeat",
+                    task_queue: "tq-a",
+                },
+            )
+            defer temporal.activity.TestEnvironment.close(move env_a)
+            let env_b = temporal.activity.TestEnvironment.new().with_info(
+                temporal.activity.Info {
+                    activity_id: "act-b",
+                    activity_type: "inspect_and_heartbeat",
+                    task_queue: "tq-b",
+                },
+            )
+            defer temporal.activity.TestEnvironment.close(move env_b)
+            env_b.request_cancel(.Cancelled)
+
+            let ch_a = std.sync.Channel.new<temporal.activity.Session>(1)
+            let ch_b = std.sync.Channel.new<temporal.activity.Session>(1)
+            match ch_a.send(env_a.session()) {
+                .Ok(()) => {},
+                .Err(.Closed { item }) | .Err(.Full { item }) =>
+                    temporal.activity.release_session(move item),
+            }
+            match ch_b.send(env_b.session()) {
+                .Ok(()) => {},
+                .Err(.Closed { item }) | .Err(.Full { item }) =>
+                    temporal.activity.release_session(move item),
+            }
+            defer {
+                std.sync.Channel.close_drain(move ch_a) { move s =>
+                    temporal.activity.release_session(move s)
+                }
+                std.sync.Channel.close_drain(move ch_b) { move s =>
+                    temporal.activity.release_session(move s)
+                }
+            }
+
+            let (res_a, res_b) = scope {
+                let ta = fork {
+                    let out: Result<str, temporal.Failure> = match try { ch_a.recv()? } {
+                        .Ok(session) => try {
+                            let v = ActivityHandler.execute(
+                                move session,
+                                ScopedActProbeActivities.inspect_and_heartbeat.name,
+                                [temporal.Data.to_payload_value("alpha")],
+                            )?
+                            .Ok(temporal.Data.from_payload_value<str>(v)?)
+                        } catch {
+                            temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                .Err(temporal.Failure {
+                                    message: move message,
+                                    source: move source,
+                                    stack_trace: move stack_trace,
+                                    encoded_attributes: move encoded_attributes,
+                                    cause: move cause,
+                                    info: move info,
+                                }),
+                            e => .Err(temporal.Failure.non_retryable(std.text.show(e), "Payload")),
+                        },
+                        .Err(_) => .Err(temporal.Failure.non_retryable("missing session a", "Test")),
+                    }
+                    move out
+                }
+                let tb = fork {
+                    let out: Result<str, temporal.Failure> = match try { ch_b.recv()? } {
+                        .Ok(session) => try {
+                            let v = ActivityHandler.execute(
+                                move session,
+                                ScopedActProbeActivities.inspect_and_heartbeat.name,
+                                [temporal.Data.to_payload_value("beta")],
+                            )?
+                            .Ok(temporal.Data.from_payload_value<str>(v)?)
+                        } catch {
+                            temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                                .Err(temporal.Failure {
+                                    message: move message,
+                                    source: move source,
+                                    stack_trace: move stack_trace,
+                                    encoded_attributes: move encoded_attributes,
+                                    cause: move cause,
+                                    info: move info,
+                                }),
+                            e => .Err(temporal.Failure.non_retryable(std.text.show(e), "Payload")),
+                        },
+                        .Err(_) => .Err(temporal.Failure.non_retryable("missing session b", "Test")),
+                    }
+                    move out
+                }
+                (ta.join_ok(), tb.join_ok())
+            }
+
+            assert res_a == .Ok("alpha:act-a")
+            assert match res_b {
+                .Err(f) => f.is_canceled(),
+                .Ok(_) => false,
+            }
+
+            // Failure path must unregister session cleanly without leaking.
+            let env_fail = temporal.activity.TestEnvironment.new().with_info(
+                temporal.activity.Info {
+                    activity_id: "act-fail",
+                    activity_type: "fail_after_heartbeat",
+                    task_queue: "tq-fail",
+                },
+            )
+            defer temporal.activity.TestEnvironment.close(move env_fail)
+            let fail_msg: str = try {
+                let _ = ActivityHandler.execute(
+                    env_fail.session(),
+                    ScopedActProbeActivities.fail_after_heartbeat.name,
+                    [temporal.Data.to_payload_value("gamma")],
+                )?
+                ""
+            } catch {
+                temporal.Failure { message, .. } => move message,
+                e => std.text.show(e),
+            }
+            assert fail_msg.contains("boom:gamma")
+        }
+    }
+}
+
+test "NexusContext isolates concurrent operations, cancellation, and failure cleanup" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        temporal.ScopedNexusContext.None,
+        NexusContext,
+        temporal.nexus.Dispatch.Empty,
+        ScopedNexusProbeLive,
+        ScopedNexusProbe.NexusDispatch,
+    } {
+        provide { ScopedNexusHandler } {
+            let client = temporal.Client.connect(
+                temporal.ClientConfig.default().with_namespace("nexus-ns"),
+            )?
+            defer {
+                let _ = try temporal.Client.close(move client)
+            }
+
+            let ch_c1 = std.sync.Channel.new<temporal.Client>(1)
+            let ch_c2 = std.sync.Channel.new<temporal.Client>(1)
+            match ch_c1.send(client.share()) {
+                .Ok(()) => {},
+                .Err(.Closed { item }) | .Err(.Full { item }) => close_client_best_effort(move item),
+            }
+            match ch_c2.send(client.share()) {
+                .Ok(()) => {},
+                .Err(.Closed { item }) | .Err(.Full { item }) => close_client_best_effort(move item),
+            }
+            defer {
+                std.sync.Channel.close_drain(move ch_c1) { move c => close_client_best_effort(move c) }
+                std.sync.Channel.close_drain(move ch_c2) { move c => close_client_best_effort(move c) }
+            }
+
+            let (res_1, res_2) = scope {
+                let t1 = fork {
+                    let out: Result<str, str> = match try { ch_c1.recv()? } {
+                        .Ok(c) => {
+                            defer close_client_best_effort(move c)
+                            let canceled = Shared.new_atomic(false)
+                            defer Shared.release_atomic(move canceled)
+                            let ctx = temporal.nexus.OperationContext {
+                                endpoint: "ep-1",
+                                service: "ScopedNexusProbe",
+                                operation: "echo_ctx",
+                                task_queue: "",
+                                ..temporal.nexus.OperationContext.empty()
+                            }
+                            try {
+                                let outcome = NexusHandler.handle_start(
+                                    c,
+                                    "tq-1",
+                                    ctx,
+                                    canceled,
+                                    temporal.Data.to_payload_value("one"),
+                                )?
+                                match move outcome {
+                                    .Sync { value, .. } =>
+                                        match try { temporal.Data.from_payload_value<str>(value)? } {
+                                            .Ok(s) => .Ok(move s),
+                                            .Err(e) => .Err(std.text.show(e)),
+                                        },
+                                    _ => .Err("unexpected outcome"),
+                                }
+                            } catch {
+                                temporal.nexus.HandlerError { message, .. } => .Err(move message),
+                                temporal.Failure { message, .. } => .Err(move message),
+                                err => .Err(std.text.show(err)),
+                            }
+                        },
+                        .Err(_) => .Err("missing client 1"),
+                    }
+                    move out
+                }
+                let t2 = fork {
+                    let out: Result<str, str> = match try { ch_c2.recv()? } {
+                        .Ok(c) => {
+                            defer close_client_best_effort(move c)
+                            let canceled = Shared.new_atomic(true)
+                            defer Shared.release_atomic(move canceled)
+                            let ctx = temporal.nexus.OperationContext {
+                                endpoint: "ep-2",
+                                service: "ScopedNexusProbe",
+                                operation: "echo_ctx",
+                                task_queue: "tq-2",
+                                ..temporal.nexus.OperationContext.empty()
+                            }
+                            try {
+                                let _ = NexusHandler.handle_start(
+                                    c,
+                                    "tq-default",
+                                    ctx,
+                                    canceled,
+                                    temporal.Data.to_payload_value("two"),
+                                )?
+                                .Err("expected cancellation")
+                            } catch {
+                                temporal.Failure { message, .. } => .Ok(move message),
+                                temporal.nexus.HandlerError { message, .. } => .Err(move message),
+                                err => .Err(std.text.show(err)),
+                            }
+                        },
+                        .Err(_) => .Err("missing client 2"),
+                    }
+                    move out
+                }
+                (t1.join_ok(), t2.join_ok())
+            }
+
+            assert res_1 == .Ok("one:ep-1:tq-1:nexus-ns")
+            assert match res_2 {
+                .Ok(msg) => msg.contains("nexus canceled two"),
+                .Err(_) => false,
+            }
+
+            // Failure path cleans up operation entry cleanly.
+            let canceled_fail = Shared.new_atomic(false)
+            defer Shared.release_atomic(move canceled_fail)
+            let fail_ctx = temporal.nexus.OperationContext {
+                endpoint: "ep-fail",
+                service: "ScopedNexusProbe",
+                operation: "fail_ctx",
+                task_queue: "tq-fail",
+                ..temporal.nexus.OperationContext.empty()
+            }
+            let fail_msg: str = try {
+                let _ = NexusHandler.handle_start(
+                    client,
+                    "tq-fail",
+                    fail_ctx,
+                    canceled_fail,
+                    temporal.Data.to_payload_value("bad"),
+                )?
+                ""
+            } catch {
+                temporal.nexus.HandlerError { message, .. } => move message,
+                temporal.Failure { message, .. } => move message,
+                err => std.text.show(err),
+            }
+            assert fail_msg.contains("nexus bad:bad")
+        }
+    }
+}
+
+test "Worker.run rejects workers constructed via Worker.new_with_workflow_handler" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.default())?
+        defer {
+            let _ = try temporal.Client.close(move client)
+        }
+        let worker = Worker.new_with_workflow_handler(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "guard-tq",
+            },
+        )?
+        let res = try { worker.run()? }
+        assert match res {
+            .Err(Error.InvalidConfig { detail }) => detail.contains("run_with_handlers"),
+            _ => false,
+        }
+    }
+}

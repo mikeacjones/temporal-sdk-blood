@@ -1,0 +1,709 @@
+/// Activity poller loop, concurrent task dispatch, live heartbeat streaming,
+/// `ActivityTask.Cancel` routing, and graceful worker-shutdown handling.
+namespace temporal.worker
+
+priv enum ActivityEvent {
+    Polled { task: temporal.activity.Task },
+    PollEnded,
+    PollError { error: temporal.CoreError },
+    Finished { token_key: str },
+    WorkerShutdown,
+    GraceExpired,
+}
+
+priv struct ActiveActivityEntry {
+    pub token_key: str
+    pub control: temporal.activity.Control
+    pub canceled_flag: Shared<std.sync.Atomic<bool>>
+}
+
+priv fn bytes_to_hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 0x0Fu8).to_u64()
+        out = "${out}${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+    }
+    move out
+}
+
+priv fn flush_activity_logs(
+    state: view Shared<Mutex<temporal.activity.State>>,
+    info: temporal.activity.Info,
+) needs { std.Log } {
+    let entries = temporal.activity.drain_pending_logs(state)
+    if entries.is_empty() {
+        return
+    }
+    let (wf_id, run_id) = match info.workflow_execution {
+        .Some(exec) => (exec.workflow_id.clone(), exec.run_id.clone()),
+        .None => ("", ""),
+    }
+    let fields: Vec<std.log.Field> = [
+        .Str("namespace", info.workflow_namespace.clone()),
+        .Str("task_queue", info.task_queue.clone()),
+        .Str("workflow_id", move wf_id),
+        .Str("run_id", move run_id),
+        .Str("workflow_type", info.workflow_type.clone()),
+        .Str("activity_id", info.activity_id.clone()),
+        .Str("activity_type", info.activity_type.clone()),
+        .Uint("attempt", info.attempt.to_u64()),
+        .Bool("is_local", info.is_local),
+    ]
+    for entry in move entries {
+        match entry.level {
+            "DEBUG" | "debug" => std.Log.debug(entry.message, fields.view_of()),
+            "WARN" | "warn" => std.Log.warn(entry.message, fields.view_of()),
+            "ERROR" | "error" => std.Log.error(entry.message, fields.view_of()),
+            _ => std.Log.info(entry.message, fields.view_of()),
+        }
+    }
+}
+
+priv fn decode_activity_payloads(
+    converter: temporal.DataConverter,
+    context: temporal.SerializationContext,
+    payloads: Vec<temporal.Payload>,
+) -> Vec<temporal.PayloadValue>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+    }
+    fails { temporal.PayloadError }
+{
+    if payloads.is_empty() {
+        return []
+    }
+    let decoded = converter.from_payloads<temporal.Arguments>(context, payloads.clone())?
+    temporal.Arguments.into_values(move decoded)
+}
+
+priv fn run_single_activity(
+    worker_handle: temporal.WorkerHandle,
+    converter: temporal.DataConverter,
+    disable_payload_error_limit: bool,
+    task_queue: str,
+    move task_token: Vec<u8>,
+    move info: temporal.activity.Info,
+    move raw_input: Vec<temporal.Payload>,
+    move raw_hb_details: Vec<temporal.Payload>,
+    move session: temporal.activity.Session,
+    move canceled_flag: Shared<std.sync.Atomic<bool>>,
+    move hb_rx: std.sync.Channel<Vec<temporal.PayloadValue>>,
+    move done_tx: std.sync.Sink<ActivityEvent>,
+    token_key: str,
+)
+    needs { WorkerEffects, ActivityHandler }
+{
+    defer Shared.release_atomic(move canceled_flag)
+    let effective_converter = if disable_payload_error_limit {
+        converter.with_limits(temporal.PayloadSizeLimits.unlimited())
+    } else {
+        converter
+    }
+    let wf_id = match info.workflow_execution {
+        .Some(exec) => exec.workflow_id.clone(),
+        .None => "",
+    }
+    let act_ctx = temporal.SerializationContext.Activity {
+        namespace_name: info.workflow_namespace.clone(),
+        workflow_id: move wf_id,
+        workflow_type: info.workflow_type.clone(),
+        activity_id: info.activity_id.clone(),
+        activity_type: info.activity_type.clone(),
+        task_queue: task_queue.clone(),
+        is_local: info.is_local,
+    }
+    let activity_type = info.activity_type.clone()
+
+    let decoded_hb_res: Result<Vec<temporal.PayloadValue>, temporal.PayloadError> = try {
+        decode_activity_payloads(effective_converter, act_ctx, raw_hb_details)?
+    }
+    let decoded_inputs_res: Result<(Vec<temporal.PayloadValue>, Vec<temporal.PayloadValue>), (str, temporal.PayloadError)> =
+        match move decoded_hb_res {
+            .Err(err) => .Err(("heartbeat details", move err)),
+            .Ok(hb_values) => match try {
+                decode_activity_payloads(effective_converter, act_ctx, raw_input)?
+            } {
+                .Ok(input_values) => .Ok((move hb_values, move input_values)),
+                .Err(err) => .Err(("input", move err)),
+            },
+        }
+
+    let exec_result: temporal.activity.ExecutionResult = match move decoded_inputs_res {
+        .Err((stage, err)) => {
+            std.sync.Channel.release(move hb_rx)
+            temporal.activity.release_session(move session)
+            let f = temporal.Failure.application(
+                "activity ${stage} decode failed: ${std.text.show(err)}",
+                "PayloadDecodeError",
+            )
+            let enc_f = match try { effective_converter.encode_failure(act_ctx, f)? } {
+                .Ok(e) => move e,
+                .Err(_) => temporal.Failure.application(
+                    "activity ${stage} decode failed",
+                    "PayloadDecodeError",
+                ),
+            }
+            .Failed { failure: move enc_f }
+        },
+        .Ok((hb_values, input_values)) => {
+            if !hb_values.is_empty() {
+                let hb_state = session.share_state()
+                Shared.with_mutex(hb_state) { mut st =>
+                    st.info.heartbeat_details = hb_values.clone()
+                }
+                temporal.activity.release_state(move hb_state)
+                info.heartbeat_details = move hb_values
+            }
+            let log_state = session.share_state()
+            let token_for_hb = task_token.clone()
+            let hb_w_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+            if try { temporal.Core.share_worker(worker_handle)? } is .Ok(hb_w) {
+                match hb_w_ch.send(move hb_w) {
+                    .Ok(()) => {},
+                    .Err(.Closed { item }) | .Err(.Full { item }) => {
+                        release_shared_worker(move item)
+                    },
+                }
+            }
+            let outcome: temporal.activity.ExecutionResult = scope {
+                let hb_pump = fork {
+                    if try { hb_w_ch.recv()? } is .Ok(hb_worker) {
+                        let keep_pumping = true
+                        while keep_pumping {
+                            match try { hb_rx.recv()? } {
+                                .Ok(details_vals) => {
+                                    let enc_res = try {
+                                        effective_converter.to_payloads(
+                                            act_ctx,
+                                            temporal.Arguments.from_values(move details_vals),
+                                        )?
+                                    }
+                                    if move enc_res is .Ok(wire_details) {
+                                        let hb_wire = temporal.proto.encode_activity_heartbeat(
+                                            temporal.activity.Heartbeat {
+                                                task_token: token_for_hb.clone(),
+                                                details: move wire_details,
+                                            },
+                                        )
+                                        match try {
+                                            temporal.Core.record_activity_heartbeat(
+                                                hb_worker,
+                                                hb_wire,
+                                            )?
+                                        } {
+                                            .Ok(()) => {},
+                                            .Err(err) => std.Log.warn(
+                                                "activity heartbeat failed: ${std.text.show(err)}",
+                                            ),
+                                        }
+                                    }
+                                },
+                                .Err(_) => keep_pumping = false,
+                            }
+                        }
+                        release_shared_worker(move hb_worker)
+                    }
+                }
+
+                let res: temporal.activity.ExecutionResult = try {
+                    let out_val = ActivityHandler.execute(
+                        move session,
+                        activity_type,
+                        input_values,
+                    )?
+                    let wire_out = effective_converter.to_payload(act_ctx, out_val)?
+                    .Completed { result: move wire_out }
+                } catch {
+                    temporal.Failure {
+                        message,
+                        source,
+                        stack_trace,
+                        encoded_attributes,
+                        cause,
+                        info: finfo,
+                    } => {
+                        let was_canceled = Shared.with(canceled_flag) { fl =>
+                            fl.load(.SeqCst)
+                        }
+                        let f = temporal.Failure {
+                            message: move message,
+                            source: move source,
+                            stack_trace: move stack_trace,
+                            encoded_attributes: move encoded_attributes,
+                            cause: move cause,
+                            info: move finfo,
+                        }
+                        let routed = temporal.activity.route_failure(move f, was_canceled)
+                        match move routed {
+                            .WillCompleteAsync => .WillCompleteAsync,
+                            .Canceled { failure } => {
+                                let enc = match try {
+                                    effective_converter.encode_failure(act_ctx, failure)?
+                                } {
+                                    .Ok(e) => move e,
+                                    .Err(_) => temporal.Failure.canceled("activity canceled"),
+                                }
+                                .Canceled { failure: move enc }
+                            },
+                            .Failed { failure } => {
+                                let enc = match try {
+                                    effective_converter.encode_failure(act_ctx, failure)?
+                                } {
+                                    .Ok(e) => move e,
+                                    .Err(_) => temporal.Failure.application(
+                                        "activity failed",
+                                        "ActivityFailure",
+                                    ),
+                                }
+                                .Failed { failure: move enc }
+                            },
+                            .Completed { result } => .Completed { result: move result },
+                        }
+                    },
+                    err => {
+                        let f = temporal.Failure.application(
+                            "activity payload error: ${std.text.show(err)}",
+                            "PayloadError",
+                        )
+                        let enc = match try {
+                            effective_converter.encode_failure(act_ctx, f)?
+                        } {
+                            .Ok(e) => move e,
+                            .Err(_) => temporal.Failure.application(
+                                "activity payload error",
+                                "PayloadError",
+                            ),
+                        }
+                        .Failed { failure: move enc }
+                    },
+                }
+                let _ = hb_pump.join_ok()
+                move res
+            }
+            std.sync.Channel.close_drain(move hb_w_ch) { move w =>
+                release_shared_worker(move w)
+            }
+            std.sync.Channel.release(move hb_rx)
+            flush_activity_logs(log_state, info)
+            temporal.activity.release_state(move log_state)
+            move outcome
+        },
+    }
+
+    let comp_wire = temporal.proto.encode_activity_task_completion(
+        temporal.activity.TaskCompletion {
+            task_token: move task_token,
+            result: move exec_result,
+        },
+    )
+    match try { temporal.Core.complete_activity_task(worker_handle, comp_wire)? } {
+        .Ok(()) => {},
+        .Err(err) => std.Log.warn("complete_activity_task failed: ${std.text.show(err)}"),
+    }
+    let _ = done_tx.try_send(.Finished { token_key: token_key.clone() })
+    std.sync.Sink.release(move done_tx)
+}
+
+priv fn release_activity_entry(move entry: ActiveActivityEntry) {
+    let ActiveActivityEntry { control, canceled_flag, .. } = move entry
+    temporal.activity.Control.release(move control)
+    Shared.release_atomic(move canceled_flag)
+}
+
+priv linear struct ActivityWorkItem {
+    pub worker: temporal.WorkerHandle
+    pub task_token: Vec<u8>
+    pub info: temporal.activity.Info
+    pub input: Vec<temporal.Payload>
+    pub heartbeat_details: Vec<temporal.Payload>
+    pub session: temporal.activity.Session
+    pub canceled_flag: Shared<std.sync.Atomic<bool>>
+    pub hb_rx: std.sync.Channel<Vec<temporal.PayloadValue>>
+    pub done_tx: std.sync.Sink<ActivityEvent>
+    pub token_key: str
+}
+
+priv fn release_work_item(move item: ActivityWorkItem) needs { temporal.Core } {
+    let ActivityWorkItem { worker, session, canceled_flag, hb_rx, done_tx, .. } = move item
+    release_shared_worker(move worker)
+    temporal.activity.release_session(move session)
+    Shared.release_atomic(move canceled_flag)
+    std.sync.Channel.release(move hb_rx)
+    std.sync.Sink.release(move done_tx)
+}
+
+/// Run the full activity polling, execution, heartbeat, cancellation, and graceful
+/// shutdown coordinator until `Core.poll_activity_task` reports `PollShutdown` and
+/// every in-flight activity task completes.
+priv fn run_activity_poller(
+    move core_worker: temporal.WorkerHandle,
+    config: temporal.WorkerConfig,
+    converter: temporal.DataConverter,
+    shutdown_rx: view std.sync.Channel<()>,
+    fatal_errors: view std.sync.Channel<Error>,
+    move shutdown: ShutdownHandle,
+) -> Result<(), Error>
+    needs { WorkerEffects, ActivityHandler }
+{
+    defer ShutdownHandle.release(move shutdown)
+
+    let event_ch = std.sync.Channel.unbounded<ActivityEvent>()
+    let work_ch = std.sync.Channel.unbounded<ActivityWorkItem>()
+    let poller_tx = event_ch.sink()
+    let shut_tx = event_ch.sink()
+    let grace_tx = event_ch.sink()
+
+    let poll_w_ch = std.sync.Channel.new<(temporal.WorkerHandle, ShutdownHandle)>(1)
+    match try { temporal.Core.share_worker(core_worker)? } {
+        .Ok(w) => {
+            match poll_w_ch.send((move w, shutdown.share())) {
+                .Ok(()) => {},
+                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                    let (rw, rsh) = move item
+                    release_shared_worker(move rw)
+                    ShutdownHandle.release(move rsh)
+                },
+            }
+        },
+        .Err(err) => {
+            let failure = map_core_error(move err)
+            report_fatal_poller_error(fatal_errors, shutdown, failure.clone())
+            std.sync.Channel.close_drain(move poll_w_ch) { move item =>
+                let (rw, rsh) = move item
+                release_shared_worker(move rw)
+                ShutdownHandle.release(move rsh)
+            }
+            std.sync.Channel.close_drain(move work_ch) { move item =>
+                release_work_item(move item)
+            }
+            std.sync.Sink.release(move poller_tx)
+            std.sync.Sink.release(move shut_tx)
+            std.sync.Sink.release(move grace_tx)
+            std.sync.Channel.release(move event_ch)
+            release_shared_worker(move core_worker)
+            return .Err(move failure)
+        },
+    }
+
+    let first_error: Option<Error> = .None
+    let grace_ms = temporal.duration_to_ms_ceil(config.graceful_shutdown_period)
+    let task_queue = config.task_queue.clone()
+    let disable_limit = config.disable_payload_error_limit
+
+    scope {
+        let poll_task = fork {
+            if try { poll_w_ch.recv()? } is .Ok((poll_worker, poll_shutdown)) {
+                defer ShutdownHandle.release(move poll_shutdown)
+                let polling = true
+                while polling {
+                    match try { temporal.Core.poll_activity_task(poll_worker)? } {
+                        .Ok(wire) => {
+                            match try { temporal.proto.decode_activity_task(wire.view_of())? } {
+                                .Ok(task) => {
+                                    let _ = poller_tx.send(.Polled { task: move task })
+                                },
+                                .Err(err) => {
+                                    let decode_err = temporal.CoreError.Internal {
+                                        detail: "failed to decode ActivityTask: ${std.text.show(err)}",
+                                    }
+                                    report_fatal_poller_error(
+                                        fatal_errors,
+                                        poll_shutdown,
+                                        map_core_error(decode_err.clone()),
+                                    )
+                                    let _ = poller_tx.send(.PollError {
+                                        error: move decode_err,
+                                    })
+                                    polling = false
+                                },
+                            }
+                        },
+                        .Err(.PollShutdown) => {
+                            let _ = poller_tx.send(.PollEnded)
+                            polling = false
+                        },
+                        .Err(.ChannelClosed) => {
+                            if std.tasks.scope_cancelled() {
+                                let _ = poller_tx.send(.PollEnded)
+                                polling = false
+                            } else {
+                                match try { std.tasks.sleep(temporal.duration_from_ms(1))? } {
+                                    .Ok(()) => {},
+                                    .Err(_) => {
+                                        let _ = poller_tx.send(.PollEnded)
+                                        polling = false
+                                    },
+                                }
+                            }
+                        },
+                        .Err(err) => {
+                            report_fatal_poller_error(
+                                fatal_errors,
+                                poll_shutdown,
+                                map_core_error(err.clone()),
+                            )
+                            let _ = poller_tx.send(.PollError { error: move err })
+                            polling = false
+                        },
+                    }
+                }
+                release_shared_worker(move poll_worker)
+            }
+        }
+
+        let shut_task = fork {
+            match try { shutdown_rx.recv()? } {
+                .Ok(()) | .Err(_) => {},
+            }
+            let _ = shut_tx.send(.WorkerShutdown)
+            if grace_ms > 0 {
+                match try { std.tasks.sleep(temporal.duration_from_ms(grace_ms))? } {
+                    .Ok(()) | .Err(_) => {},
+                }
+                let _ = grace_tx.send(.GraceExpired)
+            }
+        }
+
+        let active: Vec<ActiveActivityEntry> = []
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let poll_done = false
+        let shutting_down = false
+        let grace_expired = false
+
+        while !poll_done || !active.is_empty() {
+            match try { event_ch.recv()? } {
+                .Err(_) => poll_done = true,
+                .Ok(ev) => {
+                    match move ev {
+                        .PollEnded => poll_done = true,
+                        .PollError { error } => {
+                            if first_error is .None {
+                                first_error = .Some(map_core_error(move error))
+                            }
+                            poll_done = true
+                        },
+                        .WorkerShutdown => {
+                            shutting_down = true
+                            for entry in active {
+                                entry.control.notify_worker_shutdown()
+                            }
+                            if grace_ms == 0 {
+                                grace_expired = true
+                                for entry in active {
+                                    Shared.with(entry.canceled_flag) { fl => fl.store(true, .SeqCst) }
+                                    entry.control.cancel(.WorkerShutdown)
+                                }
+                            }
+                        },
+                        .GraceExpired => {
+                            grace_expired = true
+                            for entry in active {
+                                Shared.with(entry.canceled_flag) { fl => fl.store(true, .SeqCst) }
+                                entry.control.cancel(.WorkerShutdown)
+                            }
+                        },
+                        .Finished { token_key } => {
+                            let kept: Vec<ActiveActivityEntry> = []
+                            for entry in move active {
+                                if entry.token_key == token_key {
+                                    release_activity_entry(move entry)
+                                } else {
+                                    kept.push(move entry)
+                                }
+                            }
+                            active = move kept
+                        },
+                        .Polled { task } => {
+                            match move task {
+                                .Cancel { task_token, reason, details } => {
+                                    let tkey = bytes_to_hex(task_token.view_of())
+                                    for entry in active {
+                                        if entry.token_key == tkey {
+                                            Shared.with(entry.canceled_flag) { fl =>
+                                                fl.store(true, .SeqCst)
+                                            }
+                                            entry.control.cancel(reason, details)
+                                        }
+                                    }
+                                },
+                                .Start {
+                                    task_token,
+                                    workflow_namespace,
+                                    workflow_type,
+                                    workflow_execution,
+                                    activity_id,
+                                    activity_type,
+                                    header_fields,
+                                    input,
+                                    heartbeat_details,
+                                    scheduled_time,
+                                    current_attempt_scheduled_time,
+                                    started_time,
+                                    attempt,
+                                    schedule_to_close_timeout,
+                                    start_to_close_timeout,
+                                    heartbeat_timeout,
+                                    retry_policy,
+                                    priority,
+                                    is_local,
+                                } => {
+                                    let tkey = bytes_to_hex(task_token.view_of())
+                                    let info = temporal.activity.Info {
+                                        task_token: task_token.clone(),
+                                        workflow_namespace: move workflow_namespace,
+                                        workflow_type: move workflow_type,
+                                        workflow_execution: move workflow_execution,
+                                        activity_id: move activity_id,
+                                        activity_type: move activity_type,
+                                        task_queue: task_queue.clone(),
+                                        attempt,
+                                        is_local,
+                                        scheduled_time,
+                                        started_time,
+                                        current_attempt_scheduled_time,
+                                        schedule_to_close_timeout,
+                                        start_to_close_timeout,
+                                        heartbeat_timeout,
+                                        retry_policy: move retry_policy,
+                                        heartbeat_details: [],
+                                        headers: move header_fields,
+                                        priority: move priority,
+                                    }
+                                    let hb_ch = std.sync.Channel.unbounded<Vec<temporal.PayloadValue>>()
+                                    let hb_tx = hb_ch.sink()
+                                    let (control, session) = temporal.activity.Session.pair(
+                                        info.clone(),
+                                        .Some(move hb_tx),
+                                    )
+                                    let canceled_flag = Shared.new_atomic<bool>(false)
+                                    if shutting_down {
+                                        control.notify_worker_shutdown()
+                                        if grace_expired {
+                                            Shared.with(canceled_flag) { fl =>
+                                                fl.store(true, .SeqCst)
+                                            }
+                                            control.cancel(.WorkerShutdown)
+                                        }
+                                    }
+                                    let task_cancel_flag = canceled_flag.share()
+                                    match try { temporal.Core.share_worker(core_worker)? } {
+                                        .Ok(task_worker) => {
+                                            let active_key = tkey.clone()
+                                            let done_tx = event_ch.sink()
+                                            let item = ActivityWorkItem {
+                                                worker: move task_worker,
+                                                task_token: move task_token,
+                                                info: move info,
+                                                input: move input,
+                                                heartbeat_details: move heartbeat_details,
+                                                session: move session,
+                                                canceled_flag: move task_cancel_flag,
+                                                hb_rx: move hb_ch,
+                                                done_tx: move done_tx,
+                                                token_key: move tkey,
+                                            }
+                                            match work_ch.send(move item) {
+                                                .Ok(()) => {
+                                                    active.push(ActiveActivityEntry {
+                                                        token_key: move active_key,
+                                                        control: move control,
+                                                        canceled_flag: move canceled_flag,
+                                                    })
+                                                    tasks.push(fork {
+                                                        if try { work_ch.recv()? } is .Ok(wi) {
+                                                            let ActivityWorkItem {
+                                                                worker: tw,
+                                                                task_token: tok,
+                                                                info: inf,
+                                                                input: inp,
+                                                                heartbeat_details: hbd,
+                                                                session: sess,
+                                                                canceled_flag: cfl,
+                                                                hb_rx: hbrx,
+                                                                done_tx: dtx,
+                                                                token_key: tk,
+                                                            } = move wi
+                                                            run_single_activity(
+                                                                tw,
+                                                                converter,
+                                                                disable_limit,
+                                                                task_queue,
+                                                                move tok,
+                                                                move inf,
+                                                                move inp,
+                                                                move hbd,
+                                                                move sess,
+                                                                move cfl,
+                                                                move hbrx,
+                                                                move dtx,
+                                                                tk,
+                                                            )
+                                                            release_shared_worker(move tw)
+                                                        }
+                                                    })
+                                                },
+                                                .Err(.Closed { item: dropped }) | .Err(.Full { item: dropped }) => {
+                                                    release_work_item(move dropped)
+                                                    temporal.activity.Control.release(move control)
+                                                    Shared.release_atomic(move canceled_flag)
+                                                },
+                                            }
+                                        },
+                                        .Err(err) => {
+                                            temporal.activity.Control.release(move control)
+                                            Shared.release_atomic(move canceled_flag)
+                                            temporal.activity.release_session(move session)
+                                            Shared.release_atomic(move task_cancel_flag)
+                                            std.sync.Channel.release(move hb_ch)
+                                            let failure = map_core_error(move err)
+                                            report_fatal_poller_error(
+                                                fatal_errors,
+                                                shutdown,
+                                                failure.clone(),
+                                            )
+                                            if first_error is .None {
+                                                first_error = .Some(move failure)
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        }
+
+        for entry in move active {
+            release_activity_entry(move entry)
+        }
+        for t in move tasks {
+            t.join_ok()
+        }
+        poll_task.join_ok()
+        shut_task.cancel()
+    }
+
+    std.sync.Channel.close_drain(move poll_w_ch) { move item =>
+        let (rw, rsh) = move item
+        release_shared_worker(move rw)
+        ShutdownHandle.release(move rsh)
+    }
+    std.sync.Channel.close_drain(move work_ch) { move item =>
+        release_work_item(move item)
+    }
+    std.sync.Sink.release(move poller_tx)
+    std.sync.Sink.release(move shut_tx)
+    std.sync.Sink.release(move grace_tx)
+    std.sync.Channel.release(move event_ch)
+    release_shared_worker(move core_worker)
+
+    match move first_error {
+        .Some(err) => .Err(move err),
+        .None => .Ok(()),
+    }
+}

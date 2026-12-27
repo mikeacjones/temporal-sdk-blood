@@ -1,0 +1,205 @@
+/// Unit tests verifying canonical `Worker.run()` owns default dispatch adapters
+/// without requiring `DispatchHandlers`, composing cleanly with stacked activity
+/// services, custom external storage, and custom client interceptors.
+namespace temporal.worker
+
+@derive(temporal.Activity)
+priv fn alpha_tag(input: str) -> str {
+    "alpha:${input}"
+}
+
+@derive(temporal.Activity)
+priv fn beta_tag(input: str) -> str {
+    "beta:${input}"
+}
+
+priv layer DispatchRunInterceptor: temporal.ClientInterceptor needs { temporal.ClientInterceptor } {
+    fn on_start_workflow(
+        move input: temporal.StartWorkflowInterceptInput,
+    ) -> temporal.StartWorkflowInterceptInput fails { temporal.ClientError } {
+        temporal.ClientInterceptor.on_start_workflow(move input)?
+    }
+
+    fn on_signal_workflow(
+        move input: temporal.SignalWorkflowInterceptInput,
+    ) -> temporal.SignalWorkflowInterceptInput fails { temporal.ClientError } {
+        temporal.ClientInterceptor.on_signal_workflow(move input)?
+    }
+
+    fn on_query_workflow(
+        move input: temporal.QueryWorkflowInterceptInput,
+    ) -> temporal.QueryWorkflowInterceptInput fails { temporal.ClientError } {
+        temporal.ClientInterceptor.on_query_workflow(move input)?
+    }
+
+    fn on_start_update(
+        move input: temporal.StartUpdateInterceptInput,
+    ) -> temporal.StartUpdateInterceptInput fails { temporal.ClientError } {
+        temporal.ClientInterceptor.on_start_update(move input)?
+    }
+
+    fn on_cancel_workflow(
+        move input: temporal.CancelWorkflowInterceptInput,
+    ) -> temporal.CancelWorkflowInterceptInput fails { temporal.ClientError } {
+        temporal.ClientInterceptor.on_cancel_workflow(move input)?
+    }
+
+    fn on_terminate_workflow(
+        move input: temporal.TerminateWorkflowInterceptInput,
+    ) -> temporal.TerminateWorkflowInterceptInput fails { temporal.ClientError } {
+        temporal.ClientInterceptor.on_terminate_workflow(move input)?
+    }
+
+    fn on_start_activity(
+        move input: temporal.StartActivityInterceptInput,
+    ) -> temporal.StartActivityInterceptInput fails { temporal.ClientError } {
+        temporal.ClientInterceptor.on_start_activity(move input)?
+    }
+}
+
+test "Worker.run dispatches stacked activities with custom storage and custom interceptor without DispatchHandlers" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let store = temporal.MemoryExternalStore.new()
+    defer temporal.MemoryExternalStore.release(move store)
+
+    let storage_converter = temporal.DataConverter.default().with_external_storage(
+        temporal.ExternalStorageConfig.default().with_payload_size_threshold(16),
+    )
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        alpha_tag.Dispatch,
+        beta_tag.Dispatch,
+        temporal.nexus.Dispatch.Empty,
+        std.tasks.PoolTasks,
+    } {
+        provide {
+            temporal.ExternalStorageDriver.MemoryShared(store.share_state()),
+            DispatchRunInterceptor,
+        } {
+            let alpha_arg = storage_converter.to_payload_with_storage(
+                .Unspecified,
+                "payload-exceeding-threshold-a",
+            )?
+            let beta_arg = storage_converter.to_payload_with_storage(
+                .Unspecified,
+                "payload-exceeding-threshold-b",
+            )?
+
+            let client = temporal.Client.connect(
+                temporal.ClientConfig.default().with_data_converter(storage_converter),
+            )?
+            defer {
+                let _ = try { temporal.Client.close(move client)? }
+            }
+
+            let worker = Worker.new(
+                client,
+                temporal.WorkerConfig {
+                    task_queue: "dispatch-run-tq",
+                    storage_drivers: ["memory"],
+                    enable_workflows: false,
+                    enable_remote_activities: true,
+                    enable_local_activities: false,
+                    enable_nexus: false,
+                },
+            )?
+            let wid = worker.core_worker_id()
+            let shut = worker.shutdown_handle()
+
+            let enq_res: Result<(), temporal.CoreError> = try {
+                control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                    task_token: [1u8],
+                    activity_id: "act-a",
+                    activity_type: alpha_tag_activity.name,
+                    input: [move alpha_arg],
+                    attempt: 1,
+                }))?
+                control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                    task_token: [2u8],
+                    activity_id: "act-b",
+                    activity_type: beta_tag_activity.name,
+                    input: [move beta_arg],
+                    attempt: 1,
+                }))?
+            }
+            match move enq_res {
+                .Ok(()) => {},
+                .Err(err) => {
+                    ShutdownHandle.release(move shut)
+                    let _ = try { Worker.close(move worker)? }
+                    fail move err
+                },
+            }
+
+            let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+            match handoff.send((control.share(), move shut)) {
+                .Ok(()) => {},
+                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                    let (c, s) = move item
+                    temporal.MemoryCoreControl.release(move c)
+                    ShutdownHandle.release(move s)
+                },
+            }
+            defer {
+                std.sync.Channel.close_drain(move handoff) { move item =>
+                    let (c, s) = move item
+                    temporal.MemoryCoreControl.release(move c)
+                    ShutdownHandle.release(move s)
+                }
+            }
+
+            let (run_res, completions) = scope {
+                let driver = fork {
+                    let comps: Vec<Vec<u8>> = []
+                    if try { handoff.recv()? } is .Ok((c, sh)) {
+                        defer temporal.MemoryCoreControl.release(move c)
+                        defer ShutdownHandle.release(move sh)
+                        wait_until_completions(c, wid, 2, false)
+                        comps = c.activity_completions(wid)
+                        sh.shutdown()
+                    }
+                    move comps
+                }
+                let r = try { worker.run()? }
+                let captured = driver.join_ok()
+                (move r, move captured)
+            }
+            match move run_res {
+                .Ok(()) => {},
+                .Err(err) => fail move err,
+            }
+
+            assert completions.len() == 2
+            assert store.store_calls() >= 4
+            assert store.retrieve_calls() >= 2
+
+            let seen_alpha = false
+            let seen_beta = false
+            for raw in completions {
+                let comp = temporal.proto.decode_activity_task_completion(raw.view_of())?
+                match comp.result {
+                    .Completed { result: payload } => {
+                        let text = storage_converter.from_payload_with_storage<str>(
+                            .Unspecified,
+                            payload,
+                        )?
+                        if text == "alpha:payload-exceeding-threshold-a" {
+                            seen_alpha = true
+                        } else if text == "beta:payload-exceeding-threshold-b" {
+                            seen_beta = true
+                        }
+                    },
+                    _ => assert false,
+                }
+            }
+            assert seen_alpha
+            assert seen_beta
+        }
+    }
+}

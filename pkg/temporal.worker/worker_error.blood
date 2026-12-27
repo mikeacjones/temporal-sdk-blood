@@ -1,0 +1,253 @@
+/// Worker effect bundle, typed error taxonomy, and shareable [[ShutdownHandle]]
+/// for `temporal.worker.Worker` (`caps: [.Scheduler]`, zero FFI).
+namespace temporal.worker
+
+/// Compatibility alias for the canonical Temporal worker effects.
+pub bundle WorkerEffects = { temporal.WorkerEffects }
+
+/// Per-run workflow carrier handler enabling true multi-run ADR-0003 parked sticky
+/// caching across concurrent `PoolTasks` carrier threads.
+///
+/// Because `temporal.WorkflowRegistry` stores non-`Shareable` function pointers in
+/// Blood `0.0.28`, stateless [[WorkflowHandler]] layers (analogous to [[ActivityHandler]]
+/// and [[NexusHandler]]) allow [[Worker]] to keep up to `max_cached_workflows`
+/// (auto-clamped below `carrier_limit()`) parked workflow carriers live concurrently.
+pub service WorkflowHandler {
+    fn has_workflow(workflow_type: str) -> bool
+    fn versioning_behavior(workflow_type: str) -> temporal.VersioningBehavior
+    fn serve(workflow_type: str, move session: temporal.workflow.CarrierSession)
+}
+
+/// Empty [[WorkflowHandler]] reporting no registered workflows.
+pub layer WorkflowHandler.Empty: WorkflowHandler {
+    fn has_workflow(_workflow_type: str) -> bool {
+        false
+    }
+
+    fn versioning_behavior(_workflow_type: str) -> temporal.VersioningBehavior {
+        .Unspecified
+    }
+
+    fn serve(_workflow_type: str, move session: temporal.workflow.CarrierSession) {
+        temporal.workflow.CarrierSession.release(move session)
+    }
+}
+
+/// Per-attempt activity execution handler allowing context-aware activity layers
+/// (`needs { temporal.activity.Activity, ... }`) to bind `Activity.Live(move session)`
+/// lexically inside each concurrent activity task.
+pub service ActivityHandler {
+    fn execute(
+        move session: temporal.activity.Session,
+        activity_type: str,
+        input: Vec<temporal.PayloadValue>,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError }
+}
+
+/// Default [[ActivityHandler]] bridging any plain [[temporal.ActivityDispatch]] stack
+/// (for activities that do not require `temporal.activity.Activity`).
+pub layer ActivityHandler.FromDispatch: ActivityHandler needs { temporal.ActivityDispatch } {
+    fn execute(
+        move session: temporal.activity.Session,
+        activity_type: str,
+        input: Vec<temporal.PayloadValue>,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        defer temporal.activity.release_session(move session)
+        temporal.ActivityDispatch.dispatch(activity_type, input)?
+    }
+}
+
+/// Per-task Nexus execution handler allowing context-aware Nexus service layers
+/// (`needs { temporal.nexus.Context, ... }`) to bind `LiveNexusContext` lexically
+/// inside each Nexus task polled by a [[Worker]].
+pub service NexusHandler {
+    fn handle_start(
+        client: temporal.Client,
+        default_task_queue: str,
+        context: temporal.nexus.OperationContext,
+        canceled: Shared<std.sync.Atomic<bool>>,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+
+    fn handle_cancel(
+        client: temporal.Client,
+        context: temporal.nexus.OperationContext,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+/// Empty [[NexusHandler]] rejecting all Nexus tasks with `NOT_IMPLEMENTED`.
+pub layer NexusHandler.Empty: NexusHandler {
+    fn handle_start(
+        _client: temporal.Client,
+        _default_task_queue: str,
+        context: temporal.nexus.OperationContext,
+        _canceled: Shared<std.sync.Atomic<bool>>,
+        _input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        fail temporal.nexus.HandlerError.not_implemented(
+            "no NexusHandler configured for ${context.service}/${context.operation}",
+        )
+    }
+
+    fn handle_cancel(
+        _client: temporal.Client,
+        context: temporal.nexus.OperationContext,
+        _operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        fail temporal.nexus.HandlerError.not_implemented(
+            "no NexusHandler configured for cancel ${context.service}/${context.operation}",
+        )
+    }
+}
+
+/// Default [[NexusHandler]] bridging any [[temporal.nexus.Dispatch]] stack
+/// (such as derived `Payments.NexusDispatch`) and validating cancel dispatch before
+/// issuing `RequestCancelWorkflowExecution` via [[dispatch_and_cancel_nexus_operation]].
+pub layer NexusHandler.FromDispatch: NexusHandler
+    needs { temporal.Core, temporal.ClientInterceptor, temporal.nexus.Dispatch }
+{
+    fn handle_start(
+        _client: temporal.Client,
+        _default_task_queue: str,
+        context: temporal.nexus.OperationContext,
+        _canceled: Shared<std.sync.Atomic<bool>>,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
+    }
+
+    fn handle_cancel(
+        client: temporal.Client,
+        context: temporal.nexus.OperationContext,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        dispatch_and_cancel_nexus_operation(client, context, operation_token)?
+    }
+}
+
+/// Typed errors raised when constructing, configuring, running, or shutting down a [[Worker]].
+@derive(Eq, Show)
+pub enum Error {
+    InvalidConfig { detail: str },
+    Core { error: temporal.CoreError },
+    Client { error: temporal.ClientError },
+    Protocol { detail: str },
+    WorkflowDeadlock { run_id: str, timeout_ms: u64 },
+    Shutdown { detail: str },
+}
+
+@derive(Copy)
+priv struct ShutdownState {
+    pub requested: bool = false
+}
+
+/// Shareable handle used to request graceful shutdown of a running [[Worker]] from
+/// another task, test harness, or signal handler.
+pub linear struct ShutdownHandle {
+    priv state: Shared<Mutex<ShutdownState>>
+    priv notify_tx: std.sync.Sink<()>
+}
+
+/// Internal receiver side paired with [[ShutdownHandle]] inside [[Worker.run]].
+priv linear struct ShutdownSignal {
+    priv state: Shared<Mutex<ShutdownState>>
+    priv notify_rx: std.sync.Channel<()>
+}
+
+/// Construct a paired `(ShutdownHandle, ShutdownSignal)`.
+priv fn new_shutdown_pair() -> (ShutdownHandle, ShutdownSignal) {
+    let state = Shared.new_mutex(ShutdownState {})
+    let handle_state = state.share()
+    let notify_rx = std.sync.Channel.new<()>(1)
+    let notify_tx = notify_rx.sink()
+    (
+        ShutdownHandle {
+            state: move handle_state,
+            notify_tx: move notify_tx,
+        },
+        ShutdownSignal {
+            state: move state,
+            notify_rx: move notify_rx,
+        },
+    )
+}
+
+/// Request graceful shutdown of the associated [[Worker]] (idempotent).
+pub fn ShutdownHandle.shutdown(handle: ShutdownHandle) {
+    Shared.with_mutex(handle.state) { mut st =>
+        st.requested = true
+    }
+    std.sync.Sink.close(handle.notify_tx)
+}
+
+/// Return whether graceful shutdown has already been requested on `handle`.
+pub fn ShutdownHandle.is_shutdown(handle: ShutdownHandle) -> bool {
+    Shared.with_mutex(handle.state) { mut st => st.requested }
+}
+
+/// Clone/share `handle` so another concurrent task can observe or trigger shutdown.
+pub fn ShutdownHandle.share(handle: ShutdownHandle) -> ShutdownHandle {
+    ShutdownHandle {
+        state: handle.state.share(),
+        notify_tx: std.sync.Sink.share(handle.notify_tx),
+    }
+}
+
+/// Release a [[ShutdownHandle]] cleanly.
+pub fn ShutdownHandle.release(move handle: ShutdownHandle) {
+    let ShutdownHandle { state, notify_tx } = move handle
+    Shared.release_mutex(move state)
+    std.sync.Sink.release(move notify_tx)
+}
+
+priv fn wait_shutdown_signal(signal: ShutdownSignal) {
+    let already = Shared.with_mutex(signal.state) { mut st => st.requested }
+    if !already {
+        match try { signal.notify_rx.recv()? } {
+            .Ok(()) | .Err(_) => {},
+        }
+    }
+}
+
+priv fn release_shutdown_signal(move signal: ShutdownSignal) {
+    let ShutdownSignal { state, notify_rx } = move signal
+    Shared.release_mutex(move state)
+    std.sync.Channel.release(move notify_rx)
+}
+
+priv fn map_core_error(move err: temporal.CoreError) -> Error {
+    match move err {
+        .InvalidConfig { detail } => .InvalidConfig { detail: move detail },
+        other => .Core { error: move other },
+    }
+}
+
+priv fn release_shared_worker(move worker: temporal.WorkerHandle) needs { temporal.Core } {
+    match try { temporal.Core.finalize_worker_shutdown(move worker)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+priv fn release_shared_client(move client: temporal.ClientHandle) needs { temporal.Core } {
+    match try { temporal.Core.close_client(move client)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+priv fn close_client_best_effort(move client: temporal.Client) needs { temporal.Core } {
+    match try { temporal.Client.close(move client)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+priv fn initiate_shutdown_best_effort(worker: temporal.WorkerHandle) needs { temporal.Core } {
+    match try { temporal.Core.initiate_worker_shutdown(worker)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}

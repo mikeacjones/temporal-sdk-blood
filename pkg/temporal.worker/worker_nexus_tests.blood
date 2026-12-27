@@ -1,0 +1,862 @@
+/// Hermetic tests for `temporal.worker.Worker` Nexus poller over `Core.Memory`.
+namespace temporal.worker
+
+priv fn wait_until_nexus_completions(
+    control: view temporal.MemoryCoreControl,
+    worker_id: u64,
+    expected: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let tries: u64 = 0
+    while tries < 1_000 {
+        if control.nexus_completions(worker_id).len() >= expected {
+            return true
+        }
+        match try { std.tasks.sleep(temporal.duration_from_ms(5))? } {
+            .Ok(()) => {},
+            .Err(_) => return control.nexus_completions(worker_id).len() >= expected,
+        }
+        tries += 1
+    }
+    control.nexus_completions(worker_id).len() >= expected
+}
+
+@derive(Eq, Show, temporal.Data)
+priv struct NexusChargeReq {
+    pub order_id: str
+    pub amount: i64
+}
+
+@derive(Eq, Show, temporal.Data)
+priv struct NexusChargeResp {
+    pub receipt_id: str
+}
+
+@derive(temporal.NexusService)
+priv service WorkerPayments {
+    fn authorize(req: NexusChargeReq) -> NexusChargeResp
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn settle(req: NexusChargeReq) -> temporal.nexus.OperationOutcome<NexusChargeResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer WorkerPaymentsLive: WorkerPayments needs { temporal.nexus.Context } {
+    fn authorize(req: NexusChargeReq) -> NexusChargeResp
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        if req.amount <= 0 {
+            fail temporal.nexus.HandlerError.bad_request("amount must be positive")
+        }
+        NexusChargeResp { receipt_id: "sync-${req.order_id}-${req.amount}" }
+    }
+
+    fn settle(req: NexusChargeReq) -> temporal.nexus.OperationOutcome<NexusChargeResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.start_workflow_run<NexusChargeReq, NexusChargeResp, str>(
+            "SettleWorkflow",
+            req.clone(),
+            temporal.StartWorkflowOptions.new("settle-${req.order_id}", "payments-tq"),
+        )?
+    }
+}
+
+priv layer WorkerTestNexusHandler: NexusHandler
+    needs {
+        temporal.Core,
+        temporal.ClientInterceptor,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    fn handle_start(
+        client: temporal.Client,
+        default_task_queue: str,
+        context: temporal.nexus.OperationContext,
+        canceled: Shared<std.sync.Atomic<bool>>,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        provide {
+            LiveNexusContext(client, default_task_queue, context, canceled),
+            temporal.nexus.Dispatch.Empty,
+            WorkerPaymentsLive,
+            WorkerPayments.NexusDispatch,
+        } {
+            temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
+        }
+    }
+
+    fn handle_cancel(
+        client: temporal.Client,
+        context: temporal.nexus.OperationContext,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move flag)
+        provide {
+            LiveNexusContext(client, "", context, flag),
+            temporal.nexus.Dispatch.Empty,
+            WorkerPaymentsLive,
+            WorkerPayments.NexusDispatch,
+        } {
+            dispatch_and_cancel_nexus_operation(client, context, operation_token)?
+        }
+    }
+}
+
+test "Worker Nexus poller dispatches sync, workflow-run async, CancelOperation, CancelNexusTask, and HandlerError" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        WorkflowHandler.Empty,
+        WorkerTestActivityHandler,
+        WorkerTestNexusHandler,
+    } {
+        let client = temporal.Client.connect()?
+        defer {
+            match try { temporal.Client.close(move client)? } {
+                .Ok(()) | .Err(_) => {},
+            }
+        }
+
+        let dc = temporal.DataConverter.default()
+        let req_sync = dc.to_payload(.Unspecified, NexusChargeReq { order_id: "o1", amount: 500 })?
+        let req_async = dc.to_payload(.Unspecified, NexusChargeReq { order_id: "o2", amount: 900 })?
+        let req_bad = dc.to_payload(.Unspecified, NexusChargeReq { order_id: "o3", amount: 0 })?
+        let expected_settle_token = temporal.nexus.WorkflowOperationToken.new(
+            "default",
+            "settle-o2",
+        ).encode()?
+
+        let worker = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "nexus-tq",
+                enable_workflows: false,
+                enable_remote_activities: false,
+                enable_local_activities: false,
+                enable_nexus: true,
+            },
+        )?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+        defer ShutdownHandle.release(move shut)
+
+        // Script WorkflowService RPC responses for LiveNexusContext start_workflow_run + cancel!
+        control.script_rpc_response(
+            .Workflow,
+            "StartWorkflowExecution",
+            temporal.proto.encode_start_workflow_execution_response(
+                temporal.proto.StartWorkflowExecutionResponse {
+                    run_id: "server-run-settle-1",
+                    started: true,
+                },
+            ),
+        )
+        control.script_rpc_response(.Workflow, "RequestCancelWorkflowExecution", [])
+
+        let cb_headers: Map<str, str> = Map.new()
+        cb_headers.insert("nexus-callback-token", "cb-tok-1")
+
+        let enq_res: Result<(), temporal.CoreError> = try {
+            // 1. Sync StartOperation -> SyncSuccess
+            control.enqueue_nexus_task(wid, temporal.proto.encode_nexus_task(temporal.proto.NexusTask {
+                endpoint: "payments-ep",
+                variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                    task_token: [1u8],
+                    request: .Some(temporal.proto.NexusRequest {
+                        header: Map.new(),
+                        endpoint: "payments-ep",
+                        variant: .Some(.StartOperation(temporal.proto.NexusStartOperationRequest {
+                            service: "WorkerPayments",
+                            operation: "authorize",
+                            request_id: "req-1",
+                            payload: .Some(move req_sync),
+                            callback_header: Map.new(),
+                        })),
+                    }),
+                })),
+            }))?
+
+            // 2. Workflow-run StartOperation -> calls real StartWorkflowExecution + completion_callbacks!
+            control.enqueue_nexus_task(wid, temporal.proto.encode_nexus_task(temporal.proto.NexusTask {
+                endpoint: "payments-ep",
+                variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                    task_token: [2u8],
+                    request: .Some(temporal.proto.NexusRequest {
+                        header: Map.new(),
+                        endpoint: "payments-ep",
+                        variant: .Some(.StartOperation(temporal.proto.NexusStartOperationRequest {
+                            service: "WorkerPayments",
+                            operation: "settle",
+                            request_id: "req-2",
+                            callback: "https://temporal.local/nexus/callback/cb-1",
+                            payload: .Some(move req_async),
+                            callback_header: move cb_headers,
+                        })),
+                    }),
+                })),
+            }))?
+
+            // 3. Invalid input -> HandlerError(BadRequest)
+            control.enqueue_nexus_task(wid, temporal.proto.encode_nexus_task(temporal.proto.NexusTask {
+                endpoint: "payments-ep",
+                variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                    task_token: [3u8],
+                    request: .Some(temporal.proto.NexusRequest {
+                        header: Map.new(),
+                        endpoint: "payments-ep",
+                        variant: .Some(.StartOperation(temporal.proto.NexusStartOperationRequest {
+                            service: "WorkerPayments",
+                            operation: "authorize",
+                            request_id: "req-3",
+                            payload: .Some(move req_bad),
+                            callback_header: Map.new(),
+                        })),
+                    }),
+                })),
+            }))?
+
+            // 4. CancelOperation -> calls real RequestCancelWorkflowExecution + Completed(CancelOperation)
+            control.enqueue_nexus_task(wid, temporal.proto.encode_nexus_task(temporal.proto.NexusTask {
+                endpoint: "payments-ep",
+                variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                    task_token: [4u8],
+                    request: .Some(temporal.proto.NexusRequest {
+                        header: Map.new(),
+                        endpoint: "payments-ep",
+                        variant: .Some(.CancelOperation(temporal.proto.NexusCancelOperationRequest {
+                            service: "WorkerPayments",
+                            operation: "settle",
+                            operation_token: expected_settle_token.clone(),
+                        })),
+                    }),
+                })),
+            }))?
+
+            // 5. CancelNexusTask -> AckCancel
+            control.enqueue_nexus_task(wid, temporal.proto.encode_nexus_task(temporal.proto.NexusTask {
+                endpoint: "payments-ep",
+                variant: .Some(.CancelTask(temporal.proto.CancelNexusTask {
+                    task_token: [5u8],
+                    reason: .TimedOut,
+                })),
+            }))?
+        }
+        match move enq_res {
+            .Ok(()) => {},
+            .Err(err) => {
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+
+        let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+        match handoff.send((control.share(), shut.share())) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            },
+        }
+        defer {
+            std.sync.Channel.close_drain(move handoff) { move item =>
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            }
+        }
+
+        let (run_res, completions, reached): (Result<(), Error>, Vec<Vec<u8>>, bool) = scope {
+            let driver = fork {
+                let snap: Vec<Vec<u8>> = []
+                let ok = false
+                if try { handoff.recv()? } is .Ok((c, sh)) {
+                    defer temporal.MemoryCoreControl.release(move c)
+                    defer ShutdownHandle.release(move sh)
+                    ok = wait_until_nexus_completions(c, wid, 5)
+                    snap = c.nexus_completions(wid)
+                    sh.shutdown()
+                }
+                (move snap, ok)
+            }
+            let r = try { worker.run_with_handlers()? }
+            let (captured, ok) = driver.join_ok()
+            (move r, move captured, ok)
+        }
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+
+        assert reached
+        assert completions.len() == 5
+
+        let c0 = temporal.proto.decode_nexus_task_completion(completions[0].view_of())?
+        assert c0.task_token == [1u8]
+        match c0.status {
+            .Some(.Completed(.StartOperation(.SyncSuccess { payload: .Some(p), .. }))) => {
+                let resp = dc.from_payload<NexusChargeResp>(.Unspecified, p)?
+                assert resp == NexusChargeResp { receipt_id: "sync-o1-500" }
+            },
+            _ => assert false,
+        }
+
+        let c1 = temporal.proto.decode_nexus_task_completion(completions[1].view_of())?
+        assert c1.task_token == [2u8]
+        match c1.status {
+            .Some(.Completed(.StartOperation(.AsyncSuccess { operation_token, .. }))) => {
+                assert operation_token == expected_settle_token
+            },
+            _ => assert false,
+        }
+
+        // Verify StartWorkflowExecution + completion_callbacks AND RequestCancelWorkflowExecution RPCs!
+        let rpcs = control.recorded_rpc_calls()
+        assert rpcs.len() == 2
+        assert rpcs[0].rpc == "StartWorkflowExecution"
+        let start_req = temporal.proto.decode_start_workflow_execution_request(
+            rpcs[0].request_bytes.view_of(),
+        )?
+        assert start_req.workflow_id == "settle-o2"
+        assert start_req.workflow_type == "SettleWorkflow"
+        assert start_req.completion_callbacks.len() == 1
+        assert start_req.completion_callbacks[0].url == "https://temporal.local/nexus/callback/cb-1"
+        assert start_req.completion_callbacks[0].header.lookup("nexus-callback-token") == .Some("cb-tok-1")
+        assert start_req.completion_callbacks[0].header.lookup("nexus-operation-token") == .Some(expected_settle_token)
+
+        assert rpcs[1].rpc == "RequestCancelWorkflowExecution"
+        let cancel_req = temporal.proto.decode_request_cancel_workflow_execution_request(
+            rpcs[1].request_bytes.view_of(),
+        )?
+        assert cancel_req.workflow_execution == .Some(temporal.WorkflowExecution {
+            workflow_id: "settle-o2",
+            run_id: "",
+        })
+
+        let c2 = temporal.proto.decode_nexus_task_completion(completions[2].view_of())?
+        assert c2.task_token == [3u8]
+        match c2.status {
+            .Some(.Error(err)) => {
+                assert err.error_type == .BadRequest
+                assert err.message.contains("positive")
+            },
+            _ => assert false,
+        }
+
+        let c3 = temporal.proto.decode_nexus_task_completion(completions[3].view_of())?
+        assert c3.task_token == [4u8]
+        assert c3.status == .Some(.Completed(.CancelOperation))
+
+        let c4 = temporal.proto.decode_nexus_task_completion(completions[4].view_of())?
+        assert c4.task_token == [5u8]
+        assert c4.status == .Some(.AckCancel)
+    }
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+// ============================================================================
+// Conformance: Canonical Token Start, Headers, Caller Links & Cancel Validation
+// ============================================================================
+
+@derive(temporal.NexusService)
+priv service WorkerStartProbe {
+    fn sync_outcome(req: NexusChargeReq) -> temporal.nexus.OperationOutcome<NexusChargeResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn start_default_queue(req: NexusChargeReq) -> temporal.nexus.OperationOutcome<NexusChargeResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn start_override_queue(req: NexusChargeReq) -> temporal.nexus.OperationOutcome<NexusChargeResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer WorkerStartProbeLive(
+    captured_links: Shared<Mutex<Vec<temporal.nexus.Link>>>,
+): WorkerStartProbe needs { temporal.nexus.Context } {
+    fn sync_outcome(req: NexusChargeReq) -> temporal.nexus.OperationOutcome<NexusChargeResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.complete_sync_operation(NexusChargeResp {
+            receipt_id: "sync-outcome-${req.order_id}",
+        })
+    }
+
+    fn start_default_queue(req: NexusChargeReq) -> temporal.nexus.OperationOutcome<NexusChargeResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let current = temporal.nexus.Context.current()
+        Shared.with_mutex(captured_links) { mut out => out = current.links.clone() }
+        temporal.nexus.start_workflow_operation<NexusChargeReq, NexusChargeResp, str>(
+            "DefaultQueueWorkflow",
+            req.clone(),
+            temporal.StartWorkflowOptions.new("wf-default-${req.order_id}", ""),
+        )?
+    }
+
+    fn start_override_queue(req: NexusChargeReq) -> temporal.nexus.OperationOutcome<NexusChargeResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.start_workflow_run<NexusChargeReq, NexusChargeResp, str>(
+            "OverrideQueueWorkflow",
+            req.clone(),
+            temporal.StartWorkflowOptions.new("wf-override-${req.order_id}", "explicit-tq"),
+        )?
+    }
+}
+
+priv layer WorkerLinkProbeHandler(
+    captured_links: Shared<Mutex<Vec<temporal.nexus.Link>>>,
+): NexusHandler
+    needs {
+        temporal.Core,
+        temporal.ClientInterceptor,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    fn handle_start(
+        client: temporal.Client,
+        default_task_queue: str,
+        context: temporal.nexus.OperationContext,
+        canceled: Shared<std.sync.Atomic<bool>>,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        provide {
+            LiveNexusContext(client, default_task_queue, context, canceled),
+            temporal.nexus.Dispatch.Empty,
+            WorkerStartProbeLive(captured_links),
+            WorkerStartProbe.NexusDispatch,
+        } {
+            temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
+        }
+    }
+
+    fn handle_cancel(
+        client: temporal.Client,
+        context: temporal.nexus.OperationContext,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move flag)
+        provide {
+            LiveNexusContext(client, "", context, flag),
+            temporal.nexus.Dispatch.Empty,
+            WorkerStartProbeLive(captured_links),
+            WorkerStartProbe.NexusDispatch,
+        } {
+            dispatch_and_cancel_nexus_operation(client, context, operation_token)?
+        }
+    }
+}
+
+@tag("conformance")
+test "nexus18_workflow_handler_identity_start_worker_callbacks_headers_and_links" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let captured_links = Shared.new_mutex<Vec<temporal.nexus.Link>>([])
+    defer Shared.release_mutex(move captured_links)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        WorkerLinkProbeHandler(captured_links),
+    } {
+        let client_config = temporal.ClientConfig.from_target("127.0.0.1:7233")
+            .with_namespace("billing-ns")
+        let client = temporal.Client.connect(move client_config)?
+        defer {
+            match try { temporal.Client.close(move client)? } {
+                .Ok(()) | .Err(_) => {},
+            }
+        }
+        let converter = temporal.DataConverter.default()
+        let canceled = Shared.new_atomic(false)
+        defer Shared.release_atomic(move canceled)
+
+        // 1. Sync OperationOutcome starts NO workflow.
+        let sync_context = temporal.nexus.OperationContext {
+            endpoint: "billing-ep",
+            namespace_name: "billing-ns",
+            task_queue: "worker-default-tq",
+            service: "WorkerStartProbe",
+            operation: "sync_outcome",
+            request_id: "req-sync-1",
+            headers: Map.new(),
+            callback_url: "https://temporal.local/cb/sync",
+            callback_headers: Map.new(),
+        }
+        let sync_comp = build_start_completion(
+            client,
+            "worker-default-tq",
+            converter,
+            [1u8],
+            sync_context,
+            canceled,
+            .Some(converter.to_payload(.Unspecified, NexusChargeReq { order_id: "s1", amount: 10 })?),
+        )
+        assert sync_comp.status is .Some(.Completed(.StartOperation(.SyncSuccess { .. })))
+        assert control.recorded_rpc_calls().is_empty()
+
+        // 2. start_workflow_operation uses serving namespace, default queue, canonical token header
+        //    (replacing conflicting casing), preserves other headers & ordered WorkflowEvent + NexusOperation links,
+        //    and keeps unsupported links on Context only.
+        control.script_rpc_response(
+            .Workflow,
+            "StartWorkflowExecution",
+            temporal.proto.encode_start_workflow_execution_response(
+                temporal.proto.StartWorkflowExecutionResponse { run_id: "run-default-1", started: true },
+            ),
+        )
+        let cb_headers: Map<str, str> = Map.new()
+        cb_headers.insert("nexus-callback-token", "cb-keep-1")
+        cb_headers.insert("x-trace", "trace-1")
+        cb_headers.insert("Nexus-Operation-Token", "stale-mixed")
+        cb_headers.insert("NEXUS-OPERATION-TOKEN", "stale-upper")
+
+        let wf_event_link = temporal.nexus.Link {
+            link_type: temporal.proto.COMMON_LINK_TYPE_WORKFLOW_EVENT,
+            url: "temporal:///namespaces/caller-ns/workflows/caller%2F1/12345678-1234-4234-8234-123456789abc/history?eventID=5&eventType=NexusOperationScheduled&referenceType=EventReference",
+        }
+        let unsupported_link = temporal.nexus.Link {
+            link_type: "example.custom.UnsupportedLink",
+            url: "https://example.invalid/custom",
+        }
+        let nexus_op_link = temporal.nexus.Link {
+            link_type: temporal.proto.COMMON_LINK_TYPE_NEXUS_OPERATION,
+            url: "temporal:///namespaces/caller-ns/nexus-operations/op-99",
+        }
+
+        // The client serves billing-ns even when the incoming context says default.
+        let default_context = temporal.nexus.OperationContext {
+            endpoint: "billing-ep",
+            namespace_name: "default",
+            task_queue: "worker-default-tq",
+            service: "WorkerStartProbe",
+            operation: "start_default_queue",
+            request_id: "req-default-1",
+            headers: Map.new(),
+            callback_url: "https://temporal.local/cb/default",
+            callback_headers: move cb_headers,
+            links: [wf_event_link.clone(), unsupported_link.clone(), nexus_op_link.clone()],
+        }
+        let default_comp = build_start_completion(
+            client,
+            "worker-default-tq",
+            converter,
+            [2u8],
+            default_context,
+            canceled,
+            .Some(converter.to_payload(.Unspecified, NexusChargeReq { order_id: "d1", amount: 25 })?),
+        )
+        let returned_token = match move default_comp.status {
+            .Some(.Completed(.StartOperation(.AsyncSuccess { operation_token, .. }))) => move operation_token,
+            _ => {
+                assert false
+                ""
+            },
+        }
+        assert temporal.nexus.WorkflowOperationToken.decode(returned_token)?
+            == temporal.nexus.WorkflowOperationToken.new("billing-ns", "wf-default-d1")
+
+        // Unsupported link remained visible on Context only.
+        let seen_on_context = Shared.with_mutex(captured_links) { mut ls => ls.clone() }
+        assert seen_on_context == [wf_event_link.clone(), unsupported_link.clone(), nexus_op_link.clone()]
+
+        let rpcs_after_default = control.recorded_rpc_calls()
+        assert rpcs_after_default.len() == 1
+        let start_default = temporal.proto.decode_start_workflow_execution_request(
+            rpcs_after_default[0].request_bytes.view_of(),
+        )?
+        assert start_default.namespace_name == "billing-ns"
+        assert start_default.workflow_id == "wf-default-d1"
+        assert start_default.request_id == "req-default-1"
+        assert start_default.task_queue == .Some(temporal.TaskQueue { name: "worker-default-tq", kind: .Normal })
+        assert start_default.completion_callbacks.len() == 1
+        let cb0 = start_default.completion_callbacks[0]
+        assert cb0.url == "https://temporal.local/cb/default"
+        assert cb0.header.lookup("nexus-callback-token") == .Some("cb-keep-1")
+        assert cb0.header.lookup("x-trace") == .Some("trace-1")
+        assert cb0.header.lookup("nexus-operation-token") == .Some(returned_token.clone())
+        assert cb0.header.len() == 3
+        assert cb0.to_completion_callback().links == [wf_event_link.clone(), nexus_op_link.clone()]
+
+        // 3. start_workflow_run uses serving namespace and explicit task queue override.
+        control.script_rpc_response(
+            .Workflow,
+            "StartWorkflowExecution",
+            temporal.proto.encode_start_workflow_execution_response(
+                temporal.proto.StartWorkflowExecutionResponse { run_id: "run-override-1", started: true },
+            ),
+        )
+        let override_context = temporal.nexus.OperationContext {
+            endpoint: "billing-ep",
+            namespace_name: "billing-ns",
+            task_queue: "worker-default-tq",
+            service: "WorkerStartProbe",
+            operation: "start_override_queue",
+            request_id: "req-override-1",
+            headers: Map.new(),
+            callback_url: "https://temporal.local/cb/override",
+            callback_headers: Map.new(),
+        }
+        let override_comp = build_start_completion(
+            client,
+            "worker-default-tq",
+            converter,
+            [3u8],
+            override_context,
+            canceled,
+            .Some(converter.to_payload(.Unspecified, NexusChargeReq { order_id: "o1", amount: 50 })?),
+        )
+        let expected_override_token = temporal.nexus.WorkflowOperationToken.new(
+            "billing-ns",
+            "wf-override-o1",
+        ).encode()?
+        match override_comp.status {
+            .Some(.Completed(.StartOperation(.AsyncSuccess { operation_token, .. }))) => {
+                assert operation_token == expected_override_token
+            },
+            _ => assert false,
+        }
+        let rpcs_after_override = control.recorded_rpc_calls()
+        assert rpcs_after_override.len() == 2
+        let start_override = temporal.proto.decode_start_workflow_execution_request(
+            rpcs_after_override[1].request_bytes.view_of(),
+        )?
+        assert start_override.namespace_name == "billing-ns"
+        assert start_override.task_queue == .Some(temporal.TaskQueue { name: "explicit-tq", kind: .Normal })
+        assert start_override.completion_callbacks[0].header.lookup("nexus-operation-token")
+            == .Some(expected_override_token)
+
+        // 4. Malformed supported caller link is rejected with BadRequest BEFORE any RPC.
+        let bad_link_context = temporal.nexus.OperationContext {
+            endpoint: "billing-ep",
+            namespace_name: "billing-ns",
+            task_queue: "worker-default-tq",
+            service: "WorkerStartProbe",
+            operation: "start_default_queue",
+            request_id: "req-bad-link",
+            headers: Map.new(),
+            callback_url: "https://temporal.local/cb/bad",
+            callback_headers: Map.new(),
+            links: [temporal.nexus.Link {
+                link_type: temporal.proto.COMMON_LINK_TYPE_WORKFLOW_EVENT,
+                url: "temporal:///namespaces/only-two",
+            }],
+        }
+        let bad_comp = build_start_completion(
+            client,
+            "worker-default-tq",
+            converter,
+            [4u8],
+            bad_link_context,
+            canceled,
+            .Some(converter.to_payload(.Unspecified, NexusChargeReq { order_id: "bad", amount: 1 })?),
+        )
+        assert bad_comp.status is .Some(.Error(temporal.nexus.HandlerError { error_type: .BadRequest, .. }))
+        assert control.recorded_rpc_calls().len() == 2
+
+        // Cancellation must still validate the original incoming namespace independently.
+        let rejected = build_cancel_completion(client, converter, [5u8], default_context, returned_token)
+        assert rejected.status is .Some(.Error(temporal.nexus.HandlerError { error_type: .BadRequest, .. }))
+        assert control.recorded_rpc_calls().len() == 2
+
+        let cancel_context = temporal.nexus.OperationContext {
+            endpoint: "billing-ep",
+            namespace_name: "billing-ns",
+            service: "WorkerStartProbe",
+            operation: "start_default_queue",
+            headers: Map.new(),
+            callback_headers: Map.new(),
+        }
+        control.script_rpc_response(.Workflow, "RequestCancelWorkflowExecution", [])
+        let canceled_operation = build_cancel_completion(client, converter, [6u8], cancel_context, returned_token)
+        assert canceled_operation.status == .Some(.Completed(.CancelOperation))
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 3
+        assert_billing_cancel(calls[2], "wf-default-d1")?
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
+
+priv fn assert_billing_cancel(call: temporal.RecordedRpcCall, workflow_id: str) fails { temporal.PayloadError } {
+    assert call.service == .Workflow
+    assert call.rpc == "RequestCancelWorkflowExecution"
+    let request = temporal.proto.decode_request_cancel_workflow_execution_request(call.request_bytes.view_of())?
+    assert request.namespace_name == "billing-ns"
+    assert request.workflow_execution == .Some(temporal.WorkflowExecution {
+        workflow_id: workflow_id.clone(),
+        run_id: "",
+    })
+}
+
+@derive(temporal.NexusService)
+priv service WorkerAudit {
+    fn record(req: NexusChargeReq) -> temporal.nexus.OperationOutcome<NexusChargeResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer WorkerAuditLive: WorkerAudit needs { temporal.nexus.Context } {
+    fn record(req: NexusChargeReq) -> temporal.nexus.OperationOutcome<NexusChargeResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.start_workflow_operation<NexusChargeReq, NexusChargeResp, str>(
+            "AuditWorkflow",
+            req.clone(),
+            temporal.StartWorkflowOptions.new("audit-${req.order_id}", ""),
+        )?
+    }
+}
+
+priv layer FailingCancelDispatch: temporal.nexus.Dispatch needs { temporal.nexus.Dispatch } {
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        temporal.nexus.Dispatch.dispatch_start(service_name, operation_name, input)?
+    }
+
+    fn dispatch_cancel(
+        _service_name: str,
+        _operation_name: str,
+        _operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        fail temporal.nexus.HandlerError.unavailable("cancel dispatch blocked")
+    }
+}
+
+priv fn assert_cancel_rejected(
+    control: temporal.MemoryCoreControl,
+    completion: temporal.proto.NexusTaskCompletion,
+    expected_error: temporal.nexus.HandlerErrorType,
+) {
+    assert control.recorded_rpc_calls().is_empty()
+    match completion.status {
+        .Some(.Error(err)) => assert err.error_type == expected_error,
+        _ => assert false,
+    }
+}
+
+@tag("conformance")
+test "nexus18_workflow_handler_identity_cancel_dispatch_validation_and_rpc" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+    } {
+        let client_config = temporal.ClientConfig.from_target("127.0.0.1:7233")
+            .with_namespace("billing-ns")
+        let client = temporal.Client.connect(move client_config)?
+        defer {
+            match try { temporal.Client.close(move client)? } {
+                .Ok(()) | .Err(_) => {},
+            }
+        }
+        let converter = temporal.DataConverter.default()
+        let valid_token = temporal.nexus.WorkflowOperationToken.new("billing-ns", "settle-ord-9").encode()?
+        let wrong_ns_token = temporal.nexus.WorkflowOperationToken.new("other-ns", "settle-ord-9").encode()?
+
+        provide {
+            temporal.ClientInterceptor.Identity,
+            temporal.nexus.Context.Empty,
+            temporal.nexus.Dispatch.Empty,
+            WorkerPaymentsLive,
+            WorkerPayments.NexusDispatch,
+            WorkerAuditLive,
+            WorkerAudit.NexusDispatch,
+            NexusHandler.FromDispatch,
+        } {
+            let ambiguous_token = std.enc.base64_str(std.bytes.of_str(
+                r#"{"t":1,"ns":"billing-ns","wid":"settle-ord-9","wid":"settle-ord-10"}"#,
+            ).view_of(), .UrlNoPad)
+            let reject_cases: Vec<(str, str, str, str, temporal.nexus.HandlerErrorType)> = [
+                ("WorkerPayments", "settle", "billing-ns", ambiguous_token, .BadRequest),
+                ("UnknownService", "settle", "billing-ns", valid_token.clone(), .NotFound),
+                ("WorkerPayments", "unknown_op", "billing-ns", valid_token.clone(), .NotFound),
+                ("WorkerPayments", "authorize", "billing-ns", valid_token.clone(), .BadRequest),
+                ("WorkerPayments", "settle", "billing-ns", "wf:settle-ord-9/run-1", .BadRequest),
+                ("WorkerPayments", "settle", "billing-ns", "not-valid-token", .BadRequest),
+                ("WorkerPayments", "settle", "billing-ns", wrong_ns_token.clone(), .BadRequest),
+                ("WorkerPayments", "settle", "other-ns", wrong_ns_token.clone(), .BadRequest),
+                ("WorkerPayments", "settle", "context-mismatch-ns", valid_token.clone(), .BadRequest),
+            ]
+            for item in reject_cases {
+                let (svc, op, context_namespace, tok, expected_error) = item
+                let context = temporal.nexus.OperationContext {
+                    endpoint: "billing-ep",
+                    namespace_name: context_namespace.clone(),
+                    task_queue: "billing-tq",
+                    service: svc.clone(),
+                    operation: op.clone(),
+                    headers: Map.new(),
+                    callback_headers: Map.new(),
+                }
+                let comp = build_cancel_completion(client, converter, [1u8], context, tok)
+                assert_cancel_rejected(control, comp, expected_error)
+            }
+
+            let payments_context = temporal.nexus.OperationContext {
+                endpoint: "billing-ep",
+                namespace_name: "billing-ns",
+                task_queue: "billing-tq",
+                service: "WorkerPayments",
+                operation: "settle",
+                headers: Map.new(),
+                callback_headers: Map.new(),
+            }
+            // Even a valid token cannot bypass a dispatch rejection.
+            provide { FailingCancelDispatch, NexusHandler.FromDispatch } {
+                let rejected = build_cancel_completion(client, converter, [1u8], payments_context, valid_token)
+                assert_cancel_rejected(control, rejected, .Unavailable)
+            }
+
+            // Both stacked routes issue exactly one cancellation with an empty run ID.
+            control.script_rpc_response(.Workflow, "RequestCancelWorkflowExecution", [])
+            let payments_completion = build_cancel_completion(client, converter, [2u8], payments_context, valid_token)
+            assert payments_completion.status == .Some(.Completed(.CancelOperation))
+
+            let audit_token = temporal.nexus.WorkflowOperationToken.new("billing-ns", "audit-ord-7").encode()?
+            control.script_rpc_response(.Workflow, "RequestCancelWorkflowExecution", [])
+            let audit_context = temporal.nexus.OperationContext {
+                endpoint: "billing-ep",
+                namespace_name: "billing-ns",
+                task_queue: "billing-tq",
+                service: "WorkerAudit",
+                operation: "record",
+                headers: Map.new(),
+                callback_headers: Map.new(),
+            }
+            let audit_completion = build_cancel_completion(client, converter, [3u8], audit_context, audit_token)
+            assert audit_completion.status == .Some(.Completed(.CancelOperation))
+
+            let rpcs = control.recorded_rpc_calls()
+            assert rpcs.len() == 2
+            assert_billing_cancel(rpcs[0], "settle-ord-9")?
+            assert_billing_cancel(rpcs[1], "audit-ord-7")?
+        }
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}

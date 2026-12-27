@@ -1,0 +1,639 @@
+/// Live and in-memory Temporal [[Worker]] lifecycle (`caps: [.Scheduler]`, zero FFI).
+///
+/// Orchestrates `temporal.Core` polling, parked sticky workflow carriers, concurrent
+/// activity execution with live heartbeats & cancellation, deadlock detection, and
+/// `sdk-core`'s exact graceful shutdown protocol.
+namespace temporal.worker
+
+/// Linear Temporal Worker handle owning a `temporal.WorkerHandle` and workflow registry.
+///
+/// Must be consumed via either [[Worker.run]] or [[Worker.close]].
+pub linear struct Worker {
+    priv core_worker: temporal.WorkerHandle
+    priv client_slot: std.sync.Channel<temporal.Client>
+    priv config: temporal.WorkerConfig
+    priv data_converter: temporal.DataConverter
+    priv workflows: temporal.WorkflowRegistry
+    priv shutdown_handle: ShutdownHandle
+    priv shutdown_signal: ShutdownSignal
+    priv use_workflow_handler: bool
+}
+
+priv fn create_worker_inner(
+    client: temporal.Client,
+    config: temporal.WorkerConfig,
+    workflows: temporal.WorkflowRegistry,
+    plugins: Vec<temporal.WorkerPlugin>,
+    allow_handler_workflows: bool,
+) -> Worker
+    needs { temporal.Core, std.Log, std.tasks.Tasks }
+    fails { Error }
+{
+    let resolved = match try { temporal.apply_worker_plugins(config.clone(), plugins)? } {
+        .Ok(updated) => move updated,
+        .Err(err) => fail map_core_error(move err),
+    }
+    if resolved.namespace_name.is_empty() {
+        resolved.namespace_name = client.namespace_name()
+    }
+    let has_workflows = allow_handler_workflows
+        || !workflows.workflow_types().is_empty()
+        || workflows.has_dynamic()
+    if !has_workflows {
+        resolved.enable_workflows = false
+    }
+
+    let limit = std.tasks.Tasks.carrier_limit()
+    let clamped = temporal.workflow.clamp_max_cached_workflows(
+        resolved.max_cached_workflows,
+        limit,
+    )
+    if resolved.max_cached_workflows > 0 && clamped < resolved.max_cached_workflows {
+        std.Log.warn(
+            "WorkerConfig.max_cached_workflows (${resolved.max_cached_workflows}) clamped to ${clamped} for carrier_limit=${limit}",
+        )
+    }
+    resolved.max_cached_workflows = clamped
+
+    match try { temporal.WorkerConfig.validate(resolved)? } {
+        .Ok(()) => {},
+        .Err(err) => fail map_core_error(move err),
+    }
+
+    let client_handle = match try { client.share_core_handle()? } {
+        .Ok(h) => move h,
+        .Err(err) => fail Error.Client { error: move err },
+    }
+    let create_res = try { temporal.Core.create_worker(client_handle, resolved)? }
+    release_shared_client(move client_handle)
+
+    let core_worker = match move create_res {
+        .Ok(w) => move w,
+        .Err(err) => fail map_core_error(move err),
+    }
+
+    match try { temporal.Core.validate_worker(core_worker)? } {
+        .Ok(()) => {},
+        .Err(err) => {
+            release_shared_worker(move core_worker)
+            fail map_core_error(move err)
+        },
+    }
+
+    let worker_client = match try { client.for_namespace(resolved.namespace_name)? } {
+        .Ok(c) => move c,
+        .Err(err) => {
+            release_shared_worker(move core_worker)
+            fail Error.Client { error: move err }
+        },
+    }
+    let client_slot = std.sync.Channel.new<temporal.Client>(1)
+    match client_slot.send(move worker_client) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => close_client_best_effort(move item),
+    }
+
+    let (shutdown_handle, shutdown_signal) = new_shutdown_pair()
+    Worker {
+        core_worker: move core_worker,
+        client_slot: move client_slot,
+        config: move resolved,
+        data_converter: client.data_converter(),
+        workflows: workflows.clone(),
+        shutdown_handle: move shutdown_handle,
+        shutdown_signal: move shutdown_signal,
+        use_workflow_handler: allow_handler_workflows,
+    }
+}
+
+/// Construct and validate a new [[Worker]] attached to `client`.
+///
+/// Multiple [[Worker]]s may share one `client` connection via `client.share_core_handle()`.
+/// Applies optional `plugins` deterministically in registration order (auto-recording
+/// each plugin's [[temporal.PluginInfo]] into `WorkerConfig.plugins`), automatically
+/// clamps `max_cached_workflows` below `std.tasks.Tasks.carrier_limit()`, and derives
+/// `enable_workflows` from `workflows` unless explicitly disabled.
+pub fn Worker.new(
+    client: temporal.Client,
+    config: temporal.WorkerConfig,
+    workflows: temporal.WorkflowRegistry = temporal.WorkflowRegistry.new(),
+    plugins: Vec<temporal.WorkerPlugin> = [],
+) -> Worker
+    needs { temporal.Core, std.Log, std.tasks.Tasks }
+    fails { Error }
+{
+    create_worker_inner(client, config, workflows, plugins, false)?
+}
+
+/// Construct and validate a new [[Worker]] whose workflows are dispatched via a
+/// `Shareable` [[WorkflowHandler]] layer (enabling true multi-run ADR-0003 parked
+/// sticky caching across concurrent `PoolTasks` carrier threads).
+pub fn Worker.new_with_workflow_handler(
+    client: temporal.Client,
+    config: temporal.WorkerConfig,
+    plugins: Vec<temporal.WorkerPlugin> = [],
+) -> Worker
+    needs { temporal.Core, std.Log, std.tasks.Tasks }
+    fails { Error }
+{
+    create_worker_inner(client, config, temporal.WorkflowRegistry.new(), plugins, true)?
+}
+
+/// Return a shareable [[ShutdownHandle]] that triggers graceful shutdown of `worker`.
+pub fn Worker.shutdown_handle(worker: Worker) -> ShutdownHandle {
+    worker.shutdown_handle.share()
+}
+
+/// Borrow the resolved [[temporal.WorkerConfig]] (after carrier-limit clamping).
+pub fn Worker.config(worker: Worker) -> temporal.WorkerConfig {
+    worker.config.clone()
+}
+
+/// Return the underlying `temporal.WorkerHandle` numeric ID (useful for `Core.Memory` inspection).
+pub fn Worker.core_worker_id(worker: Worker) -> u64 {
+    worker.core_worker.id()
+}
+
+/// Swap the underlying Temporal client used by `worker` (e.g. for credential rotation).
+pub fn Worker.replace_client(
+    worker: Worker,
+    new_client: temporal.Client,
+) needs { temporal.Core } fails { Error } {
+    let client_handle = match try { new_client.share_core_handle()? } {
+        .Ok(h) => move h,
+        .Err(err) => fail Error.Client { error: move err },
+    }
+    let replace_res = try { temporal.Core.replace_client(worker.core_worker, client_handle)? }
+    release_shared_client(move client_handle)
+    match move replace_res {
+        .Ok(()) => {},
+        .Err(err) => fail map_core_error(move err),
+    }
+    let swapped = match try { new_client.for_namespace(worker.config.namespace_name)? } {
+        .Ok(c) => move c,
+        .Err(err) => fail Error.Client { error: move err },
+    }
+    if try { worker.client_slot.try_recv()? } is .Ok(old_client) {
+        close_client_best_effort(move old_client)
+    }
+    match worker.client_slot.send(move swapped) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => close_client_best_effort(move item),
+    }
+}
+
+/// Cleanly shut down and finalize an unstarted [[Worker]] (consuming the linear handle).
+pub fn Worker.close(move worker: Worker) needs { temporal.Core } fails { Error } {
+    let Worker {
+        core_worker,
+        client_slot,
+        shutdown_handle,
+        shutdown_signal,
+        ..
+    } = move worker
+    std.sync.Channel.close_drain(move client_slot) { move c =>
+        close_client_best_effort(move c)
+    }
+    shutdown_handle.shutdown()
+    ShutdownHandle.release(move shutdown_handle)
+    release_shutdown_signal(move shutdown_signal)
+    initiate_shutdown_best_effort(core_worker)
+    match try { temporal.Core.finalize_worker_shutdown(move core_worker)? } {
+        .Ok(()) => {},
+        .Err(err) => fail map_core_error(move err),
+    }
+}
+
+priv fn report_fatal_poller_error(
+    errors: view std.sync.Channel<Error>,
+    shutdown: view ShutdownHandle,
+    move error: Error,
+) {
+    match errors.try_send(move error) {
+        .Ok(()) => shutdown.shutdown(),
+        .Err(.Full { .. }) => {},
+        .Err(.Closed { .. }) => {},
+    }
+}
+
+priv fn run_worker_core(move worker: Worker)
+    needs { WorkerEffects, WorkflowHandler, ActivityHandler, NexusHandler }
+    fails { Error }
+{
+    let Worker {
+        core_worker,
+        client_slot,
+        config,
+        data_converter,
+        workflows,
+        shutdown_handle,
+        shutdown_signal,
+        use_workflow_handler,
+    } = move worker
+
+    let nexus_client_ch = std.sync.Channel.new<temporal.Client>(1)
+    std.sync.Channel.close_drain(move client_slot) { move c =>
+        match nexus_client_ch.send(move c) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => close_client_best_effort(move item),
+        }
+    }
+    defer {
+        std.sync.Channel.close_drain(move nexus_client_ch) { move c =>
+            close_client_best_effort(move c)
+        }
+    }
+
+    let run_workflows = config.enable_workflows
+    let run_activities = temporal.WorkerConfig.effective_remote_activities(config)
+        || config.enable_local_activities
+    let run_nexus = config.enable_nexus
+
+    let fatal_errors = std.sync.Channel.new<Error>(1)
+    defer std.sync.Channel.release(move fatal_errors)
+
+    let act_shut_handle_ch = std.sync.Channel.new<ShutdownHandle>(1)
+    defer {
+        std.sync.Channel.close_drain(move act_shut_handle_ch) { move sh =>
+            ShutdownHandle.release(move sh)
+        }
+    }
+    if run_activities {
+        match act_shut_handle_ch.send(shutdown_handle.share()) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+        }
+    }
+
+    let nexus_shut_handle_ch = std.sync.Channel.new<ShutdownHandle>(1)
+    defer {
+        std.sync.Channel.close_drain(move nexus_shut_handle_ch) { move sh =>
+            ShutdownHandle.release(move sh)
+        }
+    }
+    if run_nexus {
+        match nexus_shut_handle_ch.send(shutdown_handle.share()) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+        }
+    }
+
+    let local_shut_ch = std.sync.Channel.new<ShutdownHandle>(1)
+    match local_shut_ch.send(move shutdown_handle) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+    }
+    defer {
+        std.sync.Channel.close_drain(move local_shut_ch) { move sh =>
+            ShutdownHandle.release(move sh)
+        }
+    }
+
+    let act_shut_ch = std.sync.Channel.new<()>(1)
+    let act_shut_tx = act_shut_ch.sink()
+    defer std.sync.Channel.release(move act_shut_ch)
+    defer std.sync.Sink.release(move act_shut_tx)
+
+    let shut_sig_ch = std.sync.Channel.new<ShutdownSignal>(1)
+    match shut_sig_ch.send(move shutdown_signal) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => release_shutdown_signal(move item),
+    }
+    defer {
+        std.sync.Channel.close_drain(move shut_sig_ch) { move sig =>
+            release_shutdown_signal(move sig)
+        }
+    }
+
+    let ww_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+    defer {
+        std.sync.Channel.close_drain(move ww_ch) { move w =>
+            release_shared_worker(move w)
+        }
+    }
+    let act_worker_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+    defer {
+        std.sync.Channel.close_drain(move act_worker_ch) { move w =>
+            release_shared_worker(move w)
+        }
+    }
+
+    match try { temporal.Core.share_worker(core_worker)? } {
+        .Ok(w) => {
+            match ww_ch.send(move w) {
+                .Ok(()) => {},
+                .Err(.Closed { item }) | .Err(.Full { item }) => release_shared_worker(move item),
+            }
+        },
+        .Err(err) => {
+            release_shared_worker(move core_worker)
+            fail map_core_error(move err)
+        },
+    }
+
+    if run_activities {
+        match try { temporal.Core.share_worker(core_worker)? } {
+            .Ok(aw) => {
+                match act_worker_ch.send(move aw) {
+                    .Ok(()) => {},
+                    .Err(.Closed { item }) | .Err(.Full { item }) => release_shared_worker(move item),
+                }
+            },
+            .Err(err) => {
+                release_shared_worker(move core_worker)
+                fail map_core_error(move err)
+            },
+        }
+    }
+
+    let wf_worker_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+    defer {
+        std.sync.Channel.close_drain(move wf_worker_ch) { move w =>
+            release_shared_worker(move w)
+        }
+    }
+    if run_workflows {
+        match try { temporal.Core.share_worker(core_worker)? } {
+            .Ok(wfw) => {
+                match wf_worker_ch.send(move wfw) {
+                    .Ok(()) => {},
+                    .Err(.Closed { item }) | .Err(.Full { item }) => release_shared_worker(move item),
+                }
+            },
+            .Err(err) => {
+                release_shared_worker(move core_worker)
+                fail map_core_error(move err)
+            },
+        }
+    }
+
+    let nexus_worker_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+    defer {
+        std.sync.Channel.close_drain(move nexus_worker_ch) { move w =>
+            release_shared_worker(move w)
+        }
+    }
+    if run_nexus {
+        match try { temporal.Core.share_worker(core_worker)? } {
+            .Ok(nw) => {
+                match nexus_worker_ch.send(move nw) {
+                    .Ok(()) => {},
+                    .Err(.Closed { item }) | .Err(.Full { item }) => release_shared_worker(move item),
+                }
+            },
+            .Err(err) => {
+                release_shared_worker(move core_worker)
+                fail map_core_error(move err)
+            },
+        }
+    }
+
+    let wf_res: Result<(), Error> = .Ok(())
+    let act_res: Result<(), Error> = .Ok(())
+    let nexus_res: Result<(), Error> = .Ok(())
+
+    scope {
+        let watcher = fork {
+            if try { shut_sig_ch.recv()? } is .Ok(sig) {
+                wait_shutdown_signal(sig)
+                release_shutdown_signal(move sig)
+            }
+            // 1. Notify all in-flight activities of worker shutdown immediately.
+            std.sync.Sink.close(act_shut_tx)
+            // 2. Initiate sdk-core worker shutdown so pollers drain and return PollShutdown.
+            if try { ww_ch.recv()? } is .Ok(ww) {
+                initiate_shutdown_best_effort(ww)
+                release_shared_worker(move ww)
+            }
+        }
+
+        let activity_task = fork {
+            let res: Result<(), Error> = if run_activities {
+                match try { act_worker_ch.recv()? } {
+                    .Ok(aw) => match try { act_shut_handle_ch.recv()? } {
+                        .Ok(ash) => {
+                            run_activity_poller(
+                                move aw,
+                                config,
+                                data_converter,
+                                act_shut_ch,
+                                fatal_errors,
+                                move ash,
+                            )
+                        },
+                        .Err(_) => {
+                            release_shared_worker(move aw)
+                            .Ok(())
+                        },
+                    },
+                    .Err(_) => .Ok(()),
+                }
+            } else {
+                .Ok(())
+            }
+            move res
+        }
+
+        let nexus_task = fork {
+            let res: Result<(), Error> = if run_nexus {
+                match try { nexus_worker_ch.recv()? } {
+                    .Ok(nw) => match try { nexus_client_ch.recv()? } {
+                        .Ok(nc) => match try { nexus_shut_handle_ch.recv()? } {
+                            .Ok(nsh) => {
+                                run_nexus_poller(
+                                    move nw,
+                                    move nc,
+                                    config,
+                                    data_converter,
+                                    fatal_errors,
+                                    move nsh,
+                                )
+                            },
+                            .Err(_) => {
+                                close_client_best_effort(move nc)
+                                release_shared_worker(move nw)
+                                .Ok(())
+                            },
+                        },
+                        .Err(_) => {
+                            release_shared_worker(move nw)
+                            .Ok(())
+                        },
+                    },
+                    .Err(_) => .Ok(()),
+                }
+            } else {
+                .Ok(())
+            }
+            move res
+        }
+
+        if try { local_shut_ch.recv()? } is .Ok(local_shut) {
+            defer ShutdownHandle.release(move local_shut)
+            if run_workflows {
+                if try { wf_worker_ch.recv()? } is .Ok(wfw) {
+                    defer release_shared_worker(move wfw)
+                    wf_res = if use_workflow_handler {
+                        run_workflow_loop_with_workflow_handler(wfw, config, data_converter)
+                    } else {
+                        run_workflow_loop_with_storage(wfw, config, data_converter, workflows)
+                    }
+                    if wf_res is .Err(err) {
+                        report_fatal_poller_error(
+                            fatal_errors,
+                            local_shut,
+                            err.clone(),
+                        )
+                    }
+                }
+            }
+
+            act_res = activity_task.join_ok()
+            nexus_res = nexus_task.join_ok()
+
+            // Ensure shutdown watcher exits even if pollers ended externally (e.g. Core.Memory shutdown).
+            local_shut.shutdown()
+        } else {
+            act_res = activity_task.join_ok()
+            nexus_res = nexus_task.join_ok()
+        }
+        watcher.join_ok()
+    }
+
+    // 3. Finalize sdk-core worker shutdown once all pollers and tasks have drained.
+    let finalize_res = try { temporal.Core.finalize_worker_shutdown(move core_worker)? }
+
+    if fatal_errors.try_recv() is .Ok(err) {
+        fail move err
+    }
+
+    match move wf_res {
+        .Err(err) => fail move err,
+        .Ok(()) => {},
+    }
+    match move act_res {
+        .Err(err) => fail move err,
+        .Ok(()) => {},
+    }
+    match move nexus_res {
+        .Err(err) => fail move err,
+        .Ok(()) => {},
+    }
+    match move finalize_res {
+        .Ok(()) => {},
+        .Err(err) => fail map_core_error(move err),
+    }
+}
+
+/// Default adapters for registry-based workers using dispatch stacks.
+///
+/// Install inside the final ActivityDispatch and nexus.Dispatch scope.
+pub bundle DispatchHandlers = {
+    WorkflowHandler.Empty,
+    ActivityHandler.FromDispatch,
+    NexusHandler.FromDispatch,
+}
+
+/// Run this registry-based worker with the caller's activity and Nexus dispatch stacks
+/// (automatically binding per-attempt [[ActivityContext]] and per-operation [[NexusContext]]
+/// when provided) until shutdown or fatal failure.
+///
+/// Workers constructed via [[Worker.new_with_workflow_handler]] must use
+/// [[Worker.run_with_handlers]] so their custom [[WorkflowHandler]] is not shadowed.
+pub fn Worker.run(move worker: Worker)
+    needs {
+        WorkerEffects,
+        temporal.ScopedActivityContext,
+        temporal.ScopedNexusContext,
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.ClientInterceptor,
+    }
+    fails { Error }
+{
+    if worker.use_workflow_handler {
+        match try worker.close() {
+            .Ok(()) | .Err(_) => {},
+        }
+        fail Error.InvalidConfig {
+            detail: "Worker constructed with Worker.new_with_workflow_handler() must be run via worker.run_with_handlers(), not worker.run()",
+        }
+    }
+    provide {
+        WorkflowHandler.Empty,
+        ScopedActivityHandler,
+        ScopedNexusHandler,
+    } {
+        run_worker_core(move worker)?
+    }
+}
+
+/// Run this worker with explicit [[WorkflowHandler]], [[ActivityHandler]], and
+/// [[NexusHandler]] services until shutdown or fatal failure.
+pub fn Worker.run_with_handlers(move worker: Worker)
+    needs {
+        WorkerEffects,
+        WorkflowHandler,
+        ActivityHandler,
+        NexusHandler,
+    }
+    fails { Error }
+{
+    run_worker_core(move worker)?
+}
+
+/// Compatibility adapter for callers providing [[WorkflowHandler]], [[ActivityHandler]],
+/// and [[NexusHandler]].
+pub fn Worker.run_with_workflow_handler_and_storage(move worker: Worker)
+    needs {
+        WorkerEffects,
+        WorkflowHandler,
+        ActivityHandler,
+        NexusHandler,
+    }
+    fails { Error }
+{
+    run_worker_core(move worker)?
+}
+
+/// Compatibility adapter for callers providing [[ActivityHandler]] without Nexus operations.
+pub fn Worker.run_with_handler(move worker: Worker)
+    needs {
+        WorkerEffects,
+        ActivityHandler,
+    }
+    fails { Error }
+{
+    provide { WorkflowHandler.Empty, NexusHandler.Empty } {
+        run_worker_core(move worker)?
+    }
+}
+
+/// Compatibility adapter for callers providing [[temporal.ActivityDispatch]] without
+/// Nexus operations.
+pub fn Worker.run_with_storage(move worker: Worker)
+    needs {
+        WorkerEffects,
+        temporal.ActivityDispatch,
+    }
+    fails { Error }
+{
+    provide { WorkflowHandler.Empty, ActivityHandler.FromDispatch, NexusHandler.Empty } {
+        run_worker_core(move worker)?
+    }
+}
+
+/// Compatibility adapter for callers providing [[WorkflowHandler]] and
+/// [[temporal.ActivityDispatch]].
+pub fn Worker.run_with_workflow_handler(move worker: Worker)
+    needs {
+        WorkerEffects,
+        WorkflowHandler,
+        temporal.ActivityDispatch,
+    }
+    fails { Error }
+{
+    provide { ActivityHandler.FromDispatch, NexusHandler.Empty } {
+        run_worker_core(move worker)?
+    }
+}

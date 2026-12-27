@@ -1,0 +1,276 @@
+/// Regression tests for worker metadata hydration (`namespace_name` and
+/// `task_queue` fallback from `WorkerConfig`) in the multi-run sticky cache
+/// handler loop (`run_workflow_loop_with_workflow_handler`).
+namespace temporal.worker
+
+priv fn serve_metadata_probe_wf(
+    sleep_first: bool,
+    move session: temporal.workflow.CarrierSession,
+) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    defer temporal.workflow.CarrierDriver.release(move driver)
+    if driver.await_initialize() {
+        let view_st = driver.share_state()
+        let outcome = provide {
+            temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+            temporal.workflow.View.Live(move view_st),
+        } {
+            if sleep_first {
+                match try { temporal.workflow.sleep(std.time.seconds(1))? } {
+                    .Ok(()) => {
+                        let info = temporal.workflow.info()
+                        temporal.workflow.Outcome.completed(
+                            "${info.namespace_name}|${info.task_queue}",
+                        )
+                    },
+                    .Err(err) => temporal.workflow.Outcome.Failed { failure: move err },
+                }
+            } else {
+                let info = temporal.workflow.info()
+                temporal.workflow.Outcome.completed(
+                    "${info.namespace_name}|${info.task_queue}",
+                )
+            }
+        }
+        driver.finish(move outcome)
+    } else {
+        temporal.workflow.release_live_parts(move run_st, move wake_rx, move turn_tx)
+    }
+}
+
+priv layer MetadataProbeWorkflowHandler: WorkflowHandler {
+    fn has_workflow(workflow_type: str) -> bool {
+        workflow_type == "MetaImmediateWf" || workflow_type == "MetaReplayWf"
+    }
+
+    fn versioning_behavior(_workflow_type: str) -> temporal.VersioningBehavior {
+        .Unspecified
+    }
+
+    fn serve(workflow_type: str, move session: temporal.workflow.CarrierSession) {
+        if workflow_type == "MetaImmediateWf" {
+            serve_metadata_probe_wf(false, move session)
+        } else if workflow_type == "MetaReplayWf" {
+            serve_metadata_probe_wf(true, move session)
+        } else {
+            temporal.workflow.CarrierSession.release(move session)
+        }
+    }
+}
+
+priv fn encode_meta_init_activation(
+    run_id: str,
+    workflow_type: str,
+    namespace_name: str,
+    task_queue: str,
+    ts_ms: u64,
+) -> Vec<u8> {
+    temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: ts_ms,
+        is_replaying: false,
+        history_length: 3,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: workflow_type.clone(),
+                workflow_id: "wf-${run_id}",
+                arguments: [],
+                randomness_seed: 7,
+                headers: Map.new(),
+                namespace_name: namespace_name.clone(),
+                task_queue: task_queue.clone(),
+            },
+        ],
+    })
+}
+
+priv fn run_metadata_cache_scenario(
+    max_cached_workflows: u64,
+    move activations: Vec<Vec<u8>>,
+    expected_completions: u64,
+) -> Vec<Vec<u8>>
+    needs { std.tasks.Tasks }
+    fails { Error, temporal.ClientError, temporal.CoreError }
+{
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let comps: Vec<Vec<u8>> = provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        ActivityHandler.FromDispatch,
+        NexusHandler.Empty,
+        MetadataProbeWorkflowHandler,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+
+        let worker_config = temporal.WorkerConfig {
+            namespace_name: "cache-meta-ns",
+            task_queue: "cache-meta-tq",
+            max_cached_workflows,
+            deadlock_timeout: temporal.ZERO_DURATION,
+            enable_remote_activities: false,
+            enable_local_activities: false,
+        }
+        let worker = Worker.new_with_workflow_handler(client, worker_config)?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+
+        let enq_res: Result<(), temporal.CoreError> = try {
+            for wire in move activations {
+                control.enqueue_workflow_activation(wid, move wire)?
+            }
+        }
+        match move enq_res {
+            .Ok(()) => {},
+            .Err(err) => {
+                ShutdownHandle.release(move shut)
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+
+        let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+        match handoff.send((control.share(), move shut)) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            },
+        }
+
+        let (run_res, captured_comps): (Result<(), Error>, Vec<Vec<u8>>) = scope {
+            let stopper = fork {
+                let snap_c: Vec<Vec<u8>> = []
+                if try { handoff.recv()? } is .Ok((ctrl, s)) {
+                    defer temporal.MemoryCoreControl.release(move ctrl)
+                    defer ShutdownHandle.release(move s)
+                    wait_until_completions(ctrl, wid, expected_completions, true)
+                    snap_c = ctrl.workflow_completions(wid)
+                    s.shutdown()
+                }
+                move snap_c
+            }
+            let r = try { worker.run_with_handlers()? }
+            let sc = stopper.join_ok()
+            (move r, move sc)
+        }
+
+        std.sync.Channel.close_drain(move handoff) { move item =>
+            let (c, s) = move item
+            temporal.MemoryCoreControl.release(move c)
+            ShutdownHandle.release(move s)
+        }
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+        move captured_comps
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+    move comps
+}
+
+test "worker_cache hydrates missing task_queue on handler runs and hydrate helper handles namespace and explicit metadata" {
+    // 1. Direct unit check of hydrate_activation_worker_metadata for both missing and explicit values.
+    let config = temporal.WorkerConfig {
+        namespace_name: "cache-meta-ns",
+        task_queue: "cache-meta-tq",
+    }
+    let missing_act = hydrate_activation_worker_metadata(
+        config,
+        temporal.activation.WorkflowActivation {
+            run_id: "run-unit-missing",
+            timestamp_ms: 1_000,
+            is_replaying: false,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: "MetaImmediateWf",
+                    workflow_id: "wf-unit-missing",
+                    arguments: [],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                    namespace_name: "",
+                    task_queue: "",
+                },
+            ],
+        },
+    )
+    if missing_act.jobs[0] is .InitializeWorkflow { namespace_name, task_queue, .. } {
+        assert namespace_name == "cache-meta-ns"
+        assert task_queue == "cache-meta-tq"
+    } else {
+        assert false
+    }
+
+    let explicit_act = hydrate_activation_worker_metadata(
+        config,
+        temporal.activation.WorkflowActivation {
+            run_id: "run-unit-explicit",
+            timestamp_ms: 1_100,
+            is_replaying: false,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: "MetaImmediateWf",
+                    workflow_id: "wf-unit-explicit",
+                    arguments: [],
+                    randomness_seed: 2,
+                    headers: Map.new(),
+                    namespace_name: "explicit-ns",
+                    task_queue: "explicit-tq",
+                },
+            ],
+        },
+    )
+    if explicit_act.jobs[0] is .InitializeWorkflow { namespace_name, task_queue, .. } {
+        assert namespace_name == "explicit-ns"
+        assert task_queue == "explicit-tq"
+    } else {
+        assert false
+    }
+
+    // 2. End-to-end cached handler worker loop populates missing task_queue from WorkerConfig.
+    let activations: Vec<Vec<u8>> = [
+        encode_meta_init_activation("run-missing", "MetaImmediateWf", "", "", 1_000),
+        encode_evict_activation("run-missing", 2_000),
+    ]
+
+    let comps = provide { std.tasks.PoolTasks } {
+        run_metadata_cache_scenario(4, move activations, 2)?
+    }
+    assert comps.len() == 2
+
+    provide { temporal.DataServices } {
+        let c_missing = temporal.proto.decode_workflow_activation_completion(comps[0].view_of())?
+        assert decode_completed_str(c_missing) == .Some("default|cache-meta-tq")
+    }
+}
+
+test "worker_cache preserves hydrated worker metadata across LRU eviction and replay" {
+    let activations: Vec<Vec<u8>> = [
+        // Run A starts with empty task_queue on the wire and parks on a timer.
+        encode_meta_init_activation("run-A", "MetaReplayWf", "", "", 1_000),
+        // Run B evicts Run A (max_cached_workflows = 1).
+        encode_meta_init_activation("run-B", "MetaImmediateWf", "", "", 1_100),
+        // Run A resumes via replay of recorded hydrated turn and completes.
+        encode_fire_timer_activation("run-A", 1, 2_000, 6),
+        encode_evict_activation("run-A", 3_000),
+    ]
+
+    let comps = provide { std.tasks.PoolTasks } {
+        run_metadata_cache_scenario(1, move activations, 4)?
+    }
+    assert comps.len() == 4
+
+    provide { temporal.DataServices } {
+        let c_b = temporal.proto.decode_workflow_activation_completion(comps[1].view_of())?
+        let c_a_done = temporal.proto.decode_workflow_activation_completion(comps[2].view_of())?
+        assert decode_completed_str(c_b) == .Some("default|cache-meta-tq")
+        assert decode_completed_str(c_a_done) == .Some("default|cache-meta-tq")
+    }
+}

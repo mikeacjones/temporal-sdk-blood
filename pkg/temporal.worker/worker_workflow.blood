@@ -1,0 +1,906 @@
+/// Workflow poller loop, sticky ADR-0003 parked carrier execution, deadlock
+/// timeout detection (`[TMPRL1101]` + `Core.request_workflow_eviction`),
+/// `RemoveFromCache` eviction, and `nondeterminism_as_workflow_fail` policy.
+namespace temporal.worker
+
+priv enum WorkflowPollItem {
+    Activation { activation: temporal.activation.WorkflowActivation },
+    PollEnded,
+    PollError { error: temporal.CoreError },
+}
+
+priv struct CachedRun {
+    pub workflow_type: str
+    pub recorded_turns: Vec<temporal.activation.WorkflowActivation>
+}
+
+priv struct RecordedRun {
+    pub workflow_type: str
+    pub recorded_turns: Vec<temporal.activation.WorkflowActivation>
+}
+
+priv fn record_committed_turn(
+    mut recorded_history: Map<str, RecordedRun>,
+    run_id: str,
+    workflow_type: str,
+    activation: temporal.activation.WorkflowActivation,
+    commands: Vec<temporal.activation.WorkflowCommand>,
+) {
+    let stored = activation.clone()
+    stored.record_committed_commands(commands)
+    let turns: Vec<temporal.activation.WorkflowActivation> = match recorded_history.get_cloned(run_id) {
+        .Some(existing) => existing.recorded_turns,
+        .None => [],
+    }
+    turns.push(move stored)
+    recorded_history.insert(
+        run_id.clone(),
+        RecordedRun {
+            workflow_type: workflow_type.clone(),
+            recorded_turns: move turns,
+        },
+    )
+}
+
+@derive(Copy, Eq)
+priv enum ReplayOutcome {
+    Ok,
+    Failed,
+    Deadlocked,
+}
+
+/// Replay previously committed turns for a capacity-evicted run onto a freshly
+/// spawned `Engine` using inbound-only external storage retrieval under the
+/// configured deadlock timeout guard.
+///
+/// Returns `(engine, replay_outcome, fatal_core_error)`.
+priv fn replay_prior_turns(
+    worker_handle: temporal.WorkerHandle,
+    config: temporal.WorkerConfig,
+    move engine: temporal.workflow.Engine,
+    run_id: str,
+    workflow_type: str,
+    versioning_behavior: temporal.VersioningBehavior,
+    move prior_turns: Vec<temporal.activation.WorkflowActivation>,
+) -> (temporal.workflow.Engine, ReplayOutcome, Option<Error>)
+    needs { WorkerEffects }
+{
+    let current_engine = move engine
+    let outcome: ReplayOutcome = .Ok
+    let fatal_err: Option<Error> = .None
+    let deadlock_ms = temporal.duration_to_ms_ceil(config.deadlock_timeout)
+    for prev in move prior_turns {
+        if outcome != .Ok {
+            continue
+        }
+        let replay_act = temporal.activation.WorkflowActivation {
+            is_replaying: true,
+            ..prev
+        }
+        let (next_engine, comp_opt) = replay_with_deadlock_guard(
+            move current_engine,
+            replay_act,
+            deadlock_ms,
+            worker_handle,
+            run_id,
+        )
+        current_engine = move next_engine
+        match move comp_opt {
+            .None => {
+                outcome = .Deadlocked
+            },
+            .Some(.Successful { .. }) => {},
+            .Some(.Failed { failure, force_cause, .. }) => {
+                outcome = .Failed
+                let replay_policy_comp = apply_nondeterminism_policy(
+                    config,
+                    workflow_type,
+                    .Failed {
+                        run_id: run_id.clone(),
+                        failure: move failure,
+                        force_cause,
+                    },
+                )
+                let fail_comp = attach_versioning_behavior(
+                    move replay_policy_comp,
+                    versioning_behavior,
+                )
+                match try { send_workflow_completion(worker_handle, fail_comp)? } {
+                    .Ok(()) => {},
+                    .Err(err) => {
+                        if fatal_err is .None {
+                            fatal_err = .Some(map_core_error(move err))
+                        }
+                    },
+                }
+            },
+        }
+    }
+    (move current_engine, outcome, move fatal_err)
+}
+
+priv fn activation_is_eviction(activation: temporal.activation.WorkflowActivation) -> bool {
+    for job in activation.jobs {
+        if job is .RemoveFromCache { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn activation_init_workflow_type(
+    activation: temporal.activation.WorkflowActivation,
+) -> Option<str> {
+    for job in activation.jobs {
+        if job is .InitializeWorkflow { workflow_type, .. } {
+            return .Some(workflow_type.clone())
+        }
+    }
+    .None
+}
+
+priv fn hydrate_activation_worker_metadata(
+    config: temporal.WorkerConfig,
+    move activation: temporal.activation.WorkflowActivation,
+) -> temporal.activation.WorkflowActivation {
+    let hydrated_jobs: Vec<temporal.activation.ActivationJob> = Vec.with_capacity(activation.jobs.len())
+    for job in activation.jobs {
+        match job {
+            .InitializeWorkflow {
+                workflow_type,
+                workflow_id,
+                arguments,
+                randomness_seed,
+                headers,
+                identity,
+                continued_from_execution_run_id,
+                continued_failure,
+                last_completion_result,
+                first_execution_run_id,
+                attempt,
+                workflow_execution_timeout_ms,
+                workflow_run_timeout_ms,
+                workflow_task_timeout_ms,
+                namespace_name,
+                task_queue,
+                memo,
+                search_attributes,
+                priority,
+            } => {
+                let resolved_tq = if task_queue.is_empty() {
+                    config.task_queue.clone()
+                } else {
+                    task_queue.clone()
+                }
+                let resolved_ns = if namespace_name.is_empty() {
+                    config.namespace_name.clone()
+                } else {
+                    namespace_name.clone()
+                }
+                hydrated_jobs.push(.InitializeWorkflow {
+                    workflow_type: workflow_type.clone(),
+                    workflow_id: workflow_id.clone(),
+                    arguments: arguments.clone(),
+                    randomness_seed,
+                    headers: headers.clone(),
+                    identity: identity.clone(),
+                    continued_from_execution_run_id: continued_from_execution_run_id.clone(),
+                    continued_failure: continued_failure.clone(),
+                    last_completion_result: last_completion_result.clone(),
+                    first_execution_run_id: first_execution_run_id.clone(),
+                    attempt,
+                    workflow_execution_timeout_ms,
+                    workflow_run_timeout_ms,
+                    workflow_task_timeout_ms,
+                    namespace_name: move resolved_ns,
+                    task_queue: move resolved_tq,
+                    memo: memo.clone(),
+                    search_attributes: search_attributes.clone(),
+                    priority: priority.clone(),
+                })
+            },
+            other => hydrated_jobs.push(other.clone()),
+        }
+    }
+    temporal.activation.WorkflowActivation {
+        jobs: move hydrated_jobs,
+        ..activation
+    }
+}
+
+priv fn should_fail_workflow_on_nondeterminism(
+    config: temporal.WorkerConfig,
+    workflow_type: str,
+) -> bool {
+    if config.nondeterminism_as_workflow_fail {
+        return true
+    }
+    for ty in config.nondeterminism_as_workflow_fail_for_types {
+        if ty == workflow_type {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_nondeterminism_policy(
+    config: temporal.WorkerConfig,
+    workflow_type: str,
+    move completion: temporal.activation.WorkflowActivationCompletion,
+) -> temporal.activation.WorkflowActivationCompletion {
+    match move completion {
+        .Failed { run_id, failure, force_cause } => {
+            if force_cause == .ExternalStorageFailure {
+                return .Failed { run_id: move run_id, failure: move failure, force_cause }
+            }
+            let error_type = failure.error_type()
+            let is_nde = error_type == "NonDeterminism" || error_type == "NonDeterminismError"
+            if is_nde && should_fail_workflow_on_nondeterminism(config, workflow_type) {
+                .Successful {
+                    run_id: move run_id,
+                    commands: [.FailWorkflowExecution { failure: move failure }],
+                }
+            } else {
+                .Failed { run_id: move run_id, failure: move failure, force_cause }
+            }
+        },
+        other => move other,
+    }
+}
+
+priv fn attach_versioning_behavior(
+    move completion: temporal.activation.WorkflowActivationCompletion,
+    behavior: temporal.VersioningBehavior,
+) -> temporal.activation.WorkflowActivationCompletion {
+    match move completion {
+        .Successful { run_id, commands, versioning_behavior, command_event_group_markers } => {
+            let resolved = if versioning_behavior == .Unspecified {
+                behavior
+            } else {
+                versioning_behavior
+            }
+            .Successful {
+                run_id: move run_id,
+                commands: move commands,
+                versioning_behavior: resolved,
+                command_event_group_markers: move command_event_group_markers,
+            }
+        },
+        other => move other,
+    }
+}
+
+priv fn send_workflow_completion(
+    worker_handle: temporal.WorkerHandle,
+    completion: temporal.activation.WorkflowActivationCompletion,
+) needs { temporal.Core } fails { temporal.CoreError } {
+    let wire = temporal.proto.encode_workflow_activation_completion(completion)
+    temporal.Core.complete_workflow_activation(worker_handle, wire)?
+}
+
+priv fn run_turn_with_deadlock_guard(
+    move eng: temporal.workflow.Engine,
+    act: temporal.activation.WorkflowActivation,
+    deadlock_ms: u64,
+    dw: temporal.WorkerHandle,
+    run_id: str,
+    is_replay: bool,
+) -> (temporal.workflow.Engine, Option<temporal.activation.WorkflowActivationCompletion>)
+    needs { WorkerEffects }
+{
+    if deadlock_ms == 0 {
+        let comp = if is_replay {
+            eng.replay_with_storage(act)
+        } else {
+            eng.activate_with_storage(act)
+        }
+        return (move eng, .Some(move comp))
+    }
+    let act_ch = std.sync.Channel.new<(
+        temporal.workflow.Engine,
+        temporal.activation.WorkflowActivation,
+    )>(1)
+    let done_ch = std.sync.Channel.new<(
+        temporal.workflow.Engine,
+        temporal.activation.WorkflowActivationCompletion,
+    )>(1)
+    match act_ch.send((move eng, act.clone())) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            let (e, _) = move item
+            temporal.workflow.Engine.close(move e)
+        },
+    }
+    let (out_eng, res_opt): (
+        temporal.workflow.Engine,
+        Option<temporal.activation.WorkflowActivationCompletion>,
+    ) = scope {
+        let act_task = fork {
+            if try { act_ch.recv()? } is .Ok((e, a)) {
+                let c = if is_replay {
+                    e.replay_with_storage(a)
+                } else {
+                    e.activate_with_storage(a)
+                }
+                match done_ch.send((move e, move c)) {
+                    .Ok(()) => {},
+                    .Err(.Closed { item }) | .Err(.Full { item }) => {
+                        let (e2, _) = move item
+                        temporal.workflow.Engine.close(move e2)
+                    },
+                }
+            }
+        }
+        match done_ch.recv_timeout(deadlock_ms * 1_000_000) {
+            .Ok((e, c)) => {
+                act_task.join_ok()
+                (move e, .Some(move c))
+            },
+            .Err(_) => {
+                let dl_fail = temporal.Failure.application(
+                    "[TMPRL1101] Potential deadlock detected: workflow activation for run '${run_id}' exceeded deadlock_timeout (${deadlock_ms}ms)",
+                    "DeadlockError",
+                )
+                match try {
+                    send_workflow_completion(
+                        dw,
+                        .Failed {
+                            run_id: run_id.clone(),
+                            failure: move dl_fail,
+                        },
+                    )?
+                } {
+                    .Ok(()) | .Err(_) => {},
+                }
+                match try {
+                    temporal.Core.request_workflow_eviction(dw, run_id)?
+                } {
+                    .Ok(()) | .Err(_) => {},
+                }
+                act_task.cancel()
+                let (dummy_e, dummy_ho) = temporal.workflow.Engine.new()
+                temporal.workflow.release_carrier_handoff(move dummy_ho)
+                (move dummy_e, .None)
+            },
+        }
+    }
+    std.sync.Channel.close_drain(move act_ch) { move item =>
+        let (e, _) = move item
+        temporal.workflow.Engine.close(move e)
+    }
+    std.sync.Channel.close_drain(move done_ch) { move item =>
+        let (e, _) = move item
+        temporal.workflow.Engine.close(move e)
+    }
+    (move out_eng, move res_opt)
+}
+
+priv fn activate_with_deadlock_guard(
+    move eng: temporal.workflow.Engine,
+    act: temporal.activation.WorkflowActivation,
+    deadlock_ms: u64,
+    dw: temporal.WorkerHandle,
+    run_id: str,
+) -> (temporal.workflow.Engine, Option<temporal.activation.WorkflowActivationCompletion>)
+    needs { WorkerEffects }
+{
+    run_turn_with_deadlock_guard(move eng, act, deadlock_ms, dw, run_id, false)
+}
+
+priv fn replay_with_deadlock_guard(
+    move eng: temporal.workflow.Engine,
+    act: temporal.activation.WorkflowActivation,
+    deadlock_ms: u64,
+    dw: temporal.WorkerHandle,
+    run_id: str,
+) -> (temporal.workflow.Engine, Option<temporal.activation.WorkflowActivationCompletion>)
+    needs { WorkerEffects }
+{
+    run_turn_with_deadlock_guard(move eng, act, deadlock_ms, dw, run_id, true)
+}
+
+/// Drive a single sticky workflow run (`run_id`) with its carrier on the calling
+/// thread and its ADR-0003 `Engine` in a scoped task, serving consecutive activations
+/// for `run_id` in-place until `RemoveFromCache`, a different `run_id`, poll shutdown,
+/// or `deadlock_timeout` expiration!
+///
+/// Returns `(next_item_for_other_run, updated_recorded_turns, was_evicted, poll_error)`.
+priv fn drive_sticky_run(
+    worker_handle: temporal.WorkerHandle,
+    config: temporal.WorkerConfig,
+    converter: temporal.DataConverter,
+    runner: fn(move temporal.workflow.CarrierSession),
+    run_id: str,
+    workflow_type: str,
+    versioning_behavior: temporal.VersioningBehavior,
+    prior_turns: Vec<temporal.activation.WorkflowActivation>,
+    first_activation: temporal.activation.WorkflowActivation,
+    poll_ch: view std.sync.Channel<WorkflowPollItem>,
+) -> (
+    Option<WorkflowPollItem>,
+    Vec<temporal.activation.WorkflowActivation>,
+    bool,
+    Option<Error>,
+)
+    needs { WorkerEffects }
+{
+    let effective_converter = if config.disable_payload_error_limit {
+        converter.with_limits(temporal.PayloadSizeLimits.unlimited())
+    } else {
+        converter
+    }
+    let engine_config = temporal.workflow.EngineConfig {
+        data_converter: effective_converter,
+        max_cached_workflows: 1,
+    }
+    let (engine, handoff) = temporal.workflow.Engine.new(engine_config)
+    defer temporal.workflow.release_carrier_handoff(move handoff)
+
+    let engine_ch = std.sync.Channel.new<temporal.workflow.Engine>(1)
+    let input_ch = std.sync.Channel.new<(
+        Vec<temporal.activation.WorkflowActivation>,
+        temporal.activation.WorkflowActivation,
+    )>(1)
+    let outcome_ch = std.sync.Channel.new<(
+        Option<WorkflowPollItem>,
+        Vec<temporal.activation.WorkflowActivation>,
+        bool,
+        Option<Error>,
+    )>(1)
+
+    match engine_ch.send(move engine) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => temporal.workflow.Engine.close(move item),
+    }
+    let _ = input_ch.send((prior_turns.clone(), first_activation.clone()))
+
+    let deadlock_ms = temporal.duration_to_ms_ceil(config.deadlock_timeout)
+    let run_id_copy = run_id.clone()
+    let wf_type_copy = workflow_type.clone()
+
+    let driver_worker = match try { temporal.Core.share_worker(worker_handle)? } {
+        .Ok(w) => move w,
+        .Err(err) => {
+            std.sync.Channel.close_drain(move engine_ch) { move eng =>
+                temporal.workflow.Engine.close(move eng)
+            }
+            std.sync.Channel.release(move input_ch)
+            std.sync.Channel.release(move outcome_ch)
+            return (.None, prior_turns.clone(), true, .Some(map_core_error(move err)))
+        },
+    }
+
+    let dw_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+    match dw_ch.send(move driver_worker) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            release_shared_worker(move item)
+        },
+    }
+
+    scope {
+        let driver = fork {
+            match try { engine_ch.recv()? } {
+                .Err(_) => {},
+                .Ok(eng) => {
+                    let dw_opt = try { dw_ch.recv()? }
+                    let inp_opt = try { input_ch.recv()? }
+                    match (move dw_opt, move inp_opt) {
+                        (.Ok(dw), .Ok((history, first_act))) => {
+                            let turns: Vec<temporal.activation.WorkflowActivation> = []
+                            let evicted = false
+                            let next_item: Option<WorkflowPollItem> = .None
+                            let fatal_err: Option<Error> = .None
+
+                            // Replay prior cached turns with is_replaying = true (inbound-only storage retrieval).
+                            let replay_failed = false
+                            for prev in move history {
+                                let replay_act = temporal.activation.WorkflowActivation {
+                                    is_replaying: true,
+                                    ..prev
+                                }
+                                if !replay_failed {
+                                    let (next_eng, comp_opt) = replay_with_deadlock_guard(
+                                        move eng,
+                                        replay_act,
+                                        deadlock_ms,
+                                        dw,
+                                        run_id_copy,
+                                    )
+                                    eng = move next_eng
+                                    match move comp_opt {
+                                        .None => {
+                                            replay_failed = true
+                                            evicted = true
+                                        },
+                                        .Some(.Successful { .. }) => {},
+                                        .Some(.Failed { failure, force_cause, .. }) => {
+                                            replay_failed = true
+                                            let replay_policy_comp = apply_nondeterminism_policy(
+                                                config,
+                                                wf_type_copy,
+                                                .Failed {
+                                                    run_id: run_id_copy.clone(),
+                                                    failure: move failure,
+                                                    force_cause,
+                                                },
+                                            )
+                                            let fail_comp = attach_versioning_behavior(
+                                                move replay_policy_comp,
+                                                versioning_behavior,
+                                            )
+                                            match try { send_workflow_completion(dw, fail_comp)? } {
+                                                .Ok(()) => {},
+                                                .Err(err) => {
+                                                    if fatal_err is .None {
+                                                        fatal_err = .Some(map_core_error(move err))
+                                                    }
+                                                },
+                                            }
+                                        },
+                                    }
+                                }
+                                turns.push(move replay_act)
+                            }
+
+                            let current_act: Option<temporal.activation.WorkflowActivation> =
+                                if replay_failed {
+                                    .None
+                                } else {
+                                    .Some(move first_act)
+                                }
+                            let keep_serving = !replay_failed
+
+                            while keep_serving {
+                                let .Some(act) = std.mem.replace(mut current_act, .None) else {
+                                    keep_serving = false
+                                    continue
+                                }
+
+                                if activation_is_eviction(act) {
+                                    let evict_comp = eng.activate(act)
+                                    match try { send_workflow_completion(dw, evict_comp)? } {
+                                        .Ok(()) => {},
+                                        .Err(err) => {
+                                            if fatal_err is .None {
+                                                fatal_err = .Some(map_core_error(move err))
+                                            }
+                                        },
+                                    }
+                                    evicted = true
+                                    keep_serving = false
+                                    continue
+                                }
+
+                                let (next_eng, comp_opt) = activate_with_deadlock_guard(
+                                    move eng,
+                                    act,
+                                    deadlock_ms,
+                                    dw,
+                                    run_id_copy,
+                                )
+                                eng = move next_eng
+                                let .Some(raw_comp) = move comp_opt else {
+                                    evicted = true
+                                    keep_serving = false
+                                    continue
+                                }
+
+                                let policy_comp = apply_nondeterminism_policy(
+                                    config,
+                                    wf_type_copy,
+                                    move raw_comp,
+                                )
+                                let final_comp = attach_versioning_behavior(
+                                    move policy_comp,
+                                    versioning_behavior,
+                                )
+                                let comp_failed = final_comp is .Failed { .. }
+                                match try { send_workflow_completion(dw, final_comp)? } {
+                                    .Ok(()) => {},
+                                    .Err(err) => {
+                                        if fatal_err is .None {
+                                            fatal_err = .Some(map_core_error(move err))
+                                        }
+                                        match try {
+                                            temporal.Core.request_workflow_eviction(dw, run_id_copy)?
+                                        } {
+                                            .Ok(()) | .Err(_) => {},
+                                        }
+                                        keep_serving = false
+                                        continue
+                                    },
+                                }
+
+                                if final_comp is .Successful { commands, .. } {
+                                    let stored = act.clone()
+                                    stored.record_committed_commands(commands)
+                                    turns.push(move stored)
+                                }
+
+                                if comp_failed || eng.is_finished() {
+                                    // Workflow task failed or carrier completed; stop serving in-place
+                                    // and wait for next activation (e.g. RemoveFromCache or retry).
+                                    keep_serving = false
+                                    continue
+                                }
+
+                                // Poll next activation: stay parked in-place if it's for the SAME run_id!
+                                match try { poll_ch.recv()? } {
+                                    .Ok(.Activation { activation: next_act }) => {
+                                        if next_act.run_id == run_id_copy {
+                                            current_act = .Some(move next_act)
+                                        } else {
+                                            next_item = .Some(.Activation { activation: move next_act })
+                                            keep_serving = false
+                                        }
+                                    },
+                                    .Ok(other) => {
+                                        next_item = .Some(move other)
+                                        keep_serving = false
+                                    },
+                                    .Err(_) => {
+                                        next_item = .Some(.PollEnded)
+                                        keep_serving = false
+                                    },
+                                }
+                            }
+
+                            temporal.workflow.Engine.close(move eng)
+                            release_shared_worker(move dw)
+                            let _ = outcome_ch.send((move next_item, move turns, evicted, move fatal_err))
+                        },
+                        (.Ok(dw), .Err(_)) => {
+                            temporal.workflow.Engine.close(move eng)
+                            release_shared_worker(move dw)
+                        },
+                        (.Err(_), _) => {
+                            temporal.workflow.Engine.close(move eng)
+                        },
+                    }
+                },
+            }
+        }
+
+        match try { temporal.workflow.take_carrier(handoff)? } {
+            .Ok(session) => runner(move session),
+            .Err(_) => {},
+        }
+        driver.join_ok()
+    }
+
+    std.sync.Channel.close_drain(move engine_ch) { move eng =>
+        temporal.workflow.Engine.close(move eng)
+    }
+    std.sync.Channel.close_drain(move dw_ch) { move w =>
+        release_shared_worker(move w)
+    }
+    std.sync.Channel.release(move input_ch)
+
+    let res: (
+        Option<WorkflowPollItem>,
+        Vec<temporal.activation.WorkflowActivation>,
+        bool,
+        Option<Error>,
+    ) = match try { outcome_ch.recv()? } {
+        .Ok(tuple) => move tuple,
+        .Err(_) => (.None, prior_turns.clone(), true, .None),
+    }
+    std.sync.Channel.release(move outcome_ch)
+    move res
+}
+
+/// Run the workflow poller & sticky cache loop with external storage support until
+/// `Core.poll_workflow_activation` observes `CoreError.PollShutdown`.
+priv fn run_workflow_loop_with_storage(
+    worker_handle: temporal.WorkerHandle,
+    config: temporal.WorkerConfig,
+    converter: temporal.DataConverter,
+    workflows: temporal.WorkflowRegistry,
+) -> Result<(), Error>
+    needs { WorkerEffects }
+{
+    let poll_ch = std.sync.Channel.new<WorkflowPollItem>(16)
+    let poll_tx = poll_ch.sink()
+
+    let poll_worker = match try { temporal.Core.share_worker(worker_handle)? } {
+        .Ok(w) => move w,
+        .Err(err) => {
+            std.sync.Sink.release(move poll_tx)
+            std.sync.Channel.release(move poll_ch)
+            return .Err(map_core_error(move err))
+        },
+    }
+    let pw_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+    match pw_ch.send(move poll_worker) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            release_shared_worker(move item)
+        },
+    }
+
+    let first_error: Option<Error> = .None
+
+    scope {
+        let poller = fork {
+            if try { pw_ch.recv()? } is .Ok(pw) {
+                let polling = true
+                while polling {
+                    match try { temporal.Core.poll_workflow_activation(pw)? } {
+                        .Ok(wire) => {
+                            match try { temporal.proto.decode_workflow_activation(wire.view_of())? } {
+                                .Ok(act) => {
+                                    let _ = poll_tx.send(.Activation { activation: move act })
+                                },
+                                .Err(err) => {
+                                    let _ = poll_tx.send(.PollError {
+                                        error: .Internal {
+                                            detail: "failed to decode WorkflowActivation: ${std.text.show(err)}",
+                                        },
+                                    })
+                                    polling = false
+                                },
+                            }
+                        },
+                        .Err(.PollShutdown) => {
+                            let _ = poll_tx.send(.PollEnded)
+                            polling = false
+                        },
+                        .Err(.ChannelClosed) => {
+                            if std.tasks.scope_cancelled() {
+                                let _ = poll_tx.send(.PollEnded)
+                                polling = false
+                            } else {
+                                match try { std.tasks.sleep(temporal.duration_from_ms(1))? } {
+                                    .Ok(()) => {},
+                                    .Err(_) => {
+                                        let _ = poll_tx.send(.PollEnded)
+                                        polling = false
+                                    },
+                                }
+                            }
+                        },
+                        .Err(err) => {
+                            let _ = poll_tx.send(.PollError { error: move err })
+                            polling = false
+                        },
+                    }
+                }
+                release_shared_worker(move pw)
+            }
+            std.sync.Sink.close(poll_tx)
+        }
+
+        let cache: Map<str, CachedRun> = Map.new()
+        let pending: Option<WorkflowPollItem> = .None
+        let running = true
+
+        while running {
+            let item: WorkflowPollItem = match std.mem.replace(mut pending, .None) {
+                .Some(p) => move p,
+                .None => {
+                    match try { poll_ch.recv()? } {
+                        .Ok(ev) => move ev,
+                        .Err(_) => .PollEnded,
+                    }
+                },
+            }
+
+            match move item {
+                .PollEnded => running = false,
+                .PollError { error } => {
+                    if first_error is .None {
+                        first_error = .Some(map_core_error(move error))
+                    }
+                    running = false
+                },
+                .Activation { activation } => {
+                    let run_id = activation.run_id.clone()
+                    if activation_is_eviction(activation) {
+                        let _ = cache.remove(run_id)
+                        match try {
+                            send_workflow_completion(
+                                worker_handle,
+                                .Successful { run_id: move run_id, commands: [] },
+                            )?
+                        } {
+                            .Ok(()) => {},
+                            .Err(err) => {
+                                if first_error is .None {
+                                    first_error = .Some(map_core_error(move err))
+                                }
+                            },
+                        }
+                        continue
+                    }
+
+                    let (wf_type_opt, prior_turns): (Option<str>, Vec<temporal.activation.WorkflowActivation>) =
+                        match cache.get_cloned(run_id) {
+                            .Some(cached) => (.Some(cached.workflow_type), cached.recorded_turns),
+                            .None => (activation_init_workflow_type(activation), []),
+                        }
+
+                    let .Some(wf_type) = move wf_type_opt else {
+                        let fail_comp = temporal.activation.WorkflowActivationCompletion.Failed {
+                            run_id: run_id.clone(),
+                            failure: temporal.Failure.application(
+                                "workflow activation for unknown cached run '${run_id}' without InitializeWorkflow",
+                                "CacheMissError",
+                            ),
+                        }
+                        match try { send_workflow_completion(worker_handle, fail_comp)? } {
+                            .Ok(()) | .Err(_) => {},
+                        }
+                        match try { temporal.Core.request_workflow_eviction(worker_handle, run_id)? } {
+                            .Ok(()) | .Err(_) => {},
+                        }
+                        continue
+                    }
+
+                    let .Some(runner) = workflows.lookup(wf_type) else {
+                        let fail_comp = temporal.activation.WorkflowActivationCompletion.Failed {
+                            run_id: run_id.clone(),
+                            failure: temporal.Failure.non_retryable(
+                                "unregistered workflow type '${wf_type}'",
+                                "UnknownWorkflowType",
+                            ),
+                        }
+                        match try { send_workflow_completion(worker_handle, fail_comp)? } {
+                            .Ok(()) | .Err(_) => {},
+                        }
+                        continue
+                    }
+
+                    let wf_versioning_behavior = workflows.versioning_behavior(wf_type)
+                    let hydrated_activation = hydrate_activation_worker_metadata(
+                        config,
+                        move activation,
+                    )
+
+                    let (next_ev, updated_turns, was_evicted, run_err) = drive_sticky_run(
+                        worker_handle,
+                        config,
+                        converter,
+                        runner,
+                        run_id,
+                        wf_type,
+                        wf_versioning_behavior,
+                        prior_turns,
+                        hydrated_activation,
+                        poll_ch,
+                    )
+                    if move run_err is .Some(err) {
+                        if first_error is .None {
+                            first_error = .Some(move err)
+                        }
+                    }
+                    if was_evicted {
+                        let _ = cache.remove(run_id)
+                    } else {
+                        cache.insert(
+                            run_id.clone(),
+                            CachedRun {
+                                workflow_type: move wf_type,
+                                recorded_turns: move updated_turns,
+                            },
+                        )
+                    }
+                    pending = move next_ev
+                },
+            }
+        }
+
+        poller.join_ok()
+    }
+
+    std.sync.Channel.close_drain(move pw_ch) { move w =>
+        release_shared_worker(move w)
+    }
+    std.sync.Sink.release(move poll_tx)
+    std.sync.Channel.release(move poll_ch)
+
+    match move first_error {
+        .Some(err) => .Err(move err),
+        .None => .Ok(()),
+    }
+}

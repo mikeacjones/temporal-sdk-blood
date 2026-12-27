@@ -1,0 +1,433 @@
+/// Native concurrent linearizability and negative-control (`verify.breaks`)
+/// tests for `Worker` shutdown and `ShutdownHandle` coordination
+/// (`pkg/temporal.worker/worker.blood`).
+///
+/// Exercises a real `Worker` with `temporal.Core.MemoryShared`,
+/// `WorkerTestActivityHandler`, `temporal.DataServices`, and
+/// `std.tasks.PoolTasks`, stamping `SeqCst` logical timestamps around
+/// `ShutdownHandle.shutdown()`, `ShutdownHandle.is_shutdown()`, and
+/// `Worker.run_with_handler()`, then proving linearizability via
+/// `verify.Spec.linearizable`.
+namespace temporal.worker
+
+// ---------------------------------------------------------------------------
+// Sequential specification model & logical-clock helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ShutdownLinearState {
+    pub requested: bool
+    pub drained: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ShutdownLinearOp {
+    Shutdown,
+    IsShutdown(bool),
+    Drain,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ShutdownLinearModel {}
+
+impl verify.Model<ShutdownLinearState, ShutdownLinearOp> for ShutdownLinearModel {
+    fn init(_m: ShutdownLinearModel, mut out: Vec<ShutdownLinearState>) {
+        out.push(ShutdownLinearState { requested: false, drained: false })
+    }
+
+    fn actions(_m: ShutdownLinearModel, s: ShutdownLinearState, mut out: Vec<ShutdownLinearOp>) {
+        out.push(.Shutdown)
+        out.push(.IsShutdown(s.requested))
+        if s.requested && !s.drained {
+            out.push(.Drain)
+        }
+    }
+
+    fn step(
+        _m: ShutdownLinearModel,
+        s: ShutdownLinearState,
+        a: ShutdownLinearOp,
+    ) -> Option<ShutdownLinearState> {
+        match a {
+            .Shutdown => .Some(ShutdownLinearState { requested: true, drained: s.drained }),
+            .IsShutdown(answer) => {
+                if answer == s.requested {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            },
+            .Drain => {
+                if s.requested && !s.drained {
+                    .Some(ShutdownLinearState { requested: s.requested, drained: true })
+                } else {
+                    .None
+                }
+            },
+        }
+    }
+}
+
+impl verify.Named<ShutdownLinearOp> for ShutdownLinearModel {
+    fn action_name(_m: ShutdownLinearModel, a: ShutdownLinearOp) -> str {
+        match a {
+            .Shutdown => "shutdown",
+            .IsShutdown(true) => "is_shutdown(true)",
+            .IsShutdown(false) => "is_shutdown(false)",
+            .Drain => "drain",
+        }
+    }
+}
+
+@inline
+priv fn shutdown_tick(clock: std.sync.Atomic<u64>) -> u64 {
+    clock.fetch_add(1u64, .SeqCst)
+}
+
+priv fn shutdown_history_has_non_drain_overlap(calls: Vec<verify.Call<ShutdownLinearOp>>) -> bool {
+    for i in 0..calls.len() {
+        let a = calls[i]
+        if a.op is .Drain {
+            continue
+        }
+        let .Some(a_ret) = a.return_t else {
+            continue
+        }
+        for j in (i + 1)..calls.len() {
+            let b = calls[j]
+            if b.op is .Drain || a.client == b.client {
+                continue
+            }
+            let .Some(b_ret) = b.return_t else {
+                continue
+            }
+            if a.invoke_t < b_ret && b.invoke_t < a_ret {
+                if (a.op is .Shutdown) || (b.op is .Shutdown) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn run_shutdown_linearizability_once(
+    graceful_shutdown_period: std.time.Duration,
+    move suite_name: str,
+) -> bool needs { std.tasks.Tasks, std.test.Asserts } fails { temporal.CoreError, temporal.ClientError, Error, temporal.PayloadError } {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let saw_overlap = provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        WorkerTestActivityHandler,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+        let worker = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "shut-linear-tq",
+                enable_workflows: false,
+                graceful_shutdown_period,
+            },
+        )?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+
+        // Enqueue 2 activities that heartbeat until worker shutdown is signaled.
+        let enq_res: Result<(), temporal.CoreError> = try {
+            for i in 1..3 {
+                control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                    task_token: [i.to_u8()],
+                    activity_id: "a-linear-shut-${i}",
+                    activity_type: WorkerBillingActivities.wait_shutdown.name,
+                    input: [temporal.Payload.from_json("go")],
+                }))?
+            }
+        }
+        match move enq_res {
+            .Ok(()) => {},
+            .Err(err) => {
+                ShutdownHandle.release(move shut)
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+
+        let shut_ch1 = std.sync.Channel.new<ShutdownHandle>(1)
+        let shut_ch2 = std.sync.Channel.new<ShutdownHandle>(1)
+        let shut_ch3 = std.sync.Channel.new<ShutdownHandle>(1)
+        let shut2 = shut.share()
+        let shut3 = shut.share()
+        match shut_ch1.send(move shut) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+        }
+        match shut_ch2.send(move shut2) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+        }
+        match shut_ch3.send(move shut3) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+        }
+
+        let ctrl_ch1 = std.sync.Channel.new<temporal.MemoryCoreControl>(1)
+        let ctrl_ch2 = std.sync.Channel.new<temporal.MemoryCoreControl>(1)
+        let ctrl_ch3 = std.sync.Channel.new<temporal.MemoryCoreControl>(1)
+        match ctrl_ch1.send(control.share()) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                temporal.MemoryCoreControl.release(move item)
+            },
+        }
+        match ctrl_ch2.send(control.share()) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                temporal.MemoryCoreControl.release(move item)
+            },
+        }
+        match ctrl_ch3.send(control.share()) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                temporal.MemoryCoreControl.release(move item)
+            },
+        }
+
+        // Retain an observer handle so MemoryCoreControl keeps completions inspectable
+        // until right before the zero-leak check.
+        let w_tmp = temporal.WorkerHandle.from_raw(wid)
+        let obs_res = try { temporal.Core.share_worker(w_tmp)? }
+        let _ = temporal.WorkerHandle.into_raw(move w_tmp)
+        let obs_worker = match move obs_res {
+            .Ok(ow) => move ow,
+            .Err(err) => {
+                std.sync.Channel.close_drain(move shut_ch1) { move s => ShutdownHandle.release(move s) }
+                std.sync.Channel.close_drain(move shut_ch2) { move s => ShutdownHandle.release(move s) }
+                std.sync.Channel.close_drain(move shut_ch3) { move s => ShutdownHandle.release(move s) }
+                std.sync.Channel.close_drain(move ctrl_ch1) { move c => temporal.MemoryCoreControl.release(move c) }
+                std.sync.Channel.close_drain(move ctrl_ch2) { move c => temporal.MemoryCoreControl.release(move c) }
+                std.sync.Channel.close_drain(move ctrl_ch3) { move c => temporal.MemoryCoreControl.release(move c) }
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+        defer release_shared_worker(move obs_worker)
+
+        let clock = std.sync.Atomic.new(0u64)
+        let key: u64 = 1u64
+        let start_barrier = std.sync.Barrier.new(3u64)
+
+        let (run_res, drain_comps, calls_a, calls_b, calls_c, drain_call) = scope {
+            // Client 1: waits for activity heartbeats, synchronizes at barrier, checks state,
+            // calls shutdown twice (idempotent), and re-checks.
+            let t_a = fork {
+                let local: Vec<verify.Call<ShutdownLinearOp>> = []
+                if try { shut_ch1.recv()? } is .Ok(s) {
+                    defer ShutdownHandle.release(move s)
+                    if try { ctrl_ch1.recv()? } is .Ok(ctrl) {
+                        defer temporal.MemoryCoreControl.release(move ctrl)
+                        wait_until_heartbeats(ctrl, wid, 2)
+                        assert ctrl.activity_heartbeats(wid).len() >= 2
+                        let _ = start_barrier.wait()
+
+                        let t0 = shutdown_tick(clock)
+                        let before = s.is_shutdown()
+                        let t1 = shutdown_tick(clock)
+                        local.push(verify.Call.completed(1u16, t0, t1, key, .IsShutdown(before)))
+
+                        let t2 = shutdown_tick(clock)
+                        s.shutdown()
+                        let t3 = shutdown_tick(clock)
+                        local.push(verify.Call.completed(1u16, t2, t3, key, .Shutdown))
+
+                        let t4 = shutdown_tick(clock)
+                        s.shutdown()
+                        let t5 = shutdown_tick(clock)
+                        local.push(verify.Call.completed(1u16, t4, t5, key, .Shutdown))
+
+                        let t6 = shutdown_tick(clock)
+                        let after = s.is_shutdown()
+                        let t7 = shutdown_tick(clock)
+                        assert after
+                        local.push(verify.Call.completed(1u16, t6, t7, key, .IsShutdown(after)))
+                    }
+                }
+                move local
+            }
+
+            // Client 2: races shutdown + observation concurrently with Client 1 after barrier.
+            let t_b = fork {
+                let local: Vec<verify.Call<ShutdownLinearOp>> = []
+                if try { shut_ch2.recv()? } is .Ok(s) {
+                    defer ShutdownHandle.release(move s)
+                    if try { ctrl_ch2.recv()? } is .Ok(ctrl) {
+                        defer temporal.MemoryCoreControl.release(move ctrl)
+                        wait_until_heartbeats(ctrl, wid, 2)
+                        assert ctrl.activity_heartbeats(wid).len() >= 2
+                        let _ = start_barrier.wait()
+
+                        let t0 = shutdown_tick(clock)
+                        let mid = s.is_shutdown()
+                        let t1 = shutdown_tick(clock)
+                        local.push(verify.Call.completed(2u16, t0, t1, key, .IsShutdown(mid)))
+
+                        let t2 = shutdown_tick(clock)
+                        s.shutdown()
+                        let t3 = shutdown_tick(clock)
+                        local.push(verify.Call.completed(2u16, t2, t3, key, .Shutdown))
+
+                        let t4 = shutdown_tick(clock)
+                        let after = s.is_shutdown()
+                        let t5 = shutdown_tick(clock)
+                        assert after
+                        local.push(verify.Call.completed(2u16, t4, t5, key, .IsShutdown(after)))
+                    }
+                }
+                move local
+            }
+
+            // Client 3: concurrent read-only observer overlapping shutdown calls after barrier.
+            let t_c = fork {
+                let local: Vec<verify.Call<ShutdownLinearOp>> = []
+                if try { shut_ch3.recv()? } is .Ok(s) {
+                    defer ShutdownHandle.release(move s)
+                    if try { ctrl_ch3.recv()? } is .Ok(ctrl) {
+                        defer temporal.MemoryCoreControl.release(move ctrl)
+                        wait_until_heartbeats(ctrl, wid, 2)
+                        assert ctrl.activity_heartbeats(wid).len() >= 2
+                        let _ = start_barrier.wait()
+
+                        for _ in 0..8 {
+                            let t0 = shutdown_tick(clock)
+                            let seen = s.is_shutdown()
+                            let t1 = shutdown_tick(clock)
+                            local.push(verify.Call.completed(3u16, t0, t1, key, .IsShutdown(seen)))
+                        }
+                    }
+                }
+                move local
+            }
+
+            let d0 = shutdown_tick(clock)
+            let r = try { worker.run_with_handler()? }
+            let d1 = shutdown_tick(clock)
+            // Snapshot activity completions immediately upon drain return (before joining peers).
+            let comps_at_drain = control.activity_completions(wid)
+
+            let ca = t_a.join_ok()
+            let cb = t_b.join_ok()
+            let cc = t_c.join_ok()
+            (move r, move comps_at_drain, move ca, move cb, move cc, verify.Call.completed(0u16, d0, d1, key, ShutdownLinearOp.Drain))
+        }
+
+        std.sync.Channel.close_drain(move shut_ch1) { move s => ShutdownHandle.release(move s) }
+        std.sync.Channel.close_drain(move shut_ch2) { move s => ShutdownHandle.release(move s) }
+        std.sync.Channel.close_drain(move shut_ch3) { move s => ShutdownHandle.release(move s) }
+        std.sync.Channel.close_drain(move ctrl_ch1) { move c => temporal.MemoryCoreControl.release(move c) }
+        std.sync.Channel.close_drain(move ctrl_ch2) { move c => temporal.MemoryCoreControl.release(move c) }
+        std.sync.Channel.close_drain(move ctrl_ch3) { move c => temporal.MemoryCoreControl.release(move c) }
+
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+
+        // Verify each activity had already completed exactly once when drain returned.
+        let seen_tokens: Map<u8, u64> = Map.new()
+        for raw in move drain_comps {
+            let c = temporal.proto.decode_activity_task_completion(raw.view_of())?
+            assert c.task_token.len() == 1
+            let tok = c.task_token[0]
+            assert !seen_tokens.contains(tok)
+            seen_tokens.insert(tok, 1)
+            assert c.result is .Completed { .. }
+        }
+        assert seen_tokens.len() == 2
+
+        let calls: Vec<verify.Call<ShutdownLinearOp>> = []
+        calls.push(drain_call)
+        calls.append_move(move calls_a)
+        calls.append_move(move calls_b)
+        calls.append_move(move calls_c)
+        let saw_overlap = shutdown_history_has_non_drain_overlap(calls)
+
+        let sp = verify.spec<ShutdownLinearModel, ShutdownLinearState, ShutdownLinearOp>(
+            ShutdownLinearModel {},
+        )
+        sp.linearizable(move calls, verify.LinearOptions { name: move suite_name })
+        saw_overlap
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+    saw_overlap
+}
+
+priv fn run_shutdown_linearizability_round(
+    graceful_shutdown_period: std.time.Duration,
+    suite_name: str,
+) needs { std.tasks.Tasks, std.test.Asserts } fails { temporal.CoreError, temporal.ClientError, Error, temporal.PayloadError } {
+    let observed_non_drain_overlap = false
+    for _ in 0..8 {
+        let saw = run_shutdown_linearizability_once(graceful_shutdown_period, suite_name.clone())?
+        if saw {
+            observed_non_drain_overlap = true
+            break
+        }
+    }
+    assert observed_non_drain_overlap
+}
+
+test "worker_shutdown_linearizability concurrent shutdown observers and drain" {
+    provide { std.tasks.PoolTasks } {
+        run_shutdown_linearizability_round(temporal.ZERO_DURATION, "worker_shutdown_zero_grace")?
+        run_shutdown_linearizability_round(std.time.millis(50), "worker_shutdown_positive_grace")?
+    }
+}
+
+test "worker_shutdown_linearizability rejects false observation after completed shutdown" {
+    let key: u64 = 1u64
+    let impossible: Vec<verify.Call<ShutdownLinearOp>> = [
+        verify.Call.completed(1u16, 1u64, 2u64, key, .Shutdown),
+        verify.Call.completed(2u16, 3u64, 4u64, key, .IsShutdown(false)),
+    ]
+
+    let sp = verify.spec<ShutdownLinearModel, ShutdownLinearState, ShutdownLinearOp>(
+        ShutdownLinearModel {},
+    )
+    let proof = sp.try_linearizable(
+        move impossible,
+        verify.LinearOptions { name: "worker_shutdown_false_after_shutdown" },
+    )
+    let gate = verify.breaks(
+        "false_observation_after_completed_shutdown",
+        proof,
+        verify.BreakOptions { kind: .Some(.Linearizability) },
+    )
+    verify.assert_all_break([move gate])
+}
+
+test "worker_shutdown_linearizability rejects drain before shutdown" {
+    let key: u64 = 1u64
+    let impossible: Vec<verify.Call<ShutdownLinearOp>> = [
+        verify.Call.completed(0u16, 1u64, 2u64, key, .Drain),
+        verify.Call.completed(1u16, 3u64, 4u64, key, .Shutdown),
+    ]
+
+    let sp = verify.spec<ShutdownLinearModel, ShutdownLinearState, ShutdownLinearOp>(
+        ShutdownLinearModel {},
+    )
+    let proof = sp.try_linearizable(
+        move impossible,
+        verify.LinearOptions { name: "worker_shutdown_drain_before_shutdown" },
+    )
+    let gate = verify.breaks(
+        "drain_before_shutdown",
+        proof,
+        verify.BreakOptions { kind: .Some(.Linearizability) },
+    )
+    verify.assert_all_break([move gate])
+}

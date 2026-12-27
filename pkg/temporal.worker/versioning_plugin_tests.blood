@@ -1,0 +1,266 @@
+/// End-to-end Worker tests for per-workflow `@temporal.Workflow(versioning_behavior: ...)`
+/// propagation into `WorkflowActivationCompletion.Successful` (Protobuf3 field 7) and
+/// `WorkerPlugin` + `WorkerTuner` wiring through `Worker.new` and `Core.Memory`.
+namespace temporal.worker
+
+@derive(temporal.Workflow)
+@temporal.Workflow(versioning_behavior: .Pinned)
+priv service PinnedWorkerOrder {
+    fn run(input: str) -> str
+}
+
+priv layer PinnedWorkerOrderLive: PinnedWorkerOrder {
+    fn run(input: str) -> str {
+        "pinned:${input}"
+    }
+}
+
+priv fn serve_pinned_worker_order(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+        PinnedWorkerOrderLive,
+    } {
+        PinnedWorkerOrder.serve(move driver)
+    }
+}
+
+@derive(temporal.Workflow)
+@temporal.Workflow(versioning_behavior: .AutoUpgrade)
+priv service AutoUpgradeWorkerOrder {
+    fn run(input: str) -> str
+}
+
+priv layer AutoUpgradeWorkerOrderLive: AutoUpgradeWorkerOrder {
+    fn run(input: str) -> str {
+        "auto:${input}"
+    }
+}
+
+priv fn serve_auto_upgrade_worker_order(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+        AutoUpgradeWorkerOrderLive,
+    } {
+        AutoUpgradeWorkerOrder.serve(move driver)
+    }
+}
+
+priv fn plugin_set_tuner(
+    move config: temporal.WorkerConfig,
+) -> Result<temporal.WorkerConfig, temporal.CoreError> {
+    let updated = config.with_tuner(temporal.WorkerTuner.composite(
+        temporal.SlotSupplier.resource_based(
+            temporal.ResourceBasedSlotOptions {
+                minimum_slots: 2,
+                maximum_slots: 64,
+                ramp_throttle: std.time.millis(20),
+            },
+            temporal.ResourceBasedTunerConfig {
+                target_memory_usage: 0.75,
+                target_cpu_usage: 0.85,
+            },
+        ),
+        temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new(
+            "worker-custom-act",
+            12,
+            std.time.millis(5),
+            true,
+        )),
+        temporal.SlotSupplier.fixed_size(24),
+        temporal.SlotSupplier.fixed_size(8),
+    ))
+    .Ok(temporal.WorkerConfig { identity_override: "plugin-worker-1", ..updated })
+}
+
+priv fn plugin_append_tag(
+    move config: temporal.WorkerConfig,
+) -> Result<temporal.WorkerConfig, temporal.CoreError> {
+    let next = "${config.identity_override}+v2"
+    .Ok(temporal.WorkerConfig { identity_override: move next, ..config })
+}
+
+priv fn close_worker_test_client(move client: temporal.Client) needs { temporal.Core } {
+    let _ = try { temporal.Client.close(move client)? }
+}
+
+test "Worker applies WorkerPlugins in order and emits per-workflow VersioningBehavior in activation completions" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        WorkflowHandler.Empty,
+        ActivityHandler.FromDispatch,
+        NexusHandler.Empty,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_worker_test_client(move client)
+
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(PinnedWorkerOrderWorkflow.run, serve_pinned_worker_order)
+            .register_runner(AutoUpgradeWorkerOrderWorkflow.run, serve_auto_upgrade_worker_order)
+
+        let plugins: Vec<temporal.WorkerPlugin> = [
+            temporal.WorkerPlugin.new(
+                temporal.PluginInfo.new("acme.tuner", "1.0.0"),
+                plugin_set_tuner,
+            ),
+            temporal.WorkerPlugin.new(
+                temporal.PluginInfo.new("acme.tag", "2.0.0"),
+                plugin_append_tag,
+            ),
+        ]
+
+        let worker = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "versioned-tq",
+                enable_remote_activities: false,
+                enable_local_activities: false,
+                deployment_options: .Some(temporal.DeploymentOptions {
+                    version: temporal.WorkerDeploymentVersion {
+                        deployment_name: "orders-svc",
+                        build_id: "build-42",
+                    },
+                    use_worker_versioning: true,
+                    default_versioning_behavior: .AutoUpgrade,
+                }),
+            },
+            reg,
+            plugins,
+        )?
+        let wid = worker.core_worker_id()
+
+        // Verify WorkerPlugin registration order, auto-recorded PluginInfo, and tuner in Core.Memory.
+        let resolved_cfg = worker.config()
+        assert resolved_cfg.identity_override == "plugin-worker-1+v2"
+        assert control.worker_plugins(wid) == .Some([
+            temporal.PluginInfo.new("acme.tuner", "1.0.0"),
+            temporal.PluginInfo.new("acme.tag", "2.0.0"),
+        ])
+        assert control.worker_tuner(wid) == .Some(temporal.WorkerConfig.effective_tuner(resolved_cfg))
+
+        let shut = worker.shutdown_handle()
+        let act1 = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+            run_id: "run-pinned-1",
+            timestamp_ms: 1_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: PinnedWorkerOrderWorkflow.name.clone(),
+                    workflow_id: "wf-pinned-1",
+                    arguments: [temporal.Payload.from_json("hello")],
+                    randomness_seed: 11,
+                    headers: Map.new(),
+                },
+            ],
+        })
+        let act2 = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+            run_id: "run-auto-1",
+            timestamp_ms: 2_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: AutoUpgradeWorkerOrderWorkflow.name.clone(),
+                    workflow_id: "wf-auto-1",
+                    arguments: [temporal.Payload.from_json("world")],
+                    randomness_seed: 22,
+                    headers: Map.new(),
+                },
+            ],
+        })
+        let evict = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+            run_id: "run-pinned-1",
+            timestamp_ms: 3_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [.RemoveFromCache { message: "done", reason: .CacheFull }],
+        })
+        match try {
+            control.enqueue_workflow_activation(wid, move act1)?
+            control.enqueue_workflow_activation(wid, move act2)?
+            control.enqueue_workflow_activation(wid, move evict)?
+        } {
+            .Ok(()) => {},
+            .Err(err) => {
+                ShutdownHandle.release(move shut)
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+
+        let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+        match handoff.send((control.share(), move shut)) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            },
+        }
+
+        let (run_res, comps): (Result<(), Error>, Vec<Vec<u8>>) = scope {
+            let stopper = fork {
+                let snap: Vec<Vec<u8>> = []
+                if try { handoff.recv()? } is .Ok((ctrl, s)) {
+                    defer temporal.MemoryCoreControl.release(move ctrl)
+                    defer ShutdownHandle.release(move s)
+                    wait_until_completions(ctrl, wid, 3, true)
+                    snap = ctrl.workflow_completions(wid)
+                    s.shutdown()
+                }
+                move snap
+            }
+            let r = try { worker.run_with_handlers()? }
+            let sc = stopper.join_ok()
+            (move r, move sc)
+        }
+        std.sync.Channel.close_drain(move handoff) { move item =>
+            let (c, s) = move item
+            temporal.MemoryCoreControl.release(move c)
+            ShutdownHandle.release(move s)
+        }
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+
+        assert comps.len() == 3
+        let c1 = temporal.proto.decode_workflow_activation_completion(comps[0].view_of())?
+        let c2 = temporal.proto.decode_workflow_activation_completion(comps[1].view_of())?
+        let c3 = temporal.proto.decode_workflow_activation_completion(comps[2].view_of())?
+
+        match c1 {
+            .Successful { run_id, commands, versioning_behavior, .. } => {
+                assert run_id == "run-pinned-1"
+                assert versioning_behavior == .Pinned
+                assert commands.len() == 1
+            },
+            .Failed { .. } => assert false,
+        }
+        match c2 {
+            .Successful { run_id, commands, versioning_behavior, .. } => {
+                assert run_id == "run-auto-1"
+                assert versioning_behavior == .AutoUpgrade
+                assert commands.len() == 1
+            },
+            .Failed { .. } => assert false,
+        }
+        assert c3 == .Successful {
+            run_id: "run-pinned-1",
+            commands: [],
+            versioning_behavior: .Unspecified,
+        }
+    }
+}

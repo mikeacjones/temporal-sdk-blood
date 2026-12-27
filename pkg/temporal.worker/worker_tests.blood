@@ -1,0 +1,898 @@
+/// Comprehensive hermetic tests for `temporal.worker.Worker` over `Core.Memory`
+/// covering sticky workflows (timers, signals, queries, updates, RemoveFromCache),
+/// deadlock timeout (`[TMPRL1101]` + `Core.request_workflow_eviction`), concurrent
+/// activities (heartbeats, cancellation, `complete_async`, `DynamicActivity`),
+/// graceful shutdown & grace period, `replace_client`, `Worker.close`, and
+/// multi-worker client sharing.
+namespace temporal.worker
+
+// --- Test Activities & Workflows ---
+
+@derive(temporal.Activities)
+priv service WorkerBilling {
+    fn process_steps(label: str) -> str fails { temporal.Failure }
+    fn wait_cancel(_arg: str) -> str fails { temporal.Failure }
+    fn wait_shutdown(_arg: str) -> str fails { temporal.Failure }
+    fn handoff_async(ticket: str) -> str fails { temporal.Failure }
+}
+
+priv fn release_worker_log_capture(move entries: Shared<Mutex<Vec<str>>>) {
+    Shared.release_mutex(move entries)
+}
+
+priv layer CaptureWorkerLog(move entries: Shared<Mutex<Vec<str>>>): std.Log {
+    defer release_worker_log_capture(move entries)
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool {
+        true
+    }
+
+    fn emit(
+        level: std.log.Level,
+        _target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        let out: str = "${level.as_str()}|${msg}"
+        for f in fields {
+            out.push("|")
+            match f {
+                .Str(k, v) => out.push("${k}=${v}"),
+                .Int(k, v) => out.push("${k}=${v}"),
+                .Uint(k, v) => out.push("${k}=${v}"),
+                .Bool(k, v) => out.push("${k}=${v}"),
+                .Float(k, v) => out.push("${k}=${v}"),
+            }
+        }
+        Shared.with_mutex(entries) { mut list =>
+            list.push(move out)
+        }
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(
+        move open: std.log.SpanOpen,
+        _status: std.log.SpanStatus,
+        _fields: [std.log.Field],
+    ) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv layer WorkerBillingLive: WorkerBilling needs { temporal.activity.Activity } {
+    fn process_steps(label: str) -> str fails { temporal.Failure } {
+        temporal.activity.log_debug("dbg:${label}")
+        temporal.activity.log_info("info:${label}")
+        temporal.activity.log_warn("warn:${label}")
+        temporal.activity.log_error("err:${label}")
+        temporal.activity.heartbeat("step-1:${label}")
+        temporal.activity.heartbeat("step-2:${label}")
+        "processed:${label}:attempt=${temporal.activity.info().attempt}"
+    }
+
+    fn wait_cancel(_arg: str) -> str fails { temporal.Failure } {
+        temporal.activity.wait_for_cancellation()
+        let reason = temporal.activity.cancellation_reason()
+        fail temporal.Failure.canceled("canceled:${reason}")
+    }
+
+    fn wait_shutdown(_arg: str) -> str fails { temporal.Failure } {
+        temporal.activity.heartbeat("ready-for-shutdown")
+        temporal.activity.wait_for_worker_shutdown()
+        "saw-shutdown:${temporal.activity.is_worker_shutdown()}"
+    }
+
+    fn handoff_async(ticket: str) -> str fails { temporal.Failure } {
+        temporal.activity.heartbeat("handoff:${ticket}")
+        temporal.activity.complete_async<str>()?
+    }
+}
+
+priv layer WorkerDynamicLive: temporal.activity.DynamicActivity needs { temporal.activity.Activity } {
+    fn execute(
+        activity_type: str,
+        args: temporal.Arguments,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        let arg = temporal.Data.from_payload_values<str>(args.values.clone())?
+        temporal.Data.to_payload_value<str>("dyn:${activity_type}:${arg}")
+    }
+}
+
+priv layer WorkerTestActivityHandler: ActivityHandler {
+    fn execute(
+        move session: temporal.activity.Session,
+        activity_type: str,
+        input: Vec<temporal.PayloadValue>,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        provide {
+            temporal.activity.Activity.Live(move session),
+            WorkerDynamicLive,
+            temporal.activity.DynamicActivity.Dispatch,
+            WorkerBillingLive,
+            WorkerBilling.Dispatch,
+        } {
+            temporal.ActivityDispatch.dispatch(activity_type, input)?
+        }
+    }
+}
+
+priv struct OrderState {
+    pub order_id: str = ""
+    pub items: Vec<str> = []
+    pub approved: bool = false
+}
+
+@derive(temporal.Workflow)
+priv service WorkerOrder {
+    @temporal.Init
+    fn init(order_id: str) -> OrderState
+
+    fn run(state: temporal.workflow.State<OrderState>, _order_id: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+
+    @temporal.Signal
+    fn approve(mut state: OrderState, _who: str)
+
+    @temporal.Query
+    fn status(state: OrderState) -> str
+
+    @temporal.Update
+    fn add_item(mut state: OrderState, sku: str) -> u64
+        fails { temporal.Failure }
+}
+
+priv layer WorkerOrderLive: WorkerOrder needs { temporal.workflow.Workflow, temporal.workflow.View } {
+    fn init(order_id: str) -> OrderState {
+        OrderState { order_id: order_id.clone(), items: [], approved: false }
+    }
+
+    fn run(state: temporal.workflow.State<OrderState>, _order_id: str) -> str
+        fails { temporal.Failure, temporal.PayloadError }
+    {
+        temporal.workflow.sleep(std.time.seconds(5))?
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.approved }
+        }?
+        state.read { s =>
+            let joined = std.text.join(s.items, ",")
+            "${s.order_id}:[${joined}]"
+        }
+    }
+
+    fn approve(mut state: OrderState, _who: str) {
+        state.approved = true
+    }
+
+    fn status(state: OrderState) -> str {
+        "${state.order_id}:count=${state.items.len()}:approved=${state.approved}"
+    }
+
+    fn add_item(mut state: OrderState, sku: str) -> u64 fails { temporal.Failure } {
+        state.items.push(sku.clone())
+        state.items.len()
+    }
+}
+
+priv fn serve_worker_order(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { WorkerOrderLive } { WorkerOrder.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { WorkerOrderLive, WorkerOrder.Handlers(wf_st, run_ref) } {
+                    provide {
+                        temporal.workflow.Workflow.WithHandlers(move wh_ref),
+                        WorkerOrderLive,
+                    } {
+                        WorkerOrder.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+/// Intentionally blocks for 250ms inside activation 1 to trigger `deadlock_timeout`.
+priv fn serve_deadlocking_wf(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        defer temporal.workflow.CarrierDriver.release(move driver)
+        if driver.await_initialize() {
+            let stall = std.sync.Channel.new<()>(1)
+            let _ = stall.recv_timeout(250_000_000)
+            std.sync.Channel.release(move stall)
+            driver.finish(temporal.workflow.Outcome.completed("too-late"))
+        }
+    }
+}
+
+priv fn close_client_quiet(move client: temporal.Client) needs { temporal.Core } {
+    match try { temporal.Client.close(move client)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+priv fn wait_until_eviction(
+    control: view temporal.MemoryCoreControl,
+    worker_id: u64,
+) needs { std.tasks.Tasks } {
+    let tries: u64 = 0
+    while tries < 500 {
+        if !control.workflow_eviction_requests(worker_id).is_empty() {
+            return
+        }
+        match try { std.tasks.sleep(temporal.duration_from_ms(5))? } {
+            .Ok(()) | .Err(_) => {},
+        }
+        tries += 1
+    }
+}
+
+priv fn wait_until_heartbeats(
+    control: view temporal.MemoryCoreControl,
+    worker_id: u64,
+    expected: u64,
+) needs { std.tasks.Tasks } {
+    let tries: u64 = 0
+    while tries < 500 {
+        if control.activity_heartbeats(worker_id).len() >= expected {
+            return
+        }
+        match try { std.tasks.sleep(temporal.duration_from_ms(5))? } {
+            .Ok(()) | .Err(_) => {},
+        }
+        tries += 1
+    }
+}
+
+priv fn wait_until_completions(
+    control: view temporal.MemoryCoreControl,
+    worker_id: u64,
+    expected: u64,
+    is_workflow: bool,
+) needs { std.tasks.Tasks } {
+    let tries: u64 = 0
+    while tries < 500 {
+        let count = if is_workflow {
+            control.workflow_completions(worker_id).len()
+        } else {
+            control.activity_completions(worker_id).len()
+        }
+        if count >= expected {
+            return
+        }
+        match try { std.tasks.sleep(temporal.duration_from_ms(5))? } {
+            .Ok(()) | .Err(_) => {},
+        }
+        tries += 1
+    }
+}
+
+// --- Tests ---
+
+test "Worker drives sticky workflow lifecycle (timer, update, query, signal, RemoveFromCache) over Core.Memory" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        WorkflowHandler.Empty,
+        ActivityHandler.FromDispatch,
+        NexusHandler.Empty,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(WorkerOrderWorkflow.run, serve_worker_order)
+        let worker = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "orders",
+                enable_remote_activities: false,
+                enable_local_activities: false,
+            },
+            reg,
+        )?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+
+        // Enqueue 4 turns for run-ord-1: Init -> FireTimer + Update -> Query + Signal -> RemoveFromCache.
+        let t1 = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+            run_id: "run-ord-1",
+            timestamp_ms: 1_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: "WorkerOrder",
+                    workflow_id: "ord-1",
+                    arguments: [temporal.Payload.from_json("ord-1")],
+                    randomness_seed: 7,
+                    headers: Map.new(),
+                },
+            ],
+        })
+        let t2 = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+            run_id: "run-ord-1",
+            timestamp_ms: 6_000,
+            is_replaying: false,
+            history_length: 6,
+            jobs: [
+                .FireTimer { seq: 1 },
+                .DoUpdate {
+                    id: "u1",
+                    protocol_instance_id: "p1",
+                    name: "add_item",
+                    input: [temporal.Payload.from_json("book")],
+                    run_validator: true,
+                },
+            ],
+        })
+        let t3 = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+            run_id: "run-ord-1",
+            timestamp_ms: 7_000,
+            is_replaying: false,
+            history_length: 8,
+            jobs: [
+                .QueryWorkflow { query_id: "q1", query_type: "status", arguments: [] },
+                .SignalWorkflow {
+                    signal_name: "approve",
+                    input: [temporal.Payload.from_json("ada")],
+                },
+            ],
+        })
+        let t4 = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+            run_id: "run-ord-1",
+            timestamp_ms: 8_000,
+            is_replaying: false,
+            history_length: 9,
+            jobs: [.RemoveFromCache { message: "done", reason: .CacheFull }],
+        })
+        let enq_res: Result<(), temporal.CoreError> = try {
+            control.enqueue_workflow_activation(wid, move t1)?
+            control.enqueue_workflow_activation(wid, move t2)?
+            control.enqueue_workflow_activation(wid, move t3)?
+            control.enqueue_workflow_activation(wid, move t4)?
+        }
+        match move enq_res {
+            .Ok(()) => {},
+            .Err(err) => {
+                ShutdownHandle.release(move shut)
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+
+        let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+        match handoff.send((control.share(), move shut)) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            },
+        }
+        let (run_res, comps): (Result<(), Error>, Vec<Vec<u8>>) = scope {
+            let stopper = fork {
+                let snap: Vec<Vec<u8>> = []
+                if try { handoff.recv()? } is .Ok((ctrl, s)) {
+                    defer temporal.MemoryCoreControl.release(move ctrl)
+                    defer ShutdownHandle.release(move s)
+                    wait_until_completions(ctrl, wid, 4, true)
+                    snap = ctrl.workflow_completions(wid)
+                    s.shutdown()
+                }
+                move snap
+            }
+            let r = try { worker.run_with_handlers()? }
+            let captured = stopper.join_ok()
+            (move r, move captured)
+        }
+        std.sync.Channel.close_drain(move handoff) { move item =>
+            let (c, s) = move item
+            temporal.MemoryCoreControl.release(move c)
+            ShutdownHandle.release(move s)
+        }
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+
+        assert comps.len() == 4
+        let c1 = temporal.proto.decode_workflow_activation_completion(comps[0].view_of())?
+        let c2 = temporal.proto.decode_workflow_activation_completion(comps[1].view_of())?
+        let c3 = temporal.proto.decode_workflow_activation_completion(comps[2].view_of())?
+        let c4 = temporal.proto.decode_workflow_activation_completion(comps[3].view_of())?
+
+        if c1 is .Successful { commands: cmds1, .. } {
+            assert cmds1.len() == 1
+            assert cmds1[0] == .StartTimer { seq: 1, start_to_fire_timeout_ms: 5_000 }
+        } else {
+            assert false
+        }
+        assert c2 is .Successful { .. }
+        if c3 is .Successful { commands, .. } {
+            let has_complete = false
+            for cmd in commands {
+                if cmd is .CompleteWorkflowExecution { .. } {
+                    has_complete = true
+                }
+            }
+            assert has_complete
+        } else {
+            assert false
+        }
+        assert c4 == .Successful { run_id: "run-ord-1", commands: [] }
+    }
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+}
+
+test "Worker deadlock_timeout fails activation with [TMPRL1101] and calls Core.request_workflow_eviction" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        WorkflowHandler.Empty,
+        ActivityHandler.FromDispatch,
+        NexusHandler.Empty,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(temporal.WorkflowRef<str, str> { name: "DeadlockWf" }, serve_deadlocking_wf)
+        let worker = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "deadlock-tq",
+                deadlock_timeout: std.time.millis(40),
+                enable_remote_activities: false,
+                enable_local_activities: false,
+            },
+            reg,
+        )?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+
+        let init = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+            run_id: "run-dl-1",
+            timestamp_ms: 1_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: "DeadlockWf",
+                    workflow_id: "dl-1",
+                    arguments: [temporal.Payload.from_json("go")],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                },
+            ],
+        })
+        match try { control.enqueue_workflow_activation(wid, move init)? } {
+            .Ok(()) => {},
+            .Err(err) => {
+                ShutdownHandle.release(move shut)
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+
+        let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+        match handoff.send((control.share(), move shut)) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            },
+        }
+        let (run_res, comps, evictions): (Result<(), Error>, Vec<Vec<u8>>, Vec<str>) = scope {
+            let stopper = fork {
+                let snap_c: Vec<Vec<u8>> = []
+                let snap_e: Vec<str> = []
+                if try { handoff.recv()? } is .Ok((ctrl, s)) {
+                    defer temporal.MemoryCoreControl.release(move ctrl)
+                    defer ShutdownHandle.release(move s)
+                    wait_until_completions(ctrl, wid, 1, true)
+                    wait_until_eviction(ctrl, wid)
+                    snap_c = ctrl.workflow_completions(wid)
+                    snap_e = ctrl.workflow_eviction_requests(wid)
+                    s.shutdown()
+                }
+                (move snap_c, move snap_e)
+            }
+            let r = try { worker.run_with_handlers()? }
+            let (sc, se) = stopper.join_ok()
+            (move r, move sc, move se)
+        }
+        std.sync.Channel.close_drain(move handoff) { move item =>
+            let (c, s) = move item
+            temporal.MemoryCoreControl.release(move c)
+            ShutdownHandle.release(move s)
+        }
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+
+        assert comps.len() == 1
+        let decoded = temporal.proto.decode_workflow_activation_completion(comps[0].view_of())?
+        if decoded is .Failed { run_id, failure, .. } {
+            assert run_id == "run-dl-1"
+            assert std.text.contains(failure.message, "[TMPRL1101] Potential deadlock detected")
+        } else {
+            assert false
+        }
+        assert evictions == ["run-dl-1"]
+    }
+}
+
+test "Worker executes concurrent activities with heartbeats, cancellation, complete_async, and DynamicActivity" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let log_entries = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move log_entries)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        WorkflowHandler.Empty,
+        WorkerTestActivityHandler,
+        NexusHandler.Empty,
+        std.tasks.PoolTasks,
+    } {
+        provide { CaptureWorkerLog(log_entries.share()) } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+        let worker = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "activities-tq",
+                enable_workflows: false,
+                graceful_shutdown_period: std.time.millis(200),
+            },
+        )?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+
+        let enq_res: Result<(), temporal.CoreError> = try {
+            control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                task_token: [1u8],
+                activity_id: "a1",
+                activity_type: WorkerBillingActivities.process_steps.name,
+                input: [temporal.Payload.from_json("alpha")],
+                attempt: 2,
+            }))?
+            control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                task_token: [2u8],
+                activity_id: "a2",
+                activity_type: WorkerBillingActivities.wait_cancel.name,
+                input: [temporal.Payload.from_json("wait")],
+            }))?
+            control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                task_token: [3u8],
+                activity_id: "a3",
+                activity_type: WorkerBillingActivities.handoff_async.name,
+                input: [temporal.Payload.from_json("tkt-7")],
+            }))?
+            control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                task_token: [4u8],
+                activity_id: "a4",
+                activity_type: "CustomDynamicAct",
+                input: [temporal.Payload.from_json("beta")],
+            }))?
+        }
+        match move enq_res {
+            .Ok(()) => {},
+            .Err(err) => {
+                ShutdownHandle.release(move shut)
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+
+        let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+        match handoff.send((control.share(), move shut)) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            },
+        }
+        let (run_res, comps, heartbeats): (Result<(), Error>, Vec<Vec<u8>>, Vec<Vec<u8>>) = scope {
+            let driver = fork {
+                let snap_c: Vec<Vec<u8>> = []
+                let snap_h: Vec<Vec<u8>> = []
+                if try { handoff.recv()? } is .Ok((ctrl, s)) {
+                    defer temporal.MemoryCoreControl.release(move ctrl)
+                    defer ShutdownHandle.release(move s)
+                    wait_until_completions(ctrl, wid, 3, false)
+                    match try {
+                        ctrl.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Cancel {
+                            task_token: [2u8],
+                            reason: .TimedOut,
+                        }))?
+                    } {
+                        .Ok(()) | .Err(_) => {},
+                    }
+                    wait_until_completions(ctrl, wid, 4, false)
+                    wait_until_heartbeats(ctrl, wid, 3)
+                    snap_c = ctrl.activity_completions(wid)
+                    snap_h = ctrl.activity_heartbeats(wid)
+                    s.shutdown()
+                }
+                (move snap_c, move snap_h)
+            }
+            let r = try { worker.run_with_handlers()? }
+            let (sc, sh) = driver.join_ok()
+            (move r, move sc, move sh)
+        }
+        std.sync.Channel.close_drain(move handoff) { move item =>
+            let (c, s) = move item
+            temporal.MemoryCoreControl.release(move c)
+            ShutdownHandle.release(move s)
+        }
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+
+        assert comps.len() == 4
+
+        let saw_completed_1 = false
+        let saw_canceled_2 = false
+        let saw_async_3 = false
+        let saw_dyn_4 = false
+        for raw in comps {
+            let c = temporal.proto.decode_activity_task_completion(raw.view_of())?
+            if c.task_token == [1u8] && c.result is .Completed { .. } {
+                saw_completed_1 = true
+            }
+            if c.task_token == [2u8] && c.result is .Canceled { .. } {
+                saw_canceled_2 = true
+            }
+            if c.task_token == [3u8] && c.result == .WillCompleteAsync {
+                saw_async_3 = true
+            }
+            if c.task_token == [4u8] && c.result is .Completed { .. } {
+                saw_dyn_4 = true
+            }
+        }
+        assert saw_completed_1
+        assert saw_canceled_2
+        assert saw_async_3
+        assert saw_dyn_4
+        assert heartbeats.len() >= 3
+        }
+    }
+
+    // Verify contextual Activity.Live logs were flushed to std.Log with structured fields.
+    let captured_logs = Shared.with_mutex(log_entries) { mut list => list.clone() }
+    let saw_dbg = false
+    let saw_info = false
+    let saw_warn = false
+    let saw_err = false
+    for line in captured_logs {
+        if line.contains("dbg:alpha") && line.contains("activity_id=a1") && line.contains("attempt=2") {
+            saw_dbg = true
+        }
+        if line.contains("info:alpha")
+            && line.contains("activity_type=${WorkerBillingActivities.process_steps.name}")
+            && line.contains("task_queue=activities-tq")
+        {
+            saw_info = true
+        }
+        if line.contains("warn:alpha") && line.contains("is_local=false") {
+            saw_warn = true
+        }
+        if line.contains("err:alpha") && line.contains("activity_id=a1") {
+            saw_err = true
+        }
+    }
+    assert saw_dbg
+    assert saw_info
+    assert saw_warn
+    assert saw_err
+}
+
+test "Worker graceful shutdown notifies in-flight activities and drains cleanly" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        WorkerTestActivityHandler,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+        let worker = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "shut-tq",
+                enable_workflows: false,
+                graceful_shutdown_period: std.time.millis(500),
+            },
+        )?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+
+        match try {
+            control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                task_token: [9u8],
+                activity_id: "a-shut",
+                activity_type: WorkerBillingActivities.wait_shutdown.name,
+                input: [temporal.Payload.from_json("go")],
+            }))?
+        } {
+            .Ok(()) => {},
+            .Err(err) => {
+                ShutdownHandle.release(move shut)
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+
+        let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+        match handoff.send((control.share(), move shut)) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            },
+        }
+        let w_tmp = temporal.WorkerHandle.from_raw(wid)
+        let obs_res = try { temporal.Core.share_worker(w_tmp)? }
+        let _ = temporal.WorkerHandle.into_raw(move w_tmp)
+        let obs_worker = match move obs_res {
+            .Ok(ow) => move ow,
+            .Err(err) => {
+                std.sync.Channel.close_drain(move handoff) { move item =>
+                    let (c, s) = move item
+                    temporal.MemoryCoreControl.release(move c)
+                    ShutdownHandle.release(move s)
+                }
+                match try { Worker.close(move worker)? } {
+                    .Ok(()) | .Err(_) => {},
+                }
+                fail move err
+            },
+        }
+        let run_res: Result<(), Error> = scope {
+            let trigger = fork {
+                if try { handoff.recv()? } is .Ok((ctrl, s)) {
+                    defer temporal.MemoryCoreControl.release(move ctrl)
+                    defer ShutdownHandle.release(move s)
+                    wait_until_heartbeats(ctrl, wid, 1)
+                    s.shutdown()
+                }
+            }
+            let r = try { worker.run_with_handler()? }
+            trigger.join_ok()
+            move r
+        }
+        std.sync.Channel.close_drain(move handoff) { move item =>
+            let (c, s) = move item
+            temporal.MemoryCoreControl.release(move c)
+            ShutdownHandle.release(move s)
+        }
+        let comps = control.activity_completions(wid)
+        let was_shutting_down = control.worker_is_shutting_down(wid)
+        release_shared_worker(move obs_worker)
+
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+
+        assert comps.len() == 1
+        let c = temporal.proto.decode_activity_task_completion(comps[0].view_of())?
+        assert c.task_token == [9u8]
+        assert c.result is .Completed { .. }
+        assert was_shutting_down == .Some(true)
+    }
+}
+
+test "Worker supports multi-worker shared Client, replace_client, carrier clamping, and Worker.close" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let client1 = temporal.Client.connect()?
+        defer {
+            match try { temporal.Client.close(move client1)? } {
+                .Ok(()) | .Err(_) => {},
+            }
+        }
+        let client2 = temporal.Client.connect()?
+        defer {
+            match try { temporal.Client.close(move client2)? } {
+                .Ok(()) | .Err(_) => {},
+            }
+        }
+
+        let w1 = Worker.new(
+            client1,
+            temporal.WorkerConfig {
+                task_queue: "tq-1",
+                max_cached_workflows: 999_999,
+            },
+        )?
+        let w2_res = try {
+            Worker.new(
+                client1,
+                temporal.WorkerConfig { task_queue: "tq-2" },
+            )?
+        }
+        let w2 = match move w2_res {
+            .Ok(w) => move w,
+            .Err(err) => {
+                match try { Worker.close(move w1)? } {
+                    .Ok(()) | .Err(_) => {},
+                }
+                fail move err
+            },
+        }
+
+        assert w1.config().max_cached_workflows < 999_999
+        assert control.allocated_worker_count() == 2
+
+        let id1 = w1.core_worker_id()
+        let before_cid = control.worker_client_id(id1)
+        let rep_res = try { w1.replace_client(client2)? }
+        let after_cid = control.worker_client_id(id1)
+
+        let c1_res = try { Worker.close(move w1)? }
+        let c2_res = try { Worker.close(move w2)? }
+        match move c1_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+        match move c2_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+        match move rep_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+        assert before_cid != after_cid
+        assert control.allocated_worker_count() == 0
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}

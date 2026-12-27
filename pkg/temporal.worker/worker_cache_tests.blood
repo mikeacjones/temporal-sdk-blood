@@ -1,0 +1,999 @@
+/// Deterministic tests for ADR-0003 multi-run parked-engine sticky caching
+/// (`WorkflowHandler` + `ParkedRun` pool in `worker_workflow_cache.blood`):
+///
+/// 1. Alternating activations across runs A and B keep both engines parked concurrently
+///    with zero prior-turn replay on switch.
+/// 2. Capacity eviction (LRU) + subsequent replay/recovery produces the exact expected
+///    state without leaking carriers.
+/// 3. Deterministic counter & timing comparison of consecutive vs alternating activations
+///    (sticky capacity >= 2 vs forced capacity-1 thrashing).
+/// 4. Per-run deadlock detection isolates the deadlocked run without breaking sibling
+///    parked runs.
+/// 5. Targeted `RemoveFromCache` evicts only the requested run and leaves sibling
+///    parked runs intact.
+/// 6. Failed `complete_workflow_activation` does not pollute `recorded_history` with
+///    the uncommitted activation and cleanly evicts the parked engine.
+/// 7. Local replay of `prior_turns` enforces `deadlock_timeout` via
+///    `replay_with_deadlock_guard` without breaking sibling runs.
+namespace temporal.worker
+
+@derive(Copy)
+priv struct StickyCacheStats {
+    pub init_count: u64 = 0
+    pub step_exec_count: u64 = 0
+    pub replay_turn_count: u64 = 0
+    pub active_carriers: u64 = 0
+    pub peak_active_carriers: u64 = 0
+}
+
+priv fn release_sticky_stats(move stats: Shared<Mutex<StickyCacheStats>>) {
+    Shared.release_mutex(move stats)
+}
+
+priv fn serve_sticky_steps_wf(
+    stats: view Shared<Mutex<StickyCacheStats>>,
+    steps: u64,
+    move session: temporal.workflow.CarrierSession,
+    check_patch: bool = false,
+) {
+    Shared.with_mutex(stats) { mut st =>
+        st.active_carriers += 1
+        if st.active_carriers > st.peak_active_carriers {
+            st.peak_active_carriers = st.active_carriers
+        }
+    }
+    defer {
+        Shared.with_mutex(stats) { mut st =>
+            if st.active_carriers > 0 {
+                st.active_carriers -= 1
+            }
+        }
+    }
+
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    defer temporal.workflow.CarrierDriver.release(move driver)
+    if driver.await_initialize() {
+        Shared.with_mutex(stats) { mut st =>
+            st.init_count += 1
+        }
+        let view_st = driver.share_state()
+        let label_res = try {
+            temporal.Data.from_payload_values<str>(driver.initial_arguments())?
+        }
+        let outcome = provide {
+            temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+            temporal.workflow.View.Live(move view_st),
+        } {
+            match move label_res {
+                .Err(err) => temporal.workflow.Outcome.PayloadFailed { error: move err },
+                .Ok(label) => {
+                    let patched = if check_patch {
+                        temporal.workflow.patched("checkout-v2")
+                    } else {
+                        false
+                    }
+                    let completed_steps: u64 = 0
+                    let failed_outcome: Option<temporal.workflow.Outcome> = .None
+                    while completed_steps < steps && failed_outcome is .None {
+                        let replaying = temporal.workflow.info().is_replaying
+                        Shared.with_mutex(stats) { mut st =>
+                            st.step_exec_count += 1
+                            if replaying {
+                                st.replay_turn_count += 1
+                            }
+                        }
+                        match try { temporal.workflow.sleep(std.time.seconds(1))? } {
+                            .Ok(()) => completed_steps += 1,
+                            .Err(err) => {
+                                failed_outcome = .Some(temporal.workflow.Outcome.Failed {
+                                    failure: move err,
+                                })
+                            },
+                        }
+                    }
+                    match move failed_outcome {
+                        .Some(out) => move out,
+                        .None => {
+                            let final_replaying = temporal.workflow.info().is_replaying
+                            Shared.with_mutex(stats) { mut st =>
+                                st.step_exec_count += 1
+                                if final_replaying {
+                                    st.replay_turn_count += 1
+                                }
+                            }
+                            if check_patch {
+                                if patched {
+                                    temporal.workflow.Outcome.completed("patched")
+                                } else {
+                                    temporal.workflow.Outcome.completed("legacy")
+                                }
+                            } else {
+                                temporal.workflow.Outcome.completed("${label}:${completed_steps}")
+                            }
+                        },
+                    }
+                },
+            }
+        }
+        driver.finish(move outcome)
+    } else {
+        temporal.workflow.release_live_parts(move run_st, move wake_rx, move turn_tx)
+    }
+}
+
+priv fn serve_replay_deadlocking_wf(
+    stats: view Shared<Mutex<StickyCacheStats>>,
+    move session: temporal.workflow.CarrierSession,
+) {
+    Shared.with_mutex(stats) { mut st =>
+        st.active_carriers += 1
+        if st.active_carriers > st.peak_active_carriers {
+            st.peak_active_carriers = st.active_carriers
+        }
+    }
+    defer {
+        Shared.with_mutex(stats) { mut st =>
+            if st.active_carriers > 0 {
+                st.active_carriers -= 1
+            }
+        }
+    }
+
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    defer temporal.workflow.CarrierDriver.release(move driver)
+    if driver.await_initialize() {
+        Shared.with_mutex(stats) { mut st =>
+            st.init_count += 1
+        }
+        let view_st = driver.share_state()
+        let outcome = provide {
+            temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+            temporal.workflow.View.Live(move view_st),
+        } {
+            if temporal.workflow.info().is_replaying {
+                Shared.with_mutex(stats) { mut st =>
+                    st.replay_turn_count += 1
+                }
+                let stall = std.sync.Channel.new<()>(1)
+                let _ = stall.recv_timeout(250_000_000)
+                std.sync.Channel.release(move stall)
+            }
+            match try { temporal.workflow.sleep(std.time.seconds(1))? } {
+                .Ok(()) => temporal.workflow.Outcome.completed("replayed-ok"),
+                .Err(err) => temporal.workflow.Outcome.Failed { failure: move err },
+            }
+        }
+        driver.finish(move outcome)
+    } else {
+        temporal.workflow.release_live_parts(move run_st, move wake_rx, move turn_tx)
+    }
+}
+
+priv layer StickyTestWorkflowHandler(
+    move stats: Shared<Mutex<StickyCacheStats>>,
+): WorkflowHandler {
+    defer release_sticky_stats(move stats)
+
+    fn has_workflow(workflow_type: str) -> bool {
+        workflow_type == "Sticky3Wf"
+            || workflow_type == "Sticky1Wf"
+            || workflow_type == "StickyPatchWf"
+            || workflow_type == "DeadlockStickyWf"
+            || workflow_type == "ReplayDeadlockStickyWf"
+    }
+
+    fn versioning_behavior(_workflow_type: str) -> temporal.VersioningBehavior {
+        .Unspecified
+    }
+
+    fn serve(workflow_type: str, move session: temporal.workflow.CarrierSession) {
+        if workflow_type == "Sticky3Wf" {
+            serve_sticky_steps_wf(stats, 3, move session)
+        } else if workflow_type == "Sticky1Wf" {
+            serve_sticky_steps_wf(stats, 1, move session)
+        } else if workflow_type == "StickyPatchWf" {
+            serve_sticky_steps_wf(stats, 1, move session, true)
+        } else if workflow_type == "DeadlockStickyWf" {
+            serve_deadlocking_wf(move session)
+        } else if workflow_type == "ReplayDeadlockStickyWf" {
+            serve_replay_deadlocking_wf(stats, move session)
+        } else {
+            temporal.workflow.CarrierSession.release(move session)
+        }
+    }
+}
+
+priv fn encode_init_activation(
+    run_id: str,
+    workflow_type: str,
+    label: str,
+    ts_ms: u64,
+) -> Vec<u8> {
+    temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: ts_ms,
+        is_replaying: false,
+        history_length: 3,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: workflow_type.clone(),
+                workflow_id: "wf-${label}",
+                arguments: [temporal.Payload.from_json(label)],
+                randomness_seed: 42,
+                headers: Map.new(),
+            },
+        ],
+    })
+}
+
+priv fn encode_fire_timer_activation(
+    run_id: str,
+    seq: u32,
+    ts_ms: u64,
+    history_len: u32,
+) -> Vec<u8> {
+    temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: ts_ms,
+        is_replaying: false,
+        history_length: history_len,
+        jobs: [.FireTimer { seq }],
+    })
+}
+
+priv fn encode_evict_activation(run_id: str, ts_ms: u64) -> Vec<u8> {
+    temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: ts_ms,
+        is_replaying: false,
+        history_length: 99,
+        jobs: [.RemoveFromCache { message: "evict", reason: .CacheFull }],
+    })
+}
+
+priv fn decode_completed_str(
+    comp: temporal.activation.WorkflowActivationCompletion,
+) -> Option<str>
+    needs { temporal.PayloadConverter, temporal.PayloadCodec, temporal.ExternalStorageDriver }
+{
+    if comp is .Successful { commands, .. } {
+        for cmd in commands {
+            if cmd is .CompleteWorkflowExecution { result } {
+                let dc = temporal.DataConverter.default()
+                if try { dc.from_payload<str>(.Unspecified, result.clone())? } is .Ok(text) {
+                    return .Some(move text)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn run_sticky_scenario(
+    max_cached_workflows: u64,
+    deadlock_timeout_ms: u64,
+    move activations: Vec<Vec<u8>>,
+    expected_completions: u64,
+    use_registry: bool = false,
+) -> (Vec<Vec<u8>>, Vec<str>, StickyCacheStats, u64)
+    needs { std.tasks.Tasks }
+    fails { Error, temporal.ClientError, temporal.CoreError }
+{
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let stats = Shared.new_mutex(StickyCacheStats {})
+    defer Shared.release_mutex(move stats)
+
+    let (comps, evictions, elapsed_ns): (Vec<Vec<u8>>, Vec<str>, u64) = provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        ActivityHandler.FromDispatch,
+        NexusHandler.Empty,
+        StickyTestWorkflowHandler(stats.share()),
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+
+        let worker_config = temporal.WorkerConfig {
+            task_queue: "sticky-cache-tq",
+            max_cached_workflows,
+            deadlock_timeout: temporal.duration_from_ms(deadlock_timeout_ms),
+            enable_remote_activities: false,
+            enable_local_activities: false,
+        }
+        let worker = if use_registry {
+            let reg = temporal.WorkflowRegistry.new()
+                .register_runner<str, str, str>("StickyPatchWf", serve_registry_patch_wf)
+                .register_runner<str, str, str>("Sticky1Wf", serve_registry_step1_wf)
+            Worker.new(client, worker_config, reg)?
+        } else {
+            Worker.new_with_workflow_handler(client, worker_config)?
+        }
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+
+        let enq_res: Result<(), temporal.CoreError> = try {
+            for wire in move activations {
+                control.enqueue_workflow_activation(wid, move wire)?
+            }
+        }
+        match move enq_res {
+            .Ok(()) => {},
+            .Err(err) => {
+                ShutdownHandle.release(move shut)
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+
+        let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+        match handoff.send((control.share(), move shut)) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            },
+        }
+
+        let start_ns = std.sync.wait_clock_ns()
+        let (run_res, captured_comps, captured_evicts): (
+            Result<(), Error>,
+            Vec<Vec<u8>>,
+            Vec<str>,
+        ) = scope {
+            let stopper = fork {
+                let snap_c: Vec<Vec<u8>> = []
+                let snap_e: Vec<str> = []
+                if try { handoff.recv()? } is .Ok((ctrl, s)) {
+                    defer temporal.MemoryCoreControl.release(move ctrl)
+                    defer ShutdownHandle.release(move s)
+                    wait_until_completions(ctrl, wid, expected_completions, true)
+                    snap_c = ctrl.workflow_completions(wid)
+                    snap_e = ctrl.workflow_eviction_requests(wid)
+                    s.shutdown()
+                }
+                (move snap_c, move snap_e)
+            }
+            let r = try { worker.run_with_handlers()? }
+            let (sc, se) = stopper.join_ok()
+            (move r, move sc, move se)
+        }
+        let elapsed = std.sync.wait_clock_ns() - start_ns
+
+        std.sync.Channel.close_drain(move handoff) { move item =>
+            let (c, s) = move item
+            temporal.MemoryCoreControl.release(move c)
+            ShutdownHandle.release(move s)
+        }
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+        (move captured_comps, move captured_evicts, elapsed)
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+    let final_stats = Shared.with_mutex(stats) { st => st }
+    (move comps, move evictions, final_stats, elapsed_ns)
+}
+
+test "multi-run sticky cache keeps runs A and B parked concurrently with zero replay on alternating activations" {
+    let activations: Vec<Vec<u8>> = [
+        encode_init_activation("run-A", "Sticky3Wf", "A", 1_000),
+        encode_init_activation("run-B", "Sticky3Wf", "B", 1_100),
+        encode_fire_timer_activation("run-A", 1, 2_000, 6),
+        encode_fire_timer_activation("run-B", 1, 2_100, 6),
+        encode_fire_timer_activation("run-A", 2, 3_000, 9),
+        encode_fire_timer_activation("run-B", 2, 3_100, 9),
+        encode_fire_timer_activation("run-A", 3, 4_000, 12),
+        encode_fire_timer_activation("run-B", 3, 4_100, 12),
+        encode_evict_activation("run-A", 5_000),
+        encode_evict_activation("run-B", 5_100),
+    ]
+
+    let (comps, evictions, stats, _elapsed) = provide { std.tasks.PoolTasks } {
+        run_sticky_scenario(4, 0, move activations, 10)?
+    }
+
+    assert comps.len() == 10
+    assert evictions.is_empty()
+    // Exactly 1 carrier spawned per run, both concurrently parked, ZERO replays, ZERO leaks!
+    assert stats.init_count == 2
+    assert stats.replay_turn_count == 0
+    assert stats.step_exec_count == 8
+    assert stats.peak_active_carriers == 2
+    assert stats.active_carriers == 0
+
+    provide { temporal.DataServices } {
+        let c_a_done = temporal.proto.decode_workflow_activation_completion(comps[6].view_of())?
+        let c_b_done = temporal.proto.decode_workflow_activation_completion(comps[7].view_of())?
+        assert decode_completed_str(c_a_done) == .Some("A:3")
+        assert decode_completed_str(c_b_done) == .Some("B:3")
+
+        let c_a_evict = temporal.proto.decode_workflow_activation_completion(comps[8].view_of())?
+        let c_b_evict = temporal.proto.decode_workflow_activation_completion(comps[9].view_of())?
+        assert c_a_evict == .Successful { run_id: "run-A", commands: [] }
+        assert c_b_evict == .Successful { run_id: "run-B", commands: [] }
+    }
+}
+
+test "multi-run sticky cache evicts LRU run on capacity overflow and recovers exact state via replay" {
+    // Capacity = 2 with 3 concurrent runs (A, B, C):
+    // 1. Init A (tick 1), Init B (tick 2) -> parked: [A(1), B(2)]
+    // 2. FireTimer(1) on A (tick 3) -> A becomes MRU -> parked: [B(2), A(3)]
+    // 3. Init C (tick 4) -> capacity overflow evicts LRU = B! parked: [A(3), C(4)]
+    // 4. FireTimer(2) on A (tick 5) -> A is still parked (cache hit, 0 replay)
+    // 5. FireTimer(1) on B (tick 6) -> B cache miss, evicts LRU = C(4), replays B Turn 1, runs B Turn 2!
+    // 6. Finish B (turns 3, 4), finish A (turn 4), recover & finish C (turns 2, 3, 4).
+    let activations: Vec<Vec<u8>> = [
+        encode_init_activation("run-A", "Sticky3Wf", "A", 1_000),
+        encode_init_activation("run-B", "Sticky3Wf", "B", 1_100),
+        encode_fire_timer_activation("run-A", 1, 2_000, 6),
+        encode_init_activation("run-C", "Sticky3Wf", "C", 2_100),
+        encode_fire_timer_activation("run-A", 2, 3_000, 9),
+        encode_fire_timer_activation("run-B", 1, 3_100, 6),
+        encode_fire_timer_activation("run-B", 2, 4_000, 9),
+        encode_fire_timer_activation("run-B", 3, 5_000, 12),
+        encode_fire_timer_activation("run-A", 3, 5_100, 12),
+        encode_fire_timer_activation("run-C", 1, 6_000, 6),
+        encode_fire_timer_activation("run-C", 2, 7_000, 9),
+        encode_fire_timer_activation("run-C", 3, 8_000, 12),
+        encode_evict_activation("run-A", 9_000),
+        encode_evict_activation("run-B", 9_100),
+        encode_evict_activation("run-C", 9_200),
+    ]
+
+    let (comps, evictions, stats, _elapsed) = provide { std.tasks.PoolTasks } {
+        run_sticky_scenario(2, 0, move activations, 15)?
+    }
+
+    assert comps.len() == 15
+    // Strict capacity bound: never more than 2 live carriers simultaneously, zero leaks at end.
+    assert stats.peak_active_carriers <= 2
+    assert stats.active_carriers == 0
+    // LRU order: B was evicted first when C arrived; C was evicted second when B returned.
+    assert evictions.len() >= 2
+    assert evictions[0] == "run-B"
+    assert evictions[1] == "run-C"
+    // Evicted runs B and C replayed cleanly on return (3 initial + at least 2 respawns).
+    assert stats.init_count >= 5
+    assert stats.replay_turn_count >= 2
+
+    provide { temporal.DataServices } {
+        let c_b_done = temporal.proto.decode_workflow_activation_completion(comps[7].view_of())?
+        let c_a_done = temporal.proto.decode_workflow_activation_completion(comps[8].view_of())?
+        let c_c_done = temporal.proto.decode_workflow_activation_completion(comps[11].view_of())?
+        assert decode_completed_str(c_b_done) == .Some("B:3")
+        assert decode_completed_str(c_a_done) == .Some("A:3")
+        assert decode_completed_str(c_c_done) == .Some("C:3")
+    }
+}
+
+test "multi-run sticky cache consecutive vs alternating activation counter and timing comparison" {
+    let consecutive: Vec<Vec<u8>> = [
+        encode_init_activation("run-A", "Sticky3Wf", "A", 1_000),
+        encode_fire_timer_activation("run-A", 1, 2_000, 6),
+        encode_fire_timer_activation("run-A", 2, 3_000, 9),
+        encode_fire_timer_activation("run-A", 3, 4_000, 12),
+        encode_init_activation("run-B", "Sticky3Wf", "B", 5_000),
+        encode_fire_timer_activation("run-B", 1, 6_000, 6),
+        encode_fire_timer_activation("run-B", 2, 7_000, 9),
+        encode_fire_timer_activation("run-B", 3, 8_000, 12),
+    ]
+    let alternating_cached: Vec<Vec<u8>> = [
+        encode_init_activation("run-A", "Sticky3Wf", "A", 1_000),
+        encode_init_activation("run-B", "Sticky3Wf", "B", 1_100),
+        encode_fire_timer_activation("run-A", 1, 2_000, 6),
+        encode_fire_timer_activation("run-B", 1, 2_100, 6),
+        encode_fire_timer_activation("run-A", 2, 3_000, 9),
+        encode_fire_timer_activation("run-B", 2, 3_100, 9),
+        encode_fire_timer_activation("run-A", 3, 4_000, 12),
+        encode_fire_timer_activation("run-B", 3, 4_100, 12),
+    ]
+    let alternating_cap1: Vec<Vec<u8>> = [
+        encode_init_activation("run-A", "Sticky3Wf", "A", 1_000),
+        encode_init_activation("run-B", "Sticky3Wf", "B", 1_100),
+        encode_fire_timer_activation("run-A", 1, 2_000, 6),
+        encode_fire_timer_activation("run-B", 1, 2_100, 6),
+        encode_fire_timer_activation("run-A", 2, 3_000, 9),
+        encode_fire_timer_activation("run-B", 2, 3_100, 9),
+        encode_fire_timer_activation("run-A", 3, 4_000, 12),
+        encode_fire_timer_activation("run-B", 3, 4_100, 12),
+    ]
+
+    let (consec_stats, consec_ns, alt_cap2_stats, alt_cap2_ns, evicts_cap1, alt_cap1_stats, alt_cap1_ns) =
+        provide { std.tasks.PoolTasks } {
+            let (_c1, _e1, cs, cn) = run_sticky_scenario(2, 0, move consecutive, 8)?
+            let (_c2, _e2, a2s, a2n) = run_sticky_scenario(2, 0, move alternating_cached, 8)?
+            let (_c3, e3, a1s, a1n) = run_sticky_scenario(1, 0, move alternating_cap1, 8)?
+            (cs, cn, a2s, a2n, move e3, a1s, a1n)
+        }
+
+    // With max_cached_workflows >= 2, alternating matches consecutive 1:1 with ZERO replay penalty!
+    assert consec_stats.init_count == 2
+    assert alt_cap2_stats.init_count == 2
+    assert consec_stats.step_exec_count == 8
+    assert alt_cap2_stats.step_exec_count == 8
+    assert consec_stats.replay_turn_count == 0
+    assert alt_cap2_stats.replay_turn_count == 0
+
+    // With max_cached_workflows == 1, every switch forces eviction + full replay (1+1+2+2+3+3 = 12 replayed turns).
+    assert alt_cap1_stats.init_count == 8
+    assert alt_cap1_stats.replay_turn_count == 12
+    assert alt_cap1_stats.step_exec_count == 20
+    assert evicts_cap1.len() == 7
+    assert alt_cap2_stats.step_exec_count < alt_cap1_stats.step_exec_count
+
+    // Sanity-check monotonic clock readings are non-zero and all carriers drained cleanly.
+    assert consec_ns > 0 && alt_cap2_ns > 0 && alt_cap1_ns > 0
+    assert consec_stats.active_carriers == 0
+    assert alt_cap2_stats.active_carriers == 0
+    assert alt_cap1_stats.active_carriers == 0
+}
+
+test "multi-run sticky cache isolates deadlock timeout without breaking sibling parked runs" {
+    let activations: Vec<Vec<u8>> = [
+        encode_init_activation("run-good", "Sticky1Wf", "good", 1_000),
+        encode_init_activation("run-deadlock", "DeadlockStickyWf", "dl", 1_100),
+        encode_fire_timer_activation("run-good", 1, 2_000, 6),
+        encode_evict_activation("run-good", 3_000),
+    ]
+
+    let (comps, evictions, stats, _elapsed) = provide { std.tasks.PoolTasks } {
+        run_sticky_scenario(4, 40, move activations, 4)?
+    }
+
+    assert comps.len() == 4
+    assert evictions == ["run-deadlock"]
+    // Sibling `run-good` stayed parked with zero replays and zero carrier leaks!
+    assert stats.init_count == 1
+    assert stats.replay_turn_count == 0
+    assert stats.active_carriers == 0
+
+    provide { temporal.DataServices } {
+        let dl_comp = temporal.proto.decode_workflow_activation_completion(comps[1].view_of())?
+        if dl_comp is .Failed { run_id, failure, .. } {
+            assert run_id == "run-deadlock"
+            assert std.text.contains(failure.message, "[TMPRL1101] Potential deadlock detected")
+        } else {
+            assert false
+        }
+
+        let good_done = temporal.proto.decode_workflow_activation_completion(comps[2].view_of())?
+        assert decode_completed_str(good_done) == .Some("good:1")
+    }
+}
+
+test "multi-run sticky cache RemoveFromCache evicts only the targeted run and leaves sibling parked" {
+    let activations: Vec<Vec<u8>> = [
+        encode_init_activation("run-A", "Sticky1Wf", "A", 1_000),
+        encode_init_activation("run-B", "Sticky1Wf", "B", 1_100),
+        encode_evict_activation("run-A", 2_000),
+        encode_fire_timer_activation("run-B", 1, 3_000, 6),
+        encode_evict_activation("run-B", 4_000),
+    ]
+
+    let (comps, evictions, stats, _elapsed) = provide { std.tasks.PoolTasks } {
+        run_sticky_scenario(4, 0, move activations, 5)?
+    }
+
+    assert comps.len() == 5
+    assert evictions.is_empty()
+    assert stats.init_count == 2
+    assert stats.replay_turn_count == 0
+    assert stats.peak_active_carriers == 2
+    assert stats.active_carriers == 0
+
+    provide { temporal.DataServices } {
+        let evict_a = temporal.proto.decode_workflow_activation_completion(comps[2].view_of())?
+        assert evict_a == .Successful { run_id: "run-A", commands: [] }
+
+        let b_done = temporal.proto.decode_workflow_activation_completion(comps[3].view_of())?
+        assert decode_completed_str(b_done) == .Some("B:1")
+    }
+}
+
+priv layer FailNthCompletionCore(
+    fail_on_call: u64,
+    call_count: Shared<Mutex<u64>>,
+): temporal.Core needs { temporal.Core } {
+
+    fn create_runtime(config: temporal.RuntimeConfig) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.Core.create_runtime(config)?
+    }
+
+    fn share_runtime(runtime: temporal.RuntimeHandle) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.Core.share_runtime(runtime)?
+    }
+
+    fn shutdown_runtime(move runtime: temporal.RuntimeHandle) fails { temporal.CoreError } {
+        temporal.Core.shutdown_runtime(move runtime)?
+    }
+
+    fn connect_client(
+        runtime: temporal.RuntimeHandle,
+        config: temporal.ClientConfig,
+    ) -> temporal.ClientHandle fails { temporal.CoreError } {
+        temporal.Core.connect_client(runtime, config)?
+    }
+
+    fn share_client(client: temporal.ClientHandle) -> temporal.ClientHandle fails { temporal.CoreError } {
+        temporal.Core.share_client(client)?
+    }
+
+    fn rpc_call(
+        client: temporal.ClientHandle,
+        options: temporal.RpcCallOptions,
+    ) -> Vec<u8> fails { temporal.CoreError } {
+        temporal.Core.rpc_call(client, options)?
+    }
+
+    fn update_headers(
+        client: temporal.ClientHandle,
+        headers: Map<str, str>,
+    ) fails { temporal.CoreError } {
+        temporal.Core.update_headers(client, headers)?
+    }
+
+    fn update_binary_headers(
+        client: temporal.ClientHandle,
+        headers: Map<str, Vec<u8>>,
+    ) fails { temporal.CoreError } {
+        temporal.Core.update_binary_headers(client, headers)?
+    }
+
+    fn update_api_key(client: temporal.ClientHandle, api_key: str) fails { temporal.CoreError } {
+        temporal.Core.update_api_key(client, api_key)?
+    }
+
+    fn close_client(move client: temporal.ClientHandle) fails { temporal.CoreError } {
+        temporal.Core.close_client(move client)?
+    }
+
+    fn create_worker(
+        client: temporal.ClientHandle,
+        config: temporal.WorkerConfig,
+    ) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        temporal.Core.create_worker(client, config)?
+    }
+
+    fn share_worker(worker: temporal.WorkerHandle) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        temporal.Core.share_worker(worker)?
+    }
+
+    fn validate_worker(worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        temporal.Core.validate_worker(worker)?
+    }
+
+    fn poll_workflow_activation(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        temporal.Core.poll_workflow_activation(worker)?
+    }
+
+    fn complete_workflow_activation(
+        worker: temporal.WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        let call_num = Shared.with_mutex(call_count) { mut c =>
+            c += 1
+            c
+        }
+        if call_num == fail_on_call {
+            fail temporal.CoreError.Internal { detail: "injected completion failure" }
+        }
+        temporal.Core.complete_workflow_activation(worker, completion_bytes)?
+    }
+
+    fn poll_activity_task(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        temporal.Core.poll_activity_task(worker)?
+    }
+
+    fn complete_activity_task(
+        worker: temporal.WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        temporal.Core.complete_activity_task(worker, completion_bytes)?
+    }
+
+    fn record_activity_heartbeat(
+        worker: temporal.WorkerHandle,
+        heartbeat_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        temporal.Core.record_activity_heartbeat(worker, heartbeat_bytes)?
+    }
+
+    fn request_workflow_eviction(worker: temporal.WorkerHandle, run_id: str) fails { temporal.CoreError } {
+        temporal.Core.request_workflow_eviction(worker, run_id)?
+    }
+
+    fn initiate_worker_shutdown(worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        temporal.Core.initiate_worker_shutdown(worker)?
+    }
+
+    fn finalize_worker_shutdown(move worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        temporal.Core.finalize_worker_shutdown(move worker)?
+    }
+
+    fn replace_client(
+        worker: temporal.WorkerHandle,
+        client: temporal.ClientHandle,
+    ) fails { temporal.CoreError } {
+        temporal.Core.replace_client(worker, client)?
+    }
+
+    fn start_dev_server(
+        runtime: temporal.RuntimeHandle,
+        config: temporal.DevServerConfig,
+    ) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) fails { temporal.CoreError } {
+        temporal.Core.start_dev_server(runtime, config)?
+    }
+
+    fn shutdown_ephemeral_server(move server: temporal.EphemeralServerHandle) fails { temporal.CoreError } {
+        temporal.Core.shutdown_ephemeral_server(move server)?
+    }
+}
+
+test "multi-run sticky cache does not record uncommitted turn when completion submission fails" {
+    let activations: Vec<Vec<u8>> = [
+        encode_init_activation("run-A", "Sticky3Wf", "A", 1_000),
+        encode_fire_timer_activation("run-A", 1, 2_000, 6),
+        encode_fire_timer_activation("run-A", 1, 2_000, 6),
+        encode_fire_timer_activation("run-A", 2, 3_000, 9),
+        encode_fire_timer_activation("run-A", 3, 4_000, 12),
+        encode_evict_activation("run-A", 5_000),
+    ]
+
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let stats = Shared.new_mutex(StickyCacheStats {})
+    defer Shared.release_mutex(move stats)
+    let completion_calls = Shared.new_mutex(0u64)
+    defer Shared.release_mutex(move completion_calls)
+
+    let (run_res, comps, evictions): (Result<(), Error>, Vec<Vec<u8>>, Vec<str>) =
+        provide { std.tasks.PoolTasks } {
+            provide {
+                temporal.Core.MemoryShared(control.share_state()),
+                temporal.DataServices,
+                temporal.ActivityDispatch.Empty,
+                StickyTestWorkflowHandler(stats.share()),
+            } {
+                provide { FailNthCompletionCore(2, completion_calls) } {
+                    let client = temporal.Client.connect()?
+                    defer close_client_quiet(move client)
+
+                    let worker = Worker.new_with_workflow_handler(
+                        client,
+                        temporal.WorkerConfig {
+                            task_queue: "sticky-cache-fail-send-tq",
+                            max_cached_workflows: 4,
+                            deadlock_timeout: temporal.ZERO_DURATION,
+                            enable_remote_activities: false,
+                            enable_local_activities: false,
+                        },
+                    )?
+                    let wid = worker.core_worker_id()
+                    let shut = worker.shutdown_handle()
+
+                    let enq_res: Result<(), temporal.CoreError> = try {
+                        for wire in move activations {
+                            control.enqueue_workflow_activation(wid, move wire)?
+                        }
+                    }
+                    match move enq_res {
+                        .Ok(()) => {},
+                        .Err(err) => {
+                            ShutdownHandle.release(move shut)
+                            let _ = try { Worker.close(move worker)? }
+                            fail move err
+                        },
+                    }
+
+                    let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+                    match handoff.send((control.share(), move shut)) {
+                        .Ok(()) => {},
+                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                            let (c, s) = move item
+                            temporal.MemoryCoreControl.release(move c)
+                            ShutdownHandle.release(move s)
+                        },
+                    }
+
+                    let (r, sc, se): (Result<(), Error>, Vec<Vec<u8>>, Vec<str>) = scope {
+                        let stopper = fork {
+                            let snap_c: Vec<Vec<u8>> = []
+                            let snap_e: Vec<str> = []
+                            if try { handoff.recv()? } is .Ok((ctrl, s)) {
+                                defer temporal.MemoryCoreControl.release(move ctrl)
+                                defer ShutdownHandle.release(move s)
+                                // 5 accepted completions: Turn 1, retry Turn 2, Turn 3, Turn 4, Evict.
+                                wait_until_completions(ctrl, wid, 5, true)
+                                snap_c = ctrl.workflow_completions(wid)
+                                snap_e = ctrl.workflow_eviction_requests(wid)
+                                s.shutdown()
+                            }
+                            (move snap_c, move snap_e)
+                        }
+                        let worker_res = try { worker.run_with_workflow_handler()? }
+                        let (captured_c, captured_e) = stopper.join_ok()
+                        (move worker_res, move captured_c, move captured_e)
+                    }
+
+                    std.sync.Channel.close_drain(move handoff) { move item =>
+                        let (c, s) = move item
+                        temporal.MemoryCoreControl.release(move c)
+                        ShutdownHandle.release(move s)
+                    }
+                    (move r, move sc, move se)
+                }
+            }
+        }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+    let final_stats = Shared.with_mutex(stats) { st => st }
+
+    // The injected completion failure surfaces as the worker's recorded error.
+    assert run_res is .Err(_)
+    assert comps.len() == 5
+    // Failed completion evicted the parked run and requested Core eviction.
+    assert evictions == ["run-A"]
+    // Only Turn 1 was replayed on retry (NOT the uncommitted Turn 2), zero carrier leaks!
+    assert final_stats.init_count == 2
+    assert final_stats.replay_turn_count == 1
+    assert final_stats.active_carriers == 0
+
+    provide { temporal.DataServices } {
+        let done_comp = temporal.proto.decode_workflow_activation_completion(comps[3].view_of())?
+        assert decode_completed_str(done_comp) == .Some("A:3")
+    }
+}
+
+test "multi-run sticky cache enforces deadlock timeout guard during local replay of prior turns" {
+    let activations: Vec<Vec<u8>> = [
+        encode_init_activation("run-replay-dl", "ReplayDeadlockStickyWf", "rdl", 1_000),
+        encode_init_activation("run-sibling", "Sticky1Wf", "sib", 1_100),
+        encode_fire_timer_activation("run-replay-dl", 1, 2_000, 6),
+        encode_fire_timer_activation("run-sibling", 1, 3_000, 6),
+        encode_evict_activation("run-sibling", 4_000),
+    ]
+
+    let (comps, evictions, stats, _elapsed) = provide { std.tasks.PoolTasks } {
+        run_sticky_scenario(1, 40, move activations, 5)?
+    }
+
+    assert comps.len() == 5
+    assert stats.active_carriers == 0
+    // run-replay-dl was evicted by capacity=1, then evicted again on replay deadlock.
+    assert evictions.len() >= 3
+    assert evictions[0] == "run-replay-dl"
+    assert evictions[1] == "run-sibling"
+    assert evictions[2] == "run-replay-dl"
+
+    provide { temporal.DataServices } {
+        let dl_comp = temporal.proto.decode_workflow_activation_completion(comps[2].view_of())?
+        if dl_comp is .Failed { run_id, failure, .. } {
+            assert run_id == "run-replay-dl"
+            assert std.text.contains(failure.message, "[TMPRL1101] Potential deadlock detected")
+        } else {
+            assert false
+        }
+
+        let sib_done = temporal.proto.decode_workflow_activation_completion(comps[3].view_of())?
+        assert decode_completed_str(sib_done) == .Some("sib:1")
+    }
+}
+
+priv fn assert_patch_replay_completions(comps: Vec<Vec<u8>>) fails { temporal.PayloadError } {
+    provide { temporal.DataServices } {
+        let first = temporal.proto.decode_workflow_activation_completion(comps[0].view_of())?
+        if first is .Successful { commands, .. } {
+            let patch_count: u64 = 0
+            let timer_count: u64 = 0
+            for cmd in commands {
+                if cmd is .SetPatchMarker { patch_id, deprecated } {
+                    assert patch_id == "checkout-v2" && !deprecated
+                    patch_count += 1
+                } else if cmd is .StartTimer { seq, start_to_fire_timeout_ms, .. } {
+                    assert seq == 1 && start_to_fire_timeout_ms == 1_000
+                    timer_count += 1
+                }
+            }
+            assert patch_count == 1 && timer_count == 1
+        } else {
+            assert false
+        }
+
+        let done = temporal.proto.decode_workflow_activation_completion(comps[2].view_of())?
+        if done is .Successful { commands, .. } {
+            for cmd in commands {
+                assert !(cmd is .SetPatchMarker { .. })
+            }
+        } else {
+            assert false
+        }
+        assert decode_completed_str(done) == .Some("patched")
+    }
+}
+
+priv fn serve_registry_patch_wf(move session: temporal.workflow.CarrierSession) {
+    let stats = Shared.new_mutex(StickyCacheStats {})
+    defer Shared.release_mutex(move stats)
+    serve_sticky_steps_wf(stats, 1, move session, true)
+}
+
+priv fn serve_registry_step1_wf(move session: temporal.workflow.CarrierSession) {
+    let stats = Shared.new_mutex(StickyCacheStats {})
+    defer Shared.release_mutex(move stats)
+    serve_sticky_steps_wf(stats, 1, move session)
+}
+
+test "patch_replay record_committed_commands deduplicates and preserves metadata" {
+    let activation = temporal.activation.WorkflowActivation {
+        run_id: "run-meta",
+        timestamp_ms: 4_200,
+        is_replaying: false,
+        history_length: 12,
+        history_size_bytes: 512,
+        continue_as_new_suggested: true,
+        jobs: [.FireTimer { seq: 1 }, .NotifyHasPatch { patch_id: "existing" }],
+    }
+    activation.record_committed_commands([
+        .SetPatchMarker { patch_id: "existing", deprecated: false },
+        .SetPatchMarker { patch_id: "checkout-v2", deprecated: false },
+        .SetPatchMarker { patch_id: "checkout-v2", deprecated: false },
+        .SetPatchMarker { patch_id: "old-patch", deprecated: true },
+        .StartTimer { seq: 2, start_to_fire_timeout_ms: 500 },
+    ])
+    assert activation.is_replaying
+    assert activation.run_id == "run-meta" && activation.timestamp_ms == 4_200
+    assert activation.history_length == 12 && activation.history_size_bytes == 512
+    assert activation.continue_as_new_suggested
+    assert activation.jobs == [
+        .FireTimer { seq: 1 },
+        .NotifyHasPatch { patch_id: "existing" },
+        .NotifyHasPatch { patch_id: "checkout-v2" },
+        .NotifyHasPatch { patch_id: "old-patch" },
+    ]
+}
+
+test "patch_replay preserves patched decision across A B A eviction" {
+    let activations: Vec<Vec<u8>> = [
+        encode_init_activation("run-A", "StickyPatchWf", "A", 1_000),
+        encode_init_activation("run-B", "Sticky1Wf", "B", 1_100),
+        encode_fire_timer_activation("run-A", 1, 2_000, 6),
+    ]
+    let (comps, evictions, stats, _elapsed) = provide { std.tasks.PoolTasks } {
+        run_sticky_scenario(1, 0, move activations, 3)?
+    }
+    assert comps.len() == 3 && evictions.len() >= 2
+    assert evictions[0] == "run-A" && evictions[1] == "run-B"
+    assert stats.init_count == 3 && stats.replay_turn_count >= 1
+    assert stats.peak_active_carriers <= 1 && stats.active_carriers == 0
+    assert_patch_replay_completions(comps)?
+}
+
+test "patch_replay registry worker preserves patched decision across A B A eviction" {
+    let activations: Vec<Vec<u8>> = [
+        encode_init_activation("run-A", "StickyPatchWf", "A", 1_000),
+        encode_init_activation("run-B", "Sticky1Wf", "B", 1_100),
+        encode_fire_timer_activation("run-A", 1, 2_000, 6),
+    ]
+    let (comps, _evictions, stats, _elapsed) = provide { std.tasks.PoolTasks } {
+        run_sticky_scenario(1, 0, move activations, 3, true)?
+    }
+    assert comps.len() == 3
+    assert stats.init_count == 0
+    assert_patch_replay_completions(comps)?
+}
+
+test "Worker.run registry mode ignores an unrelated workflow handler" {
+    let activations: Vec<Vec<u8>> = [encode_init_activation("run-reg-1", "Sticky1Wf", "R", 1_000)]
+    let (comps, _evictions, stats, _elapsed) = provide { std.tasks.PoolTasks } {
+        run_sticky_scenario(2, 0, move activations, 1, true)?
+    }
+    assert comps.len() == 1
+    assert stats.init_count == 0
+}

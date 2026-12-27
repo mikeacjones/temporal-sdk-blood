@@ -1,0 +1,695 @@
+/// Worker-level external storage routing & `apply_nondeterminism_policy` preservation tests.
+namespace temporal.worker
+
+priv fn serve_storage_echo_wf(move session: temporal.workflow.CarrierSession) {
+    let (state, wake_rx, turn_tx, driver) = session.split()
+    defer temporal.workflow.CarrierDriver.release(move driver)
+    if driver.await_initialize() {
+        let view_state = driver.share_state()
+        let arg_res = try {
+            temporal.Data.from_payload_values<str>(driver.initial_arguments())?
+        }
+        let outcome = provide {
+            temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+            temporal.workflow.View.Live(move view_state),
+        } {
+            match move arg_res {
+                .Ok(input) => temporal.workflow.Outcome.completed("worker-echo:${input}"),
+                .Err(err) => temporal.workflow.Outcome.PayloadFailed { error: move err },
+            }
+        }
+        driver.finish(move outcome)
+    } else {
+        temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+    }
+}
+
+test "apply_nondeterminism_policy preserves ExternalStorageFailure force_cause and never emits FailWorkflowExecution" {
+    let config = temporal.WorkerConfig {
+        task_queue: "storage-q",
+        nondeterminism_as_workflow_fail: true,
+        nondeterminism_as_workflow_fail_for_types: ["AnyWf"],
+    }
+    let storage_comp = temporal.activation.WorkflowActivationCompletion.Failed {
+        run_id: "run-ext-policy",
+        failure: temporal.Failure.application(
+            "[TMPRL1105] External storage failure mentioning NonDeterminism in detail",
+            "ExternalStorageFailure",
+        ),
+        force_cause: .ExternalStorageFailure,
+    }
+    let preserved = apply_nondeterminism_policy(config, "AnyWf", storage_comp.clone())
+    assert preserved == storage_comp
+}
+
+test "Worker.run honors ambient external storage retrieve failures" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let store = temporal.MemoryExternalStore.new()
+    defer temporal.MemoryExternalStore.release(move store)
+
+    let storage_converter = temporal.DataConverter.default().with_external_storage(
+        temporal.ExternalStorageConfig.default().with_payload_size_threshold(32),
+    )
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        WorkflowHandler.Empty,
+        ActivityHandler.FromDispatch,
+        NexusHandler.Empty,
+        std.tasks.PoolTasks,
+    } {
+        provide { temporal.ExternalStorageDriver.MemoryShared(store.share_state()) } {
+            // Store an offloaded input payload in memory storage, then inject a retrieve outage.
+            let workflow_context = temporal.SerializationContext.Workflow {
+                namespace_name: "default",
+                workflow_id: "wf-store-1",
+                workflow_type: "StorageEchoWf",
+            }
+            let offloaded_input = storage_converter.to_payload_with_storage(
+                workflow_context,
+                "large-input-payload-exceeding-threshold",
+            )?
+            store.set_fail_retrieve(.Some("worker-retrieve-outage"))
+
+            let client = temporal.Client.connect(
+                temporal.ClientConfig.default().with_data_converter(storage_converter),
+            )?
+            defer {
+                let _ = try { temporal.Client.close(move client)? }
+            }
+            let reg = temporal.WorkflowRegistry.new()
+                .register_runner(temporal.WorkflowRef<str, str> { name: "StorageEchoWf" }, serve_storage_echo_wf)
+            let worker = Worker.new(
+                client,
+                temporal.WorkerConfig {
+                    task_queue: "storage-tq",
+                    storage_drivers: ["memory"],
+                    nondeterminism_as_workflow_fail: true,
+                    enable_remote_activities: false,
+                    enable_local_activities: false,
+                    deadlock_timeout: temporal.ZERO_DURATION,
+                },
+                reg,
+            )?
+            let wid = worker.core_worker_id()
+            let shut = worker.shutdown_handle()
+
+            let init = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+                run_id: "run-w-ext-1",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                history_length: 3,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "StorageEchoWf",
+                        workflow_id: "wf-store-1",
+                        arguments: [move offloaded_input],
+                        randomness_seed: 1,
+                        headers: Map.new(),
+                        namespace_name: "default",
+                        task_queue: "storage-tq",
+                    },
+                ],
+            })
+            match try { control.enqueue_workflow_activation(wid, move init)? } {
+                .Ok(()) => {},
+                .Err(err) => {
+                    ShutdownHandle.release(move shut)
+                    let _ = try { Worker.close(move worker)? }
+                    fail move err
+                },
+            }
+            let evict = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+                run_id: "run-w-ext-1",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [.RemoveFromCache { message: "evict", reason: .LangFail }],
+            })
+            let _ = try { control.enqueue_workflow_activation(wid, move evict)? }
+
+            let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+            match handoff.send((control.share(), move shut)) {
+                .Ok(()) => {},
+                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                    let (c, s) = move item
+                    temporal.MemoryCoreControl.release(move c)
+                    ShutdownHandle.release(move s)
+                },
+            }
+
+            let (run_res, comps): (Result<(), Error>, Vec<Vec<u8>>) = scope {
+                let driver = fork {
+                    let snap: Vec<Vec<u8>> = []
+                    if try { handoff.recv()? } is .Ok((c, s)) {
+                        defer temporal.MemoryCoreControl.release(move c)
+                        defer ShutdownHandle.release(move s)
+                        wait_until_completions(c, wid, 2, true)
+                        snap = c.workflow_completions(wid)
+                        s.shutdown()
+                    }
+                    move snap
+                }
+                let r = try { worker.run_with_handlers()? }
+                let captured = driver.join_ok()
+                (move r, move captured)
+            }
+            std.sync.Channel.close_drain(move handoff) { move item =>
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            }
+            match move run_res {
+                .Ok(()) => {},
+                .Err(err) => fail move err,
+            }
+
+            assert comps.len() == 2
+            let first = temporal.proto.decode_workflow_activation_completion(comps[0].view_of())?
+            match first {
+                .Failed { run_id, failure, force_cause } => {
+                    assert run_id == "run-w-ext-1"
+                    assert force_cause == .ExternalStorageFailure
+                    assert force_cause.code() == 38
+                    assert failure.message.contains("worker-retrieve-outage")
+                    assert !failure.message.contains("TMPRL1105")
+                },
+                .Successful { .. } => assert false,
+            }
+        }
+    }
+}
+
+priv fn serve_two_step_storage_wf(move session: temporal.workflow.CarrierSession) {
+    let (state, wake_rx, turn_tx, driver) = session.split()
+    defer temporal.workflow.CarrierDriver.release(move driver)
+    if driver.await_initialize() {
+        let view_state = driver.share_state()
+        let init_res = try {
+            temporal.Data.from_payload_values<str>(driver.initial_arguments())?
+        }
+        let outcome = provide {
+            temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+            temporal.workflow.View.Live(move view_state),
+        } {
+            let options = temporal.workflow.ActivityOptions {
+                start_to_close_timeout: std.time.seconds(5),
+            }
+            match move init_res {
+                .Err(err) => temporal.workflow.Outcome.PayloadFailed { error: move err },
+                .Ok(seed) => try {
+                    let out1 = temporal.workflow.execute_activity(
+                        temporal.ActivityRef<str, str> { name: "Step1" },
+                        "large-step1-outbound-arg-${seed}-exceeding-threshold",
+                        options,
+                    )?
+                    let out2 = temporal.workflow.execute_activity(
+                        temporal.ActivityRef<str, str> { name: "Step2" },
+                        "large-step2-outbound-arg-${out1}-exceeding-threshold",
+                        options,
+                    )?
+                    temporal.workflow.Outcome.completed("two-step-done:${seed}:${out1}:${out2}")
+                } catch {
+                    temporal.Failure {
+                        message,
+                        source,
+                        stack_trace,
+                        encoded_attributes,
+                        cause,
+                        info,
+                    } => temporal.workflow.Outcome.Failed {
+                        failure: temporal.Failure {
+                            message: move message,
+                            source: move source,
+                            stack_trace: move stack_trace,
+                            encoded_attributes: move encoded_attributes,
+                            cause: move cause,
+                            info: move info,
+                        },
+                    },
+                },
+            }
+        }
+        driver.finish(move outcome)
+    } else {
+        temporal.workflow.release_live_parts(move state, move wake_rx, move turn_tx)
+    }
+}
+
+test "Worker.run_with_storage routes cached-turn replay retrieve failures to ExternalStorageFailure (38), never emits FailWorkflowExecution, and avoids spurious replay store calls" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let store = temporal.MemoryExternalStore.new()
+    defer temporal.MemoryExternalStore.release(move store)
+
+    let storage_converter = temporal.DataConverter.default().with_external_storage(
+        temporal.ExternalStorageConfig.default().with_payload_size_threshold(32),
+    )
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        std.tasks.PoolTasks,
+    } {
+        provide { temporal.ExternalStorageDriver.MemoryShared(store.share_state()) } {
+            let wf_a_context = temporal.SerializationContext.Workflow {
+                namespace_name: "default",
+                workflow_id: "wf-replay-a",
+                workflow_type: "TwoStepStorageWf",
+            }
+            let wf_c_context = temporal.SerializationContext.Workflow {
+                namespace_name: "default",
+                workflow_id: "wf-replay-c",
+                workflow_type: "TwoStepStorageWf",
+            }
+
+            // Inline (< 32 bytes) input for run-A so Turn 1 succeeds during replay even during a retrieve
+            // outage, exercising mid-replay failure on Turn 2 (offloaded ResolveActivity) when carrier_started == true.
+            let inline_seed_a = storage_converter.to_payload_with_storage(wf_a_context, "ok")?
+            assert !temporal.is_external_storage_reference(inline_seed_a)
+            let offloaded_r1 = storage_converter.to_payload_with_storage(
+                wf_a_context,
+                "large-step1-result-exceeding-threshold-bytes",
+            )?
+            let offloaded_r2 = storage_converter.to_payload_with_storage(
+                wf_a_context,
+                "large-step2-result-exceeding-threshold-bytes",
+            )?
+            assert temporal.is_plain_external_storage_reference(offloaded_r1)
+            assert temporal.is_plain_external_storage_reference(offloaded_r2)
+
+            // Offloaded (> 32 bytes) initial argument for run-C to also exercise Turn 1 InitializeWorkflow replay failure.
+            let offloaded_seed_c = storage_converter.to_payload_with_storage(
+                wf_c_context,
+                "large-initial-seed-for-turn1-replay-failure",
+            )?
+            assert temporal.is_plain_external_storage_reference(offloaded_seed_c)
+
+            let client = temporal.Client.connect(
+                temporal.ClientConfig.default().with_data_converter(storage_converter),
+            )?
+            defer {
+                let _ = try { temporal.Client.close(move client)? }
+            }
+            let reg = temporal.WorkflowRegistry.new()
+                .register_runner(temporal.WorkflowRef<str, str> { name: "TwoStepStorageWf" }, serve_two_step_storage_wf)
+                .register_runner(temporal.WorkflowRef<str, str> { name: "StorageEchoWf" }, serve_storage_echo_wf)
+            let worker = Worker.new(
+                client,
+                temporal.WorkerConfig {
+                    task_queue: "storage-replay-tq",
+                    storage_drivers: ["memory"],
+                    nondeterminism_as_workflow_fail: true,
+                    enable_remote_activities: false,
+                    enable_local_activities: false,
+                    deadlock_timeout: temporal.ZERO_DURATION,
+                },
+                reg,
+            )?
+            let wid = worker.core_worker_id()
+            let shut = worker.shutdown_handle()
+
+            // 1. run-A Turn 1: InitializeWorkflow (inline seed) -> schedules Step1 (offloaded arg).
+            let act_a1 = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+                run_id: "run-A",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                history_length: 3,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "TwoStepStorageWf",
+                        workflow_id: "wf-replay-a",
+                        arguments: [move inline_seed_a],
+                        randomness_seed: 1,
+                        headers: Map.new(),
+                        namespace_name: "default",
+                        task_queue: "storage-replay-tq",
+                    },
+                ],
+            })
+            // 2. run-A Turn 2: ResolveActivity(seq 1) with offloaded r1 -> schedules Step2 (offloaded arg).
+            let act_a2 = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+                run_id: "run-A",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                history_length: 6,
+                jobs: [
+                    .ResolveActivity {
+                        seq: 1,
+                        result: .Completed { result: move offloaded_r1 },
+                    },
+                ],
+            })
+            // 3. run-C Turn 1: Preempts run-A into sticky cache and caches run-C with offloaded InitializeWorkflow arg.
+            let act_c1 = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+                run_id: "run-C",
+                timestamp_ms: 2_500,
+                is_replaying: false,
+                history_length: 3,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "TwoStepStorageWf",
+                        workflow_id: "wf-replay-c",
+                        arguments: [move offloaded_seed_c],
+                        randomness_seed: 2,
+                        headers: Map.new(),
+                        namespace_name: "default",
+                        task_queue: "storage-replay-tq",
+                    },
+                ],
+            })
+            // 4. run-B Turn 1: Preempts run-C into sticky cache too.
+            let act_b1 = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+                run_id: "run-B",
+                timestamp_ms: 2_800,
+                is_replaying: false,
+                history_length: 3,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "StorageEchoWf",
+                        workflow_id: "wf-preempt-b",
+                        arguments: [temporal.Payload.from_json("small")],
+                        randomness_seed: 3,
+                        headers: Map.new(),
+                        namespace_name: "default",
+                        task_queue: "storage-replay-tq",
+                    },
+                ],
+            })
+
+            let _ = try { control.enqueue_workflow_activation(wid, move act_a1)? }
+            let _ = try { control.enqueue_workflow_activation(wid, move act_a2)? }
+            let _ = try { control.enqueue_workflow_activation(wid, move act_c1)? }
+            let _ = try { control.enqueue_workflow_activation(wid, move act_b1)? }
+
+            let act_a3_fail = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+                run_id: "run-A",
+                timestamp_ms: 3_000,
+                is_replaying: false,
+                history_length: 9,
+                jobs: [
+                    .ResolveActivity {
+                        seq: 2,
+                        result: .Completed { result: offloaded_r2.clone() },
+                    },
+                ],
+            })
+            let act_c2_fail = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+                run_id: "run-C",
+                timestamp_ms: 3_500,
+                is_replaying: false,
+                history_length: 6,
+                jobs: [
+                    .ResolveActivity {
+                        seq: 1,
+                        result: .Completed { result: temporal.Payload.from_json("step1-c") },
+                    },
+                ],
+            })
+            let act_a3_recover = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+                run_id: "run-A",
+                timestamp_ms: 4_000,
+                is_replaying: false,
+                history_length: 9,
+                jobs: [
+                    .ResolveActivity {
+                        seq: 2,
+                        result: .Completed { result: move offloaded_r2 },
+                    },
+                ],
+            })
+
+            let handoff = std.sync.Channel.new<(
+                temporal.MemoryCoreControl,
+                temporal.MemoryExternalStore,
+                ShutdownHandle,
+                Vec<u8>,
+                Vec<u8>,
+                Vec<u8>,
+            )>(1)
+            match handoff.send((
+                control.share(),
+                store.share(),
+                move shut,
+                move act_a3_fail,
+                move act_c2_fail,
+                move act_a3_recover,
+            )) {
+                .Ok(()) => {},
+                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                    let (c, st, s, _, _, _) = move item
+                    temporal.MemoryCoreControl.release(move c)
+                    temporal.MemoryExternalStore.release(move st)
+                    ShutdownHandle.release(move s)
+                },
+            }
+
+            let counts_ch = std.sync.Channel.new<(u64, u64, u64)>(1)
+
+            let (run_res, comps): (Result<(), Error>, Vec<Vec<u8>>) = scope {
+                let driver = fork {
+                    let snap: Vec<Vec<u8>> = []
+                    if try { handoff.recv()? } is .Ok((c, st, s, a3_fail, c2_fail, a3_ok)) {
+                        defer temporal.MemoryCoreControl.release(move c)
+                        defer temporal.MemoryExternalStore.release(move st)
+                        defer ShutdownHandle.release(move s)
+
+                        // Wait for initial 4 completions (run-A t1, run-A t2, run-C t1, run-B t1).
+                        wait_until_completions(c, wid, 4, true)
+                        let stores_before_outage = st.store_calls()
+
+                        // Inject retrieve outage and drive cached replay on run-A (Turn 2 mid-replay failure)
+                        // and run-C (Turn 1 InitializeWorkflow replay failure).
+                        st.set_fail_retrieve(.Some("cached-turn-replay-s3-outage"))
+                        let _ = try { c.enqueue_workflow_activation(wid, move a3_fail)? }
+                        let _ = try { c.enqueue_workflow_activation(wid, move c2_fail)? }
+                        wait_until_completions(c, wid, 6, true)
+                        let stores_after_outage = st.store_calls()
+
+                        // Clear outage and retry run-A Turn 3 from preserved sticky cache:
+                        // replaying Turn 1 + Turn 2 must perform ZERO store() calls, and Turn 3
+                        // performs exactly ONE store() call for CompleteWorkflowExecution.
+                        st.set_fail_retrieve(.None)
+                        let _ = try { c.enqueue_workflow_activation(wid, move a3_ok)? }
+                        wait_until_completions(c, wid, 7, true)
+                        let stores_after_recovery = st.store_calls()
+
+                        let _ = counts_ch.send((
+                            stores_before_outage,
+                            stores_after_outage,
+                            stores_after_recovery,
+                        ))
+                        snap = c.workflow_completions(wid)
+                        s.shutdown()
+                    }
+                    move snap
+                }
+                let r = try { worker.run_with_storage()? }
+                let captured = driver.join_ok()
+                (move r, move captured)
+            }
+            std.sync.Channel.close_drain(move handoff) { move item =>
+                let (c, st, s, _, _, _) = move item
+                temporal.MemoryCoreControl.release(move c)
+                temporal.MemoryExternalStore.release(move st)
+                ShutdownHandle.release(move s)
+            }
+            let (stores_before_outage, stores_after_outage, stores_after_recovery) =
+                match try { counts_ch.recv()? } {
+                    .Ok(tuple) => move tuple,
+                    .Err(_) => (0u64, 0u64, 0u64),
+                }
+            std.sync.Channel.release(move counts_ch)
+
+            match move run_res {
+                .Ok(()) => {},
+                .Err(err) => fail move err,
+            }
+
+            assert comps.len() == 7
+
+            // Completion 4: run-A Turn 3 during retrieve outage MUST be Failed { force_cause: .ExternalStorageFailure }
+            // (varint 38) and NEVER Successful { commands: [FailWorkflowExecution] }!
+            let comp_a_fail = temporal.proto.decode_workflow_activation_completion(comps[4].view_of())?
+            match comp_a_fail {
+                .Failed { run_id, failure, force_cause } => {
+                    assert run_id == "run-A"
+                    assert force_cause == .ExternalStorageFailure
+                    assert failure.message.contains("cached-turn-replay-s3-outage")
+                },
+                .Successful { .. } => assert false,
+            }
+
+            // Completion 5: run-C Turn 2 during retrieve outage on Turn 1 InitializeWorkflow MUST ALSO
+            // preserve force_cause == .ExternalStorageFailure (never InvalidState / Unspecified).
+            let comp_c_fail = temporal.proto.decode_workflow_activation_completion(comps[5].view_of())?
+            match comp_c_fail {
+                .Failed { run_id, failure, force_cause } => {
+                    assert run_id == "run-C"
+                    assert force_cause == .ExternalStorageFailure
+                    assert failure.message.contains("cached-turn-replay-s3-outage")
+                },
+                .Successful { .. } => assert false,
+            }
+
+            // Zero outbound store() calls during failed cached replays.
+            assert stores_after_outage == stores_before_outage
+
+            // Completion 6: post-outage recovery of run-A completes cleanly and performs ONLY 1 store()
+            // call (for CompleteWorkflowExecution), proving zero spurious store() calls on replayed turns!
+            assert stores_after_recovery == stores_after_outage + 1
+            let comp_a_ok = temporal.proto.decode_workflow_activation_completion(comps[6].view_of())?
+            match move comp_a_ok {
+                .Successful { run_id, commands, .. } => {
+                    assert run_id == "run-A"
+                    assert commands.len() == 1
+                    let .CompleteWorkflowExecution { result } = commands[0].clone() else {
+                        assert false
+                        return
+                    }
+                    assert temporal.is_plain_external_storage_reference(result)
+                    let final_text = storage_converter.from_payload_with_storage<str>(
+                        wf_a_context,
+                        move result,
+                    )?
+                    assert final_text == "two-step-done:ok:large-step1-result-exceeding-threshold-bytes:large-step2-result-exceeding-threshold-bytes"
+                },
+                .Failed { .. } => assert false,
+            }
+        }
+    }
+}
+
+test "Worker.run preserves outbound storage and workflow versioning" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let store = temporal.MemoryExternalStore.new()
+    defer temporal.MemoryExternalStore.release(move store)
+
+    let storage_converter = temporal.DataConverter.default().with_external_storage(
+        temporal.ExternalStorageConfig.default().with_payload_size_threshold(24),
+    )
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        WorkflowHandler.Empty,
+        ActivityHandler.FromDispatch,
+        NexusHandler.Empty,
+        std.tasks.PoolTasks,
+    } {
+        provide { temporal.ExternalStorageDriver.MemoryShared(store.share_state()) } {
+            let workflow_context = temporal.SerializationContext.Workflow {
+                namespace_name: "default",
+                workflow_id: "wf-ver-store-1",
+                workflow_type: "StorageEchoWf",
+            }
+            let inline_input = temporal.DataConverter.default().to_payload(
+                workflow_context,
+                "payload-producing-offloaded-echo-output",
+            )?
+            let client = temporal.Client.connect(
+                temporal.ClientConfig.default().with_data_converter(storage_converter),
+            )?
+            defer {
+                let _ = try { temporal.Client.close(move client)? }
+            }
+            let registry = temporal.WorkflowRegistry.new()
+                .register_with_versioning_behavior(
+                    temporal.WorkflowRef<str, str> { name: "StorageEchoWf" },
+                    .AutoUpgrade,
+                    serve_storage_echo_wf,
+                )
+            let worker = Worker.new(
+                client,
+                temporal.WorkerConfig {
+                    task_queue: "storage-ver-tq",
+                    storage_drivers: ["memory"],
+                    enable_remote_activities: false,
+                    enable_local_activities: false,
+                    deadlock_timeout: temporal.ZERO_DURATION,
+                },
+                registry,
+            )?
+            let wid = worker.core_worker_id()
+            let shut = worker.shutdown_handle()
+
+            let init = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+                run_id: "run-ver-store-1",
+                timestamp_ms: 1_000,
+                is_replaying: false,
+                history_length: 3,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "StorageEchoWf",
+                        workflow_id: "wf-ver-store-1",
+                        arguments: [move inline_input],
+                        randomness_seed: 1,
+                        headers: Map.new(),
+                        namespace_name: "default",
+                        task_queue: "storage-ver-tq",
+                    },
+                ],
+            })
+            let _ = try { control.enqueue_workflow_activation(wid, move init)? }
+
+            let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+            match handoff.send((control.share(), move shut)) {
+                .Ok(()) => {},
+                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                    let (c, s) = move item
+                    temporal.MemoryCoreControl.release(move c)
+                    ShutdownHandle.release(move s)
+                },
+            }
+
+            let (run_res, comps): (Result<(), Error>, Vec<Vec<u8>>) = scope {
+                let driver = fork {
+                    let snap: Vec<Vec<u8>> = []
+                    if try { handoff.recv()? } is .Ok((c, s)) {
+                        defer temporal.MemoryCoreControl.release(move c)
+                        defer ShutdownHandle.release(move s)
+                        wait_until_completions(c, wid, 1, true)
+                        snap = c.workflow_completions(wid)
+                        s.shutdown()
+                    }
+                    move snap
+                }
+                let r = try { worker.run_with_handlers()? }
+                let captured = driver.join_ok()
+                (move r, move captured)
+            }
+            std.sync.Channel.close_drain(move handoff) { move item =>
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            }
+            match move run_res {
+                .Ok(()) => {},
+                .Err(err) => fail move err,
+            }
+
+            assert comps.len() == 1
+            let decoded = temporal.proto.decode_workflow_activation_completion(comps[0].view_of())?
+            match move decoded {
+                .Successful { run_id, commands, versioning_behavior, .. } => {
+                    assert run_id == "run-ver-store-1"
+                    assert versioning_behavior == .AutoUpgrade
+                    assert commands.len() == 1
+                    let .CompleteWorkflowExecution { result } = commands[0].clone() else {
+                        assert false
+                        return
+                    }
+                    assert temporal.is_plain_external_storage_reference(result)
+                    assert store.store_calls() == 1
+                    assert store.retrieve_calls() == 0
+                },
+                .Failed { .. } => assert false,
+            }
+        }
+    }
+}

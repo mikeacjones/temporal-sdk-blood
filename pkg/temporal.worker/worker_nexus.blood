@@ -1,0 +1,533 @@
+/// Live and in-memory Nexus task poller loop (`Core.poll_nexus_task` ->
+/// `NexusHandler` / `temporal.nexus.Dispatch` -> `Core.complete_nexus_task`),
+/// supporting synchronous operations, workflow-run async operations,
+/// `CancelOperation`, `CancelNexusTask` (`AckCancel`), and graceful shutdown.
+namespace temporal.worker
+
+/// Validate and dispatch `CancelOperation` through [[temporal.nexus.Dispatch]] before
+/// issuing `WorkflowService.RequestCancelWorkflowExecution` for the decoded canonical
+/// [[temporal.nexus.WorkflowOperationToken]] with an empty run ID.
+pub fn dispatch_and_cancel_nexus_operation(
+    client: temporal.Client,
+    context: temporal.nexus.OperationContext,
+    operation_token: str,
+) needs { temporal.Core, temporal.ClientInterceptor, temporal.nexus.Dispatch }
+    fails { temporal.nexus.HandlerError, temporal.Failure }
+{
+    temporal.nexus.Dispatch.dispatch_cancel(context.service, context.operation, operation_token)?
+    let decoded = temporal.nexus.WorkflowOperationToken.decode(operation_token)?
+    let serving_namespace = client.namespace_name()
+    if !context.namespace_name.is_empty() && decoded.namespace_name != context.namespace_name {
+        fail temporal.nexus.HandlerError.bad_request(
+            "operation token namespace '${decoded.namespace_name}' does not match context namespace '${context.namespace_name}'",
+        )
+    }
+    if decoded.namespace_name != serving_namespace {
+        fail temporal.nexus.HandlerError.bad_request(
+            "operation token namespace '${decoded.namespace_name}' does not match serving namespace '${serving_namespace}'",
+        )
+    }
+    let cancel_res: Result<(), temporal.ClientError> = try {
+        let handle = client.get_workflow_handle(decoded.workflow_id, "")?
+        handle.cancel(client, "nexus operation canceled")?
+    }
+    match move cancel_res {
+        .Ok(()) => {},
+        .Err(temporal.ClientError.WorkflowNotFound { .. }) => {},
+        .Err(temporal.ClientError.InvalidConfig { detail }) =>
+            fail temporal.nexus.HandlerError.bad_request(detail),
+        .Err(err) => fail temporal.nexus.HandlerError.internal(
+            "failed to cancel Nexus workflow run: ${std.text.show(err)}",
+        ),
+    }
+}
+
+/// Live [[temporal.nexus.Context]] layer backed by a live [[temporal.Client]], the
+/// worker's default task queue, the polled [[temporal.nexus.OperationContext]], and
+/// the atomic task cancellation flag.
+///
+/// `start_workflow_run_values` encodes `StartWorkflowExecutionRequest` (attaching
+/// checked `NexusCompletionCallback` at field `21` with canonical `nexus-operation-token`
+/// header and ordered caller links when `callback_url` is non-empty) and calls
+/// `WorkflowService.StartWorkflowExecution`, returning the server-assigned `run_id`.
+pub layer LiveNexusContext(
+    client: temporal.Client,
+    default_task_queue: str,
+    context: temporal.nexus.OperationContext,
+    canceled: Shared<std.sync.Atomic<bool>>,
+): temporal.nexus.Context
+    needs {
+        temporal.Core,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    fn current() -> temporal.nexus.OperationContext {
+        let resolved = context.clone()
+        // Starts run in the client's namespace. Cancellation also checks the
+        // original request context in dispatch_and_cancel_nexus_operation.
+        resolved.namespace_name = client.namespace_name()
+        if resolved.task_queue.is_empty() {
+            resolved.task_queue = default_task_queue.clone()
+        }
+        move resolved
+    }
+
+    fn is_canceled() -> bool {
+        Shared.with(canceled) { fl => fl.load(.SeqCst) }
+    }
+
+    fn start_workflow_run_values(
+        workflow_type: str,
+        input: Vec<temporal.PayloadValue>,
+        options: temporal.StartWorkflowOptions,
+        callback_url: str,
+        callback_headers: Map<str, str>,
+        links: Vec<temporal.nexus.Link>,
+    ) -> temporal.WorkflowExecution fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let resolved_tq = if options.task_queue.is_empty() {
+            default_task_queue.clone()
+        } else {
+            options.task_queue.clone()
+        }
+        if resolved_tq.is_empty() {
+            fail temporal.nexus.HandlerError.bad_request("workflow task_queue must not be empty")
+        }
+        let effective_options = temporal.StartWorkflowOptions {
+            task_queue: move resolved_tq,
+            ..options.clone()
+        }
+        client.start_nexus_workflow_run(
+            workflow_type,
+            input,
+            effective_options,
+            callback_url,
+            callback_headers,
+            links,
+        )?
+    }
+}
+
+priv fn nexus_serialization_context(
+    context: temporal.nexus.OperationContext,
+    is_input: bool,
+) -> temporal.SerializationContext {
+    temporal.SerializationContext.Nexus {
+        endpoint: context.endpoint.clone(),
+        service: context.service.clone(),
+        operation: context.operation.clone(),
+        is_input,
+    }
+}
+
+priv fn decode_nexus_start_input(
+    converter: temporal.DataConverter,
+    context: temporal.nexus.OperationContext,
+    payload: Option<temporal.Payload>,
+) -> temporal.PayloadValue
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+    }
+    fails { temporal.PayloadError }
+{
+    match payload {
+        .None => .Null,
+        .Some(p) => {
+            let input_context = nexus_serialization_context(context, true)
+            let decoded = converter.from_payloads<temporal.Arguments>(input_context, [p.clone()])?
+            let vals = temporal.Arguments.into_values(move decoded)
+            if vals.is_empty() { .Null } else { vals[0].clone() }
+        },
+    }
+}
+
+priv fn encode_nexus_sync_payload(
+    converter: temporal.DataConverter,
+    context: temporal.nexus.OperationContext,
+    value: temporal.PayloadValue,
+) -> Option<temporal.Payload>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+    fails { temporal.PayloadError }
+{
+    let output_context = nexus_serialization_context(context, false)
+    let payloads = converter.to_payloads(output_context, temporal.Arguments { values: [value.clone()] })?
+    if payloads.is_empty() {
+        .None
+    } else {
+        .Some(payloads[0].clone())
+    }
+}
+
+priv fn nexus_failure_status(
+    converter: temporal.DataConverter,
+    context: temporal.nexus.OperationContext,
+    failure: temporal.Failure,
+) -> temporal.proto.NexusTaskCompletionStatus
+    needs {
+        temporal.FailureConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    let output_context = nexus_serialization_context(context, false)
+    match try { converter.encode_failure(output_context, failure)? } {
+        .Ok(encoded) => .Failure(move encoded),
+        .Err(_) => .Error(temporal.nexus.HandlerError.internal(
+            "failed to encode Nexus failure",
+        )),
+    }
+}
+
+priv fn build_start_completion(
+    client: temporal.Client,
+    default_task_queue: str,
+    converter: temporal.DataConverter,
+    move task_token: Vec<u8>,
+    context: temporal.nexus.OperationContext,
+    canceled: Shared<std.sync.Atomic<bool>>,
+    raw_payload: Option<temporal.Payload>,
+) -> temporal.proto.NexusTaskCompletion
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+        NexusHandler,
+    }
+{
+    let input_res: Result<temporal.PayloadValue, temporal.PayloadError> = try {
+        decode_nexus_start_input(converter, context, raw_payload)?
+    }
+    let input_val = match move input_res {
+        .Ok(v) => move v,
+        .Err(err) => {
+            return temporal.proto.NexusTaskCompletion {
+                task_token,
+                status: .Some(.Error(temporal.nexus.HandlerError.bad_request(
+                    "failed to decode Nexus input payload: ${std.text.show(err)}",
+                ))),
+            }
+        },
+    }
+
+    let status: temporal.proto.NexusTaskCompletionStatus = try {
+        let outcome = NexusHandler.handle_start(client, default_task_queue, context, canceled, input_val)?
+        match move outcome {
+            .Sync { value, links } => {
+                let encoded = encode_nexus_sync_payload(converter, context, value)?
+                .Completed(.StartOperation(.SyncSuccess {
+                    payload: move encoded,
+                    links: move links,
+                }))
+            },
+            .Async { token, links } => {
+                .Completed(.StartOperation(.AsyncSuccess {
+                    operation_token: move token,
+                    links: move links,
+                }))
+            },
+            .OperationFailed { failure } => {
+                .Completed(.StartOperation(.OperationError {
+                    operation_state: "failed",
+                    message: failure.message.clone(),
+                }))
+            },
+            .OperationCanceled { failure } => {
+                .Completed(.StartOperation(.OperationError {
+                    operation_state: "canceled",
+                    message: failure.message.clone(),
+                }))
+            },
+        }
+    } catch {
+        temporal.nexus.HandlerError { error_type, message, retry_behavior, stack_trace } =>
+            .Error(temporal.nexus.HandlerError {
+                error_type,
+                message: move message,
+                retry_behavior,
+                stack_trace: move stack_trace,
+            }),
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            let f = temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            }
+            nexus_failure_status(converter, context, f)
+        },
+        payload_err => .Error(temporal.nexus.HandlerError.bad_request(
+            "Nexus payload conversion failed: ${std.text.show(payload_err)}",
+        )),
+    }
+
+    temporal.proto.NexusTaskCompletion {
+        task_token,
+        status: .Some(move status),
+    }
+}
+
+priv fn build_cancel_completion(
+    client: temporal.Client,
+    converter: temporal.DataConverter,
+    move task_token: Vec<u8>,
+    context: temporal.nexus.OperationContext,
+    operation_token: str,
+) -> temporal.proto.NexusTaskCompletion
+    needs {
+        temporal.FailureConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+        NexusHandler,
+    }
+{
+    let status: temporal.proto.NexusTaskCompletionStatus = try {
+        NexusHandler.handle_cancel(client, context, operation_token)?
+        .Completed(.CancelOperation)
+    } catch {
+        temporal.nexus.HandlerError { error_type, message, retry_behavior, stack_trace } =>
+            .Error(temporal.nexus.HandlerError {
+                error_type,
+                message: move message,
+                retry_behavior,
+                stack_trace: move stack_trace,
+            }),
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            let f = temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            }
+            nexus_failure_status(converter, context, f)
+        },
+    }
+
+    temporal.proto.NexusTaskCompletion {
+        task_token,
+        status: .Some(move status),
+    }
+}
+
+priv fn complete_nexus_task_best_effort(
+    worker_handle: temporal.WorkerHandle,
+    completion: temporal.proto.NexusTaskCompletion,
+) needs { temporal.Core } {
+    let encoded = temporal.proto.encode_nexus_task_completion(completion)
+    match try { temporal.Core.complete_nexus_task(worker_handle, encoded)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+priv linear struct ActiveNexusTask {
+    pub token_key: str
+    pub canceled_flag: Shared<std.sync.Atomic<bool>>
+}
+
+priv fn release_active_nexus_tasks(move tasks: Vec<ActiveNexusTask>) {
+    for t in move tasks {
+        let ActiveNexusTask { canceled_flag, .. } = move t
+        Shared.release_atomic(move canceled_flag)
+    }
+}
+
+/// Poll `temporal.Core.poll_nexus_task` until `PollShutdown`, dispatching each
+/// `StartOperation`, `CancelOperation`, and `CancelNexusTask` cleanly.
+priv fn run_nexus_poller(
+    move worker_handle: temporal.WorkerHandle,
+    move client: temporal.Client,
+    config: temporal.WorkerConfig,
+    converter: temporal.DataConverter,
+    fatal_errors: view std.sync.Channel<Error>,
+    move shutdown: ShutdownHandle,
+) -> Result<(), Error>
+    needs { WorkerEffects, NexusHandler }
+{
+    defer ShutdownHandle.release(move shutdown)
+    defer close_client_best_effort(move client)
+    defer release_shared_worker(move worker_handle)
+    let effective_converter = if config.disable_payload_error_limit {
+        converter.with_limits(temporal.PayloadSizeLimits.unlimited())
+    } else {
+        converter
+    }
+
+    let active_tasks: Vec<ActiveNexusTask> = []
+    defer release_active_nexus_tasks(move active_tasks)
+
+    while true {
+        let poll_res = try { temporal.Core.poll_nexus_task(worker_handle)? }
+        let task_bytes = match move poll_res {
+            .Ok(bytes) => bytes.clone(),
+            .Err(temporal.CoreError.PollShutdown) => return .Ok(()),
+            .Err(temporal.CoreError.Cancelled) => return .Ok(()),
+            .Err(temporal.CoreError.ChannelClosed) => {
+                if std.tasks.scope_cancelled() {
+                    return .Ok(())
+                }
+                match try { std.tasks.sleep(temporal.duration_from_ms(1))? } {
+                    .Ok(()) => continue,
+                    .Err(_) => return .Ok(()),
+                }
+            },
+            .Err(err) => {
+                let failure = map_core_error(move err)
+                report_fatal_poller_error(
+                    fatal_errors,
+                    shutdown,
+                    failure.clone(),
+                )
+                return .Err(move failure)
+            },
+        }
+
+        let decode_res = try { temporal.proto.decode_nexus_task(task_bytes.view_of())? }
+        let task = match move decode_res {
+            .Ok(t) => move t,
+            .Err(err) => {
+                let failure = Error.Protocol {
+                    detail: "failed to decode NexusTask: ${std.text.show(err)}",
+                }
+                report_fatal_poller_error(
+                    fatal_errors,
+                    shutdown,
+                    failure.clone(),
+                )
+                return .Err(move failure)
+            },
+        }
+
+        match move task.variant {
+            .Some(.CancelTask(cancel)) => {
+                let key = bytes_to_hex(cancel.task_token.view_of())
+                for entry in active_tasks {
+                    if entry.token_key == key {
+                        Shared.with(entry.canceled_flag) { fl => fl.store(true, .SeqCst) }
+                    }
+                }
+                complete_nexus_task_best_effort(
+                    worker_handle,
+                    temporal.proto.NexusTaskCompletion {
+                        task_token: move cancel.task_token,
+                        status: .Some(.AckCancel),
+                    },
+                )
+            },
+            .Some(.Task(poll)) => {
+                let token_key = bytes_to_hex(poll.task_token.view_of())
+                let canceled_flag = Shared.new_atomic<bool>(false)
+                let handler_flag = canceled_flag.share()
+                active_tasks.push(ActiveNexusTask {
+                    token_key: token_key.clone(),
+                    canceled_flag: move canceled_flag,
+                })
+
+                let endpoint = task.endpoint.clone()
+                let completion = match move poll.request {
+                    .Some(req) => {
+                        let resolved_endpoint = if !req.endpoint.is_empty() {
+                            req.endpoint.clone()
+                        } else {
+                            move endpoint
+                        }
+                        match move req.variant {
+                            .Some(.StartOperation(start)) => {
+                                let context = temporal.nexus.OperationContext {
+                                    endpoint: move resolved_endpoint,
+                                    namespace_name: client.namespace_name(),
+                                    task_queue: config.task_queue.clone(),
+                                    service: start.service.clone(),
+                                    operation: start.operation.clone(),
+                                    request_id: start.request_id.clone(),
+                                    headers: req.header.clone(),
+                                    callback_url: start.callback.clone(),
+                                    callback_headers: start.callback_header.clone(),
+                                    links: start.links.clone(),
+                                }
+                                build_start_completion(
+                                    client,
+                                    config.task_queue,
+                                    effective_converter,
+                                    move poll.task_token,
+                                    context,
+                                    handler_flag,
+                                    start.payload,
+                                )
+                            },
+                            .Some(.CancelOperation(cancel)) => {
+                                let context = temporal.nexus.OperationContext {
+                                    endpoint: move resolved_endpoint,
+                                    namespace_name: client.namespace_name(),
+                                    task_queue: config.task_queue.clone(),
+                                    service: cancel.service.clone(),
+                                    operation: cancel.operation.clone(),
+                                    request_id: "",
+                                    headers: req.header.clone(),
+                                    callback_url: "",
+                                    callback_headers: Map.new(),
+                                    links: [],
+                                }
+                                let op_token = if !cancel.operation_token.is_empty() {
+                                    cancel.operation_token.clone()
+                                } else {
+                                    cancel.operation_id.clone()
+                                }
+                                build_cancel_completion(
+                                    client,
+                                    effective_converter,
+                                    move poll.task_token,
+                                    context,
+                                    op_token,
+                                )
+                            },
+                            .None => temporal.proto.NexusTaskCompletion {
+                                task_token: move poll.task_token,
+                                status: .Some(.Error(temporal.nexus.HandlerError.bad_request(
+                                    "NexusTask request missing start/cancel variant",
+                                ))),
+                            },
+                        }
+                    },
+                    .None => temporal.proto.NexusTaskCompletion {
+                        task_token: move poll.task_token,
+                        status: .Some(.Error(temporal.nexus.HandlerError.bad_request(
+                            "NexusTask missing request",
+                        ))),
+                    },
+                }
+
+                Shared.release_atomic(move handler_flag)
+                let prev = std.mem.replace(mut active_tasks, [])
+                let kept: Vec<ActiveNexusTask> = []
+                for entry in move prev {
+                    if entry.token_key == token_key {
+                        let ActiveNexusTask { canceled_flag: cf, .. } = move entry
+                        Shared.release_atomic(move cf)
+                    } else {
+                        kept.push(move entry)
+                    }
+                }
+                release_active_nexus_tasks(std.mem.replace(mut active_tasks, move kept))
+                complete_nexus_task_best_effort(worker_handle, completion)
+            },
+            .None => {},
+        }
+    }
+    .Ok(())
+}
