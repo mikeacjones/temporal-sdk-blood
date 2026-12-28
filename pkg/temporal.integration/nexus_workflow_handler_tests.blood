@@ -1,0 +1,214 @@
+/// Live dev-server integration test verifying canonical Nexus workflow operation tokens,
+/// callback headers, caller links in started history, and terminal cancellation of that run.
+namespace temporal.integration
+
+@derive(Eq, Show, temporal.Data)
+priv struct LiveNexusLaunchReq {
+    pub workflow_id: str
+}
+
+@derive(Eq, Show, temporal.Data)
+priv struct LiveNexusLaunchResp {
+    pub status: str
+}
+
+@derive(temporal.WorkflowFn)
+priv fn live_nexus_history(_req: LiveNexusLaunchReq) -> LiveNexusLaunchResp
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    // Only cancellation can end this wait. Propagate Failure.Canceled to the worker.
+    temporal.workflow.wait_condition() { => false }?
+    LiveNexusLaunchResp { status: "unexpected completion" }
+}
+
+@derive(temporal.NexusService)
+priv service LiveNexusHistory {
+    fn launch(req: LiveNexusLaunchReq) -> temporal.nexus.OperationOutcome<LiveNexusLaunchResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer LiveNexusHistoryLive: LiveNexusHistory needs { temporal.nexus.Context } {
+    fn launch(req: LiveNexusLaunchReq) -> temporal.nexus.OperationOutcome<LiveNexusLaunchResp>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.start_workflow_operation(
+            live_nexus_history_workflow,
+            req,
+            temporal.StartWorkflowOptions.new(req.workflow_id, ""),
+        )?
+    }
+}
+
+priv fn extract_started_callbacks(
+    raw_event: [u8],
+) -> Vec<Option<temporal.nexus.CompletionCallback>> fails { temporal.PayloadError } {
+    let event = temporal.proto.ProtoReader.new(raw_event)
+    let recorded: Vec<Option<temporal.nexus.CompletionCallback>> = []
+    while !event.is_eof() {
+        let (field, wire) = event.read_tag()?
+        if field == 6 {
+            let attributes = event.descend()?
+            while !attributes.is_eof() {
+                let (number, kind) = attributes.read_tag()?
+                if number == 30 {
+                    let value = temporal.proto.decode_completion_callback(attributes.read_bytes_view()?)?
+                    recorded.push(move value)
+                } else {
+                    attributes.skip_field(kind)?
+                }
+            }
+        } else {
+            event.skip_field(wire)?
+        }
+    }
+    move recorded
+}
+
+priv fn assert_nexus_workflow_started(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+    operation_token: str,
+    move caller_link: temporal.nexus.Link,
+) needs { temporal.Core } fails { temporal.ClientError, temporal.PayloadError } {
+    let initial_page = handle.fetch_history_page(client)?
+    assert !initial_page.events.is_empty()
+    assert initial_page.events[0].event_type == 1 // WorkflowExecutionStarted
+
+    let expected_headers: Map<str, str> = Map.new()
+    expected_headers.insert("nexus-callback-token", "live-cb-1")
+    expected_headers.insert("nexus-operation-token", operation_token.clone())
+    let expected_cb = temporal.nexus.CompletionCallback.nexus(
+        "https://localhost/nexus/callback",
+        expected_headers,
+        [move caller_link],
+    )
+    let recorded_cbs = extract_started_callbacks(initial_page.events[0].raw_bytes.view_of())?
+    assert recorded_cbs == [.Some(expected_cb)]
+}
+
+priv fn assert_nexus_workflow_canceled(client: temporal.Client, handle: temporal.WorkflowHandle)
+    needs { temporal.Core }
+    fails { temporal.ClientError }
+{
+    let close = handle.fetch_history_page(client, temporal.FetchHistoryOptions {
+        wait_new_event: true,
+        filter_type: .CloseEvent,
+        rpc_options: temporal.RpcOptions.default().with_timeout(std.time.seconds(10)),
+    })?
+    assert close.events.len() == 1
+    assert close.events[0].event_type == 21 // WorkflowExecutionCanceled
+
+    let events = handle.fetch_history(client)?
+    // WorkflowExecutionCancelRequested must precede the terminal event.
+    assert events.any { event => event.event_type == 20 && event.event_id < close.events[0].event_id }
+}
+
+@tag("live-server", "core-ffi")
+test "nexus18_workflow_handler_live_history" {
+    provide {
+        std.sys.SystemEnv,
+        std.tasks.PoolTasks,
+        temporal.core.Live,
+        temporal.ActivityDispatch.Empty,
+    } {
+        let config = live_dev_server_config()
+        config.extra_args = ["--dynamic-config-value", r#"callback.allowedAddresses=[{"Pattern":"localhost"}]"#]
+        let env = temporal.testing.ServerEnvironment.start_local(config)?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+
+        let task_queue = "live-nexus-handler-tq"
+        env.with_worker(
+            temporal.WorkerConfig { task_queue: task_queue.clone() },
+            { =>
+                temporal.WorkflowRegistry.new()
+                    .register(live_nexus_history.registration())
+            },
+        ) { client =>
+            let workflow_id = "nexus-live-handler-history-1"
+            let caller_link = temporal.nexus.Link {
+                link_type: temporal.proto.COMMON_LINK_TYPE_WORKFLOW_EVENT,
+                url: "temporal:///namespaces/default/workflows/caller%2Flive/12345678-1234-4234-8234-123456789abc/history?eventID=3&eventType=NexusOperationScheduled&referenceType=EventReference",
+            }
+            let unsupported_link = temporal.nexus.Link {
+                link_type: "example.custom.Link",
+                url: "https://example.invalid/unsupported",
+            }
+            let cb_headers: Map<str, str> = Map.new()
+            cb_headers.insert("nexus-callback-token", "live-cb-1")
+            cb_headers.insert("Nexus-Operation-Token", "stale-casing")
+
+            let cancel_context = temporal.nexus.OperationContext {
+                endpoint: "live-ep",
+                namespace_name: "default",
+                task_queue: task_queue.clone(),
+                service: "LiveNexusHistory",
+                operation: "launch",
+                headers: Map.new(),
+                callback_headers: Map.new(),
+            }
+            let start_context = temporal.nexus.OperationContext {
+                request_id: "live-nexus-req-1",
+                callback_url: "https://localhost/nexus/callback",
+                callback_headers: move cb_headers,
+                links: [caller_link.clone(), unsupported_link],
+                ..cancel_context.clone()
+            }
+            let canceled_flag = Shared.new_atomic(false)
+            defer Shared.release_atomic(move canceled_flag)
+
+            let operation_token = provide {
+                temporal.worker.LiveNexusContext(client, task_queue, start_context, canceled_flag),
+                temporal.nexus.Dispatch.Empty,
+                LiveNexusHistoryLive,
+                LiveNexusHistory.NexusDispatch,
+            } {
+                let outcome = temporal.nexus.Dispatch.dispatch_start(
+                    start_context.service,
+                    start_context.operation,
+                    temporal.Data.to_payload_value<LiveNexusLaunchReq>(LiveNexusLaunchReq {
+                        workflow_id: workflow_id.clone(),
+                    }),
+                )?
+                match move outcome {
+                    .Async { token, .. } => move token,
+                    _ => {
+                        assert false
+                        ""
+                    },
+                }
+            }
+
+            let decoded_token = temporal.nexus.WorkflowOperationToken.decode(operation_token)?
+            assert decoded_token == temporal.nexus.WorkflowOperationToken.new("default", workflow_id)
+
+            // Only history reads target a run ID. Nexus cancellation targets the workflow ID.
+            let current = client.get_workflow_handle(workflow_id)?
+            let description = current.describe(client)?
+            let .Some(info) = description.info else {
+                assert false
+                return
+            }
+            assert info.status == .Running
+            let .Some(execution) = info.execution else {
+                assert false
+                return
+            }
+            assert execution.workflow_id == workflow_id
+            assert !execution.run_id.is_empty()
+            let handle = client.get_workflow_handle(workflow_id, execution.run_id)?
+            assert_nexus_workflow_started(client, handle, operation_token, move caller_link)?
+
+            provide {
+                temporal.worker.LiveNexusContext(client, task_queue, cancel_context, canceled_flag),
+                temporal.nexus.Dispatch.Empty,
+                LiveNexusHistoryLive,
+                LiveNexusHistory.NexusDispatch,
+            } {
+                temporal.worker.dispatch_and_cancel_nexus_operation(client, cancel_context, operation_token)?
+            }
+
+            assert_nexus_workflow_canceled(client, handle)?
+        }?
+    }
+}

@@ -1,0 +1,184 @@
+/// Live dev-server integration test for workflow-originated
+/// `temporal.workflow.signal_with_start` via System Nexus (`__temporal_system` /
+/// `SignalWithStartWorkflowExecution`) with Server 1.32.2 dynamic config
+/// `history.enableSignalWithStartFromWorkflow=true`.
+namespace temporal.integration
+
+priv struct SwsReceiverState {
+    pub init_value: str = ""
+    pub init_count: u32 = 0
+    pub received: Vec<str> = []
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct SwsReceiverSummary {
+    pub init_value: str
+    pub init_count: u32
+    pub received: Vec<str>
+}
+
+@derive(temporal.Workflow)
+priv service SwsLiveReceiver {
+    @temporal.Init
+    fn init(initial: str) -> SwsReceiverState
+
+    fn run(state: temporal.workflow.State<SwsReceiverState>, _initial: str) -> SwsReceiverSummary
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn deliver(mut state: SwsReceiverState, item: str)
+}
+
+priv layer SwsLiveReceiverLive: SwsLiveReceiver needs { temporal.workflow.Workflow, temporal.workflow.View } {
+    fn init(initial: str) -> SwsReceiverState {
+        SwsReceiverState {
+            init_value: initial.clone(),
+            init_count: 1,
+            received: [],
+        }
+    }
+
+    fn run(state: temporal.workflow.State<SwsReceiverState>, _initial: str) -> SwsReceiverSummary
+        fails { temporal.Failure }
+    {
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.received.len() >= 2 }
+        }?
+        state.read { s =>
+            SwsReceiverSummary {
+                init_value: s.init_value.clone(),
+                init_count: s.init_count,
+                received: s.received.clone(),
+            }
+        }
+    }
+
+    fn deliver(mut state: SwsReceiverState, item: str) {
+        state.received.push(item.clone())
+    }
+}
+
+priv fn serve_sws_live_receiver(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { SwsLiveReceiverLive } { SwsLiveReceiver.start(move d) } },
+            { move context, wf_st, run_ref, move wh_ref =>
+                provide { SwsLiveReceiverLive, SwsLiveReceiver.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), SwsLiveReceiverLive } {
+                        SwsLiveReceiver.finish(move context)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct SwsCallerResult {
+    pub first_run_id: str
+    pub second_run_id: str
+}
+
+priv fn serve_sws_live_caller(move session: temporal.workflow.CarrierSession) {
+    let (st, wake_rx, turn_tx, driver) = session.split()
+    defer temporal.workflow.CarrierDriver.release(move driver)
+    if driver.await_initialize() {
+        let args = driver.initial_arguments()
+        let target_id = match try temporal.workflow.decode_workflow_args<str>(args) {
+            .Ok(id) => move id,
+            .Err(err) => {
+                temporal.workflow.release_live_parts(move st, move wake_rx, move turn_tx)
+                temporal.workflow.finish_driver_payload_error(driver, move err)
+                return
+            },
+        }
+        let view_st = driver.share_state()
+        let outcome = provide {
+            temporal.workflow.Workflow.Live(move st, move wake_rx, move turn_tx),
+            temporal.workflow.View.Live(move view_st),
+        } {
+            try {
+                let first = temporal.workflow.signal_with_start(
+                    SwsLiveReceiverWorkflow.run,
+                    "original-init",
+                    SwsLiveReceiverWorkflow.deliver,
+                    "signal-A",
+                    temporal.StartWorkflowOptions.new(target_id.clone(), ""),
+                )?
+                let second = temporal.workflow.signal_with_start(
+                    SwsLiveReceiverWorkflow.run,
+                    "ignored-second-init",
+                    SwsLiveReceiverWorkflow.deliver,
+                    "signal-B",
+                    temporal.StartWorkflowOptions.new(target_id.clone(), ""),
+                )?
+                SwsCallerResult {
+                    first_run_id: move first.run_id,
+                    second_run_id: move second.run_id,
+                }
+            }
+        }
+        match move outcome {
+            .Ok(res) => temporal.workflow.finish_driver_ok(driver, res),
+            .Err(err) => temporal.workflow.finish_driver_failure(driver, move err),
+        }
+    } else {
+        temporal.workflow.release_live_parts(move st, move wake_rx, move turn_tx)
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live dev server workflow-originated signal_with_start delivers two signals to one target run" {
+    provide {
+        std.sys.SystemEnv,
+        std.tasks.PoolTasks,
+        temporal.core.Live,
+        temporal.ActivityDispatch.Empty,
+    } {
+        let config = live_dev_server_config()
+        config.extra_args = [
+            "--dynamic-config-value",
+            "history.enableSignalWithStartFromWorkflow=true",
+        ]
+        let env = temporal.testing.ServerEnvironment.start_local(config)?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+
+        let unique = std.sync.next_unique_id()
+        let task_queue = "blood-sws-wf-tq-${unique}"
+        let caller_id = "blood-sws-caller-${unique}"
+        let receiver_id = "blood-sws-receiver-${unique}"
+
+        let caller_ref: temporal.WorkflowRef<str, SwsCallerResult> = temporal.WorkflowRef.new("SwsLiveCaller")
+        let (caller_result, receiver_summary) = env.with_worker(
+            temporal.WorkerConfig { task_queue: task_queue.clone() },
+            { =>
+                temporal.WorkflowRegistry.new()
+                    .register_runner(SwsLiveReceiverWorkflow.run, serve_sws_live_receiver)
+                    .register_runner(caller_ref, serve_sws_live_caller)
+            },
+        ) { client =>
+            let caller_handle = client.start_workflow(
+                "SwsLiveCaller",
+                receiver_id.clone(),
+                temporal.StartWorkflowOptions.new(caller_id.clone(), task_queue.clone()),
+            )?
+            let caller_res = caller_handle.result<SwsCallerResult>(client)?
+
+            let receiver_handle = client.get_workflow_handle(receiver_id, caller_res.first_run_id)?
+            let summary = receiver_handle.result<SwsReceiverSummary>(client)?
+            (move caller_res, move summary)
+        }?
+
+        assert !caller_result.first_run_id.is_empty()
+        assert caller_result.first_run_id == caller_result.second_run_id
+        assert receiver_summary.init_value == "original-init"
+        assert receiver_summary.init_count == 1u32
+        assert receiver_summary.received == ["signal-A", "signal-B"]
+    }
+}

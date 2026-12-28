@@ -1,0 +1,120 @@
+/// Live dev-server end-to-end external storage round-trip test for P3-2.
+namespace temporal.integration
+
+@derive(temporal.Activities)
+pub service StorageEcho {
+    fn echo_large(input: str) -> str fails { temporal.Failure }
+}
+
+priv layer StorageEchoLive: StorageEcho {
+    fn echo_large(input: str) -> str fails { temporal.Failure } {
+        "activity-echo::${input}"
+    }
+}
+
+@derive(temporal.WorkflowFn)
+pub fn live_storage_roundtrip(input: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.execute_activity(
+        StorageEchoActivities.echo_large,
+        input,
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(15),
+        },
+    )?
+}
+
+priv fn make_live_large_input(prefix: str, repeat_count: u64) -> str {
+    let out = prefix.clone()
+    for _ in 0..repeat_count {
+        out = "${out}-0123456789abcdef"
+    }
+    move out
+}
+
+@tag("live-server", "core-ffi")
+test "p3_2 live workflow activity external storage round trip" {
+    let store = temporal.MemoryExternalStore.with_name("live-mem")
+    defer temporal.MemoryExternalStore.release(move store)
+
+    let storage_converter = temporal.DataConverter.default().with_external_storage(
+        temporal.ExternalStorageConfig.default().with_payload_size_threshold(64),
+    )
+    let large_input = make_live_large_input("live-ext", 16)
+
+    provide {
+        std.sys.SystemEnv,
+        std.tasks.PoolTasks,
+        temporal.core.Live,
+        temporal.ActivityDispatch.Empty,
+        StorageEchoLive,
+        StorageEcho.Dispatch,
+        temporal.worker.WorkflowHandler.Empty,
+        temporal.worker.ActivityHandler.FromDispatch,
+        temporal.worker.NexusHandler.Empty,
+    } {
+        provide { temporal.ExternalStorageDriver.MemoryShared(store.share_state()) } {
+            let env = temporal.testing.ServerEnvironment.start_local(live_dev_server_config())?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+
+        let target = env.target_url()
+        let queue = "p3-2-live-storage-queue"
+        let client_config = temporal.ClientConfig.from_target(target)
+            .with_data_converter(storage_converter)
+        let client = temporal.Client.connect(move client_config)?
+        defer {
+            let _ = try { temporal.Client.close(move client)? }
+        }
+
+        let worker = temporal.worker.Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: queue.clone(),
+                storage_drivers: ["live-mem"],
+            },
+            temporal.WorkflowRegistry.new().register_runner(
+                live_storage_roundtrip_workflow,
+                live_storage_roundtrip.serve,
+            ),
+        )?
+        let shutdown = std.sync.Mutex.new(worker.shutdown_handle())
+        defer temporal.worker.ShutdownHandle.release(std.sync.Mutex.into_inner(move shutdown))
+
+        let result = scope {
+            let driver = fork {
+                defer shutdown.with { mut signal => signal.shutdown() }
+                let driver_client = temporal.Client.connect(
+                    temporal.ClientConfig.from_target(target)
+                        .with_data_converter(storage_converter),
+                )?
+                defer temporal.Client.close(move driver_client)?
+
+                let handle = driver_client.start_workflow(
+                    live_storage_roundtrip_workflow,
+                    large_input.clone(),
+                    temporal.StartWorkflowOptions.new("p3-2-live-storage-wf", queue)
+                        .with_execution_timeout(std.time.seconds(30)),
+                )?
+                handle.result<str>(driver_client) catch {
+                    temporal.Failure { message, .. } => fail temporal.ClientError.UnexpectedResponse {
+                        rpc: "GetWorkflowExecutionHistory",
+                        detail: move message,
+                    },
+                    _ => ?,
+                }
+            }
+            let run = try worker.run_with_handlers()
+            let outcome = driver.join()
+            run?
+            outcome?
+        }
+
+        assert result == "activity-echo::${large_input}"
+        // Client start, workflow->activity schedule, activity result, and workflow result all used storage.
+        assert store.store_calls() >= 3
+        assert store.retrieve_calls() >= 3
+        }
+    }
+}

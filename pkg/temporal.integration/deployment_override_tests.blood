@@ -1,0 +1,649 @@
+/// Live dev-server end-to-end tests for per-execution Worker Deployment
+/// `VersioningOverride` routing (GA-10):
+/// - Start pinned to `build-a` while `build-b` is current, confirm routing via
+///   `handle.describe(client)` and workflow query, then clear override (`.None`)
+///   and confirm return to `build-b` on subsequent tasks and completion.
+/// - Dynamically pin a running `build-b` execution to `build-a` via
+///   `handle.update_options(client, .Some(.Pinned { version }))`, confirm routing
+///   to `build-a`, then clear override back to `build-b`.
+namespace temporal.integration
+
+priv struct OverrideProbeState {
+    pub step_count: u64 = 0
+    pub finish_requested: bool = false
+    pub latest_build: str = ""
+    pub observed_builds: Vec<str> = []
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct OverrideProbeOutcome {
+    pub initial_build: str
+    pub latest_build: str
+    pub observed_builds: Vec<str>
+    pub step_count: u64
+}
+
+@derive(temporal.Workflow)
+priv service OverrideProbe {
+    @temporal.Init
+    fn init() -> OverrideProbeState
+
+    fn run(state: temporal.workflow.State<OverrideProbeState>) -> OverrideProbeOutcome
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn step(mut state: OverrideProbeState)
+
+    @temporal.Signal(name: "finish")
+    fn complete(mut state: OverrideProbeState)
+
+    @temporal.Query
+    fn latest_build(state: OverrideProbeState) -> str
+}
+
+priv fn active_build_id(fallback_build_id: str) -> str needs { temporal.workflow.View } {
+    match temporal.workflow.View.info().current_deployment_version {
+        .Some(version) => {
+            if version.build_id.is_empty() {
+                fallback_build_id.clone()
+            } else {
+                move version.build_id
+            }
+        },
+        .None => fallback_build_id.clone(),
+    }
+}
+
+priv layer OverrideProbeLive(
+    worker_build_id: str,
+): OverrideProbe needs { temporal.workflow.Workflow, temporal.workflow.View } {
+    fn init() -> OverrideProbeState {
+        let build = active_build_id(worker_build_id)
+        OverrideProbeState {
+            step_count: 0,
+            finish_requested: false,
+            latest_build: build.clone(),
+            observed_builds: [move build],
+        }
+    }
+
+    fn run(state: temporal.workflow.State<OverrideProbeState>) -> OverrideProbeOutcome
+        fails { temporal.Failure }
+    {
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.finish_requested }
+        }?
+        let final_build = active_build_id(worker_build_id)
+        state.read { s =>
+            let initial_build = if s.observed_builds.is_empty() {
+                ""
+            } else {
+                s.observed_builds[0].clone()
+            }
+            OverrideProbeOutcome {
+                initial_build: move initial_build,
+                latest_build: move final_build,
+                observed_builds: s.observed_builds.clone(),
+                step_count: s.step_count,
+            }
+        }
+    }
+
+    fn step(mut state: OverrideProbeState) {
+        let build = active_build_id(worker_build_id)
+        state.step_count += 1
+        state.latest_build = build.clone()
+        state.observed_builds.push(move build)
+    }
+
+    fn complete(mut state: OverrideProbeState) {
+        let build = active_build_id(worker_build_id)
+        state.finish_requested = true
+        state.latest_build = build.clone()
+        state.observed_builds.push(move build)
+    }
+
+    fn latest_build(state: OverrideProbeState) -> str {
+        state.latest_build.clone()
+    }
+}
+
+priv fn serve_override_probe(
+    worker_build_id: str,
+    move session: temporal.workflow.CarrierSession,
+) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d =>
+                provide { OverrideProbeLive(worker_build_id) } {
+                    OverrideProbe.start(move d)
+                }
+            },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide {
+                    OverrideProbeLive(worker_build_id),
+                    OverrideProbe.Handlers(wf_st, run_ref),
+                } {
+                    provide {
+                        temporal.workflow.Workflow.WithHandlers(move wh_ref),
+                        OverrideProbeLive(worker_build_id),
+                    } {
+                        OverrideProbe.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+priv fn serve_override_probe_build_a(move session: temporal.workflow.CarrierSession) {
+    serve_override_probe("build-a", move session)
+}
+
+priv fn serve_override_probe_build_b(move session: temporal.workflow.CarrierSession) {
+    serve_override_probe("build-b", move session)
+}
+
+priv fn override_workflow_registry(worker_build_id: str) -> temporal.WorkflowRegistry {
+    let wf_ref = OverrideProbeWorkflow.run.with_versioning_behavior(.AutoUpgrade)
+    if worker_build_id == "build-a" {
+        temporal.WorkflowRegistry.new()
+            .register_runner(wf_ref, serve_override_probe_build_a)
+    } else {
+        temporal.WorkflowRegistry.new()
+            .register_runner(wf_ref, serve_override_probe_build_b)
+    }
+}
+
+priv fn run_with_override_live_target(
+    body: (str) -> () fails E,
+) needs {
+    std.sys.Env,
+    temporal.Core,
+} fails {
+    temporal.ClientError,
+    temporal.worker.Error,
+    E,
+} {
+    let configured = std.sys.Env.var("TEMPORAL_TEST_TARGET") ?? ""
+    if !configured.is_empty() {
+        body(normalize_test_target(configured))?
+        return
+    }
+    let env = temporal.testing.ServerEnvironment.start_local(live_dev_server_config())?
+    defer temporal.testing.ServerEnvironment.close(move env)?
+    body(env.target_url())?
+}
+
+priv fn deployment_has_version(
+    info: temporal.proto.WorkerDeploymentInfo,
+    expected: temporal.WorkerDeploymentVersion,
+) -> bool {
+    let canonical = "${expected.deployment_name}.${expected.build_id}"
+    for summary in info.version_summaries {
+        if summary.deployment_version == .Some(expected.clone()) || summary.version == canonical {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wait_for_deployment_versions(
+    client: temporal.Client,
+    deployment_name: str,
+    version_a: temporal.WorkerDeploymentVersion,
+    version_b: temporal.WorkerDeploymentVersion,
+) -> Vec<u8> needs { temporal.Core, std.tasks.Tasks } fails { temporal.ClientError } {
+    for _attempt in 0..100 {
+        match try { client.describe_worker_deployment(deployment_name)? } {
+            .Ok(desc) => {
+                if desc.info is .Some(info) {
+                    if deployment_has_version(info, version_a)
+                        && deployment_has_version(info, version_b)
+                    {
+                        return move desc.conflict_token
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+        let _ = try std.tasks.sleep(std.time.millis(100))
+    }
+    fail temporal.ClientError.UnexpectedResponse {
+        rpc: "DescribeWorkerDeployment",
+        detail: "timed out waiting for versions ${version_a.build_id} and ${version_b.build_id} to register",
+    }
+}
+
+priv fn wait_for_current_version_converged(
+    client: temporal.Client,
+    deployment_name: str,
+    expected_current: temporal.WorkerDeploymentVersion,
+) needs { temporal.Core, std.tasks.Tasks } fails { temporal.ClientError } {
+    let canonical = "${expected_current.deployment_name}.${expected_current.build_id}"
+    for _attempt in 0..100 {
+        let desc = client.describe_worker_deployment(deployment_name)?
+        if desc.info is .Some(info) {
+            let update_done = info.routing_config_update_state != .InProgress
+            let version_matches = match info.routing_config {
+                .Some(routing) => {
+                    routing.current_deployment_version == .Some(expected_current.clone())
+                        || routing.current_version == canonical
+                },
+                .None => false,
+            }
+            if update_done && version_matches {
+                return
+            }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(100))
+    }
+    fail temporal.ClientError.UnexpectedResponse {
+        rpc: "DescribeWorkerDeployment",
+        detail: "timed out waiting for current version ${expected_current.build_id} to converge",
+    }
+}
+
+priv fn wait_for_latest_build_query(
+    handle: temporal.WorkflowHandle,
+    client: temporal.Client,
+    expected_build: str,
+) -> str needs { temporal.ClientEffects, temporal.ClientInterceptor, std.tasks.Tasks } {
+    let last_seen = ""
+    for _attempt in 0..60 {
+        match try { handle.query(client, OverrideProbeWorkflow.latest_build, ())? } {
+            .Ok(build) => {
+                if build == expected_build {
+                    return move build
+                }
+                last_seen = move build
+            },
+            .Err(_) => {},
+        }
+        let _ = try std.tasks.sleep(std.time.millis(100))
+    }
+    move last_seen
+}
+
+priv fn wait_for_described_deployment_version(
+    handle: temporal.WorkflowHandle,
+    client: temporal.Client,
+    expected_version: temporal.WorkerDeploymentVersion,
+) -> temporal.WorkflowExecutionVersioningInfo
+    needs { temporal.Core, std.tasks.Tasks }
+    fails { temporal.ClientError }
+{
+    let last_info: Option<temporal.WorkflowExecutionVersioningInfo> = .None
+    for _attempt in 0..60 {
+        let desc = handle.describe(client)?
+        if desc.info is .Some(exec_info) {
+            if exec_info.versioning_info is .Some(ver_info) {
+                if ver_info.deployment_version == .Some(expected_version.clone()) {
+                    return move ver_info
+                }
+                last_info = .Some(move ver_info)
+            }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(100))
+    }
+    match move last_info {
+        .Some(info) => move info,
+        .None => fail temporal.ClientError.UnexpectedResponse {
+            rpc: "DescribeWorkflowExecution",
+            detail: "workflow execution missing versioning_info",
+        },
+    }
+}
+
+priv fn spawn_versioned_worker_body(
+    target_url: str,
+    task_queue: str,
+    version: temporal.WorkerDeploymentVersion,
+    ready_tx: std.sync.Sink<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+) -> Result<(), temporal.worker.Error>
+    needs {
+        temporal.WorkerEffects,
+        temporal.worker.WorkflowHandler,
+        temporal.worker.ActivityHandler,
+        temporal.worker.NexusHandler,
+    }
+{
+    match try {
+        temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+    } {
+        .Ok(worker_client) => {
+            defer {
+                let _ = try { temporal.Client.close(move worker_client)? }
+            }
+            let worker_config = temporal.WorkerConfig {
+                task_queue: task_queue.clone(),
+                deployment_options: .Some(temporal.DeploymentOptions {
+                    version: version.clone(),
+                    use_worker_versioning: true,
+                    default_versioning_behavior: .AutoUpgrade,
+                }),
+            }
+            match try {
+                temporal.worker.Worker.new(
+                    worker_client,
+                    worker_config,
+                    override_workflow_registry(version.build_id),
+                )?
+            } {
+                .Ok(worker) => {
+                    let shut = worker.shutdown_handle()
+                    match ready_tx.send(.Ok(move shut)) {
+                        .Ok(()) => try temporal.worker.Worker.run_with_handlers(move worker),
+                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                            if move item is .Ok(handle) {
+                                temporal.worker.ShutdownHandle.release(move handle)
+                            }
+                            try temporal.worker.Worker.close(move worker)
+                        },
+                    }
+                },
+                .Err(err) => {
+                    send_ready_error(ready_tx, err.clone())
+                    .Err(move err)
+                },
+            }
+        },
+        .Err(err) => {
+            let wrapped = temporal.worker.Error.Client { error: move err }
+            send_ready_error(ready_tx, wrapped.clone())
+            .Err(move wrapped)
+        },
+    }
+}
+
+@inline
+priv fn run_two_build_override_case<T: temporal.Data>(
+    target_url: str,
+    task_queue: str,
+    deployment_name: str,
+    action: (
+        temporal.Client,
+        temporal.WorkerDeploymentVersion,
+        temporal.WorkerDeploymentVersion,
+    ) -> T fails E,
+) -> T
+    needs {
+        temporal.WorkerEffects,
+        temporal.ActivityDispatch,
+        temporal.WorkflowInbound,
+    }
+    fails {
+        temporal.ClientError,
+        temporal.worker.Error,
+        E,
+    }
+{
+    let version_a = temporal.WorkerDeploymentVersion {
+        deployment_name: deployment_name.clone(),
+        build_id: "build-a",
+    }
+    let version_b = temporal.WorkerDeploymentVersion {
+        deployment_name: deployment_name.clone(),
+        build_id: "build-b",
+    }
+
+    provide {
+        temporal.worker.WorkflowHandler.Empty,
+        temporal.worker.ActivityHandler.FromDispatch,
+        temporal.worker.NexusHandler.Empty,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+        defer {
+            let _ = try { temporal.Client.close(move client)? }
+        }
+
+        let ready_a_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_a_tx = ready_a_ch.sink()
+        defer drain_shutdown_channel(move ready_a_ch)
+        defer std.sync.Sink.release(move ready_a_tx)
+
+        let ready_b_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_b_tx = ready_b_ch.sink()
+        defer drain_shutdown_channel(move ready_b_ch)
+        defer std.sync.Sink.release(move ready_b_tx)
+
+        let target_a = target_url.clone()
+        let queue_a = task_queue.clone()
+        let ver_a = version_a.clone()
+
+        let target_b = target_url.clone()
+        let queue_b = task_queue.clone()
+        let ver_b = version_b.clone()
+
+        let worker_a_res: Result<(), temporal.worker.Error> = .Ok(())
+        let worker_b_res: Result<(), temporal.worker.Error> = .Ok(())
+
+        let outcome = scope {
+            let worker_a_task = fork {
+                spawn_versioned_worker_body(target_a, queue_a, ver_a, ready_a_tx)
+            }
+            let worker_b_task = fork {
+                spawn_versioned_worker_body(target_b, queue_b, ver_b, ready_b_tx)
+            }
+
+            let shut_a = match try { ready_a_ch.recv()? } {
+                .Ok(.Ok(s)) => move s,
+                .Ok(.Err(err)) => {
+                    let _ = worker_a_task.join_ok()
+                    let _ = worker_b_task.join_ok()
+                    fail move err
+                },
+                .Err(_) => {
+                    let _ = worker_a_task.join_ok()
+                    let _ = worker_b_task.join_ok()
+                    fail temporal.worker.Error.Shutdown {
+                        detail: "worker A exited before reporting readiness",
+                    }
+                },
+            }
+            defer {
+                shut_a.shutdown()
+                temporal.worker.ShutdownHandle.release(move shut_a)
+                worker_a_res = worker_a_task.join_ok()
+            }
+
+            let shut_b = match try { ready_b_ch.recv()? } {
+                .Ok(.Ok(s)) => move s,
+                .Ok(.Err(err)) => {
+                    let _ = worker_b_task.join_ok()
+                    fail move err
+                },
+                .Err(_) => {
+                    let _ = worker_b_task.join_ok()
+                    fail temporal.worker.Error.Shutdown {
+                        detail: "worker B exited before reporting readiness",
+                    }
+                },
+            }
+            defer {
+                shut_b.shutdown()
+                temporal.worker.ShutdownHandle.release(move shut_b)
+                worker_b_res = worker_b_task.join_ok()
+            }
+
+            let conflict_token = wait_for_deployment_versions(
+                client,
+                deployment_name,
+                version_a,
+                version_b,
+            )?
+            let _ = client.set_worker_deployment_current_version(
+                version_b,
+                temporal.SetDeploymentVersionOptions {
+                    conflict_token: move conflict_token,
+                },
+            )?
+            wait_for_current_version_converged(client, deployment_name, version_b)?
+
+            action(client, version_a, version_b)?
+        }
+
+        match move worker_a_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+        match move worker_b_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+        move outcome
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "deployment_override_start_pinned_to_a_then_clear_returns_to_b" {
+    provide { std.sys.SystemEnv, temporal.core.Runtime } {
+        run_with_override_live_target { target_url =>
+            let unique = std.sync.next_unique_id()
+            let task_queue = "deploy-override-start-tq-${unique}"
+            let deployment_name = "deploy-override-start-${unique}"
+            let workflow_id = "deploy-override-start-wf-${unique}"
+
+            let outcome = run_two_build_override_case(
+                target_url,
+                task_queue.clone(),
+                deployment_name,
+            ) { client, version_a, version_b =>
+                // 1. Start workflow pinned to build-a while build-b is the deployment's current version.
+                let handle = client.start_workflow(
+                    OverrideProbeWorkflow.run,
+                    (),
+                    temporal.StartWorkflowOptions {
+                        workflow_id: workflow_id.clone(),
+                        task_queue: task_queue.clone(),
+                        execution_timeout: .Some(std.time.seconds(30)),
+                        versioning_override: .Some(.Pinned { version: version_a.clone() }),
+                    },
+                )?.into_untyped()
+
+                // 2. Step while pinned to build-a and confirm both query and describe report build-a.
+                handle.signal(client, OverrideProbeWorkflow.step, ())?
+                let queried_a = wait_for_latest_build_query(handle, client, "build-a")
+                assert queried_a == "build-a"
+
+                let pinned_info = wait_for_described_deployment_version(handle, client, version_a)?
+                assert pinned_info.deployment_version == .Some(version_a.clone())
+                assert pinned_info.versioning_override == .Some(.Pinned { version: version_a.clone() })
+
+                // 3. Clear the override (.None) back to deployment default AutoUpgrade (build-b).
+                let cleared = handle.update_options(client, .None)?
+                assert cleared == .None
+
+                let after_clear_desc = handle.describe(client)?
+                match after_clear_desc.info {
+                    .Some(exec_info) => match exec_info.versioning_info {
+                        .Some(cleared_ver_info) => {
+                            assert cleared_ver_info.versioning_override == .None
+                        },
+                        .None => assert false,
+                    },
+                    .None => assert false,
+                }
+
+                // 4. Signal step + finish and verify the execution moves back to build-b.
+                handle.signal(client, OverrideProbeWorkflow.step, ())?
+                let queried_b = wait_for_latest_build_query(handle, client, "build-b")
+                assert queried_b == "build-b"
+
+                handle.signal(client, OverrideProbeWorkflow.complete, ())?
+                let completed = handle.result<OverrideProbeOutcome>(client)?
+
+                let final_info = wait_for_described_deployment_version(handle, client, version_b)?
+                assert final_info.deployment_version == .Some(version_b.clone())
+                assert final_info.versioning_override == .None
+
+                move completed
+            }?
+
+            assert outcome.initial_build == "build-a"
+            assert outcome.latest_build == "build-b"
+            assert outcome.step_count == 2
+            assert outcome.observed_builds.len() == 4
+            assert outcome.observed_builds[0] == "build-a"
+            assert outcome.observed_builds[1] == "build-a"
+            assert outcome.observed_builds[2] == "build-b"
+            assert outcome.observed_builds[3] == "build-b"
+        }?
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "deployment_override_update_options_pins_running_execution_then_clears" {
+    provide { std.sys.SystemEnv, temporal.core.Runtime } {
+        run_with_override_live_target { target_url =>
+            let unique = std.sync.next_unique_id()
+            let task_queue = "deploy-override-update-tq-${unique}"
+            let deployment_name = "deploy-override-update-${unique}"
+            let workflow_id = "deploy-override-update-wf-${unique}"
+
+            let outcome = run_two_build_override_case(
+                target_url,
+                task_queue.clone(),
+                deployment_name,
+            ) { client, version_a, version_b =>
+                // 1. Start workflow without an override; AutoUpgrade routes it to current build-b.
+                let handle = client.start_workflow(
+                    OverrideProbeWorkflow.run,
+                    (),
+                    temporal.StartWorkflowOptions {
+                        workflow_id: workflow_id.clone(),
+                        task_queue: task_queue.clone(),
+                        execution_timeout: .Some(std.time.seconds(30)),
+                    },
+                )?.into_untyped()
+
+                let initial_query = wait_for_latest_build_query(handle, client, "build-b")
+                assert initial_query == "build-b"
+                let initial_info = wait_for_described_deployment_version(handle, client, version_b)?
+                assert initial_info.versioning_override == .None
+
+                // 2. Pin the running execution to build-a via WorkflowHandle.update_options.
+                let applied = handle.update_options(
+                    client,
+                    .Some(.Pinned { version: version_a.clone() }),
+                )?
+                assert applied == .Some(.Pinned { version: version_a.clone() })
+
+                handle.signal(client, OverrideProbeWorkflow.step, ())?
+                let pinned_query = wait_for_latest_build_query(handle, client, "build-a")
+                assert pinned_query == "build-a"
+
+                let pinned_info = wait_for_described_deployment_version(handle, client, version_a)?
+                assert pinned_info.deployment_version == .Some(version_a.clone())
+                assert pinned_info.versioning_override == .Some(.Pinned { version: version_a.clone() })
+
+                // 3. Clear the override (.None) and finish; execution returns to build-b.
+                let cleared = handle.update_options(client, .None)?
+                assert cleared == .None
+
+                handle.signal(client, OverrideProbeWorkflow.complete, ())?
+                let completed = handle.result<OverrideProbeOutcome>(client)?
+
+                let final_info = wait_for_described_deployment_version(handle, client, version_b)?
+                assert final_info.deployment_version == .Some(version_b.clone())
+                assert final_info.versioning_override == .None
+
+                move completed
+            }?
+
+            assert outcome.initial_build == "build-b"
+            assert outcome.latest_build == "build-b"
+            assert outcome.step_count == 1
+            assert outcome.observed_builds.len() == 3
+            assert outcome.observed_builds[0] == "build-b"
+            assert outcome.observed_builds[1] == "build-a"
+            assert outcome.observed_builds[2] == "build-b"
+        }?
+    }
+}

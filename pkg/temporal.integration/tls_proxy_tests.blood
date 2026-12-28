@@ -1,0 +1,885 @@
+/// End-to-end live HTTP CONNECT proxy and TLS / mTLS integration tests.
+///
+/// Every test is tagged `@tag("live-server", "core-ffi")` so Cargo-free hermetic
+/// runs (`--skip-tag core-ffi --skip-tag live-server`) stay fast while live CI
+/// proves `ProxyConfig` (unauthenticated, Basic Auth, and 407 rejection) and
+/// `TlsConfig` (custom root CA, domain override, mutual TLS client cert/key,
+/// untrusted CA rejection, and missing client cert rejection) against a real
+/// Temporal dev server over `temporal.core.Live`.
+namespace temporal.integration
+
+// ============================================================================
+// Pure-Blood Ephemeral HTTP CONNECT Proxy (`127.0.0.1:0` over `std.sys.Net`)
+// ============================================================================
+
+priv struct ProxyStats {
+    connect_requests: u64
+    auth_rejections: u64
+    last_authority: str
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    match try { std.sys.Net.close(move fd)? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+priv fn close_fd_channel(move ch: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move fd =>
+        close_fd_quiet(move fd)
+    }
+}
+
+priv fn parse_connect_authority(authority: str) -> Option<std.sys.SocketAddr> {
+    let colon = match try authority.find(":") {
+        .Ok(idx) => idx,
+        .Err(NotFound) => return .None,
+    }
+    let host = authority[0..colon].clone()
+    let port_str = authority[colon + 1..authority.len()].clone()
+    let parsed_port: Option<u64> = try std.num.parse_u64(port_str)
+    let port_u64 = match parsed_port {
+        .Some(v) if v > 0 && v <= 65_535 => v,
+        _ => return .None,
+    }
+    let ip = if host == "localhost" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        match try std.sys.Ipv4Addr.parse(host) {
+            .Ok(parsed) => parsed,
+            .Err(_) => return .None,
+        }
+    }
+    .Some(std.sys.SocketAddr.V4 { ip, port: port_u64.to_u16() })
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    let limit = buf.len() - 3
+    for i in 0..limit {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn extract_proxy_auth(header_text: str) -> Option<str> {
+    for line in header_text.lines() {
+        let trimmed = line.trim()
+        if (try trimmed.find(":")) is .Ok(colon) {
+            let name = std.text.ascii_lower_str(trimmed[0..colon].trim())
+            if name == "proxy-authorization" {
+                return .Some(trimmed[colon + 1..trimmed.len()].trim())
+            }
+        }
+    }
+    .None
+}
+
+priv fn send_all_nonblocking(
+    fd: std.os.Fd,
+    data: std.bytes.Bytes,
+    shut_rx: view std.sync.Channel<()>,
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let offset: u64 = 0
+    while offset < data.len() {
+        if shut_rx.is_closed() || std.tasks.scope_cancelled() {
+            return false
+        }
+        match try std.sys.Net.send_from(fd, data, offset) {
+            .Ok(sent) if sent > 0 => {
+                offset += sent
+            },
+            .Ok(_) => return false,
+            .Err(err) if err.kind == .WouldBlock => {
+                match try std.tasks.sleep(temporal.duration_from_ms(1)) {
+                    .Ok(()) => {},
+                    .Err(_) => return false,
+                }
+            },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn send_slice_nonblocking(
+    fd: std.os.Fd,
+    slice: [u8],
+    shut_rx: view std.sync.Channel<()>,
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.with_capacity(slice.len())
+    buf.push_bytes(slice)
+    send_all_nonblocking(fd, buf, shut_rx)
+}
+
+priv fn send_str_nonblocking(
+    fd: std.os.Fd,
+    text: str,
+    shut_rx: view std.sync.Channel<()>,
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    send_all_nonblocking(fd, buf, shut_rx)
+}
+
+priv fn pump_bidirectional(
+    client_fd: std.os.Fd,
+    upstream_fd: std.os.Fd,
+    shut_rx: view std.sync.Channel<()>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    let _ = try std.sys.Net.set_nonblocking(client_fd, true)
+    let _ = try std.sys.Net.set_nonblocking(upstream_fd, true)
+    let c2u = std.bytes.Bytes.new()
+    let u2c = std.bytes.Bytes.new()
+    let client_eof = false
+    let upstream_eof = false
+
+    loop {
+        if shut_rx.is_closed() || std.tasks.scope_cancelled() || (client_eof && upstream_eof) {
+            break
+        }
+        let progressed = false
+
+        if !client_eof {
+            c2u.clear()
+            match try std.sys.Net.recv_upto(client_fd, mut c2u, 32_768) {
+                .Ok(n) if n > 0 => {
+                    progressed = true
+                    if !send_all_nonblocking(upstream_fd, c2u, shut_rx) {
+                        break
+                    }
+                },
+                .Ok(_) => {
+                    client_eof = true
+                    let _ = try std.sys.Net.shutdown_write(upstream_fd)
+                },
+                .Err(err) if err.kind == .WouldBlock => {},
+                .Err(_) => break,
+            }
+        }
+
+        if !upstream_eof {
+            u2c.clear()
+            match try std.sys.Net.recv_upto(upstream_fd, mut u2c, 32_768) {
+                .Ok(n) if n > 0 => {
+                    progressed = true
+                    if !send_all_nonblocking(client_fd, u2c, shut_rx) {
+                        break
+                    }
+                },
+                .Ok(_) => {
+                    upstream_eof = true
+                    let _ = try std.sys.Net.shutdown_write(client_fd)
+                },
+                .Err(err) if err.kind == .WouldBlock => {},
+                .Err(_) => break,
+            }
+        }
+
+        if !progressed {
+            match try std.tasks.sleep(temporal.duration_from_ms(1)) {
+                .Ok(()) => {},
+                .Err(_) => break,
+            }
+        }
+    }
+}
+
+priv fn handle_connect_client(
+    move client_fd: std.os.Fd,
+    expected_basic_auth: Option<str>,
+    stats: view Shared<Mutex<ProxyStats>>,
+    shut_rx: view std.sync.Channel<()>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    defer close_fd_quiet(move client_fd)
+    let req_buf = std.bytes.Bytes.new()
+    let header_end: Option<u64> = .None
+    loop {
+        if shut_rx.is_closed() || std.tasks.scope_cancelled() {
+            return
+        }
+        let n = match try std.sys.Net.recv_upto(client_fd, mut req_buf, 16_384) {
+            .Ok(read) => read,
+            .Err(err) if err.kind == .WouldBlock => {
+                match try std.tasks.sleep(temporal.duration_from_ms(1)) {
+                    .Ok(()) => continue,
+                    .Err(_) => return,
+                }
+            },
+            .Err(_) => return,
+        }
+        header_end = find_header_end(req_buf.view_of())
+        if header_end.is_some() || n == 0 || req_buf.len() > 65_536 {
+            break
+        }
+    }
+    let .Some(end_idx) = header_end else { return }
+    let raw_slice = req_buf.view_of()
+    let header_text = match try std.text.from_utf8_slice(raw_slice[0..end_idx]) {
+        .Ok(text) => move text,
+        .Err(_) => return,
+    }
+    let first_line = match try header_text.find("\r\n") {
+        .Ok(idx) => header_text[0..idx].clone(),
+        .Err(NotFound) => header_text.clone(),
+    }
+    let parts = first_line.split(" ")
+    if parts.len() < 2 || parts[0] != "CONNECT" {
+        let _ = send_str_nonblocking(
+            client_fd,
+            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            shut_rx,
+        )
+        return
+    }
+    let authority = parts[1].clone()
+    Shared.with_mutex(stats) { mut st =>
+        st.connect_requests += 1
+        st.last_authority = authority.clone()
+    }
+
+    if expected_basic_auth is .Some(user_pass) {
+        let encoded = std.enc.base64_str(std.bytes.of_str(user_pass).view_of(), .Standard)
+        let expected_header = "Basic ${encoded}"
+        let provided = extract_proxy_auth(header_text)
+        if provided != .Some(expected_header) {
+            Shared.with_mutex(stats) { mut st =>
+                st.auth_rejections += 1
+            }
+            let _ = send_str_nonblocking(
+                client_fd,
+                "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"temporal-blood\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                shut_rx,
+            )
+            return
+        }
+    }
+
+    let .Some(upstream_addr) = parse_connect_authority(authority) else {
+        let _ = send_str_nonblocking(
+            client_fd,
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            shut_rx,
+        )
+        return
+    }
+    let upstream_fd = match try std.sys.Net.connect(upstream_addr, .None) {
+        .Ok(fd) => move fd,
+        .Err(_) => {
+            let _ = send_str_nonblocking(
+                client_fd,
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                shut_rx,
+            )
+            return
+        },
+    }
+    defer close_fd_quiet(move upstream_fd)
+    let _ = try std.sys.Net.set_nonblocking(upstream_fd, true)
+
+    if !send_str_nonblocking(client_fd, "HTTP/1.1 200 Connection Established\r\n\r\n", shut_rx) {
+        return
+    }
+    if end_idx < raw_slice.len() {
+        if !send_slice_nonblocking(upstream_fd, raw_slice[end_idx..raw_slice.len()], shut_rx) {
+            return
+        }
+    }
+    pump_bidirectional(client_fd, upstream_fd, shut_rx)
+}
+
+priv fn serve_connect_proxy(
+    move listener: std.os.Fd,
+    expected_basic_auth: Option<str>,
+    stats: view Shared<Mutex<ProxyStats>>,
+    shut_rx: view std.sync.Channel<()>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    defer close_fd_quiet(move listener)
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(16)
+    defer close_fd_channel(move conn_ch)
+
+    scope {
+        let w0 = fork {
+            let worker_stats = stats.share()
+            defer Shared.release_mutex(move worker_stats)
+            loop {
+                if shut_rx.is_closed() || std.tasks.scope_cancelled() {
+                    break
+                }
+                match try conn_ch.recv() {
+                    .Ok(conn) => handle_connect_client(
+                        move conn,
+                        expected_basic_auth.clone(),
+                        worker_stats,
+                        shut_rx,
+                    ),
+                    .Err(_) => break,
+                }
+            }
+        }
+        let w1 = fork {
+            let worker_stats = stats.share()
+            defer Shared.release_mutex(move worker_stats)
+            loop {
+                if shut_rx.is_closed() || std.tasks.scope_cancelled() {
+                    break
+                }
+                match try conn_ch.recv() {
+                    .Ok(conn) => handle_connect_client(
+                        move conn,
+                        expected_basic_auth.clone(),
+                        worker_stats,
+                        shut_rx,
+                    ),
+                    .Err(_) => break,
+                }
+            }
+        }
+
+        loop {
+            if shut_rx.is_closed() || std.tasks.scope_cancelled() {
+                break
+            }
+            if shut_rx.try_recv() is .Ok(()) {
+                break
+            }
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(conn) => match conn_ch.try_send(move conn) {
+                    .Ok(()) => {},
+                    .Err(.Full { item }) | .Err(.Closed { item }) => close_fd_quiet(move item),
+                },
+                .Err(_) => match try std.tasks.sleep(temporal.duration_from_ms(2)) {
+                    .Ok(()) => {},
+                    .Err(_) => break,
+                },
+            }
+        }
+        std.sync.Channel.close(conn_ch)
+        w0.join_ok()
+        w1.join_ok()
+    }
+}
+
+priv fn bind_loopback_listener() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(err) => {
+            close_fd_quiet(move listener)
+            fail move err
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(err) {
+        close_fd_quiet(move listener)
+        fail move err
+    }
+    (move listener, port)
+}
+
+// ============================================================================
+// Ephemeral OpenSSL PKI + Python ALPN-h2 TLS / mTLS Terminator Helpers
+// ============================================================================
+
+priv struct EphemeralPki {
+    ca_pem_path: str
+    ca_pem: Vec<u8>
+    untrusted_ca_pem: Vec<u8>
+    server_cert_path: str
+    server_key_path: str
+    client_cert_pem: Vec<u8>
+    client_key_pem: Vec<u8>
+}
+
+priv fn run_openssl(args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("openssl")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn generate_ephemeral_pki(
+    dir: view std.r#test.TempDir,
+) -> EphemeralPki needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let ca_key = dir.join("ca.key")?
+    let ca_pem_path = dir.join("ca.pem")?
+    let other_ca_key = dir.join("other-ca.key")?
+    let other_ca_pem_path = dir.join("other-ca.pem")?
+    let server_key_path = dir.join("server.key")?
+    let server_csr = dir.join("server.csr")?
+    let server_ext = dir.join("server.ext")?
+    let server_cert_path = dir.join("server.pem")?
+    let client_key_path = dir.join("client.key")?
+    let client_csr = dir.join("client.csr")?
+    let client_ext = dir.join("client.ext")?
+    let client_cert_path = dir.join("client.pem")?
+
+    run_openssl([
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", ca_key.clone(), "-out", ca_pem_path.clone(), "-days", "1",
+        "-subj", "/CN=TemporalBloodTestRootCA",
+    ])?
+    run_openssl([
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", other_ca_key.clone(), "-out", other_ca_pem_path.clone(), "-days", "1",
+        "-subj", "/CN=TemporalBloodUntrustedCA",
+    ])?
+
+    std.sys.write_text(
+        server_ext,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:temporal-test.local,IP:127.0.0.1\n",
+    )?
+    run_openssl([
+        "req", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", server_key_path.clone(), "-out", server_csr.clone(),
+        "-subj", "/CN=temporal-test.local",
+    ])?
+    run_openssl([
+        "x509", "-req", "-in", server_csr.clone(),
+        "-CA", ca_pem_path.clone(), "-CAkey", ca_key.clone(), "-CAcreateserial",
+        "-out", server_cert_path.clone(), "-days", "1", "-extfile", server_ext.clone(),
+    ])?
+
+    std.sys.write_text(
+        client_ext,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n",
+    )?
+    run_openssl([
+        "req", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", client_key_path.clone(), "-out", client_csr.clone(),
+        "-subj", "/CN=temporal-blood-client",
+    ])?
+    run_openssl([
+        "x509", "-req", "-in", client_csr.clone(),
+        "-CA", ca_pem_path.clone(), "-CAkey", ca_key.clone(), "-CAcreateserial",
+        "-out", client_cert_path.clone(), "-days", "1", "-extfile", client_ext.clone(),
+    ])?
+
+    EphemeralPki {
+        ca_pem: std.sys.Fs.read(ca_pem_path)?,
+        untrusted_ca_pem: std.sys.Fs.read(other_ca_pem_path)?,
+        client_cert_pem: std.sys.Fs.read(client_cert_path)?,
+        client_key_pem: std.sys.Fs.read(client_key_path)?,
+        ca_pem_path: move ca_pem_path,
+        server_cert_path: move server_cert_path,
+        server_key_path: move server_key_path,
+    }
+}
+
+const TLS_FORWARDER_PYTHON: str = """
+import socket, ssl, sys, threading
+
+upstream_host, upstream_port, cert_path, key_path, ca_path = (
+    sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.set_alpn_protocols(["h2"])
+ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+if ca_path:
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_verify_locations(cafile=ca_path)
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(32)
+print(f"PORT={srv.getsockname()[1]}", flush=True)
+
+def pump(src, dst):
+    try:
+        while True:
+            data = src.recv(16384)
+            if not data:
+                break
+            dst.sendall(data)
+    except Exception:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+
+def handle(raw_conn):
+    tls_conn = None
+    up_conn = None
+    try:
+        tls_conn = ctx.wrap_socket(raw_conn, server_side=True)
+        up_conn = socket.create_connection((upstream_host, upstream_port), timeout=5)
+        t1 = threading.Thread(target=pump, args=(tls_conn, up_conn), daemon=True)
+        t2 = threading.Thread(target=pump, args=(up_conn, tls_conn), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+    except Exception:
+        pass
+    finally:
+        for s in (tls_conn, up_conn, raw_conn):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+while True:
+    conn, _ = srv.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+"""
+
+priv fn start_tls_forwarder(
+    upstream_target: str,
+    server_cert_path: str,
+    server_key_path: str,
+    client_ca_path: str,
+) -> (std.sys.IoChild, u16) needs { std.sys.Process } fails { std.sys.IoError, NotFound } {
+    let colon = upstream_target.find(":")?
+    let upstream_host = upstream_target[0..colon].clone()
+    let upstream_port = upstream_target[colon + 1..upstream_target.len()].clone()
+
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, TLS_FORWARDER_PYTHON)
+    std.sys.arg(mut cmd, upstream_host)
+    std.sys.arg(mut cmd, upstream_port)
+    std.sys.arg(mut cmd, server_cert_path)
+    std.sys.arg(mut cmd, server_key_path)
+    std.sys.arg(mut cmd, client_ca_path)
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let out_buf = std.bytes.Bytes.new()
+    let port_opt: Option<u16> = .None
+    for _ in 0..50 {
+        let reached_eof = match try child.read_stdout_within(mut out_buf, 200_000_000) {
+            .Ok(0) => true,
+            .Ok(_) => false,
+            .Err(err) if err.kind == .TimedOut => continue,
+            .Err(err) => {
+                std.sys.IoChild.abort(move child)
+                fail move err
+            },
+        }
+        if (try std.text.from_utf8_slice(out_buf.view_of())) is .Ok(text) {
+            if text.contains("\n") && text.starts_with("PORT=") {
+                let first = text.lines()[0].trim()
+                let num_str = first[5..first.len()].clone()
+                let parsed_port: Option<u64> = try std.num.parse_u64(num_str)
+                match parsed_port {
+                    .Some(p) if p > 0 && p <= 65_535 => {
+                        port_opt = .Some(p.to_u16())
+                        break
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if reached_eof {
+            break
+        }
+    }
+    match port_opt {
+        .Some(port) => (move child, port),
+        .None => {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.IoError { kind: .TimedOut, path: "tls_forwarder" }
+        },
+    }
+}
+
+// ============================================================================
+// Live HTTP CONNECT Proxy & TLS / mTLS End-to-End Tests
+// ============================================================================
+
+@tag("live-server", "core-ffi")
+test "live HTTP CONNECT proxy unauthenticated tunnel reaches Temporal dev server" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.tasks.PoolTasks, temporal.core.Live } {
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        let (server, info) = temporal.Core.start_dev_server(runtime, live_dev_server_config())?
+        defer temporal.Core.shutdown_ephemeral_server(move server)?
+
+        let (listener, proxy_port) = bind_loopback_listener()?
+        let listener_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer close_fd_channel(move listener_ch)
+        match listener_ch.send(move listener) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                close_fd_quiet(move item)
+                assert false
+            },
+        }
+
+        let stats = Shared.new_mutex(ProxyStats {
+            connect_requests: 0,
+            auth_rejections: 0,
+            last_authority: "",
+        })
+        defer Shared.release_mutex(move stats)
+
+        let shut_rx = std.sync.Channel.new<()>(1)
+        let shut_tx = shut_rx.sink()
+        defer std.sync.Channel.release(move shut_rx)
+        defer std.sync.Sink.release(move shut_tx)
+
+        scope {
+            let proxy_task = fork {
+                let proxy_stats = stats.share()
+                defer Shared.release_mutex(move proxy_stats)
+                if (try listener_ch.recv()) is .Ok(srv_fd) {
+                    serve_connect_proxy(move srv_fd, .None, proxy_stats, shut_rx)
+                }
+            }
+            defer {
+                std.sync.Sink.close(shut_tx)
+                proxy_task.join_ok()
+            }
+
+            let config = temporal.ClientConfig.from_target("http://${info.target}")
+                .with_http_connect_proxy(temporal.ProxyConfig {
+                    target_host: "127.0.0.1:${proxy_port}",
+                })
+            let client = temporal.Client.connect_with_runtime(runtime, move config)?
+            defer temporal.Client.close(move client)?
+
+            let sys_info = client.get_system_info()?
+            assert !sys_info.server_version.is_empty()
+        }
+
+        let (connects, rejects, last_auth) = Shared.with_mutex(stats) { mut st =>
+            (st.connect_requests, st.auth_rejections, st.last_authority.clone())
+        }
+        assert connects >= 1
+        assert rejects == 0
+        assert last_auth == info.target
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live HTTP CONNECT proxy enforces Basic Auth with 407 rejection and succeeds with valid credentials" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.tasks.PoolTasks, temporal.core.Live } {
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        let (server, info) = temporal.Core.start_dev_server(runtime, live_dev_server_config())?
+        defer temporal.Core.shutdown_ephemeral_server(move server)?
+
+        let (listener, proxy_port) = bind_loopback_listener()?
+        let listener_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer close_fd_channel(move listener_ch)
+        match listener_ch.send(move listener) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                close_fd_quiet(move item)
+                assert false
+            },
+        }
+
+        let stats = Shared.new_mutex(ProxyStats {
+            connect_requests: 0,
+            auth_rejections: 0,
+            last_authority: "",
+        })
+        defer Shared.release_mutex(move stats)
+
+        let shut_rx = std.sync.Channel.new<()>(1)
+        let shut_tx = shut_rx.sink()
+        defer std.sync.Channel.release(move shut_rx)
+        defer std.sync.Sink.release(move shut_tx)
+
+        scope {
+            let proxy_task = fork {
+                let proxy_stats = stats.share()
+                defer Shared.release_mutex(move proxy_stats)
+                if (try listener_ch.recv()) is .Ok(srv_fd) {
+                    serve_connect_proxy(
+                        move srv_fd,
+                        .Some("proxy-user:proxy-secret"),
+                        proxy_stats,
+                        shut_rx,
+                    )
+                }
+            }
+            defer {
+                std.sync.Sink.close(shut_tx)
+                proxy_task.join_ok()
+            }
+
+            // 1. Wrong Basic Auth credentials -> HTTP 407 -> ClientError.Core(ConnectionFailed).
+            let bad_config = temporal.ClientConfig.from_target("http://${info.target}")
+                .with_http_connect_proxy(temporal.ProxyConfig {
+                    target_host: "127.0.0.1:${proxy_port}",
+                    basic_auth_user: "proxy-user",
+                    basic_auth_pass: "wrong-password",
+                })
+            let rejected = try {
+                let bad_client = temporal.Client.connect_with_runtime(runtime, move bad_config)?
+                temporal.Client.close(move bad_client)?
+                false
+            } catch {
+                temporal.ClientError.Core(temporal.CoreError.ConnectionFailed { .. }) => true,
+                temporal.ClientError.Core(temporal.CoreError.RpcFailed { .. }) => true,
+                _ => ?,
+            }
+            assert rejected
+
+            // 2. Valid Basic Auth credentials -> HTTP 200 tunnel -> live GetSystemInfo succeeds.
+            let good_config = temporal.ClientConfig.from_target("http://${info.target}")
+                .with_http_connect_proxy(temporal.ProxyConfig {
+                    target_host: "127.0.0.1:${proxy_port}",
+                    basic_auth_user: "proxy-user",
+                    basic_auth_pass: "proxy-secret",
+                })
+            let client = temporal.Client.connect_with_runtime(runtime, move good_config)?
+            defer temporal.Client.close(move client)?
+
+            let sys_info = client.get_system_info()?
+            assert !sys_info.server_version.is_empty()
+        }
+
+        let (connects, rejects) = Shared.with_mutex(stats) { mut st =>
+            (st.connect_requests, st.auth_rejections)
+        }
+        assert connects >= 2
+        assert rejects >= 1
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live TLS verifies custom root CA and domain override and rejects untrusted CA and domain mismatch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, temporal.core.Live } {
+        let tmp_dir = std.r#test.TempDir.with_prefix("temporal-blood-tls-")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+        let pki = generate_ephemeral_pki(tmp_dir)?
+
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        let (server, info) = temporal.Core.start_dev_server(runtime, live_dev_server_config())?
+        defer temporal.Core.shutdown_ephemeral_server(move server)?
+
+        let (tls_proc, tls_port) = start_tls_forwarder(
+            info.target,
+            pki.server_cert_path,
+            pki.server_key_path,
+            "",
+        )?
+        defer std.sys.IoChild.abort(move tls_proc)
+
+        let tls_target = "https://127.0.0.1:${tls_port}"
+
+        // 1. Untrusted root CA fails TLS verification cleanly.
+        let untrusted_cfg = temporal.ClientConfig.from_target(tls_target)
+            .with_tls(temporal.TlsConfig {
+                server_root_ca_cert: pki.untrusted_ca_pem.clone(),
+                domain: "temporal-test.local",
+            })
+        let untrusted_rejected = try {
+            let bad_client = temporal.Client.connect_with_runtime(runtime, move untrusted_cfg)?
+            temporal.Client.close(move bad_client)?
+            false
+        } catch {
+            temporal.ClientError.Core(temporal.CoreError.ConnectionFailed { .. }) => true,
+            temporal.ClientError.Core(temporal.CoreError.RpcFailed { .. }) => true,
+            _ => ?,
+        }
+        assert untrusted_rejected
+
+        // 2. Domain override mismatch fails TLS hostname verification cleanly.
+        let bad_domain_cfg = temporal.ClientConfig.from_target(tls_target)
+            .with_tls(temporal.TlsConfig {
+                server_root_ca_cert: pki.ca_pem.clone(),
+                domain: "wrong-domain.local",
+            })
+        let domain_rejected = try {
+            let bad_client = temporal.Client.connect_with_runtime(runtime, move bad_domain_cfg)?
+            temporal.Client.close(move bad_client)?
+            false
+        } catch {
+            temporal.ClientError.Core(temporal.CoreError.ConnectionFailed { .. }) => true,
+            temporal.ClientError.Core(temporal.CoreError.RpcFailed { .. }) => true,
+            _ => ?,
+        }
+        assert domain_rejected
+
+        // 3. Trusted custom root CA + matching domain override succeeds end-to-end.
+        let trusted_cfg = temporal.ClientConfig.from_target(tls_target)
+            .with_tls(temporal.TlsConfig {
+                server_root_ca_cert: pki.ca_pem.clone(),
+                domain: "temporal-test.local",
+            })
+        let client = temporal.Client.connect_with_runtime(runtime, move trusted_cfg)?
+        defer temporal.Client.close(move client)?
+        let sys_info = client.get_system_info()?
+        assert !sys_info.server_version.is_empty()
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live mTLS authenticates client certificate and key and rejects missing client credentials" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, temporal.core.Live } {
+        let tmp_dir = std.r#test.TempDir.with_prefix("temporal-blood-mtls-")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+        let pki = generate_ephemeral_pki(tmp_dir)?
+
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        let (server, info) = temporal.Core.start_dev_server(runtime, live_dev_server_config())?
+        defer temporal.Core.shutdown_ephemeral_server(move server)?
+
+        let (mtls_proc, mtls_port) = start_tls_forwarder(
+            info.target,
+            pki.server_cert_path,
+            pki.server_key_path,
+            pki.ca_pem_path,
+        )?
+        defer std.sys.IoChild.abort(move mtls_proc)
+
+        let mtls_target = "https://127.0.0.1:${mtls_port}"
+
+        // 1. Connecting without client_cert / client_private_key is rejected by mTLS server.
+        let no_client_cert_cfg = temporal.ClientConfig.from_target(mtls_target)
+            .with_tls(temporal.TlsConfig {
+                server_root_ca_cert: pki.ca_pem.clone(),
+                domain: "temporal-test.local",
+            })
+        let missing_cert_rejected = try {
+            let bad_client = temporal.Client.connect_with_runtime(runtime, move no_client_cert_cfg)?
+            defer temporal.Client.close(move bad_client)?
+            let _ = bad_client.get_system_info()?
+            false
+        } catch {
+            temporal.ClientError.Core(temporal.CoreError.ConnectionFailed { .. }) => true,
+            temporal.ClientError.Core(temporal.CoreError.RpcFailed { .. }) => true,
+            _ => ?,
+        }
+        assert missing_cert_rejected
+
+        // 2. Providing trusted root CA + domain + client cert/key succeeds end-to-end.
+        let mtls_cfg = temporal.ClientConfig.from_target(mtls_target)
+            .with_tls(temporal.TlsConfig {
+                server_root_ca_cert: pki.ca_pem.clone(),
+                domain: "temporal-test.local",
+                client_cert: pki.client_cert_pem.clone(),
+                client_private_key: pki.client_key_pem.clone(),
+            })
+        let client = temporal.Client.connect_with_runtime(runtime, move mtls_cfg)?
+        defer temporal.Client.close(move client)?
+        let sys_info = client.get_system_info()?
+        assert !sys_info.server_version.is_empty()
+    }
+}

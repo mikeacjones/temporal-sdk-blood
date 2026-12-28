@@ -1,0 +1,193 @@
+/// End-to-end live time-skipping Temporal test server (`temporal-test-server`)
+/// integration tests.
+///
+/// Every test is tagged `@tag("live-server", "core-ffi")` so Cargo-free
+/// hermetic runs (`--skip-tag core-ffi --skip-tag live-server`) stay fast while
+/// live CI proves `ServerEnvironment.start_time_skipping`, real `TestService`
+/// RPCs (`GetCurrentTime`, `Sleep`, `LockTimeSkipping`, `UnlockTimeSkipping`),
+/// and multi-day durable workflow timers completing in seconds via time-skipping
+/// against the official `temporalio/sdk-java` test server binary.
+///
+/// Set `TEMPORAL_TEST_SERVER_PATH` to use a pre-installed `temporal-test-server`
+/// binary (and optionally `TEMPORAL_TEST_SERVER_DOWNLOAD_DIR` to control the
+/// download cache), or leave both unset to let `sdk-core` auto-download it.
+namespace temporal.integration
+
+priv fn hours(count: i64) -> std.time.Duration {
+    std.time.seconds(count * 3_600)
+}
+
+priv fn live_test_server_config() -> temporal.TestServerConfig needs { std.sys.Env } {
+    let existing_path = std.sys.Env.var("TEMPORAL_TEST_SERVER_PATH") ?? ""
+    let download_dest_dir = std.sys.Env.var("TEMPORAL_TEST_SERVER_DOWNLOAD_DIR") ?? ""
+    temporal.TestServerConfig {
+        existing_path: move existing_path,
+        download_dest_dir: move download_dest_dir,
+        port: 0,
+    }
+}
+
+priv fn encode_test_sleep_request(
+    duration: std.time.Duration,
+) -> Vec<u8> fails { temporal.PayloadError } {
+    let dur_bytes = temporal.encode_duration(duration)?
+    let writer = temporal.proto.ProtoWriter.new()
+    writer.write_message_field(1, dur_bytes.view_of())
+    writer.finish()
+}
+
+priv fn lock_time_skipping_best_effort(
+    env: temporal.testing.ServerEnvironment,
+) needs { temporal.Core } {
+    match try { env.lock_time_skipping()? } {
+        .Ok(()) | .Err(_) => {},
+    }
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct MultiDayReminderInput {
+    pub recipient: str
+    pub delay_hours: i64
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct MultiDayReminderResult {
+    pub summary: str
+    pub started_at_ms: i64
+    pub finished_at_ms: i64
+    pub elapsed_ms: i64
+}
+
+@derive(temporal.Activities)
+priv service ReminderNotifier {
+    fn format_notice(recipient: str) -> str fails { temporal.Failure }
+}
+
+priv layer ReminderNotifierLive: ReminderNotifier {
+    fn format_notice(recipient: str) -> str fails { temporal.Failure } {
+        "reminder-sent:${recipient}"
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn multi_day_reminder_wf(
+    input: MultiDayReminderInput,
+) -> MultiDayReminderResult
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let started_at_ms = temporal.timestamp_to_ms(temporal.workflow.now())
+    temporal.workflow.sleep(hours(input.delay_hours))?
+    let summary = temporal.workflow.execute_activity(
+        ReminderNotifierActivities.format_notice,
+        input.recipient.clone(),
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(30),
+        },
+    )?
+    let finished_at_ms = temporal.timestamp_to_ms(temporal.workflow.now())
+    MultiDayReminderResult {
+        summary: move summary,
+        started_at_ms,
+        finished_at_ms,
+        elapsed_ms: finished_at_ms - started_at_ms,
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live time-skipping test server TestService RPCs GetCurrentTime Sleep LockTimeSkipping UnlockTimeSkipping" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks, temporal.core.Live } {
+        let env = temporal.testing.ServerEnvironment.start_time_skipping(
+            live_test_server_config(),
+        )?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+        assert !env.target_url().is_empty()
+        assert env.supports_time_skipping()
+
+        let wall_timer = std.time.Timer.start()
+
+        // 1. TestService.GetCurrentTime returns a valid virtual timestamp.
+        let t0 = env.now()?
+        let t0_ms = temporal.timestamp_to_ms(t0)
+        assert t0_ms > 0
+
+        // 2. ServerEnvironment.sleep calls TestService.UnlockTimeSkippingWithSleep.
+        env.sleep(hours(2))?
+        let t1 = env.now()?
+        let t1_ms = temporal.timestamp_to_ms(t1)
+        assert t1_ms - t0_ms >= 2 * 3_600_000
+
+        // 3. TestService.UnlockTimeSkipping + raw TestService.Sleep + TestService.LockTimeSkipping.
+        env.unlock_time_skipping()?
+        {
+            defer lock_time_skipping_best_effort(env)
+            let req_bytes = encode_test_sleep_request(hours(3))?
+            let _ = env.client().call_test_service("Sleep", move req_bytes)?
+        }
+        let t2 = env.now()?
+        let t2_ms = temporal.timestamp_to_ms(t2)
+        assert t2_ms - t1_ms >= 3 * 3_600_000
+
+        // Explicit lock/unlock cycle succeeds cleanly against TestService.
+        env.unlock_time_skipping()?
+        env.lock_time_skipping()?
+
+        // 5 virtual hours advanced in well under a minute of wall-clock time.
+        assert wall_timer.elapsed_ms() < 60_000u64
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live time-skipping Worker and Client complete 48-hour durable timer workflow in seconds" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.tasks.PoolTasks,
+        temporal.core.Live,
+        temporal.ActivityDispatch.Empty,
+        ReminderNotifierLive,
+        ReminderNotifier.Dispatch,
+    } {
+        let env = temporal.testing.ServerEnvironment.start_time_skipping(
+            live_test_server_config(),
+        )?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+        assert env.supports_time_skipping()
+
+        let wall_timer = std.time.Timer.start()
+        let server_before_ms = temporal.timestamp_to_ms(env.now()?)
+
+        let unique = std.sync.next_unique_id()
+        let task_queue = "blood-time-skipping-tq-${unique}"
+        let workflow_id = "blood-time-skipping-wf-${unique}"
+
+        let result = env.with_worker(
+            temporal.WorkerConfig { task_queue: task_queue.clone() },
+            { =>
+                temporal.WorkflowRegistry.new()
+                    .register_runner(multi_day_reminder_wf_workflow, multi_day_reminder_wf.serve)
+            },
+        ) { client =>
+            let handle = client.start_workflow(
+                multi_day_reminder_wf_workflow,
+                MultiDayReminderInput {
+                    recipient: "alice",
+                    delay_hours: 48,
+                },
+                temporal.StartWorkflowOptions.new(workflow_id.clone(), task_queue.clone()),
+            )?
+            env.unlock_time_skipping()?
+            defer lock_time_skipping_best_effort(env)
+            handle.result<MultiDayReminderResult>(client)?
+        }?
+
+        let server_after_ms = temporal.timestamp_to_ms(env.now()?)
+        let expected_ms: i64 = 48 * 3_600_000
+
+        assert result.summary == "reminder-sent:alice"
+        assert result.finished_at_ms > result.started_at_ms
+        assert result.elapsed_ms >= expected_ms
+        assert server_after_ms - server_before_ms >= expected_ms
+        assert wall_timer.elapsed_ms() < 60_000u64
+    }
+}

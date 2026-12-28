@@ -1,0 +1,498 @@
+/// End-to-end live Temporal dev-server integration tests.
+///
+/// This package intentionally has NO `ffi:` block in `package.blood`, ZERO
+/// `std.Unsafe`, and ZERO raw pointers. It proves at compile time and runtime
+/// that an external consumer depending only on `temporal` and `temporal.core`
+/// (`allow_ffi: true`) can wire `provide { temporal.core.Live }` and drive a
+/// real local Temporal dev server, raw protobuf RPCs, and Core workers.
+///
+/// Every test is tagged `@tag("live-server", "core-ffi")` so Cargo-free
+/// hermetic runs (`--skip-tag core-ffi --skip-tag live-server`) remain fast
+/// and self-contained.
+namespace temporal.integration
+
+priv fn live_dev_server_config() -> temporal.DevServerConfig needs { std.sys.Env } {
+    let existing_path = std.sys.Env.var("TEMPORAL_CLI_PATH") ?? ""
+    let download_dir = std.sys.Env.var("TEMPORAL_CLI_DOWNLOAD_DIR") ?? ""
+    temporal.DevServerConfig {
+        existing_path: move existing_path,
+        download_dir: move download_dir,
+        ip: "127.0.0.1",
+        port: 0,
+        namespace_name: "default",
+        ui: false,
+        log_format: "pretty",
+        log_level: "warn",
+    }
+}
+
+priv fn expect_invalid_handle(
+    expected_resource: str,
+    expected_id: u64,
+    result: Result<(), temporal.CoreError>,
+) fails { temporal.CoreError } {
+    match result {
+        .Err(temporal.CoreError.InvalidHandle { resource, id }) => {
+            assert resource == expected_resource
+            assert id == expected_id
+        },
+        .Err(other) => fail other.clone(),
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn drain_worker_channel(
+    move channel: std.sync.Channel<temporal.WorkerHandle>,
+) needs { temporal.Core } fails { temporal.CoreError } {
+    let first_error: Option<temporal.CoreError> = .None
+    std.sync.Channel.close_drain(move channel) { move handle =>
+        let res = try temporal.Core.finalize_worker_shutdown(move handle)
+        match move res {
+            .Ok(_) => {},
+            .Err(error) => if first_error.is_none() {
+                first_error = .Some(move error)
+            },
+        }
+    }
+    if first_error is .Some(error) {
+        fail move error
+    }
+}
+
+priv fn expect_rpc_failed(
+    client: temporal.ClientHandle,
+    rpc: str,
+    move request_bytes: Vec<u8>,
+) -> u32 needs { temporal.Core } fails { temporal.CoreError } {
+    try {
+        let _ = temporal.Core.rpc_call(
+            client,
+            temporal.RpcCallOptions.new(.Workflow, rpc, move request_bytes),
+        )?
+        assert false
+        0u32
+    } catch {
+        temporal.CoreError.RpcFailed { status_code, message, .. } => {
+            assert status_code != 0u32
+            assert !message.is_empty()
+            status_code
+        },
+        _ => ?,
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live dev server raw rpc GetSystemInfo negative error path and stale handle rejection" {
+    provide { std.sys.SystemEnv, temporal.core.Live } {
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+            heartbeat_interval_ms: 0,
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        let server_id: u64 = 0
+        let client_id: u64 = 0
+        {
+            let (server, info) = temporal.Core.start_dev_server(
+                runtime,
+                live_dev_server_config(),
+            )?
+            defer temporal.Core.shutdown_ephemeral_server(move server)?
+            assert !info.target.is_empty()
+            assert !info.has_test_service
+            server_id = server.id()
+
+            {
+                let client = temporal.Core.connect_client(
+                    runtime,
+                    temporal.ClientConfig.from_target(info.target),
+                )?
+                defer temporal.Core.close_client(move client)?
+                client_id = client.id()
+
+                let shared_client = temporal.Core.share_client(client)?
+                defer temporal.Core.close_client(move shared_client)?
+                assert shared_client.id() == client_id
+
+                let headers: Map<str, str> = Map.new()
+                headers.insert("x-temporal-blood-test", "live-server")
+                temporal.Core.update_headers(client, headers)?
+                temporal.Core.update_api_key(shared_client, "integration-test-key")?
+                temporal.Core.update_api_key(shared_client, "")?
+
+                // Positive raw protobuf RPC: WorkflowService.GetSystemInfo returns non-empty bytes.
+                let system_info_bytes = temporal.Core.rpc_call(
+                    shared_client,
+                    temporal.RpcCallOptions.new(.Workflow, "GetSystemInfo", []),
+                )?
+                assert !system_info_bytes.is_empty()
+
+                // Negative raw protobuf RPCs: server gRPC error, unknown method, and
+                // malformed protobuf payload all fail with non-zero status_code and message.
+                let _ = expect_rpc_failed(client, "DescribeWorkflowExecution", [])?
+                assert expect_rpc_failed(client, "NonExistentTemporalRpc", [])? == 12u32
+                let _ = expect_rpc_failed(client, "GetSystemInfo", [255u8])?
+            }
+
+            // Closed client handle must be rejected as stale.
+            expect_invalid_handle("client", client_id, try {
+                temporal.Core.close_client(temporal.ClientHandle.from_raw(client_id))?
+            })?
+        }
+
+        // Ephemeral server was shut down on inner block exit; stale handle is rejected.
+        expect_invalid_handle("ephemeral_server", server_id, try {
+            temporal.Core.shutdown_ephemeral_server(
+                temporal.EphemeralServerHandle.from_raw(server_id),
+            )?
+        })?
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live worker validate replace_client concurrent poll and graceful shutdown" {
+    provide { std.sys.SystemEnv, temporal.core.Runtime } {
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+            heartbeat_interval_ms: 0,
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        let (server, info) = temporal.Core.start_dev_server(runtime, live_dev_server_config())?
+        defer temporal.Core.shutdown_ephemeral_server(move server)?
+
+        let primary_client = temporal.Core.connect_client(
+            runtime,
+            temporal.ClientConfig.from_target(info.target),
+        )?
+        defer temporal.Core.close_client(move primary_client)?
+
+        let replacement_client = temporal.Core.connect_client(
+            runtime,
+            temporal.ClientConfig.from_target(info.target),
+        )?
+        defer temporal.Core.close_client(move replacement_client)?
+
+        let worker = temporal.Core.create_worker(
+            primary_client,
+            temporal.WorkerConfig {
+                namespace_name: "default",
+                task_queue: "blood-live-integration-worker-tq",
+            },
+        )?
+        defer temporal.Core.finalize_worker_shutdown(move worker)?
+
+        temporal.Core.validate_worker(worker)?
+        temporal.Core.replace_client(worker, replacement_client)?
+
+        let worker_channel = std.sync.Channel.new<temporal.WorkerHandle>(2)
+        defer drain_worker_channel(move worker_channel)?
+        for _ in 0..2 {
+            let shared = temporal.Core.share_worker(worker)?
+            assert shared.id() == worker.id()
+            match worker_channel.try_send(move shared) {
+                .Ok(_) => {},
+                .Err(.Full { item }) => {
+                    temporal.Core.finalize_worker_shutdown(move item)?
+                    assert false
+                },
+                .Err(.Closed { item }) => {
+                    temporal.Core.finalize_worker_shutdown(move item)?
+                    assert false
+                },
+            }
+        }
+
+        let ready_channel = std.sync.Channel.new<u64>(2)
+        defer std.sync.Channel.release(move ready_channel)
+
+        let wf_poll_shutdown = false
+        let act_poll_shutdown = false
+
+        scope {
+            let wf_task = fork {
+                let poll_worker = std.sync.Channel.recv(worker_channel) catch {
+                    std.sync.ChannelClosed => fail temporal.CoreError.ChannelClosed,
+                }
+                defer temporal.Core.finalize_worker_shutdown(move poll_worker)?
+                let _ = ready_channel.try_send(1)
+                try {
+                    let _ = temporal.Core.poll_workflow_activation(poll_worker)?
+                    false
+                } catch {
+                    temporal.CoreError.PollShutdown => true,
+                    _ => ?,
+                }
+            }
+
+            let act_task = fork {
+                let poll_worker = std.sync.Channel.recv(worker_channel) catch {
+                    std.sync.ChannelClosed => fail temporal.CoreError.ChannelClosed,
+                }
+                defer temporal.Core.finalize_worker_shutdown(move poll_worker)?
+                let _ = ready_channel.try_send(2)
+                try {
+                    let _ = temporal.Core.poll_activity_task(poll_worker)?
+                    false
+                } catch {
+                    temporal.CoreError.PollShutdown => true,
+                    _ => ?,
+                }
+            }
+
+            // Wait until both poller tasks have started before initiating shutdown.
+            let shutdown_result: Result<(), temporal.CoreError> = try {
+                let _ = std.sync.Channel.recv(ready_channel) catch {
+                    std.sync.ChannelClosed => fail temporal.CoreError.ChannelClosed,
+                }
+                let _ = std.sync.Channel.recv(ready_channel) catch {
+                    std.sync.ChannelClosed => fail temporal.CoreError.ChannelClosed,
+                }
+                temporal.Core.initiate_worker_shutdown(worker)?
+            }
+
+            let wf_result = std.tasks.Task.join(move wf_task)
+            let act_result = std.tasks.Task.join(move act_task)
+            shutdown_result?
+            wf_poll_shutdown = wf_result?
+            act_poll_shutdown = act_result?
+        }
+
+        assert wf_poll_shutdown
+        assert act_poll_shutdown
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live early runtime close keeps open client and dev server operational" {
+    provide { std.sys.SystemEnv, temporal.core.Live } {
+        let runtime_id: u64 = 0
+        let server_id: u64 = 0
+        let client_id: u64 = 0
+        {
+            let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+                telemetry_log_level: "warn",
+                heartbeat_interval_ms: 0,
+            })?
+            defer temporal.Core.shutdown_runtime(move runtime)?
+            runtime_id = runtime.id()
+
+            let (dev_server, info) = temporal.Core.start_dev_server(
+                runtime,
+                live_dev_server_config(),
+            )?
+
+            let connect_result: Result<u64, temporal.CoreError> = try {
+                let connected_client = temporal.Core.connect_client(
+                    runtime,
+                    temporal.ClientConfig.from_target(info.target),
+                )?
+                connected_client.into_raw()
+            }
+            match move connect_result {
+                .Ok(connected_id) => {
+                    server_id = dev_server.into_raw()
+                    client_id = connected_id
+                },
+                .Err(error) => {
+                    temporal.Core.shutdown_ephemeral_server(move dev_server)?
+                    fail move error
+                },
+            }
+        }
+
+        // Parent RuntimeHandle was closed on inner block exit; bind surviving child handles.
+        let server = temporal.EphemeralServerHandle.from_raw(server_id)
+        defer temporal.Core.shutdown_ephemeral_server(move server)?
+        let client = temporal.ClientHandle.from_raw(client_id)
+        defer temporal.Core.close_client(move client)?
+
+        // External reuse of the closed parent RuntimeHandle must be rejected.
+        expect_invalid_handle("runtime", runtime_id, try {
+            temporal.Core.shutdown_runtime(temporal.RuntimeHandle.from_raw(runtime_id))?
+        })?
+
+        // Still-open child client and server continue serving live RPCs safely.
+        let system_info_bytes = temporal.Core.rpc_call(
+            client,
+            temporal.RpcCallOptions.new(.Workflow, "GetSystemInfo", []),
+        )?
+        assert !system_info_bytes.is_empty()
+    }
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct LiveOrderInput {
+    pub order_id: str
+    pub amount: i64
+}
+
+priv fn encode_single_string_field(value: str) -> Vec<u8> {
+    let writer = temporal.proto.ProtoWriter.new()
+    writer.write_string_field(1, value)
+    writer.finish()
+}
+
+@tag("live-server", "core-ffi")
+test "live temporal_client E2E lazy init lifecycle messaging error mapping and raw services" {
+    provide {
+        std.sys.SystemEnv,
+        temporal.core.Live,
+    } {
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+            heartbeat_interval_ms: 0,
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        let (server, info) = temporal.Core.start_dev_server(runtime, live_dev_server_config())?
+        defer temporal.Core.shutdown_ephemeral_server(move server)?
+
+        // 1. Lazy Client.init_with_runtime does not connect until the first RPC.
+        let client = temporal.Client.init_with_runtime(
+            runtime,
+            temporal.ClientConfig.from_target(info.target)
+                .with_namespace("default")
+                .with_identity("blood-live-e2e"),
+        )?
+        defer temporal.Client.close(move client)?
+        assert !client.is_connected()
+
+        let sys_info = client.get_system_info()?
+        assert client.is_connected()
+        assert !sys_info.server_version.is_empty()
+        assert sys_info.capabilities.is_some()
+
+        // 2. Multi-namespace client sharing over the same underlying connection.
+        let ns_client = client.for_namespace("default")?
+        defer temporal.Client.close(move ns_client)?
+        assert ns_client.namespace_name() == "default"
+        let ns_sys_info = ns_client.get_system_info()?
+        assert ns_sys_info.server_version == sys_info.server_version
+
+        // 3. Live ASCII headers, binary headers, and API key updates.
+        let headers: Map<str, str> = Map.new()
+        headers.insert("x-temporal-blood-client", "live-e2e")
+        client.update_headers(headers)?
+        let bin_headers: Map<str, Vec<u8>> = Map.new()
+        bin_headers.insert("x-temporal-blood-bin", [1u8, 2u8, 3u8])
+        client.update_binary_headers(bin_headers)?
+        client.update_api_key("e2e-temp-key")?
+        client.update_api_key("")?
+
+        // 4. Start, fire-and-forget drop, duplicate start (WorkflowAlreadyStarted), describe, history, signal, cancel, terminate.
+        let ff_wf_id = "blood-live-ff-${std.sync.next_unique_id()}"
+        let _ = client.start_workflow(
+            "LiveEchoWorkflow",
+            LiveOrderInput { order_id: "ord-live-ff", amount: 100 },
+            temporal.StartWorkflowOptions.new(ff_wf_id, "blood-live-client-tq"),
+        )?
+        let ff_reattached = client.get_workflow_handle(ff_wf_id)?
+        assert ff_reattached.describe(client)?.info is .Some(_)
+        ff_reattached.terminate(client, "e2e fire-and-forget cleanup")?
+
+        let wf_id = "blood-live-wf-${std.sync.next_unique_id()}"
+        let handle = client.start_workflow(
+            "LiveEchoWorkflow",
+            LiveOrderInput { order_id: "ord-live-1", amount: 500 },
+            temporal.StartWorkflowOptions.new(wf_id, "blood-live-client-tq")
+                .with_id_reuse_policy(.AllowDuplicate)
+                .with_id_conflict_policy(.Fail)
+                .with_execution_timeout(std.time.seconds(60))
+                .with_memo("source", "live-e2e"),
+        )?
+        assert handle.workflow_id() == wf_id
+        assert !handle.run_id().is_empty()
+
+        let dup_rejected = try {
+            let _ = client.start_workflow(
+                "LiveEchoWorkflow",
+                LiveOrderInput { order_id: "ord-live-dup", amount: 1 },
+                temporal.StartWorkflowOptions.new(wf_id, "blood-live-client-tq")
+                    .with_id_conflict_policy(.Fail),
+            )?
+            false
+        } catch {
+            temporal.ClientError.WorkflowAlreadyStarted { workflow_id, run_id, .. } => {
+                workflow_id == wf_id && !run_id.is_empty()
+            }
+            _ => ?,
+        }
+        assert dup_rejected
+
+        let desc = handle.describe(client)?
+        let .Some(wf_info) = desc.info else {
+            assert false
+            return
+        }
+        assert wf_info.workflow_type == "LiveEchoWorkflow"
+        assert wf_info.status == .Running
+
+        handle.signal(client, "ping", "hello-live")?
+        let events = handle.fetch_history(client)?
+        assert !events.is_empty()
+
+        let list_page = client.list_workflows_page(
+            temporal.ListWorkflowsOptions.default().with_page_size(10),
+        )?
+        let _ = list_page.executions.len()
+        let wf_count = client.count_workflows()?
+        assert wf_count.count >= 0
+
+        handle.cancel(client, "e2e cancel request")?
+        handle.terminate(
+            client,
+            "e2e terminate",
+            temporal.TerminateWorkflowOptions.default().with_detail("done"),
+        )?
+        let terminated_ok = try {
+            let _ = handle.result<temporal.Payload>(client)?
+            false
+        } catch {
+            temporal.Failure { message, info: .Terminated, .. } => message == "e2e terminate",
+            _ => ?,
+        }
+        assert terminated_ok
+
+        // 5. Signal-with-start creates and signals a fresh workflow, then terminate cleanly.
+        let sws_id = "blood-live-sws-${std.sync.next_unique_id()}"
+        let sws_handle = client.signal_with_start(
+            "LiveEchoWorkflow",
+            LiveOrderInput { order_id: "ord-sws-1", amount: 750 },
+            "wake",
+            "signal-arg",
+            temporal.StartWorkflowOptions.new(sws_id, "blood-live-client-tq"),
+        )?
+        assert !sws_handle.run_id().is_empty()
+        let sws_events = sws_handle.fetch_history(client)?
+        assert sws_events.len() >= 2
+        sws_handle.terminate(client, "e2e sws cleanup")?
+
+        // 6. Missing workflow maps cleanly to ClientError.WorkflowNotFound.
+        let missing = client.get_workflow_handle("blood-live-does-not-exist-999")?
+        let not_found_ok = try {
+            let _ = missing.describe(client)?
+            false
+        } catch {
+            temporal.ClientError.WorkflowNotFound { workflow_id, .. } => {
+                workflow_id == "blood-live-does-not-exist-999"
+            }
+            _ => ?,
+        }
+        assert not_found_ok
+
+        // 7. Raw Workflow, Operator, and Health service calls.
+        let raw_sys = client.call_workflow_service("GetSystemInfo", [])?
+        assert !raw_sys.is_empty()
+        let raw_attrs = client.call_operator_service(
+            "ListSearchAttributes",
+            encode_single_string_field("default"),
+        )?
+        assert !raw_attrs.is_empty()
+        let raw_health = client.call_health_service(
+            "Check",
+            encode_single_string_field("temporal.api.workflowservice.v1.WorkflowService"),
+        )?
+        assert !raw_health.is_empty()
+    }
+}

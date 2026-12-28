@@ -1,0 +1,440 @@
+/// End-to-end live TLS extended verification policy integration tests.
+///
+/// Proves `TlsConfig.verification_server_names` (second-name SAN match,
+/// preserved original `domain` SNI, all-name mismatch rejection, untrusted CA
+/// rejection, and mTLS compatibility) and `TlsConfig.disable_host_verification`
+/// (mismatched hostname allowed with trusted CA, untrusted CA still rejected)
+/// against a real Temporal server over `temporal.core.Live`.
+namespace temporal.integration
+
+priv struct AliasPki {
+    ca_pem_path: str
+    ca_pem: Vec<u8>
+    untrusted_ca_pem: Vec<u8>
+    server_cert_path: str
+    server_key_path: str
+    client_cert_pem: Vec<u8>
+    client_key_pem: Vec<u8>
+}
+
+priv fn generate_alias_pki(
+    dir: view std.r#test.TempDir,
+    server_san_dns: str,
+) -> AliasPki needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let ca_key = dir.join("ca.key")?
+    let ca_pem_path = dir.join("ca.pem")?
+    let other_ca_key = dir.join("other-ca.key")?
+    let other_ca_pem_path = dir.join("other-ca.pem")?
+    let server_key_path = dir.join("server.key")?
+    let server_csr = dir.join("server.csr")?
+    let server_ext = dir.join("server.ext")?
+    let server_cert_path = dir.join("server.pem")?
+    let client_key_path = dir.join("client.key")?
+    let client_csr = dir.join("client.csr")?
+    let client_ext = dir.join("client.ext")?
+    let client_cert_path = dir.join("client.pem")?
+
+    run_openssl([
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", ca_key.clone(), "-out", ca_pem_path.clone(), "-days", "1",
+        "-subj", "/CN=TemporalBloodAliasTestCA",
+    ])?
+    run_openssl([
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", other_ca_key.clone(), "-out", other_ca_pem_path.clone(), "-days", "1",
+        "-subj", "/CN=TemporalBloodAliasUntrustedCA",
+    ])?
+
+    std.sys.write_text(
+        server_ext,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:${server_san_dns}\n",
+    )?
+    run_openssl([
+        "req", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", server_key_path.clone(), "-out", server_csr.clone(),
+        "-subj", "/CN=${server_san_dns}",
+    ])?
+    run_openssl([
+        "x509", "-req", "-in", server_csr.clone(),
+        "-CA", ca_pem_path.clone(), "-CAkey", ca_key.clone(), "-CAcreateserial",
+        "-out", server_cert_path.clone(), "-days", "1", "-extfile", server_ext.clone(),
+    ])?
+
+    std.sys.write_text(
+        client_ext,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n",
+    )?
+    run_openssl([
+        "req", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", client_key_path.clone(), "-out", client_csr.clone(),
+        "-subj", "/CN=temporal-blood-alias-client",
+    ])?
+    run_openssl([
+        "x509", "-req", "-in", client_csr.clone(),
+        "-CA", ca_pem_path.clone(), "-CAkey", ca_key.clone(), "-CAcreateserial",
+        "-out", client_cert_path.clone(), "-days", "1", "-extfile", client_ext.clone(),
+    ])?
+
+    AliasPki {
+        ca_pem: std.sys.Fs.read(ca_pem_path)?,
+        untrusted_ca_pem: std.sys.Fs.read(other_ca_pem_path)?,
+        client_cert_pem: std.sys.Fs.read(client_cert_path)?,
+        client_key_pem: std.sys.Fs.read(client_key_path)?,
+        ca_pem_path: move ca_pem_path,
+        server_cert_path: move server_cert_path,
+        server_key_path: move server_key_path,
+    }
+}
+
+const SNI_LOGGING_TLS_FORWARDER_PYTHON: str = """
+import socket, ssl, sys, threading
+
+upstream_host, upstream_port, cert_path, key_path, ca_path, sni_log_path = (
+    sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+)
+lock = threading.Lock()
+ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ssl_context.set_alpn_protocols(["h2"])
+ssl_context.load_cert_chain(certfile=cert_path, keyfile=key_path)
+if ca_path:
+    ssl_context.verify_mode = ssl.CERT_REQUIRED
+    ssl_context.load_verify_locations(cafile=ca_path)
+
+def on_sni(_sock, server_name, _ctx):
+    if sni_log_path:
+        with lock:
+            with open(sni_log_path, "a", encoding="utf-8") as fh:
+                fh.write((server_name or "") + "\\n")
+                fh.flush()
+    return None
+
+ssl_context.sni_callback = on_sni
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(32)
+print(f"PORT={srv.getsockname()[1]}", flush=True)
+
+def pump(src, dst):
+    try:
+        while True:
+            data = src.recv(16384)
+            if not data:
+                break
+            dst.sendall(data)
+    except Exception:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+
+def handle(raw_conn):
+    tls_conn = None
+    up_conn = None
+    try:
+        tls_conn = ssl_context.wrap_socket(raw_conn, server_side=True)
+        up_conn = socket.create_connection((upstream_host, upstream_port), timeout=5)
+        t1 = threading.Thread(target=pump, args=(tls_conn, up_conn), daemon=True)
+        t2 = threading.Thread(target=pump, args=(up_conn, tls_conn), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+    except Exception:
+        pass
+    finally:
+        for s in (tls_conn, up_conn, raw_conn):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+while True:
+    conn, _ = srv.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+"""
+
+priv fn start_sni_tls_forwarder(
+    upstream_target: str,
+    server_cert_path: str,
+    server_key_path: str,
+    client_ca_path: str,
+    sni_log_path: str,
+) -> (std.sys.IoChild, u16) needs { std.sys.Process } fails { std.sys.IoError, NotFound } {
+    let colon = upstream_target.find(":")?
+    let upstream_host = upstream_target[0..colon].clone()
+    let upstream_port = upstream_target[colon + 1..upstream_target.len()].clone()
+
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, SNI_LOGGING_TLS_FORWARDER_PYTHON)
+    std.sys.arg(mut cmd, upstream_host)
+    std.sys.arg(mut cmd, upstream_port)
+    std.sys.arg(mut cmd, server_cert_path)
+    std.sys.arg(mut cmd, server_key_path)
+    std.sys.arg(mut cmd, client_ca_path)
+    std.sys.arg(mut cmd, sni_log_path)
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let out_buf = std.bytes.Bytes.new()
+    let port_opt: Option<u16> = .None
+    for _ in 0..50 {
+        let reached_eof = match try child.read_stdout_within(mut out_buf, 200_000_000) {
+            .Ok(0) => true,
+            .Ok(_) => false,
+            .Err(err) if err.kind == .TimedOut => continue,
+            .Err(err) => {
+                std.sys.IoChild.abort(move child)
+                fail move err
+            },
+        }
+        if (try std.text.from_utf8_slice(out_buf.view_of())) is .Ok(text) {
+            if text.contains("\n") && text.starts_with("PORT=") {
+                let first = text.lines()[0].trim()
+                let num_str = first[5..first.len()].clone()
+                let parsed_port: Option<u64> = try std.num.parse_u64(num_str)
+                match parsed_port {
+                    .Some(p) if p > 0 && p <= 65_535 => {
+                        port_opt = .Some(p.to_u16())
+                        break
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if reached_eof {
+            break
+        }
+    }
+    match port_opt {
+        .Some(port) => (move child, port),
+        .None => {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.IoError { kind: .TimedOut, path: "sni_tls_forwarder" }
+        },
+    }
+}
+
+priv fn strip_url_scheme(target: str) -> str {
+    if target.starts_with("http://") {
+        target[7..target.len()].clone()
+    } else if target.starts_with("https://") {
+        target[8..target.len()].clone()
+    } else {
+        target.clone()
+    }
+}
+
+priv fn expect_tls_connect_rejected(
+    runtime: temporal.RuntimeHandle,
+    move config: temporal.ClientConfig,
+) -> bool needs { temporal.Core } fails { temporal.ClientError } {
+    try {
+        let bad_client = temporal.Client.connect_with_runtime(runtime, move config)?
+        defer temporal.Client.close(move bad_client)?
+        let _ = bad_client.get_system_info()?
+        false
+    } catch {
+        temporal.ClientError.Core(temporal.CoreError.ConnectionFailed { .. }) => true,
+        temporal.ClientError.Core(temporal.CoreError.RpcFailed { .. }) => true,
+        _ => ?,
+    }
+}
+
+priv fn run_with_upstream_target(
+    runtime: temporal.RuntimeHandle,
+    body: (str) -> () fails E,
+) needs { std.sys.Env, temporal.Core } fails { temporal.CoreError, E } {
+    let configured = std.sys.Env.var("TEMPORAL_TEST_TARGET") ?? ""
+    if !configured.is_empty() {
+        body(strip_url_scheme(configured))?
+        return
+    }
+    let (server, info) = temporal.Core.start_dev_server(runtime, live_dev_server_config())?
+    defer temporal.Core.shutdown_ephemeral_server(move server)?
+    body(strip_url_scheme(info.target))?
+}
+
+@tag("live-server", "core-ffi")
+test "live tls_names matches second verification_server_names entry, preserves SNI, and rejects mismatch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, temporal.core.Live } {
+        let tmp_dir = std.r#test.TempDir.with_prefix("temporal-blood-tls-names-")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+        let pki = generate_alias_pki(tmp_dir, "second-alias.temporal.local")?
+        let sni_log_path = tmp_dir.join("sni.log")?
+
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        run_with_upstream_target(runtime) { upstream_target =>
+            let (tls_proc, tls_port) = start_sni_tls_forwarder(
+                upstream_target,
+                pki.server_cert_path,
+                pki.server_key_path,
+                "",
+                sni_log_path,
+            )?
+            defer std.sys.IoChild.abort(move tls_proc)
+
+            let tls_target = "https://127.0.0.1:${tls_port}"
+
+            // 1. Cert SAN matches the 2nd verification_server_names entry while SNI keeps `domain`.
+            let match_second_config = temporal.ClientConfig.from_target(tls_target)
+                .with_tls(temporal.TlsConfig {
+                    server_root_ca_cert: pki.ca_pem.clone(),
+                    domain: "sni-origin.temporal.local",
+                    verification_server_names: .Some([
+                        "first-alias.temporal.local",
+                        "second-alias.temporal.local",
+                    ]),
+                })
+            let client = temporal.Client.connect_with_runtime(runtime, move match_second_config)?
+            defer temporal.Client.close(move client)?
+            let sys_info = client.get_system_info()?
+            assert !sys_info.server_version.is_empty()
+
+            let sni_log = std.text.from_utf8(std.sys.Fs.read(sni_log_path)?)?
+            assert sni_log.contains("sni-origin.temporal.local")
+
+            // 2. Reject when NONE of verification_server_names match the server cert SAN.
+            let mismatch_config = temporal.ClientConfig.from_target(tls_target)
+                .with_tls(temporal.TlsConfig {
+                    server_root_ca_cert: pki.ca_pem.clone(),
+                    domain: "sni-origin.temporal.local",
+                    verification_server_names: .Some([
+                        "first-alias.temporal.local",
+                        "other-alias.temporal.local",
+                    ]),
+                })
+            assert expect_tls_connect_rejected(runtime, move mismatch_config)?
+
+            // 3. Reject when CA is untrusted even if verification_server_names matches the SAN.
+            let wrong_ca_config = temporal.ClientConfig.from_target(tls_target)
+                .with_tls(temporal.TlsConfig {
+                    server_root_ca_cert: pki.untrusted_ca_pem.clone(),
+                    domain: "sni-origin.temporal.local",
+                    verification_server_names: .Some([
+                        "first-alias.temporal.local",
+                        "second-alias.temporal.local",
+                    ]),
+                })
+            assert expect_tls_connect_rejected(runtime, move wrong_ca_config)?
+        }?
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live tls_names works with mTLS client cert and key" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, temporal.core.Live } {
+        let tmp_dir = std.r#test.TempDir.with_prefix("temporal-blood-tls-names-mtls-")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+        let pki = generate_alias_pki(tmp_dir, "second-alias.temporal.local")?
+        let sni_log_path = tmp_dir.join("sni-mtls.log")?
+
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        run_with_upstream_target(runtime) { upstream_target =>
+            let (mtls_proc, mtls_port) = start_sni_tls_forwarder(
+                upstream_target,
+                pki.server_cert_path,
+                pki.server_key_path,
+                pki.ca_pem_path,
+                sni_log_path,
+            )?
+            defer std.sys.IoChild.abort(move mtls_proc)
+
+            let mtls_target = "https://127.0.0.1:${mtls_port}"
+
+            // 1. Missing client cert/key is rejected even when 2nd verification server name matches.
+            let missing_client_config = temporal.ClientConfig.from_target(mtls_target)
+                .with_tls(temporal.TlsConfig {
+                    server_root_ca_cert: pki.ca_pem.clone(),
+                    domain: "sni-mtls.temporal.local",
+                    verification_server_names: .Some([
+                        "first-alias.temporal.local",
+                        "second-alias.temporal.local",
+                    ]),
+                })
+            assert expect_tls_connect_rejected(runtime, move missing_client_config)?
+
+            // 2. Providing client cert/key succeeds with 2nd verification server name + preserved SNI.
+            let valid_mtls_config = temporal.ClientConfig.from_target(mtls_target)
+                .with_tls(temporal.TlsConfig {
+                    server_root_ca_cert: pki.ca_pem.clone(),
+                    domain: "sni-mtls.temporal.local",
+                    client_cert: pki.client_cert_pem.clone(),
+                    client_private_key: pki.client_key_pem.clone(),
+                    verification_server_names: .Some([
+                        "first-alias.temporal.local",
+                        "second-alias.temporal.local",
+                    ]),
+                })
+            let client = temporal.Client.connect_with_runtime(runtime, move valid_mtls_config)?
+            defer temporal.Client.close(move client)?
+            let sys_info = client.get_system_info()?
+            assert !sys_info.server_version.is_empty()
+
+            let sni_log = std.text.from_utf8(std.sys.Fs.read(sni_log_path)?)?
+            assert sni_log.contains("sni-mtls.temporal.local")
+        }?
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live tls_names disable_host_verification allows hostname mismatch with trusted CA and rejects untrusted CA" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, temporal.core.Live } {
+        let tmp_dir = std.r#test.TempDir.with_prefix("temporal-blood-tls-disable-host-")?
+        defer std.r#test.TempDir.close_quiet(move tmp_dir)
+        let pki = generate_alias_pki(tmp_dir, "second-alias.temporal.local")?
+        let sni_log_path = tmp_dir.join("sni-disable.log")?
+
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        run_with_upstream_target(runtime) { upstream_target =>
+            let (tls_proc, tls_port) = start_sni_tls_forwarder(
+                upstream_target,
+                pki.server_cert_path,
+                pki.server_key_path,
+                "",
+                sni_log_path,
+            )?
+            defer std.sys.IoChild.abort(move tls_proc)
+
+            let tls_target = "https://127.0.0.1:${tls_port}"
+
+            // 1. Mismatched hostname succeeds when disable_host_verification is true and CA is trusted.
+            let trusted_config = temporal.ClientConfig.from_target(tls_target)
+                .with_tls(temporal.TlsConfig {
+                    server_root_ca_cert: pki.ca_pem.clone(),
+                    domain: "mismatched-host.temporal.local",
+                    disable_host_verification: true,
+                })
+            let client = temporal.Client.connect_with_runtime(runtime, move trusted_config)?
+            defer temporal.Client.close(move client)?
+            let sys_info = client.get_system_info()?
+            assert !sys_info.server_version.is_empty()
+
+            // 2. Untrusted/wrong CA is STILL rejected even with disable_host_verification: true.
+            let untrusted_config = temporal.ClientConfig.from_target(tls_target)
+                .with_tls(temporal.TlsConfig {
+                    server_root_ca_cert: pki.untrusted_ca_pem.clone(),
+                    domain: "mismatched-host.temporal.local",
+                    disable_host_verification: true,
+                })
+            assert expect_tls_connect_rejected(runtime, move untrusted_config)?
+        }?
+    }
+}

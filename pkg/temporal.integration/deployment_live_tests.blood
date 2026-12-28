@@ -1,0 +1,565 @@
+/// Live dev-server end-to-end tests for Single-Build Worker Deployment versioning (GA-8):
+/// - Bounded polling until a versioned Worker registers its Worker Deployment
+/// - Setting current deployment version with optimistic-concurrency `conflict_token`
+/// - Rejecting reuse of a stale `conflict_token`
+/// - Executing both default (`AutoUpgrade`) and `@temporal.Workflow(versioning_behavior: .Pinned)`
+///   workflows on the versioned worker
+/// - Verifying `temporal.workflow.current_deployment_version()` inside workflows (GA-6),
+///   `WorkflowExecutionInfo.versioning_info` via `handle.describe(client)` (GA-5), and
+///   server-recorded `WorkflowTaskCompleted` history attributes (fields 8 & 11)
+namespace temporal.integration
+
+priv const EVENT_WORKFLOW_TASK_COMPLETED: i32 = 7
+
+@derive(temporal.Data, Eq, Show)
+priv struct DeploymentLiveOutput {
+    pub label: str
+    pub has_deployment_version: bool
+    pub deployment_name: str
+    pub build_id: str
+}
+
+@derive(Eq, Show)
+priv struct WorkflowTaskCompletedVersioning {
+    pub event_id: i64
+    pub versioning_behavior: temporal.VersioningBehavior
+    pub deployment_version: Option<temporal.WorkerDeploymentVersion>
+}
+
+priv fn observe_current_deployment(
+    label: str,
+) -> DeploymentLiveOutput needs { temporal.workflow.Workflow } {
+    let current = temporal.workflow.current_deployment_version()
+    assert current == temporal.workflow.info().current_deployment_version
+    match move current {
+        .Some(version) => DeploymentLiveOutput {
+            label: label.clone(),
+            has_deployment_version: true,
+            deployment_name: move version.deployment_name,
+            build_id: move version.build_id,
+        },
+        .None => DeploymentLiveOutput {
+            label: label.clone(),
+            has_deployment_version: false,
+            deployment_name: "",
+            build_id: "",
+        },
+    }
+}
+
+@derive(temporal.Workflow)
+priv fn deployment_auto_upgrade_wf(input: str) -> DeploymentLiveOutput
+    needs { temporal.workflow.Workflow }
+{
+    observe_current_deployment("auto:${input}")
+}
+
+@derive(temporal.Workflow)
+@temporal.Workflow(versioning_behavior: .Pinned)
+priv service DeploymentPinned {
+    fn run(input: str) -> DeploymentLiveOutput fails { temporal.Failure }
+}
+
+priv layer DeploymentPinnedLive: DeploymentPinned needs { temporal.workflow.Workflow } {
+    fn run(input: str) -> DeploymentLiveOutput fails { temporal.Failure } {
+        observe_current_deployment("pinned:${input}")
+    }
+}
+
+priv fn serve_deployment_pinned(move session: temporal.workflow.CarrierSession) {
+    let (state, wake_rx, turn_tx, driver) = temporal.workflow.CarrierSession.split(move session)
+    let view_state = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move state, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_state),
+    } {
+        provide { DeploymentPinnedLive } {
+            DeploymentPinned.serve(move driver)
+        }
+    }
+}
+
+priv fn deployment_live_workflow_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register(deployment_auto_upgrade_wf.registration())
+        .register(DeploymentPinned.registration(serve_deployment_pinned))
+}
+
+priv fn decode_versioning_behavior_code(code: i32) -> temporal.VersioningBehavior {
+    match code {
+        1 => .Pinned,
+        2 => .AutoUpgrade,
+        _ => .Unspecified,
+    }
+}
+
+priv fn decode_wft_completed_attributes(
+    bytes: [u8],
+) -> (temporal.VersioningBehavior, Option<temporal.WorkerDeploymentVersion>)
+    fails { temporal.PayloadError }
+{
+    let reader = temporal.proto.ProtoReader.new(bytes)
+    let behavior = temporal.VersioningBehavior.Unspecified
+    let deployment_version: Option<temporal.WorkerDeploymentVersion> = .None
+    while !reader.is_eof() {
+        let (field_number, wire_type) = reader.read_tag()?
+        match field_number {
+            8 => {
+                if wire_type != .Varint {
+                    fail temporal.PayloadError.InvalidProtobuf {
+                        detail: "WorkflowTaskCompleted.versioning_behavior must be varint",
+                    }
+                }
+                behavior = decode_versioning_behavior_code(reader.read_i32()?)
+            },
+            11 => {
+                if wire_type != .LengthDelimited {
+                    fail temporal.PayloadError.InvalidProtobuf {
+                        detail: "WorkflowTaskCompleted.deployment_version must be length-delimited",
+                    }
+                }
+                let sub_bytes = reader.read_bytes_view()?
+                deployment_version = .Some(temporal.proto.decode_worker_deployment_version(sub_bytes)?)
+            },
+            _ => reader.skip_field(wire_type)?,
+        }
+    }
+    (behavior, move deployment_version)
+}
+
+priv fn extract_wft_completed_versioning(
+    events: Vec<temporal.BinaryHistoryEvent>,
+) -> Vec<WorkflowTaskCompletedVersioning> fails { temporal.PayloadError } {
+    let out: Vec<WorkflowTaskCompletedVersioning> = []
+    for event in events {
+        if event.event_type != EVENT_WORKFLOW_TASK_COMPLETED {
+            continue
+        }
+        let reader = temporal.proto.ProtoReader.new(event.raw_bytes.view_of())
+        let behavior = temporal.VersioningBehavior.Unspecified
+        let deployment_version: Option<temporal.WorkerDeploymentVersion> = .None
+        while !reader.is_eof() {
+            let (field_number, wire_type) = reader.read_tag()?
+            match field_number {
+                12 => {
+                    if wire_type != .LengthDelimited {
+                        fail temporal.PayloadError.InvalidProtobuf {
+                            detail: "HistoryEvent.workflow_task_completed_event_attributes must be length-delimited",
+                        }
+                    }
+                    let attrs_bytes = reader.read_bytes_view()?
+                    let (decoded_behavior, decoded_version) = decode_wft_completed_attributes(attrs_bytes)?
+                    behavior = decoded_behavior
+                    deployment_version = move decoded_version
+                },
+                _ => reader.skip_field(wire_type)?,
+            }
+        }
+        out.push(WorkflowTaskCompletedVersioning {
+            event_id: event.event_id,
+            versioning_behavior: behavior,
+            deployment_version: move deployment_version,
+        })
+    }
+    move out
+}
+
+priv fn deployment_summary_contains_version(
+    info: temporal.proto.WorkerDeploymentInfo,
+    version: temporal.WorkerDeploymentVersion,
+) -> bool {
+    let canonical = "${version.deployment_name}.${version.build_id}"
+    for summary in info.version_summaries {
+        if summary.deployment_version == .Some(version.clone()) || summary.version == canonical {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wait_for_deployment_registered(
+    client: temporal.Client,
+    version: temporal.WorkerDeploymentVersion,
+    max_attempts: u64 = 200,
+) -> temporal.WorkerDeploymentDescription
+    needs { temporal.Core, std.tasks.Tasks }
+    fails { temporal.ClientError }
+{
+    for _ in 0..max_attempts {
+        match try client.describe_worker_deployment(version.deployment_name) {
+            .Ok(desc) => {
+                if !desc.conflict_token.is_empty() {
+                    if desc.info is .Some(info) {
+                        if deployment_summary_contains_version(info, version) {
+                            return move desc
+                        }
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+        let _ = try std.tasks.sleep(std.time.millis(50))
+    }
+    fail temporal.ClientError.UnexpectedResponse {
+        rpc: "DescribeWorkerDeployment",
+        detail: "timed out waiting for worker deployment '${version.deployment_name}' build '${version.build_id}' to register",
+    }
+}
+
+priv fn wait_for_routing_converged(
+    client: temporal.Client,
+    version: temporal.WorkerDeploymentVersion,
+    max_attempts: u64 = 200,
+) -> temporal.WorkerDeploymentDescription
+    needs { temporal.Core, std.tasks.Tasks }
+    fails { temporal.ClientError }
+{
+    for _ in 0..max_attempts {
+        let desc = client.describe_worker_deployment(version.deployment_name)?
+        if desc.info is .Some(info) {
+            if info.routing_config is .Some(routing) {
+                if routing.current_deployment_version == .Some(version.clone())
+                    && info.routing_config_update_state != .InProgress
+                {
+                    return move desc
+                }
+            }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(50))
+    }
+    fail temporal.ClientError.UnexpectedResponse {
+        rpc: "DescribeWorkerDeployment",
+        detail: "timed out waiting for worker deployment '${version.deployment_name}' routing config to converge",
+    }
+}
+
+priv fn run_with_live_deployment_target(
+    body: (str) -> () fails E,
+) needs {
+    std.sys.Env,
+    temporal.Core,
+} fails {
+    temporal.ClientError,
+    temporal.worker.Error,
+    E,
+} {
+    let configured = std.sys.Env.var("TEMPORAL_TEST_TARGET") ?? ""
+    if !configured.is_empty() {
+        body(normalize_test_target(configured))?
+        return
+    }
+    let env = temporal.testing.ServerEnvironment.start_local(live_dev_server_config())?
+    defer temporal.testing.ServerEnvironment.close(move env)?
+    body(env.target_url())?
+}
+
+@inline
+priv fn run_deployment_live_worker<T>(
+    target_url: str,
+    task_queue: str,
+    version: temporal.WorkerDeploymentVersion,
+    default_versioning_behavior: temporal.VersioningBehavior,
+    action: (temporal.Client) -> T fails E,
+) -> T
+    needs {
+        temporal.WorkerEffects,
+        temporal.ActivityDispatch,
+        temporal.WorkflowInbound,
+    }
+    fails {
+        temporal.ClientError,
+        temporal.worker.Error,
+        E,
+    }
+{
+    provide {
+        temporal.worker.WorkflowHandler.Empty,
+        temporal.worker.ActivityHandler.FromDispatch,
+        temporal.worker.NexusHandler.Empty,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+        defer {
+            let _ = try { temporal.Client.close(move client)? }
+        }
+
+        let ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_tx = ready_ch.sink()
+        defer drain_shutdown_channel(move ready_ch)
+        defer std.sync.Sink.release(move ready_tx)
+
+        let worker_target = target_url.clone()
+        let worker_queue = task_queue.clone()
+        let worker_version = version.clone()
+        let worker_res: Result<(), temporal.worker.Error> = .Ok(())
+        let outcome = scope {
+            let worker_task = fork {
+                let res: Result<(), temporal.worker.Error> = match try {
+                    temporal.Client.connect(temporal.ClientConfig.from_target(worker_target))?
+                } {
+                    .Ok(worker_client) => {
+                        defer {
+                            let _ = try { temporal.Client.close(move worker_client)? }
+                        }
+                        match try {
+                            temporal.worker.Worker.new(
+                                worker_client,
+                                temporal.WorkerConfig {
+                                    task_queue: worker_queue.clone(),
+                                    deployment_options: .Some(temporal.DeploymentOptions {
+                                        version: worker_version.clone(),
+                                        use_worker_versioning: true,
+                                        default_versioning_behavior,
+                                    }),
+                                },
+                                deployment_live_workflow_registry(),
+                            )?
+                        } {
+                            .Ok(worker) => {
+                                let shut = worker.shutdown_handle()
+                                match ready_tx.send(.Ok(move shut)) {
+                                    .Ok(()) => try temporal.worker.Worker.run_with_handlers(move worker),
+                                    .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                        if move item is .Ok(handle) {
+                                            temporal.worker.ShutdownHandle.release(move handle)
+                                        }
+                                        try temporal.worker.Worker.close(move worker)
+                                    },
+                                }
+                            },
+                            .Err(err) => {
+                                send_ready_error(ready_tx, err.clone())
+                                .Err(move err)
+                            },
+                        }
+                    },
+                    .Err(err) => {
+                        let wrapped = temporal.worker.Error.Client { error: move err }
+                        send_ready_error(ready_tx, wrapped.clone())
+                        .Err(move wrapped)
+                    },
+                }
+                move res
+            }
+
+            let shut = match try { ready_ch.recv()? } {
+                .Ok(.Ok(s)) => move s,
+                .Ok(.Err(err)) => {
+                    let _ = worker_task.join_ok()
+                    fail move err
+                },
+                .Err(_) => {
+                    let _ = worker_task.join_ok()
+                    fail temporal.worker.Error.Shutdown {
+                        detail: "worker task exited before reporting readiness",
+                    }
+                },
+            }
+            defer {
+                shut.shutdown()
+                temporal.worker.ShutdownHandle.release(move shut)
+                worker_res = worker_task.join_ok()
+            }
+            action(client)?
+        }
+        match move worker_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+        move outcome
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "deployment_live_single_build_registration_conflict_token_and_workflows" {
+    assert deployment_auto_upgrade_wf_workflow.versioning_behavior == .Unspecified
+    assert DeploymentPinnedWorkflow.versioning_behavior == .Pinned
+    assert DeploymentPinnedWorkflow.run.versioning_behavior == .Pinned
+
+    provide { std.sys.SystemEnv, temporal.core.Runtime } {
+        run_with_live_deployment_target { target_url =>
+            let unique = std.sync.next_unique_id()
+            let task_queue = "deployment-live-tq-${unique}"
+            let deployment_name = "deployment-live-${unique}"
+            let version = temporal.WorkerDeploymentVersion {
+                deployment_name: deployment_name.clone(),
+                build_id: "build-1",
+            }
+            let auto_wf_id = "deployment-live-auto-${unique}"
+            let pinned_wf_id = "deployment-live-pinned-${unique}"
+
+            // 1. Before any versioned worker connects, describing the deployment fails.
+            {
+                let pre_client = temporal.Client.connect(
+                    temporal.ClientConfig.from_target(target_url),
+                )?
+                defer {
+                    let _ = try { temporal.Client.close(move pre_client)? }
+                }
+                let not_found_before_worker = try {
+                    let _ = pre_client.describe_worker_deployment(deployment_name)?
+                    false
+                } catch {
+                    temporal.ClientError.Core(temporal.CoreError.RpcFailed { status_code, .. }) => {
+                        status_code != 0u32
+                    },
+                    _ => ?,
+                }
+                assert not_found_before_worker
+            }
+
+            // 2. Start the versioned worker and run the full single-build deployment flow.
+            run_deployment_live_worker(
+                target_url,
+                task_queue.clone(),
+                version.clone(),
+                .AutoUpgrade,
+            ) { client =>
+                // Poll until the worker registers its deployment version (no fixed sleeps).
+                let registered = wait_for_deployment_registered(client, version.clone())?
+                let stale_token = registered.conflict_token.clone()
+                assert !stale_token.is_empty()
+                let .Some(registered_info) = registered.info else {
+                    assert false
+                    return
+                }
+                assert registered_info.name == deployment_name
+
+                // 3. Set current version to build-1 using the conflict token.
+                let set_result = client.set_worker_deployment_current_version(
+                    version.clone(),
+                    temporal.SetDeploymentVersionOptions {
+                        conflict_token: stale_token.clone(),
+                    },
+                )?
+                assert !set_result.conflict_token.is_empty()
+                assert set_result.conflict_token != stale_token
+
+                // Reusing the stale conflict token must be rejected by the server
+                // (use a different target version — unversioned "" — so the server
+                // cannot short-circuit as an idempotent no-op).
+                let stale_rejected = try {
+                    let _ = client.set_worker_deployment_current_version(
+                        temporal.WorkerDeploymentVersion {
+                            deployment_name: deployment_name.clone(),
+                            build_id: "",
+                        },
+                        temporal.SetDeploymentVersionOptions {
+                            conflict_token: stale_token.clone(),
+                        },
+                    )?
+                    false
+                } catch {
+                    temporal.ClientError.Core(temporal.CoreError.RpcFailed { status_code, .. }) => {
+                        status_code == 9u32
+                    },
+                    _ => ?,
+                }
+                assert stale_rejected
+
+                // Wait for routing config propagation to converge.
+                let converged = wait_for_routing_converged(client, version.clone())?
+                let .Some(converged_info) = converged.info else {
+                    assert false
+                    return
+                }
+                let .Some(routing_config) = converged_info.routing_config else {
+                    assert false
+                    return
+                }
+                assert routing_config.current_deployment_version == .Some(version.clone())
+                assert converged_info.routing_config_update_state != .InProgress
+
+                // Verify deployment version observation and listing RPCs.
+                let version_info = client.describe_worker_deployment_version(version.clone())?
+                let .Some(ver_info) = version_info else {
+                    assert false
+                    return
+                }
+                assert ver_info.deployment_version == .Some(version.clone())
+
+                let listed = client.list_worker_deployments()?
+                let found_in_list = false
+                for item in listed {
+                    if item.name == deployment_name {
+                        found_in_list = true
+                    }
+                }
+                assert found_in_list
+
+                // 4a. Execute the default (AutoUpgrade) workflow.
+                let auto_handle = client.start_typed_workflow(
+                    deployment_auto_upgrade_wf_workflow,
+                    "hello-auto",
+                    temporal.StartWorkflowOptions.new(auto_wf_id.clone(), task_queue.clone())
+                        .with_execution_timeout(std.time.seconds(30)),
+                )?
+                let auto_output = auto_handle.result(client)?
+                assert auto_output == DeploymentLiveOutput {
+                    label: "auto:hello-auto",
+                    has_deployment_version: true,
+                    deployment_name: deployment_name.clone(),
+                    build_id: "build-1",
+                }
+
+                // Inspect DescribeWorkflowExecution -> versioning_info (GA-5).
+                let auto_desc = auto_handle.describe(client)?
+                let .Some(auto_info) = auto_desc.info else {
+                    assert false
+                    return
+                }
+                let .Some(auto_vinfo) = auto_info.versioning_info else {
+                    assert false
+                    return
+                }
+                assert auto_vinfo.behavior == .AutoUpgrade
+                assert auto_vinfo.deployment_version == .Some(version.clone())
+
+                // Inspect actual server history WorkflowTaskCompleted attributes (fields 8 & 11).
+                let auto_events = auto_handle.fetch_history(client)?
+                let auto_wft = extract_wft_completed_versioning(auto_events)?
+                assert !auto_wft.is_empty()
+                for entry in auto_wft {
+                    assert entry.versioning_behavior == .AutoUpgrade
+                    assert entry.deployment_version == .Some(version.clone())
+                }
+
+                // 4b. Execute the @temporal.Workflow(versioning_behavior: .Pinned) workflow.
+                let pinned_handle = client.start_typed_workflow(
+                    DeploymentPinnedWorkflow.run,
+                    "hello-pinned",
+                    temporal.StartWorkflowOptions.new(pinned_wf_id.clone(), task_queue.clone())
+                        .with_execution_timeout(std.time.seconds(30)),
+                )?
+                let pinned_output = pinned_handle.result(client)?
+                assert pinned_output == DeploymentLiveOutput {
+                    label: "pinned:hello-pinned",
+                    has_deployment_version: true,
+                    deployment_name: deployment_name.clone(),
+                    build_id: "build-1",
+                }
+
+                // Inspect DescribeWorkflowExecution -> versioning_info (GA-5).
+                let pinned_desc = pinned_handle.describe(client)?
+                let .Some(pinned_info) = pinned_desc.info else {
+                    assert false
+                    return
+                }
+                let .Some(pinned_vinfo) = pinned_info.versioning_info else {
+                    assert false
+                    return
+                }
+                assert pinned_vinfo.behavior == .Pinned
+                assert pinned_vinfo.deployment_version == .Some(version.clone())
+
+                // Inspect actual server history WorkflowTaskCompleted attributes (fields 8 & 11).
+                let pinned_events = pinned_handle.fetch_history(client)?
+                let pinned_wft = extract_wft_completed_versioning(pinned_events)?
+                assert !pinned_wft.is_empty()
+                for entry in pinned_wft {
+                    assert entry.versioning_behavior == .Pinned
+                    assert entry.deployment_version == .Some(version.clone())
+                }
+            }?
+        }?
+    }
+}

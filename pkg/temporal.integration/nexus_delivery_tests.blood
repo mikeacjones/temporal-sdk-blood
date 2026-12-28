@@ -1,0 +1,671 @@
+/// Live dev-server end-to-end tests for asynchronous workflow-backed Temporal Nexus
+/// operation delivery (GA-11):
+/// - Scheduled -> Started (with operation token) -> Completed exact-once result delivery
+/// - Async cancellation propagation from caller workflow to backing workflow
+/// - Async application failure propagation from backing workflow to caller workflow
+/// - Clean Nexus endpoint deletion via `defer`
+namespace temporal.integration
+
+priv const EVENT_WORKFLOW_EXECUTION_COMPLETED: i32 = 2
+priv const EVENT_WORKFLOW_EXECUTION_CANCEL_REQUESTED: i32 = 20
+priv const EVENT_WORKFLOW_EXECUTION_CANCELED: i32 = 21
+priv const EVENT_NEXUS_OPERATION_SCHEDULED: i32 = 48
+priv const EVENT_NEXUS_OPERATION_STARTED: i32 = 49
+priv const EVENT_NEXUS_OPERATION_COMPLETED: i32 = 50
+priv const EVENT_NEXUS_OPERATION_FAILED: i32 = 51
+priv const EVENT_NEXUS_OPERATION_CANCELED: i32 = 52
+priv const EVENT_NEXUS_OPERATION_CANCEL_REQUESTED: i32 = 54
+
+@derive(temporal.Data, Eq, Show)
+priv struct DeliveryRequest {
+    pub workflow_id: str
+    pub payload: str
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct CallerDeliveryRequest {
+    pub endpoint: str
+    pub backing_workflow_id: str
+    pub payload: str
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct DeliveryResult {
+    pub reply: str
+    pub operation_token: str
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct CancelObservation {
+    pub operation_token: str
+    pub canceled: bool
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct FailureObservation {
+    pub operation_token: str
+    pub root_error_type: str
+    pub root_message: str
+}
+
+@derive(temporal.Workflow)
+priv fn delivery_backing_wf(request: DeliveryRequest) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.millis(50))?
+    "delivered:${request.payload}"
+}
+
+@derive(temporal.Workflow)
+priv fn delivery_cancellable_wf(_request: DeliveryRequest) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.wait_condition { => false }?
+    "unexpected-completion"
+}
+
+@derive(temporal.Workflow)
+priv fn delivery_failing_wf(request: DeliveryRequest) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.millis(50))?
+    fail temporal.Failure.non_retryable(
+        "backing-failed:${request.payload}",
+        "BackingWorkflowFailed",
+    )
+}
+
+@derive(temporal.NexusService)
+priv service OrderDelivery {
+    fn deliver_async(request: DeliveryRequest) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn wait_cancel(request: DeliveryRequest) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn fail_async(request: DeliveryRequest) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer OrderDeliveryLive: OrderDelivery needs { temporal.nexus.Context } {
+    fn deliver_async(request: DeliveryRequest) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.start_workflow_run(
+            delivery_backing_wf_workflow,
+            request,
+            temporal.StartWorkflowOptions.new(request.workflow_id, ""),
+        )?
+    }
+
+    fn wait_cancel(request: DeliveryRequest) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.start_workflow_run(
+            delivery_cancellable_wf_workflow,
+            request,
+            temporal.StartWorkflowOptions.new(request.workflow_id, ""),
+        )?
+    }
+
+    fn fail_async(request: DeliveryRequest) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.start_workflow_run(
+            delivery_failing_wf_workflow,
+            request,
+            temporal.StartWorkflowOptions.new(request.workflow_id, ""),
+        )?
+    }
+}
+
+priv layer OrderDeliveryNexusHandler: temporal.worker.NexusHandler
+    needs {
+        temporal.Core,
+        temporal.ClientInterceptor,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    fn handle_start(
+        client: temporal.Client,
+        default_task_queue: str,
+        context: temporal.nexus.OperationContext,
+        canceled: Shared<std.sync.Atomic<bool>>,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        provide {
+            temporal.worker.LiveNexusContext(client, default_task_queue, context, canceled),
+            temporal.nexus.Dispatch.Empty,
+            OrderDeliveryLive,
+            OrderDelivery.NexusDispatch,
+        } {
+            temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
+        }
+    }
+
+    fn handle_cancel(
+        client: temporal.Client,
+        context: temporal.nexus.OperationContext,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let canceled = Shared.new_atomic(false)
+        defer Shared.release_atomic(move canceled)
+        provide {
+            temporal.worker.LiveNexusContext(client, context.task_queue, context, canceled),
+            temporal.nexus.Dispatch.Empty,
+            OrderDeliveryLive,
+            OrderDelivery.NexusDispatch,
+        } {
+            temporal.worker.dispatch_and_cancel_nexus_operation(client, context, operation_token)?
+        }
+    }
+}
+
+@derive(temporal.Workflow)
+priv fn call_delivery_async(request: CallerDeliveryRequest) -> DeliveryResult
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let client = temporal.workflow.create_nexus_client(request.endpoint)
+    let handle = client.start_operation(
+        OrderDeliveryNexus.deliver_async,
+        DeliveryRequest {
+            workflow_id: request.backing_workflow_id.clone(),
+            payload: request.payload.clone(),
+        },
+        temporal.workflow.NexusOperationOptions {
+            schedule_to_close_timeout: std.time.seconds(30),
+        },
+    )?
+    let token = handle.operation_token() ?? ""
+    let reply = handle.result()?
+    DeliveryResult {
+        reply: move reply,
+        operation_token: move token,
+    }
+}
+
+@derive(temporal.Workflow)
+priv fn call_delivery_cancel(request: CallerDeliveryRequest) -> CancelObservation
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let client = temporal.workflow.create_nexus_client(request.endpoint)
+    let handle = client.start_operation(
+        OrderDeliveryNexus.wait_cancel,
+        DeliveryRequest {
+            workflow_id: request.backing_workflow_id.clone(),
+            payload: request.payload.clone(),
+        },
+        temporal.workflow.NexusOperationOptions {
+            schedule_to_close_timeout: std.time.seconds(30),
+            cancellation_type: .WaitCancellationCompleted,
+        },
+    )?
+    let token = handle.operation_token() ?? ""
+    handle.cancel()
+    let canceled = try {
+        let _ = handle.result()?
+        false
+    } catch {
+        temporal.Failure {
+            message,
+            source,
+            stack_trace,
+            encoded_attributes,
+            info,
+            cause,
+        } => {
+            let failure = temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                info: move info,
+                cause: move cause,
+            }
+            failure.is_canceled()
+        },
+    }
+    CancelObservation {
+        operation_token: move token,
+        canceled,
+    }
+}
+
+@derive(temporal.Workflow)
+priv fn call_delivery_fail(request: CallerDeliveryRequest) -> FailureObservation
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let client = temporal.workflow.create_nexus_client(request.endpoint)
+    let handle = client.start_operation(
+        OrderDeliveryNexus.fail_async,
+        DeliveryRequest {
+            workflow_id: request.backing_workflow_id.clone(),
+            payload: request.payload.clone(),
+        },
+        temporal.workflow.NexusOperationOptions {
+            schedule_to_close_timeout: std.time.seconds(30),
+        },
+    )?
+    let token = handle.operation_token() ?? ""
+    try {
+        let _ = handle.result()?
+        FailureObservation {
+            operation_token: move token,
+            root_error_type: "",
+            root_message: "unexpected-success",
+        }
+    } catch {
+        temporal.Failure {
+            message,
+            source,
+            stack_trace,
+            encoded_attributes,
+            info,
+            cause,
+        } => {
+            let failure = temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                info: move info,
+                cause: move cause,
+            }
+            let root = failure.root_cause()
+            FailureObservation {
+                operation_token: move token,
+                root_error_type: root.error_type(),
+                root_message: move root.message,
+            }
+        },
+    }
+}
+
+priv fn delivery_workflow_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register(delivery_backing_wf.registration())
+        .register(delivery_cancellable_wf.registration())
+        .register(delivery_failing_wf.registration())
+        .register(call_delivery_async.registration())
+        .register(call_delivery_cancel.registration())
+        .register(call_delivery_fail.registration())
+}
+
+priv fn normalize_test_target(raw: str) -> str {
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw.clone()
+    } else {
+        "http://${raw}"
+    }
+}
+
+priv fn event_ids_of_type(events: Vec<temporal.BinaryHistoryEvent>, event_type: i32) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for event in events {
+        if event.event_type == event_type {
+            ids.push(event.event_id)
+        }
+    }
+    move ids
+}
+
+priv fn run_with_live_nexus_target(
+    body: (str) -> () fails E,
+) needs {
+    std.sys.Env,
+    temporal.Core,
+} fails {
+    temporal.ClientError,
+    temporal.worker.Error,
+    E,
+} {
+    let configured = std.sys.Env.var("TEMPORAL_TEST_TARGET") ?? ""
+    if !configured.is_empty() {
+        body(normalize_test_target(configured))?
+        return
+    }
+    let env = temporal.testing.ServerEnvironment.start_local(live_dev_server_config())?
+    defer temporal.testing.ServerEnvironment.close(move env)?
+    body(env.target_url())?
+}
+
+priv fn drain_shutdown_channel(
+    move channel: std.sync.Channel<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+) {
+    std.sync.Channel.close_drain(move channel) { move item =>
+        if move item is .Ok(handle) {
+            temporal.worker.ShutdownHandle.release(move handle)
+        }
+    }
+}
+
+priv fn send_ready_error(
+    ready_tx: std.sync.Sink<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+    move error: temporal.worker.Error,
+) {
+    match ready_tx.send(.Err(move error)) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            if move item is .Ok(handle) {
+                temporal.worker.ShutdownHandle.release(move handle)
+            }
+        },
+    }
+}
+
+@inline
+priv fn run_delivery_worker_case<T: temporal.Data>(
+    target_url: str,
+    task_queue: str,
+    endpoint_name: str,
+    action: (temporal.Client, str) -> T fails E,
+) -> T
+    needs {
+        temporal.WorkerEffects,
+        temporal.ActivityDispatch,
+        temporal.ClientInterceptor,
+        temporal.WorkflowInbound,
+    }
+    fails {
+        temporal.ClientError,
+        temporal.worker.Error,
+        E,
+    }
+{
+    provide {
+        temporal.worker.WorkflowHandler.Empty,
+        temporal.worker.ActivityHandler.FromDispatch,
+        OrderDeliveryNexusHandler,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+        defer {
+            let _ = try { temporal.Client.close(move client)? }
+        }
+
+        let endpoint = client.create_nexus_endpoint(
+            temporal.NexusEndpointSpec.worker(endpoint_name, "default", task_queue),
+        )?
+        let endpoint_id = endpoint.id.clone()
+        let endpoint_version = endpoint.version
+        let endpoint_deleted = false
+        defer {
+            if !endpoint_deleted {
+                let _ = try { client.delete_nexus_endpoint(endpoint_id, endpoint_version)? }
+            }
+        }
+
+        let ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_tx = ready_ch.sink()
+        defer drain_shutdown_channel(move ready_ch)
+        defer std.sync.Sink.release(move ready_tx)
+
+        let worker_target = target_url.clone()
+        let worker_queue = task_queue.clone()
+        let worker_res: Result<(), temporal.worker.Error> = .Ok(())
+        let outcome = scope {
+            let worker_task = fork {
+                let res: Result<(), temporal.worker.Error> = match try {
+                    temporal.Client.connect(temporal.ClientConfig.from_target(worker_target))?
+                } {
+                    .Ok(worker_client) => {
+                        defer {
+                            let _ = try { temporal.Client.close(move worker_client)? }
+                        }
+                        match try {
+                            temporal.worker.Worker.new(
+                                worker_client,
+                                temporal.WorkerConfig {
+                                    task_queue: worker_queue.clone(),
+                                    enable_nexus: true,
+                                },
+                                delivery_workflow_registry(),
+                            )?
+                        } {
+                            .Ok(worker) => {
+                                let shut = worker.shutdown_handle()
+                                match ready_tx.send(.Ok(move shut)) {
+                                    .Ok(()) => try temporal.worker.Worker.run_with_handlers(move worker),
+                                    .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                        if move item is .Ok(handle) {
+                                            temporal.worker.ShutdownHandle.release(move handle)
+                                        }
+                                        try temporal.worker.Worker.close(move worker)
+                                    },
+                                }
+                            },
+                            .Err(err) => {
+                                send_ready_error(ready_tx, err.clone())
+                                .Err(move err)
+                            },
+                        }
+                    },
+                    .Err(err) => {
+                        let wrapped = temporal.worker.Error.Client { error: move err }
+                        send_ready_error(ready_tx, wrapped.clone())
+                        .Err(move wrapped)
+                    },
+                }
+                move res
+            }
+
+            let shut = match try { ready_ch.recv()? } {
+                .Ok(.Ok(s)) => move s,
+                .Ok(.Err(err)) => {
+                    let _ = worker_task.join_ok()
+                    fail move err
+                },
+                .Err(_) => {
+                    let _ = worker_task.join_ok()
+                    fail temporal.worker.Error.Shutdown {
+                        detail: "worker task exited before reporting readiness",
+                    }
+                },
+            }
+            defer {
+                shut.shutdown()
+                temporal.worker.ShutdownHandle.release(move shut)
+                worker_res = worker_task.join_ok()
+            }
+            action(client, endpoint_name.clone())?
+        }
+        match move worker_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+
+        client.delete_nexus_endpoint(endpoint_id, endpoint_version)?
+        endpoint_deleted = true
+        move outcome
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "nexus_delivery_async_workflow_completion_exactly_once" {
+    provide { std.sys.SystemEnv, temporal.core.Runtime } {
+        run_with_live_nexus_target { target_url =>
+            let unique = std.sync.next_unique_id()
+            let task_queue = "nexus-delivery-ok-tq-${unique}"
+            let endpoint_name = "nexus-delivery-ok-ep-${unique}"
+            let caller_wf_id = "nexus-delivery-ok-caller-${unique}"
+            let backing_wf_id = "nexus-delivery-ok-backing-${unique}"
+
+            let result = run_delivery_worker_case(
+                target_url,
+                task_queue.clone(),
+                endpoint_name,
+            ) { client, endpoint =>
+                let caller_handle = client.start_typed_workflow(
+                    call_delivery_async_workflow,
+                    CallerDeliveryRequest {
+                        endpoint: move endpoint,
+                        backing_workflow_id: backing_wf_id.clone(),
+                        payload: "order-42",
+                    },
+                    temporal.StartWorkflowOptions.new(caller_wf_id.clone(), task_queue.clone())
+                        .with_execution_timeout(std.time.seconds(30)),
+                )?
+                let delivery = caller_handle.result(client)?
+
+                let caller_events = caller_handle.fetch_history(client)?
+                let scheduled = event_ids_of_type(caller_events, EVENT_NEXUS_OPERATION_SCHEDULED)
+                let started = event_ids_of_type(caller_events, EVENT_NEXUS_OPERATION_STARTED)
+                let completed = event_ids_of_type(caller_events, EVENT_NEXUS_OPERATION_COMPLETED)
+                assert scheduled.len() == 1
+                assert started.len() == 1
+                assert completed.len() == 1
+                assert scheduled[0] < started[0]
+                assert started[0] < completed[0]
+
+                let backing_handle = client.get_workflow_handle(backing_wf_id.clone())?
+                let backing_events = backing_handle.fetch_history(client)?
+                let backing_completed = event_ids_of_type(
+                    backing_events,
+                    EVENT_WORKFLOW_EXECUTION_COMPLETED,
+                )
+                assert backing_completed.len() == 1
+
+                move delivery
+            }?
+
+            assert result.reply == "delivered:order-42"
+            assert !result.operation_token.is_empty()
+            let decoded = temporal.nexus.WorkflowOperationToken.decode(result.operation_token)?
+            assert decoded == temporal.nexus.WorkflowOperationToken.new("default", backing_wf_id)
+        }?
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "nexus_delivery_async_cancellation_propagates_to_backing_workflow" {
+    provide { std.sys.SystemEnv, temporal.core.Runtime } {
+        run_with_live_nexus_target { target_url =>
+            let unique = std.sync.next_unique_id()
+            let task_queue = "nexus-delivery-cancel-tq-${unique}"
+            let endpoint_name = "nexus-delivery-cancel-ep-${unique}"
+            let caller_wf_id = "nexus-delivery-cancel-caller-${unique}"
+            let backing_wf_id = "nexus-delivery-cancel-backing-${unique}"
+
+            let observation = run_delivery_worker_case(
+                target_url,
+                task_queue.clone(),
+                endpoint_name,
+            ) { client, endpoint =>
+                let caller_handle = client.start_typed_workflow(
+                    call_delivery_cancel_workflow,
+                    CallerDeliveryRequest {
+                        endpoint: move endpoint,
+                        backing_workflow_id: backing_wf_id.clone(),
+                        payload: "cancel-me",
+                    },
+                    temporal.StartWorkflowOptions.new(caller_wf_id.clone(), task_queue.clone())
+                        .with_execution_timeout(std.time.seconds(30)),
+                )?
+                let obs = caller_handle.result(client)?
+
+                let caller_events = caller_handle.fetch_history(client)?
+                let scheduled = event_ids_of_type(caller_events, EVENT_NEXUS_OPERATION_SCHEDULED)
+                let started = event_ids_of_type(caller_events, EVENT_NEXUS_OPERATION_STARTED)
+                let cancel_req = event_ids_of_type(
+                    caller_events,
+                    EVENT_NEXUS_OPERATION_CANCEL_REQUESTED,
+                )
+                let canceled = event_ids_of_type(caller_events, EVENT_NEXUS_OPERATION_CANCELED)
+                assert scheduled.len() == 1
+                assert started.len() == 1
+                assert cancel_req.len() == 1
+                assert canceled.len() == 1
+                assert scheduled[0] < started[0]
+                assert started[0] < cancel_req[0]
+                assert cancel_req[0] < canceled[0]
+
+                let backing_handle = client.get_workflow_handle(backing_wf_id.clone())?
+                let close = backing_handle.fetch_history_page(client, temporal.FetchHistoryOptions {
+                    wait_new_event: true,
+                    filter_type: .CloseEvent,
+                    rpc_options: temporal.RpcOptions.default().with_timeout(std.time.seconds(10)),
+                })?
+                assert close.events.len() == 1
+                assert close.events[0].event_type == EVENT_WORKFLOW_EXECUTION_CANCELED
+
+                let backing_events = backing_handle.fetch_history(client)?
+                let backing_cancel_req = event_ids_of_type(
+                    backing_events,
+                    EVENT_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
+                )
+                assert backing_cancel_req.len() == 1
+                assert backing_cancel_req[0] < close.events[0].event_id
+
+                move obs
+            }?
+
+            assert observation.canceled
+            assert !observation.operation_token.is_empty()
+            let decoded = temporal.nexus.WorkflowOperationToken.decode(
+                observation.operation_token,
+            )?
+            assert decoded == temporal.nexus.WorkflowOperationToken.new("default", backing_wf_id)
+        }?
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "nexus_delivery_async_application_failure_propagates_to_caller" {
+    provide { std.sys.SystemEnv, temporal.core.Runtime } {
+        run_with_live_nexus_target { target_url =>
+            let unique = std.sync.next_unique_id()
+            let task_queue = "nexus-delivery-fail-tq-${unique}"
+            let endpoint_name = "nexus-delivery-fail-ep-${unique}"
+            let caller_wf_id = "nexus-delivery-fail-caller-${unique}"
+            let backing_wf_id = "nexus-delivery-fail-backing-${unique}"
+
+            let observation = run_delivery_worker_case(
+                target_url,
+                task_queue.clone(),
+                endpoint_name,
+            ) { client, endpoint =>
+                let caller_handle = client.start_typed_workflow(
+                    call_delivery_fail_workflow,
+                    CallerDeliveryRequest {
+                        endpoint: move endpoint,
+                        backing_workflow_id: backing_wf_id.clone(),
+                        payload: "bad-card",
+                    },
+                    temporal.StartWorkflowOptions.new(caller_wf_id.clone(), task_queue.clone())
+                        .with_execution_timeout(std.time.seconds(30)),
+                )?
+                let obs = caller_handle.result(client)?
+
+                let caller_events = caller_handle.fetch_history(client)?
+                let scheduled = event_ids_of_type(caller_events, EVENT_NEXUS_OPERATION_SCHEDULED)
+                let started = event_ids_of_type(caller_events, EVENT_NEXUS_OPERATION_STARTED)
+                let failed = event_ids_of_type(caller_events, EVENT_NEXUS_OPERATION_FAILED)
+                assert scheduled.len() == 1
+                assert started.len() == 1
+                assert failed.len() == 1
+                assert scheduled[0] < started[0]
+                assert started[0] < failed[0]
+
+                move obs
+            }?
+
+            assert !observation.operation_token.is_empty()
+            let decoded = temporal.nexus.WorkflowOperationToken.decode(
+                observation.operation_token,
+            )?
+            assert decoded == temporal.nexus.WorkflowOperationToken.new("default", backing_wf_id)
+            assert observation.root_error_type == "BackingWorkflowFailed"
+            assert observation.root_message == "backing-failed:bad-card"
+        }?
+    }
+}

@@ -1,0 +1,384 @@
+/// Live dev-server integration test for Standalone Nexus Operations Client
+/// (Public Preview) against Temporal Server 1.32.2 configured with
+/// `--dynamic-config-value nexusoperation.enableStandalone=true`:
+/// - Synchronous operation execution and typed result decoding
+/// - Asynchronous workflow-backed operation with `operation_token()` and `.result(client)`
+/// - Failure propagation from Nexus handler to client
+/// - Durable cancellation (`handle.cancel(client, ...)`)
+/// - Describe, delete, and deterministic endpoint/worker/server cleanup.
+namespace temporal.integration
+
+@derive(temporal.Data, Eq, Show)
+priv struct StandaloneEchoReq {
+    pub text: str
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct StandaloneAsyncReq {
+    pub workflow_id: str
+    pub value: str
+}
+
+@derive(temporal.Workflow)
+priv fn standalone_nexus_async_wf(req: StandaloneAsyncReq) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.millis(50))?
+    "async:${req.value}"
+}
+
+@derive(temporal.Workflow)
+priv fn standalone_nexus_wait_cancel_wf(_req: StandaloneAsyncReq) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.wait_condition { => false }?
+    "never"
+}
+
+@derive(temporal.NexusService)
+priv service StandaloneDemo {
+    fn echo_sync(req: StandaloneEchoReq) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn fail_sync(req: StandaloneEchoReq) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn run_async(req: StandaloneAsyncReq) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn run_cancellable(req: StandaloneAsyncReq) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer StandaloneDemoLive: StandaloneDemo needs { temporal.nexus.Context } {
+    fn echo_sync(req: StandaloneEchoReq) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        .Sync("echo:${req.text}")
+    }
+
+    fn fail_sync(req: StandaloneEchoReq) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        fail temporal.nexus.HandlerError.bad_request("sync-boom:${req.text}")
+    }
+
+    fn run_async(req: StandaloneAsyncReq) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.start_workflow_run(
+            standalone_nexus_async_wf_workflow,
+            req,
+            temporal.StartWorkflowOptions.new(req.workflow_id, ""),
+        )?
+    }
+
+    fn run_cancellable(req: StandaloneAsyncReq) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.start_workflow_run(
+            standalone_nexus_wait_cancel_wf_workflow,
+            req,
+            temporal.StartWorkflowOptions.new(req.workflow_id, ""),
+        )?
+    }
+}
+
+priv layer StandaloneDemoNexusHandler: temporal.worker.NexusHandler
+    needs {
+        temporal.Core,
+        temporal.ClientInterceptor,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    fn handle_start(
+        client: temporal.Client,
+        default_task_queue: str,
+        context: temporal.nexus.OperationContext,
+        canceled: Shared<std.sync.Atomic<bool>>,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        provide {
+            temporal.worker.LiveNexusContext(client, default_task_queue, context, canceled),
+            temporal.nexus.Dispatch.Empty,
+            StandaloneDemoLive,
+            StandaloneDemo.NexusDispatch,
+        } {
+            temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
+        }
+    }
+
+    fn handle_cancel(
+        client: temporal.Client,
+        context: temporal.nexus.OperationContext,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let canceled = Shared.new_atomic(false)
+        defer Shared.release_atomic(move canceled)
+        provide {
+            temporal.worker.LiveNexusContext(client, context.task_queue, context, canceled),
+            temporal.nexus.Dispatch.Empty,
+            StandaloneDemoLive,
+            StandaloneDemo.NexusDispatch,
+        } {
+            temporal.worker.dispatch_and_cancel_nexus_operation(client, context, operation_token)?
+        }
+    }
+}
+
+priv fn standalone_nexus_workflow_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register(standalone_nexus_async_wf.registration())
+        .register(standalone_nexus_wait_cancel_wf.registration())
+}
+
+@tag("live-server", "core-ffi")
+test "live dev server standalone nexus sync, async token, failure, cancel, describe, and cleanup" {
+    provide {
+        std.sys.SystemEnv,
+        std.tasks.PoolTasks,
+        temporal.core.Live,
+        temporal.ActivityDispatch.Empty,
+        temporal.worker.WorkflowHandler.Empty,
+        temporal.worker.ActivityHandler.FromDispatch,
+        StandaloneDemoNexusHandler,
+    } {
+        let config = live_dev_server_config()
+        config.extra_args = [
+            "--dynamic-config-value",
+            "nexusoperation.enableStandalone=true",
+        ]
+        let env = temporal.testing.ServerEnvironment.start_local(config)?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+
+        let target_url = env.target_url()
+        let unique = std.sync.next_unique_id()
+        let task_queue = "blood-standalone-nexus-tq-${unique}"
+        let endpoint_name = "blood-standalone-nexus-ep-${unique}"
+
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+        defer temporal.Client.close(move client)?
+
+        let endpoint = client.create_nexus_endpoint(
+            temporal.NexusEndpointSpec {
+                name: endpoint_name.clone(),
+                description: .Some(temporal.Payload.from_json("Standalone Nexus live test endpoint")),
+                target: .Worker {
+                    namespace_name: "default",
+                    task_queue: task_queue.clone(),
+                },
+            },
+        )?
+        let endpoint_id = endpoint.id.clone()
+        let endpoint_version = endpoint.version
+        defer {
+            let _ = try { client.delete_nexus_endpoint(endpoint_id, endpoint_version)? }
+        }
+
+        let ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_tx = ready_ch.sink()
+        defer drain_shutdown_channel(move ready_ch)
+        defer std.sync.Sink.release(move ready_tx)
+
+        let worker_target = target_url.clone()
+        let worker_queue = task_queue.clone()
+        scope {
+                    let worker_task = fork {
+                        let res: Result<(), temporal.worker.Error> = match try {
+                            temporal.Client.connect(temporal.ClientConfig.from_target(worker_target))?
+                        } {
+                            .Ok(worker_client) => {
+                                defer {
+                                    let _ = try { temporal.Client.close(move worker_client)? }
+                                }
+                                match try {
+                                    temporal.worker.Worker.new(
+                                        worker_client,
+                                        temporal.WorkerConfig {
+                                            task_queue: worker_queue.clone(),
+                                            enable_nexus: true,
+                                        },
+                                        standalone_nexus_workflow_registry(),
+                                    )?
+                                } {
+                                    .Ok(worker) => {
+                                        let shut = worker.shutdown_handle()
+                                        match ready_tx.send(.Ok(move shut)) {
+                                            .Ok(()) => try temporal.worker.Worker.run_with_handlers(move worker),
+                                            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                                if move item is .Ok(handle) {
+                                                    temporal.worker.ShutdownHandle.release(move handle)
+                                                }
+                                                try temporal.worker.Worker.close(move worker)
+                                            },
+                                        }
+                                    },
+                                    .Err(err) => {
+                                        send_ready_error(ready_tx, err.clone())
+                                        .Err(move err)
+                                    },
+                                }
+                            },
+                            .Err(err) => {
+                                let wrapped = temporal.worker.Error.Client { error: move err }
+                                send_ready_error(ready_tx, wrapped.clone())
+                                .Err(move wrapped)
+                            },
+                        }
+                        move res
+                    }
+
+                    let shut = match try { ready_ch.recv()? } {
+                        .Ok(.Ok(s)) => move s,
+                        .Ok(.Err(err)) => {
+                            let _ = worker_task.join_ok()
+                            fail move err
+                        },
+                        .Err(_) => {
+                            let _ = worker_task.join_ok()
+                            fail temporal.worker.Error.Client {
+                                error: temporal.ClientError.InvalidConfig {
+                                    detail: "worker exited before signaling ready",
+                                },
+                            }
+                        },
+                    }
+                    defer {
+                        shut.shutdown()
+                        temporal.worker.ShutdownHandle.release(move shut)
+                        let _ = worker_task.join_ok()
+                    }
+
+                    // 1. Synchronous standalone Nexus operation.
+                    let sync_handle = client.start_nexus_operation(
+                        StandaloneDemoNexus.echo_sync,
+                        StandaloneEchoReq { text: "hello" },
+                        temporal.StartNexusOperationOptions.new(
+                            "standalone-sync-${unique}",
+                            endpoint_name,
+                        ).with_schedule_to_close_timeout(std.time.seconds(15)),
+                    )?
+                    assert !sync_handle.run_id().is_empty()
+                    let sync_result = sync_handle.result(client)?
+                    assert sync_result == "echo:hello"
+
+                    let sync_desc = sync_handle.describe(
+                        client,
+                        temporal.DescribeNexusOperationOptions {
+                            include_input: true,
+                            include_outcome: true,
+                        },
+                    )?
+                    assert sync_desc.run_id == sync_handle.run_id()
+                    if sync_desc.info is .Some(info) {
+                        assert info.status == .Completed
+                    } else {
+                        assert false
+                    }
+
+                    // 2. Asynchronous standalone Nexus operation: verify operation_token + result.
+                    let async_handle = client.start_nexus_operation(
+                        StandaloneDemoNexus.run_async,
+                        StandaloneAsyncReq {
+                            workflow_id: "standalone-async-backing-${unique}",
+                            value: "world",
+                        },
+                        temporal.StartNexusOperationOptions.new(
+                            "standalone-async-${unique}",
+                            endpoint_name,
+                        ).with_schedule_to_close_timeout(std.time.seconds(15)),
+                    )?
+                    let tok = async_handle.operation_token(client)?
+                    assert tok.is_some()
+                    let async_result = async_handle.result(client)?
+                    assert async_result == "async:world"
+
+                    // 3. Failure propagation: assert exact temporal.Failure message (not transport ClientError).
+                    let observed_fail_msg: str = ""
+                    try {
+                        let _ = client.execute_nexus_operation(
+                            StandaloneDemoNexus.fail_sync,
+                            StandaloneEchoReq { text: "bad" },
+                            temporal.StartNexusOperationOptions.new(
+                                "standalone-fail-${unique}",
+                                endpoint_name,
+                            ).with_schedule_to_close_timeout(std.time.seconds(15)),
+                        )?
+                        assert false
+                    } catch {
+                        temporal.Failure {
+                            message,
+                            source,
+                            stack_trace,
+                            encoded_attributes,
+                            cause,
+                            info,
+                        } => {
+                            let f = temporal.Failure {
+                                message: move message,
+                                source: move source,
+                                stack_trace: move stack_trace,
+                                encoded_attributes: move encoded_attributes,
+                                cause: move cause,
+                                info: move info,
+                            }
+                            let root = f.root_cause()
+                            observed_fail_msg = move root.message
+                        },
+                        err => fail move err,
+                    }
+                    assert observed_fail_msg.contains("sync-boom:bad")
+
+                    // 4. Cancellation of running async standalone Nexus operation: assert canceled failure.
+                    let cancel_handle = client.start_nexus_operation(
+                        StandaloneDemoNexus.run_cancellable,
+                        StandaloneAsyncReq {
+                            workflow_id: "standalone-cancel-backing-${unique}",
+                            value: "wait",
+                        },
+                        temporal.StartNexusOperationOptions.new(
+                            "standalone-cancel-${unique}",
+                            endpoint_name,
+                        ).with_schedule_to_close_timeout(std.time.seconds(15)),
+                    )?
+                    let _ = cancel_handle.operation_token(client)?
+                    cancel_handle.cancel(client, "live test cancel")?
+                    let observed_canceled = false
+                    try {
+                        let _ = cancel_handle.result(client)?
+                        assert false
+                    } catch {
+                        temporal.Failure {
+                            message,
+                            source,
+                            stack_trace,
+                            encoded_attributes,
+                            cause,
+                            info,
+                        } => {
+                            let f = temporal.Failure {
+                                message: move message,
+                                source: move source,
+                                stack_trace: move stack_trace,
+                                encoded_attributes: move encoded_attributes,
+                                cause: move cause,
+                                info: move info,
+                            }
+                            observed_canceled = f.is_canceled()
+                        },
+                        err => fail move err,
+                    }
+                    assert observed_canceled
+
+                    // 5. Delete completed operation cleanly.
+                    sync_handle.delete(client)?
+        }
+    }
+}

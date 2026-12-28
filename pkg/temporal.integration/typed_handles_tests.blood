@@ -1,0 +1,224 @@
+/// Live dev-server integration test verifying `StartWorkflowOptions` struct literals,
+/// `Client.start_typed_workflow` -> `TypedWorkflowHandle.result`, and
+/// `TypedWorkflowHandle.start_update` -> `TypedUpdateHandle.result` for both
+/// accepted-then-polled and completed updates.
+namespace temporal.integration
+
+priv struct LiveTypedState {
+    pub total: u64 = 0
+    pub allow_finish: bool = false
+    pub release_update: bool = false
+}
+
+@derive(temporal.Workflow)
+priv service LiveTypedCounter {
+    @temporal.Init
+    fn init(initial: u64) -> LiveTypedState
+
+    fn run(state: temporal.workflow.State<LiveTypedState>, _initial: u64) -> u64
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn complete(mut state: LiveTypedState)
+
+    @temporal.Update
+    fn add_now(mut state: LiveTypedState, delta: u64) -> u64
+        fails { temporal.Failure }
+
+    @temporal.Update
+    fn add_after_release(
+        state: temporal.workflow.State<LiveTypedState>,
+        delta: u64,
+    ) -> u64
+        fails { temporal.Failure }
+}
+
+priv layer LiveTypedCounterLive: LiveTypedCounter needs { temporal.workflow.Workflow, temporal.workflow.View } {
+    fn init(initial: u64) -> LiveTypedState {
+        LiveTypedState { total: initial, allow_finish: false, release_update: false }
+    }
+
+    fn run(state: temporal.workflow.State<LiveTypedState>, _initial: u64) -> u64
+        fails { temporal.Failure }
+    {
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.allow_finish }
+        }?
+        state.read { s => s.total }
+    }
+
+    fn complete(mut state: LiveTypedState) {
+        state.allow_finish = true
+    }
+
+    fn add_now(mut state: LiveTypedState, delta: u64) -> u64 fails { temporal.Failure } {
+        state.total += delta
+        state.total
+    }
+
+    fn add_after_release(
+        state: temporal.workflow.State<LiveTypedState>,
+        delta: u64,
+    ) -> u64 fails { temporal.Failure } {
+        temporal.workflow.sleep(std.time.millis(50))?
+        state.write { mut s =>
+            s.total += delta
+            s.total
+        }
+    }
+}
+
+priv fn serve_live_typed_counter(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { LiveTypedCounterLive } { LiveTypedCounter.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { LiveTypedCounterLive, LiveTypedCounter.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), LiveTypedCounterLive } {
+                        LiveTypedCounter.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "P2_2 live typed workflow and update results" {
+    provide {
+        std.sys.SystemEnv,
+        std.tasks.PoolTasks,
+        temporal.core.Live,
+        temporal.ActivityDispatch.Empty,
+    } {
+        let env = temporal.testing.ServerEnvironment.start_local(
+            live_dev_server_config(),
+        )?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+
+        let unique = std.sync.next_unique_id()
+        let task_queue = "blood-p2-2-typed-tq-${unique}"
+        let workflow_id = "blood-p2-2-typed-wf-${unique}"
+
+        let final_total = env.with_worker(
+            temporal.WorkerConfig { task_queue: task_queue.clone() },
+            { =>
+                temporal.WorkflowRegistry.new()
+                    .register_runner(LiveTypedCounterWorkflow.run, serve_live_typed_counter)
+            },
+        ) { client =>
+            let handle = client.start_typed_workflow(
+                LiveTypedCounterWorkflow.run,
+                10u64,
+                temporal.StartWorkflowOptions {
+                    workflow_id: workflow_id.clone(),
+                    task_queue: task_queue.clone(),
+                    static_summary: "P2-2 typed live counter",
+                },
+            )?
+            assert handle.workflow_id() == workflow_id
+            assert !handle.run_id().is_empty()
+
+            // 1. Completed update: result is cached and decoded without explicit type args.
+            let completed_upd = handle.start_update(
+                client,
+                LiveTypedCounterWorkflow.add_now,
+                5u64,
+                temporal.UpdateWorkflowOptions.default().with_wait_for_stage(.Completed),
+            )?
+            let after_first = completed_upd.result(client)?
+            assert after_first == 15u64
+
+            // 2. Accepted update: suspends across a timer turn, then polled to completion.
+            let accepted_upd = handle.start_update(
+                client,
+                LiveTypedCounterWorkflow.add_after_release,
+                27u64,
+                temporal.UpdateWorkflowOptions.default().with_wait_for_stage(.Accepted),
+            )?
+            let after_second = accepted_upd.result(client)?
+            assert after_second == 42u64
+
+            // 3. Complete workflow and decode typed result.
+            handle.signal(client, LiveTypedCounterWorkflow.complete, ())?
+            handle.result(client)?
+        }?
+
+        assert final_total == 42u64
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "DX2 live atomic starts return typed workflow and update handles" {
+    provide {
+        std.sys.SystemEnv,
+        std.tasks.PoolTasks,
+        temporal.core.Live,
+        temporal.ActivityDispatch.Empty,
+    } {
+        let env = temporal.testing.ServerEnvironment.start_local(
+            live_dev_server_config(),
+        )?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+
+        let unique = std.sync.next_unique_id()
+        let task_queue = "blood-dx2-atomic-tq-${unique}"
+
+        let (sws_total, uws_start_total, uws_exec_total) = env.with_worker(
+            temporal.WorkerConfig { task_queue: task_queue.clone() },
+            { =>
+                temporal.WorkflowRegistry.new()
+                    .register_runner(LiveTypedCounterWorkflow.run, serve_live_typed_counter)
+            },
+        ) { client =>
+            // 1. signal_with_start preserves TypedWorkflowHandle<u64>.
+            let sws_handle = client.signal_with_start(
+                LiveTypedCounterWorkflow.run,
+                21u64,
+                LiveTypedCounterWorkflow.complete,
+                (),
+                temporal.StartWorkflowOptions.new("blood-dx2-sws-${unique}", task_queue),
+            )?
+            let sws_result = sws_handle.result(client)?
+
+            // 2. start_update_with_start returns (TypedWorkflowHandle<u64>, TypedUpdateHandle<u64>).
+            let (start_wf, start_upd) = client.start_update_with_start(
+                LiveTypedCounterWorkflow.run,
+                10u64,
+                LiveTypedCounterWorkflow.add_now,
+                7u64,
+                temporal.StartWorkflowOptions.new("blood-dx2-suws-${unique}", task_queue)
+                    .with_id_conflict_policy(.UseExisting),
+                temporal.UpdateWorkflowOptions.default().with_wait_for_stage(.Completed),
+            )?
+            assert start_upd.result(client)? == 17u64
+            start_wf.signal(client, LiveTypedCounterWorkflow.complete, ())?
+            let start_result = start_wf.result(client)?
+
+            // 3. execute_update_with_start returns (TypedWorkflowHandle<u64>, u64).
+            let (exec_wf, exec_upd_result) = client.execute_update_with_start(
+                LiveTypedCounterWorkflow.run,
+                30u64,
+                LiveTypedCounterWorkflow.add_now,
+                12u64,
+                temporal.StartWorkflowOptions.new("blood-dx2-euws-${unique}", task_queue)
+                    .with_id_conflict_policy(.UseExisting),
+            )?
+            assert exec_upd_result == 42u64
+            exec_wf.signal(client, LiveTypedCounterWorkflow.complete, ())?
+            let exec_result = exec_wf.result(client)?
+
+            (sws_result, start_result, exec_result)
+        }?
+
+        assert sws_total == 21u64
+        assert uws_start_total == 17u64
+        assert uws_exec_total == 42u64
+    }
+}

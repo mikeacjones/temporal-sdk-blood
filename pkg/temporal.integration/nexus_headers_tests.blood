@@ -1,0 +1,154 @@
+namespace temporal.integration
+
+priv layer NexusHeaderCodec: temporal.HeaderCodec {
+    fn encode_header(
+        context: temporal.SerializationContext,
+        _key: str,
+        move payload: temporal.Payload,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        let .Nexus { endpoint, service, operation, is_input } = context else {
+            fail temporal.PayloadError.CodecError { codec: "NexusHeaderCodec", detail: "expected Nexus context" }
+        }
+        let text = payload.to_json<str>()?
+        temporal.Payload.from_json("encoded:${endpoint}:${service}:${operation}:${is_input}:${text}")
+    }
+
+    fn decode_header(
+        _context: temporal.SerializationContext,
+        _key: str,
+        move payload: temporal.Payload,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        move payload
+    }
+}
+
+@derive(temporal.WorkflowFn)
+pub fn send_nexus_headers(endpoint: str) -> Map<str, str>
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let explicit: Map<str, str> = Map.new()
+    explicit.insert("X-Tenant", "caller")
+    explicit.insert("x-mode", "sync")
+    let ambient: Map<str, temporal.Payload> = Map.new()
+    ambient.insert("x-tenant", temporal.Payload.from_json("ambient"))
+    ambient.insert("x-order", temporal.Payload.from_json("42"))
+    let trace = temporal.tracing.TraceContext {
+        traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+        tracestate: "vendor=42",
+    }
+    explicit.insert("TraceParent", trace.traceparent.clone())
+    ambient.insert("_TRACER-DATA", temporal.tracing.TraceContext {
+        traceparent: "01-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01-extra\n",
+    }.to_payload())
+    ambient.insert("_Tracer-Data", trace.to_payload())
+    provide {
+        temporal.propagation.ContextPropagator.None,
+        temporal.propagation.ContextPropagator.Keys(
+            ["x-tenant", "x-order", "_TRACER-DATA", "_Tracer-Data"], ambient,
+        ),
+        NexusHeaderCodec,
+        temporal.propagation.WorkflowOutboundPropagationLayer,
+    } {
+        let client = temporal.workflow.create_nexus_client(endpoint)
+        client.execute_operation(
+            temporal.nexus.OperationRef.new<str, Map<str, str>>("Orders", "create"),
+            "request",
+            temporal.workflow.NexusOperationOptions {
+                headers: move explicit,
+                schedule_to_close_timeout: std.time.seconds(15),
+            },
+        )?
+    }
+}
+
+// Echo the actual headers seen by the receiving operation through the workflow result.
+priv layer EchoNexusHeaders: temporal.worker.NexusHandler
+    needs {
+        temporal.Core,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    fn handle_start(
+        client: temporal.Client,
+        task_queue: str,
+        context: temporal.nexus.OperationContext,
+        canceled: Shared<std.sync.Atomic<bool>>,
+        _input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        provide { temporal.worker.LiveNexusContext(client, task_queue, context, canceled) } {
+            let received = temporal.nexus.Context.current().headers
+            .Sync { value: temporal.Data.to_payload_value<Map<str, str>>(received) }
+        }
+    }
+
+    fn handle_cancel(
+        _client: temporal.Client,
+        _context: temporal.nexus.OperationContext,
+        _operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        fail temporal.nexus.HandlerError.not_implemented("synchronous operation")
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "live Nexus headers reach the operation through the outbound propagation layer" {
+    provide {
+        std.sys.SystemEnv,
+        std.tasks.PoolTasks,
+        temporal.core.Live,
+        temporal.ActivityDispatch.Empty,
+        temporal.worker.WorkflowHandler.Empty,
+        temporal.worker.ActivityHandler.FromDispatch,
+        EchoNexusHeaders,
+    } {
+        let env = temporal.testing.ServerEnvironment.start_local(live_dev_server_config())?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+        let queue = "nexus-header-queue"
+        let endpoint = "orders-endpoint"
+        let _ = env.client().create_nexus_endpoint(
+            temporal.NexusEndpointSpec.worker(endpoint, "default", queue),
+        )?
+        let handle = env.client().start_workflow(
+            send_nexus_headers_workflow,
+            endpoint,
+            temporal.StartWorkflowOptions.new("send-nexus-headers", queue)
+                .with_execution_timeout(std.time.seconds(30)),
+        )?.into_untyped()
+        let worker = temporal.worker.Worker.new(
+            env.client(),
+            temporal.WorkerConfig { task_queue: queue, enable_nexus: true },
+            temporal.WorkflowRegistry.new().register_runner(send_nexus_headers_workflow, send_nexus_headers.serve),
+        )?
+        let shutdown = std.sync.Mutex.new(worker.shutdown_handle())
+        defer temporal.worker.ShutdownHandle.release(std.sync.Mutex.into_inner(move shutdown))
+        let target = env.target_url()
+        let headers = scope {
+            let result = fork {
+                defer shutdown.with { mut signal => signal.shutdown() }
+                let client = temporal.Client.connect(temporal.ClientConfig.from_target(target))?
+                defer temporal.Client.close(move client)?
+                handle.result<Map<str, str>>(client) catch {
+                    temporal.Failure { message, .. } => fail temporal.ClientError.UnexpectedResponse {
+                        rpc: "GetWorkflowExecutionHistory", detail: move message,
+                    },
+                    _ => ?,
+                }
+            }
+            let run = try worker.run_with_handlers()
+            let outcome = result.join()
+            run?
+            outcome?
+        }
+        assert headers.lookup("x-order") == .Some("encoded:orders-endpoint:Orders:create:true:42")
+        assert headers.lookup("x-tenant") == .Some("caller")
+        assert headers.lookup("x-mode") == .Some("sync")
+        assert headers.lookup("traceparent") == .Some("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01")
+        assert headers.lookup("tracestate") == .Some("vendor=42")
+    }
+}

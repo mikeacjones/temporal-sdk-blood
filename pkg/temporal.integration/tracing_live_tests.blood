@@ -1,0 +1,354 @@
+/// Live dev-server E2E tests for GA-13 (Production OpenTelemetry Tracing Adapter).
+///
+/// Verifies end-to-end with `temporal.core.OtelTracer` + `OtelTracerLayer` +
+/// `TracingClientLayer` + `TracingWorkflowInboundLayer` + `TracingActivityDispatchLayer`:
+/// 1. Linked Client -> Workflow -> Activity spans share the exact same W3C `trace_id`
+///    and expected parent `span_id` linkage.
+/// 2. Error status propagates cleanly with exact failure message on failed activity spans.
+/// 3. Historical workflow replay (confirmed via `WorkflowTaskCompleted` before Worker 1
+///    shutdown) suppresses duplicate `RunWorkflow` spans on Worker 2.
+namespace temporal.integration
+
+const TRACING_EVENT_WORKFLOW_TASK_COMPLETED: i32 = 7i32
+
+@derive(temporal.Activities)
+priv service TracedOrders {
+    fn process_order(order_id: str) -> str fails { temporal.Failure }
+    fn fail_order(order_id: str) -> str fails { temporal.Failure }
+}
+
+priv layer TracedOrdersLive: TracedOrders {
+    fn process_order(order_id: str) -> str fails { temporal.Failure } {
+        "processed:${order_id}"
+    }
+
+    fn fail_order(order_id: str) -> str fails { temporal.Failure } {
+        fail temporal.Failure.application(
+            "order ${order_id} rejected",
+            "OrderRejected",
+        )
+    }
+}
+
+priv layer TracedOrdersActivityHandler: temporal.worker.ActivityHandler
+    needs { temporal.tracing.Tracer }
+{
+    fn execute(
+        move session: temporal.activity.Session,
+        activity_type: str,
+        input: Vec<temporal.PayloadValue>,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        provide { temporal.activity.Activity.Live(move session) } {
+            let inbound_headers = temporal.activity.info().headers
+            provide {
+                temporal.ActivityDispatch.Empty,
+                TracedOrdersLive,
+                TracedOrders.Dispatch,
+                temporal.tracing.TracingActivityDispatchLayer(inbound_headers),
+            } {
+                temporal.ActivityDispatch.dispatch(activity_type, input)?
+            }
+        }
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn traced_order_wf(order_id: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let outbound_headers = temporal.workflow.info().headers
+    temporal.workflow.execute_activity(
+        TracedOrdersActivities.process_order,
+        order_id,
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(30),
+            headers: move outbound_headers,
+        },
+    )?
+}
+
+@derive(temporal.WorkflowFn)
+priv fn traced_failing_order_wf(order_id: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let outbound_headers = temporal.workflow.info().headers
+    temporal.workflow.execute_activity(
+        TracedOrdersActivities.fail_order,
+        order_id,
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(30),
+            retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 1 }),
+            headers: move outbound_headers,
+        },
+    )?
+}
+
+@derive(Copy)
+priv struct ReplayTraceState {
+    pub released: bool = false
+}
+
+@derive(temporal.Workflow)
+priv service ReplayTraced {
+    @temporal.Init
+    fn init() -> ReplayTraceState
+
+    fn run(state: temporal.workflow.State<ReplayTraceState>) -> str
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn release(mut state: ReplayTraceState)
+}
+
+priv layer ReplayTracedLive: ReplayTraced
+    needs { temporal.workflow.Workflow }
+{
+    fn init() -> ReplayTraceState {
+        ReplayTraceState {}
+    }
+
+    fn run(state: temporal.workflow.State<ReplayTraceState>) -> str
+        fails { temporal.Failure }
+    {
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.released }
+        }?
+        "replayed-ok"
+    }
+
+    fn release(mut state: ReplayTraceState) {
+        state.released = true
+    }
+}
+
+priv fn serve_replay_traced(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d =>
+                provide { ReplayTracedLive } { ReplayTraced.start(move d) }
+            },
+            { move context, wf_st, run_ref, move wh_ref =>
+                provide {
+                    ReplayTracedLive,
+                    ReplayTraced.Handlers(wf_st, run_ref),
+                } {
+                    provide {
+                        temporal.workflow.Workflow.WithHandlers(move wh_ref),
+                        ReplayTracedLive,
+                    } {
+                        ReplayTraced.finish(move context)
+                    }
+                }
+            },
+        )
+    }
+}
+
+priv fn find_live_span(
+    spans: [temporal.tracing.SpanRecord],
+    name: str,
+) -> Option<temporal.tracing.SpanRecord> {
+    for span in spans {
+        if span.name == name {
+            return .Some(span.clone())
+        }
+    }
+    .None
+}
+
+priv fn count_live_spans(
+    spans: [temporal.tracing.SpanRecord],
+    name: str,
+) -> u64 {
+    let total: u64 = 0
+    for span in spans {
+        if span.name == name {
+            total += 1
+        }
+    }
+    total
+}
+
+priv fn wait_for_workflow_task_completed(
+    handle: temporal.WorkflowHandle,
+    client: temporal.Client,
+) needs { temporal.ClientEffects, std.tasks.Tasks } fails { temporal.ClientError } {
+    let attempt: u64 = 0
+    while attempt < 100 {
+        let events = handle.fetch_history(client)?
+        for event in events {
+            if event.event_type == TRACING_EVENT_WORKFLOW_TASK_COMPLETED {
+                return
+            }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(50))
+        attempt += 1
+    }
+    assert false
+}
+
+@tag("live-server", "core-ffi")
+test "ga13 tracing_live linked client workflow activity spans, error status, and replay suppression" {
+    provide {
+        std.sys.SystemEnv,
+        temporal.core.Runtime,
+    } {
+        let tracer = temporal.core.OtelTracer.in_memory("temporal-blood-live")?
+        defer temporal.core.OtelTracer.close(move tracer)?
+
+        provide {
+            temporal.core.OtelTracerLayer(tracer.as_ref()),
+            temporal.tracing.TracingClientLayer,
+            temporal.tracing.TracingWorkflowInboundLayer,
+            TracedOrdersActivityHandler,
+        } {
+            let env = temporal.testing.ServerEnvironment.start_local(
+                live_dev_server_config(),
+            )?
+            defer temporal.testing.ServerEnvironment.close(move env)?
+
+            // -----------------------------------------------------------------
+            // 1. Happy path: Client -> Workflow -> Activity share one trace_id
+            // -----------------------------------------------------------------
+            let unique = std.sync.next_unique_id()
+            let tq_ok = "blood-ga13-ok-tq-${unique}"
+            let wf_ok_id = "blood-ga13-ok-wf-${unique}"
+
+            let ok_result = env.with_worker_handler(
+                temporal.WorkerConfig { task_queue: tq_ok.clone() },
+                { =>
+                    temporal.WorkflowRegistry.new()
+                        .register(traced_order_wf.registration())
+                },
+            ) { client =>
+                let handle = client.start_typed_workflow(
+                    traced_order_wf_workflow,
+                    "ord-42",
+                    temporal.StartWorkflowOptions.new(wf_ok_id.clone(), tq_ok.clone()),
+                )?
+                handle.result(client)?
+            }?
+            assert ok_result == "processed:ord-42"
+
+            tracer.flush()?
+            let ok_spans = tracer.spans()
+            let client_span = find_live_span(ok_spans, "StartWorkflow:traced_order_wf").get()?
+            let wf_inbound = find_live_span(ok_spans, "RunWorkflow:traced_order_wf").get()?
+            let act_span = find_live_span(ok_spans, "RunActivity:TracedOrders.process_order").get()?
+
+            assert client_span.kind == .Client
+            assert client_span.status == .Ok
+            assert client_span.parent_span_id == .None
+
+            // Workflow and Activity both receive the Client span's "_tracer-data" header.
+            assert wf_inbound.kind == .Server
+            assert wf_inbound.trace_id == client_span.trace_id
+            assert wf_inbound.parent_span_id == .Some(client_span.span_id.clone())
+            assert wf_inbound.status == .Ok
+
+            assert act_span.kind == .Server
+            assert act_span.trace_id == client_span.trace_id
+            assert act_span.parent_span_id == .Some(client_span.span_id.clone())
+            assert act_span.status == .Ok
+
+            // -----------------------------------------------------------------
+            // 2. Error path: failed activity propagates exact SpanStatus.Error
+            // -----------------------------------------------------------------
+            tracer.clear()
+            let tq_err = "blood-ga13-err-tq-${unique}"
+            let wf_err_id = "blood-ga13-err-wf-${unique}"
+
+            let err_failed = env.with_worker_handler(
+                temporal.WorkerConfig { task_queue: tq_err.clone() },
+                { =>
+                    temporal.WorkflowRegistry.new()
+                        .register(traced_failing_order_wf.registration())
+                },
+            ) { client =>
+                let outcome: Option<str> = try client.execute_workflow(
+                    traced_failing_order_wf_workflow,
+                    "ord-99",
+                    temporal.StartWorkflowOptions.new(wf_err_id.clone(), tq_err.clone()),
+                )
+                outcome.is_none()
+            }?
+            assert err_failed
+
+            tracer.flush()?
+            let err_spans = tracer.spans()
+            let err_client = find_live_span(err_spans, "StartWorkflow:traced_failing_order_wf").get()?
+            let err_wf = find_live_span(err_spans, "RunWorkflow:traced_failing_order_wf").get()?
+            let err_act = find_live_span(err_spans, "RunActivity:TracedOrders.fail_order").get()?
+
+            assert err_wf.trace_id == err_client.trace_id
+            assert err_wf.parent_span_id == .Some(err_client.span_id.clone())
+            assert err_act.trace_id == err_client.trace_id
+            assert err_act.parent_span_id == .Some(err_client.span_id.clone())
+            match err_act.status {
+                .Error { message } => assert message == "order ord-99 rejected",
+                _ => assert false,
+            }
+
+            // -----------------------------------------------------------------
+            // 3. Replay suppression: wait for WorkflowTaskCompleted on Worker 1,
+            //    shut down Worker 1, then replay task 1 on Worker 2 without
+            //    duplicating the RunWorkflow span.
+            // -----------------------------------------------------------------
+            tracer.clear()
+            let tq_rep = "blood-ga13-replay-tq-${unique}"
+            let wf_rep_id = "blood-ga13-replay-wf-${unique}"
+
+            let handle = env.with_worker(
+                temporal.WorkerConfig {
+                    task_queue: tq_rep.clone(),
+                    max_cached_workflows: 0,
+                },
+                { =>
+                    temporal.WorkflowRegistry.new()
+                        .register(ReplayTraced.registration(serve_replay_traced))
+                },
+            ) { client =>
+                let h = client.start_workflow(
+                    "ReplayTraced",
+                    (),
+                    temporal.StartWorkflowOptions.new(wf_rep_id.clone(), tq_rep.clone()),
+                )?
+                wait_for_workflow_task_completed(h, client)?
+                move h
+            }?
+
+            // Confirm Worker 1 actually emitted the initial RunWorkflow span before Worker 2 starts.
+            tracer.flush()?
+            assert count_live_spans(tracer.spans(), "RunWorkflow:ReplayTraced") == 1
+
+            // Worker 2 receives the signal and replays task 1 from full history!
+            let replay_res = env.with_worker(
+                temporal.WorkerConfig {
+                    task_queue: tq_rep.clone(),
+                    max_cached_workflows: 0,
+                },
+                { =>
+                    temporal.WorkflowRegistry.new()
+                        .register(ReplayTraced.registration(serve_replay_traced))
+                },
+            ) { client =>
+                handle.signal(client, ReplayTracedWorkflow.release, ())?
+                handle.result<str>(client)?
+            }?
+            assert replay_res == "replayed-ok"
+
+            tracer.flush()?
+            let replay_spans = tracer.spans()
+            assert count_live_spans(replay_spans, "RunWorkflow:ReplayTraced") == 1
+            assert count_live_spans(replay_spans, "HandleSignal:release") == 1
+        }
+    }
+}
