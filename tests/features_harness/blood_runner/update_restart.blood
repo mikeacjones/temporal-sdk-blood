@@ -1,0 +1,359 @@
+/// Live scenario: `update/worker_restart`.
+///
+/// Upstream spec:
+/// - Workflow accepts update `fetch_and_add(1)` whose handler parks on a controlled activity.
+/// - While the activity is in flight on a dedicated activity worker, Workflow Worker 1 is
+///   cleanly shut down and drained.
+/// - A fresh Workflow Worker 2 (empty cache) starts and the activity is released.
+/// - The same update completes once returning `0`, and after `shutdown_signal` the workflow
+///   returns `1`.
+namespace features_harness
+
+@derive(temporal.Activities)
+pub service RestartOps {
+    fn block_until_released(tag: str) -> str fails { temporal.Failure }
+}
+
+@derive(Copy)
+pub struct WorkerRestartState {
+    pub counter: i32 = 0
+    pub done: bool = false
+}
+
+@derive(temporal.Workflow)
+pub service WorkerRestartWf {
+    @temporal.Init
+    fn init(_input: str) -> WorkerRestartState
+
+    fn run(state: temporal.workflow.State<WorkerRestartState>, _input: str) -> i32
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn shutdown_signal(mut state: WorkerRestartState)
+
+    @temporal.Update
+    fn fetch_and_add(state: temporal.workflow.State<WorkerRestartState>, addend: i32) -> i32
+        fails { temporal.Failure }
+}
+
+pub layer WorkerRestartLive: WorkerRestartWf
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(_input: str) -> WorkerRestartState {
+        WorkerRestartState { counter: 0, done: false }
+    }
+
+    fn run(state: temporal.workflow.State<WorkerRestartState>, _input: str) -> i32
+        fails { temporal.Failure }
+    {
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.done }
+        }?
+        state.read { s => s.counter }
+    }
+
+    fn shutdown_signal(mut state: WorkerRestartState) {
+        state.done = true
+    }
+
+    fn fetch_and_add(state: temporal.workflow.State<WorkerRestartState>, addend: i32) -> i32
+        fails { temporal.Failure }
+    {
+        let _ = temporal.workflow.execute_activity(
+            RestartOpsActivities.block_until_released,
+            "park",
+            temporal.workflow.ActivityOptions {
+                schedule_to_close_timeout: std.time.seconds(30),
+                start_to_close_timeout: std.time.seconds(30),
+            },
+        )?
+        state.write { mut s =>
+            let previous = s.counter
+            s.counter = previous + addend
+            previous
+        }
+    }
+}
+
+priv fn serve_worker_restart(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { WorkerRestartLive } { WorkerRestartWf.start(move d) } },
+            { move context, wf_st, run_ref, move wh_ref =>
+                provide { WorkerRestartLive, WorkerRestartWf.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), WorkerRestartLive } {
+                        WorkerRestartWf.finish(move context)
+                    }
+                }
+            },
+        )
+    }
+}
+
+priv fn worker_restart_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register_runner(WorkerRestartWfWorkflow.run, serve_worker_restart)
+}
+
+@derive(Copy)
+priv struct SyncFlag {
+    pub set: bool = false
+}
+
+priv fn flag_is_set(flag: Shared<std.sync.Mutex<SyncFlag>>) -> bool {
+    Shared.with_mutex(flag) { mut f => f.set }
+}
+
+priv fn flag_set(flag: Shared<std.sync.Mutex<SyncFlag>>) {
+    Shared.with_mutex(flag) { mut f => f.set = true }
+}
+
+priv layer RestartOpsBlocking(
+    started: Shared<std.sync.Mutex<SyncFlag>>,
+    released: Shared<std.sync.Mutex<SyncFlag>>,
+): RestartOps needs { std.tasks.Tasks } {
+    fn block_until_released(_tag: str) -> str fails { temporal.Failure } {
+        flag_set(started)
+        let waited: u64 = 0
+        while !flag_is_set(released) && waited < 3_000 {
+            match try { std.tasks.sleep(std.time.millis(10))? } {
+                .Ok(()) => {},
+                .Err(_) => break,
+            }
+            waited += 1
+        }
+        "released"
+    }
+}
+
+priv layer BlockingActivityHandler(
+    started: Shared<std.sync.Mutex<SyncFlag>>,
+    released: Shared<std.sync.Mutex<SyncFlag>>,
+): temporal.worker.ActivityHandler needs { std.tasks.Tasks } {
+    fn execute(
+        move session: temporal.activity.Session,
+        activity_type: str,
+        input: Vec<temporal.PayloadValue>,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        provide {
+            temporal.activity.Activity.Live(move session),
+            temporal.ActivityDispatch.Empty,
+            RestartOpsBlocking(started, released),
+            RestartOps.Dispatch,
+        } {
+            temporal.ActivityDispatch.dispatch(activity_type, input)?
+        }
+    }
+}
+
+priv fn run_update_worker_restart_live(
+    env: temporal.testing.ServerEnvironment,
+    options: LiveOptions,
+) -> ScenarioExecution
+    needs {
+        temporal.WorkerEffects,
+        temporal.ClientInterceptor,
+    }
+    fails { temporal.Failure }
+{
+    let started = Shared.new_mutex(SyncFlag {})
+    let started_handler = started.share()
+    defer Shared.release_mutex(move started)
+    defer Shared.release_mutex(move started_handler)
+
+    let released = Shared.new_mutex(SyncFlag {})
+    let released_handler = released.share()
+    defer Shared.release_mutex(move released)
+    defer Shared.release_mutex(move released_handler)
+    defer flag_set(released)
+
+    // Dedicated activity worker holds the parked activity across Workflow Worker 1 -> 2 restart.
+    let activity_worker_config = temporal.WorkerConfig {
+        namespace_name: options.namespace_name.clone(),
+        task_queue: options.task_queue.clone(),
+        enable_workflows: false,
+        enable_local_activities: false,
+        enable_remote_activities: true,
+    }
+    let wf_worker_config_1 = temporal.WorkerConfig {
+        namespace_name: options.namespace_name.clone(),
+        task_queue: options.task_queue.clone(),
+        enable_workflows: true,
+        enable_remote_activities: false,
+        no_remote_activities: true,
+    }
+    let wf_worker_config_2 = temporal.WorkerConfig {
+        namespace_name: options.namespace_name.clone(),
+        task_queue: options.task_queue.clone(),
+        enable_workflows: true,
+        enable_remote_activities: false,
+        no_remote_activities: true,
+    }
+
+    provide { BlockingActivityHandler(started_handler, released_handler) } {
+        try {
+            env.with_worker_handler(
+                activity_worker_config,
+                { => temporal.WorkflowRegistry.new() },
+                { _client =>
+                    // Phase 1: Start workflow and accept update on Workflow Worker 1.
+                    let (wf_handle, upd_handle) = env.with_worker_handler(
+                        wf_worker_config_1,
+                        { => worker_restart_registry() },
+                        { c1 =>
+                            try {
+                                let start_options = temporal.StartWorkflowOptions.new(
+                                    options.workflow_id,
+                                    options.task_queue,
+                                ).with_execution_timeout(std.time.seconds(60))
+
+                                let handle = c1.start_workflow(
+                                    WorkerRestartWfWorkflow.run,
+                                    "init",
+                                    start_options,
+                                )?
+
+                                let uhandle = handle.start_update(
+                                    c1,
+                                    WorkerRestartWfWorkflow.fetch_and_add,
+                                    1,
+                                    temporal.UpdateWorkflowOptions {
+                                        wait_for_stage: .Accepted,
+                                        header: Map.new(),
+                                        rpc_options: temporal.RpcOptions.default(),
+                                    },
+                                )?
+
+                                // Wait deterministically until the activity is parked on the activity worker.
+                                let waited: u64 = 0
+                                while !flag_is_set(started) && waited < 1_000 {
+                                    let _ = try { std.tasks.sleep(std.time.millis(10))? }
+                                    waited += 1
+                                }
+                                if !flag_is_set(started) {
+                                    fail temporal.Failure.non_retryable(
+                                        "timed out waiting for restart_block_activity to start",
+                                        "SyncTimeout",
+                                    )
+                                }
+
+                                (handle.into_untyped(), uhandle.into_untyped())
+                            } catch {
+                                temporal.Failure { message, .. } => fail temporal.Failure.non_retryable(
+                                    message,
+                                    "ScenarioFailed",
+                                ),
+                                client_err => fail temporal.Failure.non_retryable(
+                                    "client error in phase 1 of update/worker_restart: ${std.text.show(client_err)}",
+                                    "ClientError",
+                                ),
+                            }
+                        },
+                    )?
+
+                    // Workflow Worker 1 is now completely shut down and drained.
+                    // Phase 2: Start fresh Workflow Worker 2 and release the parked activity.
+                    env.with_worker_handler(
+                        wf_worker_config_2,
+                        { => worker_restart_registry() },
+                        { c2 =>
+                            try {
+                                flag_set(released)
+
+                                let update_result = upd_handle.result<i32>(c2)?
+                                if update_result != 0 {
+                                    fail temporal.Failure.non_retryable(
+                                        "expected update result 0, got ${update_result}",
+                                        "AssertionFailed",
+                                    )
+                                }
+
+                                wf_handle.signal(c2, WorkerRestartWfWorkflow.shutdown_signal, ())?
+                                let wf_result = wf_handle.result<i32>(c2)?
+                                if wf_result != 1 {
+                                    fail temporal.Failure.non_retryable(
+                                        "expected workflow result 1, got ${wf_result}",
+                                        "AssertionFailed",
+                                    )
+                                }
+
+                                ScenarioExecution {
+                                    handle: wf_handle,
+                                    expected_workflow_type: "WorkerRestartWf",
+                                }
+                            } catch {
+                                temporal.Failure { message, .. } => fail temporal.Failure.non_retryable(
+                                    message,
+                                    "ScenarioFailed",
+                                ),
+                                client_err => fail temporal.Failure.non_retryable(
+                                    "client error in phase 2 of update/worker_restart: ${std.text.show(client_err)}",
+                                    "ClientError",
+                                ),
+                            }
+                        },
+                    )?
+                },
+            )?
+        } catch {
+            temporal.Failure { message, .. } => fail temporal.Failure.non_retryable(
+                message,
+                "ScenarioFailed",
+            ),
+            worker_err => fail temporal.Failure.non_retryable(
+                "worker error during update/worker_restart: ${std.text.show(worker_err)}",
+                "WorkerError",
+            ),
+        }
+    }
+}
+
+priv fn validate_update_worker_restart_history(history_json: str)
+    fails { temporal.Failure }
+{
+    let accepted_count: i64 = 0
+    let completed_count: i64 = 0
+    let saw_wf_completed = false
+
+    visit_history_events(history_json) { _, event =>
+        let etype = event_type_str(event)?
+        if etype == "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED"
+            || etype == "WorkflowExecutionUpdateAccepted"
+        {
+            accepted_count += 1
+        } else if etype == "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED"
+            || etype == "WorkflowExecutionUpdateCompleted"
+        {
+            completed_count += 1
+        } else if etype == "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED"
+            || etype == "WorkflowExecutionCompleted"
+        {
+            saw_wf_completed = true
+        }
+    }?
+
+    if accepted_count != 1 {
+        fail temporal.Failure.non_retryable(
+            "expected exactly 1 WorkflowExecutionUpdateAccepted, got ${accepted_count}",
+            "HistoryValidationFailed",
+        )
+    }
+    if completed_count != 1 {
+        fail temporal.Failure.non_retryable(
+            "expected exactly 1 WorkflowExecutionUpdateCompleted, got ${completed_count}",
+            "HistoryValidationFailed",
+        )
+    }
+    if !saw_wf_completed {
+        fail temporal.Failure.non_retryable(
+            "history missing WorkflowExecutionCompleted",
+            "HistoryValidationFailed",
+        )
+    }
+}

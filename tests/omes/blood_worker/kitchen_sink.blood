@@ -1,0 +1,491 @@
+/// Stateful Blood `KitchenSink` workflow implementing the core `temporalio/omes`
+/// actions (noop, timers/sleep, activities, local activities, child workflows,
+/// signals, queries, continue-as-new) using idiomatic `@derive(temporal.Workflow)`.
+namespace omes_worker
+
+/// Mutable per-run state maintained by [[KitchenSink]].
+pub struct KitchenSinkState {
+    pub kvs: Map<str, str> = Map.new()
+    pub expected_signal_count: i64 = 0
+    pub received_signal_count: i64 = 0
+    pub received_signal_ids: Vec<i64> = []
+    pub pending_signal_actions: Vec<ActionSet> = []
+}
+
+/// Outcome of executing an [[Action]] or [[ActionSet]].
+priv enum ActionOutcome {
+    Continue,
+    Return { value: temporal.PayloadValue },
+}
+
+/// Handle to a concurrently started durable operation inside a concurrent [[ActionSet]].
+priv enum ConcurrentOp {
+    Timer { handle: temporal.workflow.TimerHandle, choice: AwaitableChoice },
+    Activity { handle: temporal.workflow.ActivityHandle<temporal.PayloadValue>, choice: AwaitableChoice },
+    LocalActivity { handle: temporal.workflow.LocalActivityHandle<temporal.PayloadValue>, choice: AwaitableChoice },
+}
+
+priv fn contains_signal_id(ids: Vec<i64>, target: i64) -> bool {
+    for id in ids {
+        if id == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_activity_options(
+    action: ExecuteActivityAction,
+) -> temporal.workflow.ActivityOptions needs { temporal.workflow.Workflow } {
+    let task_queue = if action.task_queue.is_empty() {
+        temporal.workflow.info().task_queue
+    } else {
+        action.task_queue.clone()
+    }
+    temporal.workflow.ActivityOptions {
+        start_to_close_timeout: action.start_to_close_timeout,
+        schedule_to_close_timeout: action.schedule_to_close_timeout,
+        schedule_to_start_timeout: action.schedule_to_start_timeout,
+        heartbeat_timeout: action.heartbeat_timeout,
+        task_queue: move task_queue,
+    }
+}
+
+priv fn build_local_activity_options(
+    action: ExecuteActivityAction,
+) -> temporal.workflow.LocalActivityOptions {
+    temporal.workflow.LocalActivityOptions {
+        start_to_close_timeout: action.start_to_close_timeout,
+        schedule_to_close_timeout: action.schedule_to_close_timeout,
+    }
+}
+
+priv fn start_remote_activity(
+    action: ExecuteActivityAction,
+) -> temporal.workflow.ActivityHandle<temporal.PayloadValue>
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let options = build_activity_options(action)
+    match action.kind {
+        .Noop => temporal.workflow.start_activity("noop", temporal.Arguments.empty(), options)?,
+        .Delay { duration } => temporal.workflow.start_activity("delay", duration.ns, options)?,
+        .Generic { activity_type } => temporal.workflow.start_activity(
+            activity_type,
+            temporal.Arguments.empty(),
+            options,
+        )?,
+    }
+}
+
+priv fn start_local_act(
+    action: ExecuteActivityAction,
+) -> temporal.workflow.LocalActivityHandle<temporal.PayloadValue>
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let options = build_local_activity_options(action)
+    match action.kind {
+        .Noop => temporal.workflow.start_local_activity("noop", temporal.Arguments.empty(), options)?,
+        .Delay { duration } => temporal.workflow.start_local_activity("delay", duration.ns, options)?,
+        .Generic { activity_type } => temporal.workflow.start_local_activity(
+            activity_type,
+            temporal.Arguments.empty(),
+            options,
+        )?,
+    }
+}
+
+priv fn finish_timer(
+    handle: temporal.workflow.TimerHandle,
+    choice: AwaitableChoice,
+) needs { temporal.workflow.Workflow } fails { temporal.Failure } {
+    match choice {
+        .Abandon | .WaitStarted => {},
+        .CancelBeforeStarted | .CancelAfterStarted => {
+            handle.cancel()
+            let _ = try handle.wait()
+        },
+        .CancelAfterCompleted => {
+            handle.wait()?
+            handle.cancel()
+        },
+        .WaitFinish => handle.wait()?,
+    }
+}
+
+priv fn finish_activity(
+    handle: temporal.workflow.ActivityHandle<temporal.PayloadValue>,
+    choice: AwaitableChoice,
+) needs { temporal.workflow.Workflow } fails { temporal.Failure, temporal.PayloadError } {
+    match choice {
+        .Abandon | .WaitStarted => {},
+        .CancelBeforeStarted | .CancelAfterStarted => {
+            handle.cancel()
+            let _: Option<temporal.PayloadValue> = try handle.result()
+        },
+        .CancelAfterCompleted => {
+            let _ = handle.result()?
+            handle.cancel()
+        },
+        .WaitFinish => {
+            let _ = handle.result()?
+        },
+    }
+}
+
+priv fn finish_local_activity(
+    handle: temporal.workflow.LocalActivityHandle<temporal.PayloadValue>,
+    choice: AwaitableChoice,
+) needs { temporal.workflow.Workflow } fails { temporal.Failure, temporal.PayloadError } {
+    match choice {
+        .Abandon | .WaitStarted => {},
+        .CancelBeforeStarted | .CancelAfterStarted => {
+            handle.cancel()
+            let _: Option<temporal.PayloadValue> = try handle.result()
+        },
+        .CancelAfterCompleted => {
+            let _ = handle.result()?
+            handle.cancel()
+        },
+        .WaitFinish => {
+            let _ = handle.result()?
+        },
+    }
+}
+
+priv fn execute_single_action(
+    state: temporal.workflow.State<KitchenSinkState>,
+    action: Action,
+) -> ActionOutcome
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    match action {
+        .Noop => .Continue,
+        .Timer { action: timer_action } => {
+            let handle = temporal.workflow.start_timer(std.time.millis(timer_action.milliseconds.to_i64()))
+            finish_timer(handle, timer_action.awaitable_choice)?
+            .Continue
+        },
+        .ExecActivity { action: act } => {
+            if act.is_local {
+                let handle = start_local_act(act)?
+                finish_local_activity(handle, act.awaitable_choice)?
+            } else {
+                let handle = start_remote_activity(act)?
+                finish_activity(handle, act.awaitable_choice)?
+            }
+            .Continue
+        },
+        .ExecChildWorkflow { action: child } => {
+            let input_payload = temporal.PayloadValue.Proto {
+                message_type: "temporal.omes.kitchen_sink.WorkflowInput",
+                format: .Json,
+                data: std.bytes.of_str(child.input_json),
+            }
+            let handle = temporal.workflow.start_child_workflow<
+                temporal.PayloadValue,
+                temporal.PayloadValue,
+                str,
+            >(
+                child.workflow_type,
+                input_payload,
+                workflow_id: child.workflow_id.clone(),
+                task_queue: child.task_queue.clone(),
+            )?
+            match child.awaitable_choice {
+                .Abandon | .WaitStarted => {},
+                .CancelBeforeStarted | .CancelAfterStarted => {
+                    handle.cancel()
+                    let _: Option<temporal.PayloadValue> = try handle.result()
+                },
+                .CancelAfterCompleted => {
+                    let _ = handle.result()?
+                    handle.cancel()
+                },
+                .WaitFinish => {
+                    let _ = handle.result()?
+                },
+            }
+            .Continue
+        },
+        .AwaitWorkflowState { key, value } => {
+            temporal.workflow.wait_condition { =>
+                state.read { s =>
+                    match s.kvs.lookup(key) {
+                        .Some(found) => found == value,
+                        .None => false,
+                    }
+                }
+            }?
+            .Continue
+        },
+        .SetWorkflowState { kvs } => {
+            state.write { mut s =>
+                for key in kvs.keys() {
+                    if kvs.lookup(key) is .Some(val) {
+                        s.kvs.insert(key.clone(), val.clone())
+                    }
+                }
+            }
+            .Continue
+        },
+        .SetPatchMarker { patch_id, deprecated } => {
+            if deprecated {
+                temporal.workflow.deprecate_patch(patch_id)
+            } else {
+                let _ = temporal.workflow.patched(patch_id)
+            }
+            .Continue
+        },
+        .ReturnResult { .. } => .Return { value: .Null },
+        .ReturnError { message } => fail temporal.Failure.non_retryable(message, "KitchenSinkError"),
+        .ContinueAsNew { action: can } => {
+            let wf_type = if can.workflow_type.is_empty() {
+                temporal.workflow.info().workflow_type
+            } else {
+                can.workflow_type
+            }
+            let next_input = temporal.PayloadValue.Proto {
+                message_type: "temporal.omes.kitchen_sink.WorkflowInput",
+                format: .Json,
+                data: std.bytes.of_str(can.input_json),
+            }
+            let options = temporal.workflow.ContinueAsNewOptions {
+                task_queue: can.task_queue.clone(),
+                run_timeout: can.workflow_run_timeout,
+                task_timeout: can.workflow_task_timeout,
+            }
+            temporal.workflow.continue_as_new_by_name<temporal.PayloadValue, ActionOutcome>(
+                wf_type,
+                next_input,
+                options,
+            )?
+        },
+        .NestedActionSet { action_set } => execute_action_set(state, action_set)?,
+    }
+}
+
+priv fn execute_concurrent_action_set(
+    state: temporal.workflow.State<KitchenSinkState>,
+    actions: Vec<Action>,
+) -> ActionOutcome
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let pending: Vec<ConcurrentOp> = []
+    let terminal: Option<ActionOutcome> = .None
+
+    for action in actions {
+        match action {
+            .Timer { action: timer_action } => {
+                let handle = temporal.workflow.start_timer(
+                    std.time.millis(timer_action.milliseconds.to_i64()),
+                )
+                pending.push(.Timer { handle, choice: timer_action.awaitable_choice })
+            },
+            .ExecActivity { action: act } => {
+                if act.is_local {
+                    let handle = start_local_act(act)?
+                    pending.push(.LocalActivity { handle, choice: act.awaitable_choice })
+                } else {
+                    let handle = start_remote_activity(act)?
+                    pending.push(.Activity { handle, choice: act.awaitable_choice })
+                }
+            },
+            other => {
+                match execute_single_action(state, other)? {
+                    .Return { value } => {
+                        terminal = .Some(.Return { value: move value })
+                    },
+                    .Continue => {},
+                }
+            },
+        }
+    }
+
+    for op in pending {
+        match op {
+            .Timer { handle, choice } => finish_timer(handle, choice)?,
+            .Activity { handle, choice } => finish_activity(handle, choice)?,
+            .LocalActivity { handle, choice } => finish_local_activity(handle, choice)?,
+        }
+    }
+
+    match move terminal {
+        .Some(outcome) => move outcome,
+        .None => .Continue,
+    }
+}
+
+priv fn execute_action_set(
+    state: temporal.workflow.State<KitchenSinkState>,
+    action_set: ActionSet,
+) -> ActionOutcome
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    if action_set.concurrent {
+        return execute_concurrent_action_set(state, action_set.actions)?
+    }
+    for action in action_set.actions {
+        match execute_single_action(state, action)? {
+            .Return { value } => return .Return { value: move value },
+            .Continue => {},
+        }
+    }
+    .Continue
+}
+
+/// Stateful `kitchenSink` workflow service for `temporalio/omes`.
+@derive(temporal.Workflow)
+pub service KitchenSink {
+    @temporal.Init
+    fn init(input: temporal.PayloadValue) -> KitchenSinkState
+
+    fn run(
+        state: temporal.workflow.State<KitchenSinkState>,
+        input: temporal.PayloadValue,
+    ) -> temporal.PayloadValue
+        fails { temporal.Failure, temporal.PayloadError }
+
+    @temporal.Signal
+    fn do_actions_signal(mut state: KitchenSinkState, payload: temporal.PayloadValue)
+
+    @temporal.Query
+    fn report_state(
+        state: KitchenSinkState,
+        _args: temporal.Arguments,
+    ) -> temporal.PayloadValue
+}
+
+/// Live deterministic implementation of [[KitchenSink]].
+pub layer KitchenSinkLive: KitchenSink
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(input: temporal.PayloadValue) -> KitchenSinkState {
+        let decoded = match try decode_workflow_input(input) {
+            .Ok(wf_input) => move wf_input,
+            .Err(_) => WorkflowInput {},
+        }
+        KitchenSinkState {
+            kvs: Map.new(),
+            expected_signal_count: decoded.expected_signal_count,
+            received_signal_count: decoded.received_signal_ids.len().to_i64(),
+            received_signal_ids: decoded.received_signal_ids,
+            pending_signal_actions: [],
+        }
+    }
+
+    fn run(
+        state: temporal.workflow.State<KitchenSinkState>,
+        input: temporal.PayloadValue,
+    ) -> temporal.PayloadValue
+        fails { temporal.Failure, temporal.PayloadError }
+    {
+        let decoded = decode_workflow_input(input)?
+
+        for action_set in decoded.initial_actions {
+            match execute_action_set(state, action_set)? {
+                .Return { value } => return move value,
+                .Continue => {},
+            }
+        }
+
+        while true {
+            let next_set: Option<ActionSet> = state.write { mut s =>
+                if s.pending_signal_actions.is_empty() {
+                    .None
+                } else {
+                    let first = s.pending_signal_actions[0].clone()
+                    let remaining: Vec<ActionSet> = []
+                    let idx: u64 = 1
+                    while idx < s.pending_signal_actions.len() {
+                        remaining.push(s.pending_signal_actions[idx].clone())
+                        idx += 1
+                    }
+                    s.pending_signal_actions = move remaining
+                    .Some(move first)
+                }
+            }
+            if next_set is .Some(action_set) {
+                match execute_action_set(state, action_set)? {
+                    .Return { value } => return move value,
+                    .Continue => {},
+                }
+                continue
+            }
+
+            let done = state.read { s =>
+                s.received_signal_count >= s.expected_signal_count
+                    && s.pending_signal_actions.is_empty()
+                    && temporal.workflow.all_handlers_finished()
+            }
+            if done {
+                break
+            }
+
+            temporal.workflow.wait_condition { =>
+                state.read { s =>
+                    !s.pending_signal_actions.is_empty()
+                        || s.received_signal_count >= s.expected_signal_count
+                }
+            }?
+        }
+
+        .Null
+    }
+
+    fn do_actions_signal(mut state: KitchenSinkState, payload: temporal.PayloadValue) {
+        let decoded = match try decode_signal_actions(payload) {
+            .Ok(sig) => move sig,
+            .Err(_) => return,
+        }
+        if decoded.signal_id > 0 {
+            if contains_signal_id(state.received_signal_ids, decoded.signal_id) {
+                return
+            }
+            state.received_signal_ids.push(decoded.signal_id)
+        }
+        state.received_signal_count += 1
+        state.pending_signal_actions.push(decoded.action_set)
+    }
+
+    fn report_state(
+        state: KitchenSinkState,
+        _args: temporal.Arguments,
+    ) -> temporal.PayloadValue {
+        encode_workflow_state(state.kvs)
+    }
+}
+
+/// Carrier entrypoint wiring [[KitchenSink]] with `temporal.serve_stateful_driver`.
+pub fn serve_kitchen_sink(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { KitchenSinkLive } { KitchenSink.start(move d) } },
+            { move context, wf_st, run_ref, move wh_ref =>
+                provide { KitchenSinkLive, KitchenSink.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), KitchenSinkLive } {
+                        KitchenSink.finish(move context)
+                    }
+                }
+            },
+        )
+    }
+}
+
+/// Build the [[temporal.WorkflowRegistry]] registering `"kitchenSink"` -> [[serve_kitchen_sink]].
+pub fn kitchen_sink_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new().register_runner<temporal.PayloadValue, temporal.PayloadValue, str>(
+        "kitchenSink",
+        serve_kitchen_sink,
+    )
+}

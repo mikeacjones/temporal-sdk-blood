@@ -1,0 +1,446 @@
+/// Live scenario: `nexus/async_cancellation`.
+///
+/// Upstream spec:
+/// - Provision a real Nexus endpoint backed by a workflow-run async operation
+///   (`block_forever`) whose backing workflow blocks until canceled.
+/// - Caller workflow starts the async Nexus operation with `WaitCancellationCompleted`,
+///   asserts non-empty operation token, cancels it, asserts the exact `FailureInfo.NexusOperation`
+///   metadata and immediate leaf `Canceled` cause with no details, and returns `"canceled"`.
+/// - History contains ordered `NexusOperationScheduled` -> `NexusOperationStarted` ->
+///   `NexusOperationCancelRequested` -> `NexusOperationCanceled` (optional cancel-request-completed),
+///   no completed/failed/timed-out Nexus events, and replays cleanly through Blood `Replayer`.
+namespace features_harness
+
+@derive(temporal.Data, Eq, Show)
+pub struct AsyncCancelInput {
+    pub endpoint: str
+    pub backing_workflow_id: str
+}
+
+@derive(temporal.Workflow)
+pub fn nexus_blocking_wf(_name: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.wait_condition { => false }?
+    "unexpected-completion"
+}
+
+@derive(temporal.NexusService)
+pub service AsyncCancelService {
+    fn block_forever(backing_workflow_id: str) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+pub layer AsyncCancelServiceLive: AsyncCancelService needs { temporal.nexus.Context } {
+    fn block_forever(backing_workflow_id: str) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.start_workflow_run(
+            nexus_blocking_wf_workflow,
+            backing_workflow_id.clone(),
+            temporal.StartWorkflowOptions.new(backing_workflow_id, ""),
+        )?
+    }
+}
+
+priv layer AsyncCancelNexusHandler: temporal.worker.NexusHandler
+    needs { temporal.ClientEffects }
+{
+    fn handle_start(
+        client: temporal.Client,
+        default_task_queue: str,
+        context: temporal.nexus.OperationContext,
+        canceled: Shared<std.sync.Atomic<bool>>,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        provide {
+            temporal.worker.LiveNexusContext(client, default_task_queue, context, canceled),
+            temporal.nexus.Dispatch.Empty,
+            AsyncCancelServiceLive,
+            AsyncCancelService.NexusDispatch,
+        } {
+            temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
+        }
+    }
+
+    fn handle_cancel(
+        client: temporal.Client,
+        context: temporal.nexus.OperationContext,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let canceled = Shared.new_atomic(false)
+        defer Shared.release_atomic(move canceled)
+        provide {
+            temporal.worker.LiveNexusContext(client, context.task_queue, context, canceled),
+            temporal.nexus.Dispatch.Empty,
+            AsyncCancelServiceLive,
+            AsyncCancelService.NexusDispatch,
+        } {
+            temporal.worker.dispatch_and_cancel_nexus_operation(client, context, operation_token)?
+        }
+    }
+}
+
+@derive(temporal.Workflow)
+pub fn cancel_async_operation(input: AsyncCancelInput) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let observed_ok = temporal.workflow.with_cancel_scope { cancel_scope =>
+        let nc = temporal.workflow.create_nexus_client(input.endpoint)
+        let handle = nc.start_operation(
+            AsyncCancelServiceNexus.block_forever,
+            input.backing_workflow_id,
+            temporal.workflow.NexusOperationOptions {
+                schedule_to_close_timeout: std.time.seconds(60),
+                cancellation_type: .WaitCancellationCompleted,
+            },
+        )?
+        let token = handle.operation_token() ?? ""
+        if token.is_empty() {
+            fail temporal.Failure.non_retryable(
+                "expected non-empty Nexus operation token",
+                "MissingOperationToken",
+            )
+        }
+
+        cancel_scope.cancel()
+
+        try {
+            let _ = handle.result()?
+            false
+        } catch {
+            temporal.Failure { info, cause, .. } => {
+                let info_ok = match info {
+                    .NexusOperation {
+                        scheduled_event_id,
+                        endpoint,
+                        service,
+                        operation,
+                        operation_token,
+                    } => {
+                        scheduled_event_id > 0
+                            && endpoint == input.endpoint
+                            && service == "AsyncCancelService"
+                            && operation == "block_forever"
+                            && operation_token == token
+                    },
+                    _ => false,
+                }
+                if !info_ok {
+                    fail temporal.Failure.non_retryable(
+                        "expected FailureInfo.NexusOperation with positive scheduled_event_id and matching endpoint/service/operation/token",
+                        "AssertionFailed",
+                    )
+                }
+                let .Some(inner) = cause else {
+                    fail temporal.Failure.non_retryable(
+                        "expected immediate Canceled cause on NexusOperation failure",
+                        "AssertionFailed",
+                    )
+                }
+                let inner_ok = match inner.view().info {
+                    .Canceled { details } => details.is_empty() && inner.view().cause.is_none(),
+                    _ => false,
+                }
+                if !inner_ok {
+                    fail temporal.Failure.non_retryable(
+                        "expected immediate leaf Canceled failure without details",
+                        "AssertionFailed",
+                    )
+                }
+                true
+            },
+        }
+    }?
+    if !observed_ok {
+        fail temporal.Failure.non_retryable(
+            "expected canceled Nexus operation to fail with Canceled",
+            "AssertionFailed",
+        )
+    }
+    "canceled"
+}
+
+priv fn nexus_async_cancel_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register_runner(cancel_async_operation_workflow, cancel_async_operation.serve)
+        .register_runner(nexus_blocking_wf_workflow, nexus_blocking_wf.serve)
+}
+
+priv fn drain_nexus_shutdown_channel(
+    move channel: std.sync.Channel<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+) {
+    std.sync.Channel.close_drain(move channel) { move item =>
+        if move item is .Ok(handle) {
+            temporal.worker.ShutdownHandle.release(move handle)
+        }
+    }
+}
+
+priv fn send_nexus_ready_error(
+    ready_tx: std.sync.Sink<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+    move error: temporal.worker.Error,
+) {
+    match ready_tx.send(.Err(move error)) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            if move item is .Ok(handle) {
+                temporal.worker.ShutdownHandle.release(move handle)
+            }
+        },
+    }
+}
+
+priv fn run_nexus_async_cancellation_live(
+    options: LiveOptions,
+) -> ScenarioExecution
+    needs {
+        temporal.WorkerEffects,
+        temporal.ClientInterceptor,
+        temporal.ActivityDispatch,
+    }
+    fails { temporal.Failure }
+{
+    let sanitized_id = options.workflow_id.replace("_", "-")
+    let endpoint_name = "ep-${sanitized_id}"
+    let backing_wf_id = "backing-${options.workflow_id}"
+
+    provide {
+        temporal.worker.WorkflowHandler.Empty,
+        temporal.worker.ActivityHandler.FromDispatch,
+        AsyncCancelNexusHandler,
+    } {
+        let client = match try { connect_live_client(options)? } {
+            .Ok(c) => move c,
+            .Err(err) => fail temporal.Failure.non_retryable(
+                "failed to connect client for nexus/async_cancellation: ${std.text.show(err)}",
+                "ClientConnectFailed",
+            ),
+        }
+        defer {
+            let _ = try { temporal.Client.close(move client)? }
+        }
+
+        let endpoint = match try {
+            client.create_nexus_endpoint(
+                temporal.NexusEndpointSpec.worker(
+                    endpoint_name,
+                    options.namespace_name,
+                    options.task_queue,
+                ),
+            )?
+        } {
+            .Ok(ep) => move ep,
+            .Err(err) => fail temporal.Failure.non_retryable(
+                "failed to create Nexus endpoint '${endpoint_name}': ${std.text.show(err)}",
+                "NexusEndpointFailed",
+            ),
+        }
+        let endpoint_id = endpoint.id.clone()
+        let endpoint_version = endpoint.version
+        defer {
+            let _ = try { client.delete_nexus_endpoint(endpoint_id, endpoint_version)? }
+        }
+
+        let ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_tx = ready_ch.sink()
+        defer drain_nexus_shutdown_channel(move ready_ch)
+        defer std.sync.Sink.release(move ready_tx)
+
+        let worker_options = options.clone()
+        let worker_res: Result<(), temporal.worker.Error> = .Ok(())
+        let execution = scope {
+            let worker_task = fork {
+                let res: Result<(), temporal.worker.Error> = match try {
+                    connect_live_client(worker_options)?
+                } {
+                    .Ok(worker_client) => {
+                        defer {
+                            let _ = try { temporal.Client.close(move worker_client)? }
+                        }
+                        let worker_config = temporal.WorkerConfig {
+                            namespace_name: worker_options.namespace_name.clone(),
+                            task_queue: worker_options.task_queue.clone(),
+                            enable_nexus: true,
+                        }
+                        match try {
+                            temporal.worker.Worker.new(
+                                worker_client,
+                                worker_config,
+                                nexus_async_cancel_registry(),
+                            )?
+                        } {
+                            .Ok(worker) => {
+                                let shut = worker.shutdown_handle()
+                                match ready_tx.send(.Ok(move shut)) {
+                                    .Ok(()) => try temporal.worker.Worker.run_with_handlers(move worker),
+                                    .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                        if move item is .Ok(s) {
+                                            temporal.worker.ShutdownHandle.release(move s)
+                                        }
+                                        try temporal.worker.Worker.close(move worker)
+                                    },
+                                }
+                            },
+                            .Err(err) => {
+                                send_nexus_ready_error(ready_tx, err.clone())
+                                .Err(move err)
+                            },
+                        }
+                    },
+                    .Err(err) => {
+                        let werr = temporal.worker.Error.Client { error: move err }
+                        send_nexus_ready_error(ready_tx, werr.clone())
+                        .Err(move werr)
+                    },
+                }
+                move res
+            }
+
+            let shut = match try { ready_ch.recv()? } {
+                .Ok(.Ok(s)) => move s,
+                .Ok(.Err(err)) => {
+                    let _ = worker_task.join_ok()
+                    fail temporal.Failure.non_retryable(
+                        "nexus worker failed to start: ${std.text.show(err)}",
+                        "WorkerError",
+                    )
+                },
+                .Err(_) => {
+                    let _ = worker_task.join_ok()
+                    fail temporal.Failure.non_retryable(
+                        "nexus worker exited before reporting readiness",
+                        "WorkerError",
+                    )
+                },
+            }
+            defer {
+                shut.shutdown()
+                temporal.worker.ShutdownHandle.release(move shut)
+                worker_res = worker_task.join_ok()
+            }
+
+            try {
+                let start_options = temporal.StartWorkflowOptions.new(
+                    options.workflow_id,
+                    options.task_queue,
+                ).with_execution_timeout(std.time.seconds(60))
+
+                let handle = client.start_workflow(
+                    cancel_async_operation_workflow,
+                    AsyncCancelInput {
+                        endpoint: endpoint_name.clone(),
+                        backing_workflow_id: backing_wf_id.clone(),
+                    },
+                    start_options,
+                )?
+
+                let result = handle.result<str>(client)?
+                if result != "canceled" {
+                    fail temporal.Failure.non_retryable(
+                        "expected nexus/async_cancellation result 'canceled', got '${result}'",
+                        "AssertionFailed",
+                    )
+                }
+
+                // Verify backing workflow was actually canceled.
+                let backing_handle = client.get_workflow_handle(backing_wf_id)?
+                let backing_desc = backing_handle.describe(client)?
+                let backing_canceled = match backing_desc.info {
+                    .Some(binfo) => binfo.status == .Canceled,
+                    .None => false,
+                }
+                if !backing_canceled {
+                    fail temporal.Failure.non_retryable(
+                        "expected backing workflow status Canceled",
+                        "AssertionFailed",
+                    )
+                }
+
+                ScenarioExecution {
+                    handle: handle.into_untyped(),
+                    expected_workflow_type: "cancel_async_operation",
+                }
+            } catch {
+                temporal.Failure { message, .. } => fail temporal.Failure.non_retryable(
+                    message,
+                    "ScenarioFailed",
+                ),
+                client_err => fail temporal.Failure.non_retryable(
+                    "client error during nexus/async_cancellation: ${std.text.show(client_err)}",
+                    "ClientError",
+                ),
+            }
+        }
+
+        match move worker_res {
+            .Ok(()) => move execution,
+            .Err(err) => fail temporal.Failure.non_retryable(
+                "nexus worker shutdown error: ${std.text.show(err)}",
+                "WorkerError",
+            ),
+        }
+    }
+}
+
+priv fn validate_nexus_async_cancellation_history(history_json: str)
+    fails { temporal.Failure }
+{
+    let scheduled_count: i64 = 0
+    let started_count: i64 = 0
+    let cancel_req_count: i64 = 0
+    let canceled_count: i64 = 0
+    let scheduled_idx: i64 = -1
+    let started_idx: i64 = -1
+    let cancel_req_idx: i64 = -1
+    let canceled_idx: i64 = -1
+
+    visit_history_events(history_json) { idx, event =>
+        let etype = event_type_str(event)?
+        if etype == "EVENT_TYPE_NEXUS_OPERATION_SCHEDULED" || etype == "NexusOperationScheduled" {
+            scheduled_count += 1
+            scheduled_idx = idx
+        } else if etype == "EVENT_TYPE_NEXUS_OPERATION_STARTED" || etype == "NexusOperationStarted" {
+            started_count += 1
+            started_idx = idx
+        } else if etype == "EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED"
+            || etype == "NexusOperationCancelRequested"
+        {
+            cancel_req_count += 1
+            cancel_req_idx = idx
+        } else if etype == "EVENT_TYPE_NEXUS_OPERATION_CANCELED" || etype == "NexusOperationCanceled" {
+            canceled_count += 1
+            canceled_idx = idx
+        } else if etype == "EVENT_TYPE_NEXUS_OPERATION_COMPLETED"
+            || etype == "NexusOperationCompleted"
+            || etype == "EVENT_TYPE_NEXUS_OPERATION_FAILED"
+            || etype == "NexusOperationFailed"
+            || etype == "EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT"
+            || etype == "NexusOperationTimedOut"
+            || etype == "EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_FAILED"
+            || etype == "NexusOperationCancelRequestFailed"
+        {
+            fail temporal.Failure.non_retryable(
+                "unexpected Nexus terminal event '${etype}' in async_cancellation history",
+                "HistoryValidationFailed",
+            )
+        }
+    }?
+
+    if scheduled_count != 1 || started_count != 1 || cancel_req_count != 1 || canceled_count != 1 {
+        fail temporal.Failure.non_retryable(
+            "expected exactly 1 each of Scheduled/Started/CancelRequested/Canceled Nexus events (got ${scheduled_count}/${started_count}/${cancel_req_count}/${canceled_count})",
+            "HistoryValidationFailed",
+        )
+    }
+    if !(scheduled_idx < started_idx && started_idx < cancel_req_idx && cancel_req_idx < canceled_idx) {
+        fail temporal.Failure.non_retryable(
+            "Nexus lifecycle events out of order in history",
+            "HistoryValidationFailed",
+        )
+    }
+}

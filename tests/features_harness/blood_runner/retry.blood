@@ -1,0 +1,211 @@
+/// Live scenario: `activity/retry_on_error`.
+///
+/// Upstream spec:
+/// - Retryable activity always fails with `"activity attempt <attempt> failed"`.
+/// - Workflow configures `RetryPolicy { initial_interval: 10ms, backoff_coefficient: 1.0, maximum_attempts: 5 }`.
+/// - Workflow propagates the activity error; final failure cause is `"activity attempt 5 failed"`.
+/// - History records ActivityTaskScheduled, ActivityTaskStarted (attempt 5),
+///   ActivityTaskFailed, and WorkflowExecutionFailed, and replays cleanly.
+namespace features_harness
+
+@derive(temporal.Activity)
+pub fn always_fail(_input: str) -> str
+    needs { temporal.activity.Activity }
+    fails { temporal.Failure }
+{
+    let attempt = temporal.activity.info().attempt
+    fail temporal.Failure.application("activity attempt ${attempt} failed", "ActivityError")
+}
+
+priv layer RetryActivityHandler: temporal.worker.ActivityHandler {
+    fn execute(
+        move session: temporal.activity.Session,
+        activity_type: str,
+        input: Vec<temporal.PayloadValue>,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        provide {
+            temporal.activity.Activity.Live(move session),
+            temporal.ActivityDispatch.Empty,
+            always_fail.Dispatch,
+        } {
+            temporal.ActivityDispatch.dispatch(activity_type, input)?
+        }
+    }
+}
+
+@derive(temporal.WorkflowFn)
+pub fn retry_on_error_live(input: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.execute_activity(
+        always_fail_activity,
+        input,
+        temporal.workflow.ActivityOptions {
+            schedule_to_close_timeout: std.time.seconds(60),
+            start_to_close_timeout: std.time.seconds(10),
+            retry_policy: .Some(temporal.RetryPolicy {
+                initial_interval: std.time.millis(10),
+                backoff_coefficient: 1.0,
+                maximum_attempts: 5,
+            }),
+        },
+    )?
+}
+
+priv fn run_retry_on_error_live(
+    env: temporal.testing.ServerEnvironment,
+    options: LiveOptions,
+) -> ScenarioExecution
+    needs {
+        temporal.WorkerEffects,
+        temporal.ClientInterceptor,
+    }
+    fails { temporal.Failure }
+{
+    let worker_config = temporal.WorkerConfig {
+        namespace_name: options.namespace_name.clone(),
+        task_queue: options.task_queue.clone(),
+    }
+
+    provide { RetryActivityHandler } {
+        try {
+            env.with_worker_handler(
+                worker_config,
+                { => retry_on_error_registry() },
+                { client =>
+                    try {
+                        let start_options = temporal.StartWorkflowOptions.new(
+                            options.workflow_id,
+                            options.task_queue,
+                        ).with_execution_timeout(std.time.seconds(60))
+
+                        let handle = client.start_workflow(
+                            retry_on_error_live_workflow,
+                            "go",
+                            start_options,
+                        )?
+
+                        let got_expected_failure = try {
+                            let _ = handle.result<str>(client)?
+                            false
+                        } catch {
+                            temporal.Failure { message, cause, .. } => {
+                                let matched = if message == "activity attempt 5 failed" {
+                                    true
+                                } else {
+                                    match cause {
+                                        .Some(inner) => inner.view().root_cause().message == "activity attempt 5 failed",
+                                        .None => false,
+                                    }
+                                }
+                                if !matched {
+                                    fail temporal.Failure.non_retryable(
+                                        "expected root cause 'activity attempt 5 failed', got '${message}'",
+                                        "AssertionFailed",
+                                    )
+                                }
+                                true
+                            },
+                            other => fail temporal.Failure.non_retryable(
+                                "expected workflow Failure, got: ${std.text.show(other)}",
+                                "AssertionFailed",
+                            ),
+                        }
+                        if !got_expected_failure {
+                            fail temporal.Failure.non_retryable(
+                                "expected retry_on_error workflow to fail after 5 attempts, but it succeeded",
+                                "AssertionFailed",
+                            )
+                        }
+
+                        ScenarioExecution {
+                            handle: handle.into_untyped(),
+                            expected_workflow_type: "retry_on_error_live",
+                        }
+                    } catch {
+                        temporal.Failure { message, .. } => fail temporal.Failure.non_retryable(
+                            message,
+                            "ScenarioFailed",
+                        ),
+                        client_err => fail temporal.Failure.non_retryable(
+                            "client error during activity/retry_on_error: ${std.text.show(client_err)}",
+                            "ClientError",
+                        ),
+                    }
+                },
+            )?
+        } catch {
+            temporal.Failure { message, .. } => fail temporal.Failure.non_retryable(
+                message,
+                "ScenarioFailed",
+            ),
+            worker_err => fail temporal.Failure.non_retryable(
+                "worker error during activity/retry_on_error: ${std.text.show(worker_err)}",
+                "WorkerError",
+            ),
+        }
+    }
+}
+
+priv fn retry_on_error_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register_runner(retry_on_error_live_workflow, retry_on_error_live.serve)
+}
+
+priv fn validate_retry_on_error_history(history_json: str)
+    fails { temporal.Failure }
+{
+    let saw_scheduled = false
+    let saw_started_attempt_5 = false
+    let saw_activity_failed_5 = false
+    let saw_workflow_failed = false
+
+    visit_history_events(history_json) { _, event =>
+        let etype = event_type_str(event)?
+        if etype == "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED" || etype == "ActivityTaskScheduled" {
+            saw_scheduled = true
+        } else if etype == "EVENT_TYPE_ACTIVITY_TASK_STARTED" || etype == "ActivityTaskStarted" {
+            if opt_event_attrs(
+                event,
+                "activityTaskStartedEventAttributes",
+                "activity_task_started_event_attributes",
+            )? is .Some(attrs) {
+                let attempt = opt_i64_field(attrs, "attempt")? ?? 0
+                if attempt == 5 {
+                    saw_started_attempt_5 = true
+                }
+            }
+        } else if etype == "EVENT_TYPE_ACTIVITY_TASK_FAILED" || etype == "ActivityTaskFailed" {
+            if opt_event_attrs(
+                event,
+                "activityTaskFailedEventAttributes",
+                "activity_task_failed_event_attributes",
+            )? is .Some(attrs) {
+                if opt_field_cursor(attrs, "failure")? is .Some(fail_cur) {
+                    let msg = opt_str_field(fail_cur, "message")? ?? ""
+                    if msg == "activity attempt 5 failed" {
+                        saw_activity_failed_5 = true
+                    }
+                }
+            }
+        } else if etype == "EVENT_TYPE_WORKFLOW_EXECUTION_FAILED"
+            || etype == "WorkflowExecutionFailed"
+        {
+            saw_workflow_failed = true
+        }
+    }?
+
+    if !saw_scheduled {
+        fail temporal.Failure.non_retryable("history missing ActivityTaskScheduled", "HistoryValidationFailed")
+    }
+    if !saw_started_attempt_5 {
+        fail temporal.Failure.non_retryable("history missing ActivityTaskStarted with attempt 5", "HistoryValidationFailed")
+    }
+    if !saw_activity_failed_5 {
+        fail temporal.Failure.non_retryable("history missing ActivityTaskFailed with 'activity attempt 5 failed'", "HistoryValidationFailed")
+    }
+    if !saw_workflow_failed {
+        fail temporal.Failure.non_retryable("history missing WorkflowExecutionFailed", "HistoryValidationFailed")
+    }
+}

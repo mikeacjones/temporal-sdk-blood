@@ -1,0 +1,238 @@
+/// CLI runner validating recorded Temporal histories from upstream
+/// `temporalio/sdk-history-corpus` through `temporal.history.parse_history_json`
+/// and `temporal.testing.Replayer`.
+///
+/// Usage:
+///   blood run history_corpus.main -- --root <dir> --manifest <file> [--limit <n>] [--verbose]
+///   blood run history_corpus.main -- <history.json> [<history.json> ...]
+namespace history_corpus
+
+priv struct RunnerOptions {
+    pub root_dir: str = ""
+    pub manifest_path: str = ""
+    pub limit: Option<u64> = .None
+    pub verbose: bool = false
+    pub files: Vec<str> = []
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+priv fn parse_args(args: Vec<str>) -> RunnerOptions fails { temporal.Failure } {
+    let options = RunnerOptions {}
+    let idx: u64 = 0
+    while idx < args.len() {
+        let arg = args[idx]
+        if arg == "--root" {
+            idx += 1
+            if idx >= args.len() {
+                fail temporal.Failure.non_retryable("--root requires a directory path", "UsageError")
+            }
+            options.root_dir = args[idx].clone()
+        } else if arg == "--manifest" {
+            idx += 1
+            if idx >= args.len() {
+                fail temporal.Failure.non_retryable("--manifest requires a file path", "UsageError")
+            }
+            options.manifest_path = args[idx].clone()
+        } else if arg == "--limit" {
+            idx += 1
+            if idx >= args.len() {
+                fail temporal.Failure.non_retryable("--limit requires a positive integer", "UsageError")
+            }
+            let parsed = try { std.num.parse_u64(args[idx])? } catch {
+                std.Malformed { .. } | std.Overflow => fail temporal.Failure.non_retryable(
+                    "invalid --limit value '${args[idx]}'",
+                    "UsageError",
+                ),
+            }
+            options.limit = .Some(parsed)
+        } else if arg == "--verbose" {
+            options.verbose = true
+        } else {
+            options.files.push(arg.clone())
+        }
+        idx += 1
+    }
+    move options
+}
+
+priv fn load_fixture_paths(options: RunnerOptions) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let paths: Vec<str> = []
+    if !options.manifest_path.is_empty() {
+        let content = std.sys.Fs.read_text(options.manifest_path)?
+        for raw_line in content.split("\n") {
+            let line = raw_line.trim()
+            if line.is_empty() || line.starts_with("#") {
+                continue
+            }
+            paths.push(line.clone())
+        }
+    }
+    for file in options.files {
+        paths.push(file.clone())
+    }
+    match options.limit {
+        .Some(limit) if limit < paths.len() => {
+            let capped: Vec<str> = Vec.with_capacity(limit)
+            for idx in 0..limit {
+                capped.push(paths[idx].clone())
+            }
+            move capped
+        },
+        _ => move paths,
+    }
+}
+
+priv fn join_path(root_dir: str, rel_path: str) -> str {
+    if root_dir.is_empty() || rel_path.starts_with("/") {
+        rel_path.clone()
+    } else if root_dir.ends_with("/") {
+        "${root_dir}${rel_path}"
+    } else {
+        "${root_dir}/${rel_path}"
+    }
+}
+
+priv fn has_initialize_workflow(translated: temporal.history.TranslatedHistory) -> bool {
+    if translated.turns.is_empty() {
+        return false
+    }
+    for job in translated.turns[0].activation.jobs {
+        if job is .InitializeWorkflow { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_fixture_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError => .Err("I/O error reading '${path}'"),
+        std.Malformed { .. } => .Err("malformed UTF-8 in '${path}'"),
+    }
+}
+
+priv fn run_corpus(options: RunnerOptions)
+    needs {
+        std.sys.Fs,
+        std.sys.Stdio,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { std.sys.IoError, std.Malformed, temporal.Failure }
+{
+    let paths = load_fixture_paths(options)?
+    if paths.is_empty() {
+        fail temporal.Failure.non_retryable("no history fixtures supplied", "UsageError")
+    }
+
+    let registry = build_corpus_replay_registry()
+    let replayer = temporal.testing.Replayer.new(registry)
+
+    let pass_count: u64 = 0
+    let replayed_count: u64 = 0
+    let parsed_only_count: u64 = 0
+    let fail_count: u64 = 0
+    let skip_count: u64 = 0
+
+    for rel_path in paths {
+        let full_path = join_path(options.root_dir, rel_path)
+        let json = match read_fixture_text(full_path) {
+            .Ok(text) => move text,
+            .Err(msg) => {
+                fail_count += 1
+                std.sys.Stdio.eprintln("  FAIL  ${rel_path}: ${msg}")
+                continue
+            },
+        }
+
+        let translated = match try { temporal.history.parse_history_json(json)? } {
+            .Ok(parsed) => move parsed,
+            .Err(err) => {
+                fail_count += 1
+                std.sys.Stdio.eprintln("  FAIL  ${rel_path}: parse_history_json failed: ${err.message}")
+                continue
+            },
+        }
+
+        if translated.turns.is_empty() {
+            skip_count += 1
+            if options.verbose {
+                write_stdout("  SKIP  ${rel_path} (no completed workflow task turns)\n")?
+            }
+            continue
+        }
+
+        if !has_initialize_workflow(translated) {
+            fail_count += 1
+            std.sys.Stdio.eprintln("  FAIL  ${rel_path}: first activation turn missing InitializeWorkflow")
+            continue
+        }
+
+        let wf_type = translated.workflow_type.clone()
+        let turn_count = translated.turns.len()
+        if registry.has_workflow(wf_type) {
+            match try { replayer.replay_activations(translated.turns)? } {
+                .Ok(report) => {
+                    pass_count += 1
+                    replayed_count += 1
+                    if options.verbose {
+                        write_stdout(
+                            "  PASS  [replay] ${rel_path} (workflow=${report.workflow_type}, turns=${report.turns_replayed}, commands=${report.commands_matched})\n",
+                        )?
+                    }
+                },
+                .Err(err) => {
+                    fail_count += 1
+                    std.sys.Stdio.eprintln(
+                        "  FAIL  [replay] ${rel_path} (workflow=${wf_type}): ${std.text.show(err)}",
+                    )
+                },
+            }
+        } else {
+            pass_count += 1
+            parsed_only_count += 1
+            if options.verbose {
+                write_stdout(
+                    "  PASS  [parse]  ${rel_path} (workflow=${wf_type}, turns=${turn_count})\n",
+                )?
+            }
+        }
+    }
+
+    let total_count = pass_count + fail_count + skip_count
+    write_stdout(
+        "PASS: ${pass_count} (replayed: ${replayed_count}, parsed: ${parsed_only_count}) | FAIL: ${fail_count} | SKIP: ${skip_count} | TOTAL: ${total_count}\n",
+    )?
+
+    if fail_count > 0 {
+        fail temporal.Failure.non_retryable(
+            "${fail_count} history corpus fixture(s) failed validation",
+            "HistoryCorpusFailed",
+        )
+    }
+}
+
+pub fn main()
+    fails { std.sys.IoError, std.Malformed, temporal.Failure }
+{
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        provide { std.Log.Null } {
+            provide { temporal.testing.TestServices } {
+                let options = parse_args(std.os.args())?
+                run_corpus(options)?
+            }
+        }
+    }
+}

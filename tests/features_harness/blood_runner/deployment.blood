@@ -1,0 +1,375 @@
+/// Live scenario: `deployment_versioning/routing_pinned`.
+///
+/// Upstream spec:
+/// - Start two Worker Deployment versions (`1.0` Pinned, `2.0` AutoUpgrade) for the
+///   same workflow type `WaitForSignal`.
+/// - Set `1.0` as current deployment version, start a workflow execution, wait for it
+///   to run on `1.0`, promote `2.0` as current deployment version, then signal the
+///   existing execution with `"prefix"`.
+/// - Execution stays pinned to `1.0`, returns `"prefix_v1"`, and replays against `v1`.
+namespace features_harness
+
+pub struct PinnedWaitState {
+    pub value: Option<str> = .None
+}
+
+@derive(temporal.Workflow)
+@temporal.Workflow(versioning_behavior: .Pinned)
+pub service WaitForSignal {
+    @temporal.Init
+    fn init() -> PinnedWaitState
+
+    fn run(state: temporal.workflow.State<PinnedWaitState>) -> str
+        fails { temporal.Failure }
+
+    @temporal.Signal(name: "start-signal")
+    fn start_signal(mut state: PinnedWaitState, value: str)
+}
+
+pub layer WaitForSignalLive(suffix: str): WaitForSignal
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init() -> PinnedWaitState {
+        PinnedWaitState { value: .None }
+    }
+
+    fn run(state: temporal.workflow.State<PinnedWaitState>) -> str
+        fails { temporal.Failure }
+    {
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.value.is_some() }
+        }?
+        let v = state.read { s => s.value.clone() ?? "" }
+        "${v}_${suffix}"
+    }
+
+    fn start_signal(mut state: PinnedWaitState, value: str) {
+        state.value = .Some(value.clone())
+    }
+}
+
+priv fn serve_wait_for_signal(move session: temporal.workflow.CarrierSession, suffix: str) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { WaitForSignalLive(suffix.clone()) } { WaitForSignal.start(move d) } },
+            { move context, wf_st, run_ref, move wh_ref =>
+                provide { WaitForSignalLive(suffix.clone()), WaitForSignal.Handlers(wf_st, run_ref) } {
+                    provide {
+                        temporal.workflow.Workflow.WithHandlers(move wh_ref),
+                        WaitForSignalLive(suffix.clone()),
+                    } {
+                        WaitForSignal.finish(move context)
+                    }
+                }
+            },
+        )
+    }
+}
+
+priv fn serve_wait_for_signal_v1(move session: temporal.workflow.CarrierSession) {
+    serve_wait_for_signal(move session, "v1")
+}
+
+priv fn serve_wait_for_signal_v2(move session: temporal.workflow.CarrierSession) {
+    serve_wait_for_signal(move session, "v2")
+}
+
+priv fn pinned_registry_v1() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register(WaitForSignal.registration(serve_wait_for_signal_v1))
+}
+
+priv fn pinned_registry_v2() -> temporal.WorkflowRegistry {
+    let v2_ref = temporal.WorkflowRef<(), str> {
+        name: "WaitForSignal",
+        versioning_behavior: .AutoUpgrade,
+    }
+    temporal.WorkflowRegistry.new()
+        .register(temporal.WorkflowRegistration.new(v2_ref, serve_wait_for_signal_v2))
+}
+
+priv fn deployment_has_build(info: temporal.proto.WorkerDeploymentInfo, build_id: str) -> bool {
+    for summary in info.version_summaries {
+        if summary.deployment_version is .Some(v) && v.build_id == build_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wait_for_deployment_builds(
+    client: temporal.Client,
+    deployment_name: str,
+    build_a: str,
+    build_b: str,
+) -> temporal.WorkerDeploymentDescription
+    needs { std.tasks.Tasks, temporal.Core }
+    fails { temporal.ClientError }
+{
+    let attempt: u32 = 0
+    while attempt < 200u32 {
+        if try { client.describe_worker_deployment(deployment_name)? } is .Ok(desc) {
+            if desc.info is .Some(info) {
+                if deployment_has_build(info, build_a) && deployment_has_build(info, build_b) {
+                    return move desc
+                }
+            }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(50))
+        attempt += 1
+    }
+    fail temporal.ClientError.InvalidConfig {
+        detail: "timed out waiting for Worker Deployment '${deployment_name}' versions '${build_a}' and '${build_b}'",
+    }
+}
+
+priv fn wait_for_deployment_current(
+    client: temporal.Client,
+    deployment_name: str,
+    expected: temporal.WorkerDeploymentVersion,
+) -> temporal.WorkerDeploymentDescription
+    needs { std.tasks.Tasks, temporal.Core }
+    fails { temporal.ClientError }
+{
+    let attempt: u32 = 0
+    while attempt < 200u32 {
+        let desc = client.describe_worker_deployment(deployment_name)?
+        if desc.info is .Some(info) {
+            if info.routing_config_update_state != .InProgress {
+                if info.routing_config is .Some(routing) {
+                    if routing.current_deployment_version == .Some(expected.clone()) {
+                        return move desc
+                    }
+                }
+            }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(50))
+        attempt += 1
+    }
+    fail temporal.ClientError.InvalidConfig {
+        detail: "timed out waiting for deployment '${deployment_name}' current version '${expected.build_id}'",
+    }
+}
+
+priv fn wait_for_workflow_first_wft(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+) needs { std.tasks.Tasks, temporal.Core }
+    fails { temporal.ClientError }
+{
+    let attempt: u32 = 0
+    while attempt < 200u32 {
+        let events = handle.fetch_history(client)?
+        for event in events {
+            // EventType 7 == EVENT_TYPE_WORKFLOW_TASK_COMPLETED
+            if event.event_type == 7i32 {
+                return
+            }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(50))
+        attempt += 1
+    }
+    fail temporal.ClientError.InvalidConfig {
+        detail: "timed out waiting for workflow ${handle.workflow_id()} to complete initial WFT",
+    }
+}
+
+priv fn run_deployment_routing_pinned_live(
+    env: temporal.testing.ServerEnvironment,
+    options: LiveOptions,
+) -> ScenarioExecution
+    needs {
+        temporal.WorkerEffects,
+        temporal.ClientInterceptor,
+        temporal.ActivityDispatch,
+    }
+    fails { temporal.Failure }
+{
+    let deployment_name = "dep-${options.workflow_id}"
+    let v1 = temporal.WorkerDeploymentVersion {
+        deployment_name: deployment_name.clone(),
+        build_id: "1.0",
+    }
+    let v2 = temporal.WorkerDeploymentVersion {
+        deployment_name: deployment_name.clone(),
+        build_id: "2.0",
+    }
+
+    let config_v1 = temporal.WorkerConfig {
+        namespace_name: options.namespace_name.clone(),
+        task_queue: options.task_queue.clone(),
+        deployment_options: .Some(temporal.DeploymentOptions {
+            version: v1.clone(),
+            use_worker_versioning: true,
+            default_versioning_behavior: .Pinned,
+        }),
+    }
+    let config_v2 = temporal.WorkerConfig {
+        namespace_name: options.namespace_name.clone(),
+        task_queue: options.task_queue.clone(),
+        deployment_options: .Some(temporal.DeploymentOptions {
+            version: v2.clone(),
+            use_worker_versioning: true,
+            default_versioning_behavior: .AutoUpgrade,
+        }),
+    }
+
+    try {
+        env.with_worker(
+            config_v1,
+            { => pinned_registry_v1() },
+            { _ =>
+                env.with_worker(
+                    config_v2,
+                    { => pinned_registry_v2() },
+                    { client =>
+                        try {
+                            let initial_desc = wait_for_deployment_builds(
+                                client,
+                                deployment_name,
+                                "1.0",
+                                "2.0",
+                            )?
+                            let _ = client.set_worker_deployment_current_version(
+                                v1.clone(),
+                                temporal.SetDeploymentVersionOptions {
+                                    conflict_token: move initial_desc.conflict_token,
+                                },
+                            )?
+                            let desc_v1 = wait_for_deployment_current(
+                                client,
+                                deployment_name,
+                                v1.clone(),
+                            )?
+
+                            let start_options = temporal.StartWorkflowOptions.new(
+                                options.workflow_id,
+                                options.task_queue,
+                            ).with_execution_timeout(std.time.seconds(60))
+
+                            let handle = client.start_workflow(
+                                WaitForSignalWorkflow.run,
+                                (),
+                                start_options,
+                            )?
+
+                            wait_for_workflow_first_wft(client, handle.clone().into_untyped())?
+
+                            let _ = client.set_worker_deployment_current_version(
+                                v2.clone(),
+                                temporal.SetDeploymentVersionOptions {
+                                    conflict_token: move desc_v1.conflict_token,
+                                },
+                            )?
+                            let _ = wait_for_deployment_current(
+                                client,
+                                deployment_name,
+                                v2.clone(),
+                            )?
+
+                            handle.signal(client, WaitForSignalWorkflow.start_signal, "prefix")?
+                            let result = handle.result<str>(client)?
+                            if result != "prefix_v1" {
+                                fail temporal.Failure.non_retryable(
+                                    "expected pinned result 'prefix_v1', got '${result}'",
+                                    "AssertionFailed",
+                                )
+                            }
+
+                            ScenarioExecution {
+                                handle: handle.into_untyped(),
+                                expected_workflow_type: "WaitForSignal",
+                            }
+                        } catch {
+                            temporal.Failure { message, .. } => fail temporal.Failure.non_retryable(
+                                message,
+                                "ScenarioFailed",
+                            ),
+                            client_err => fail temporal.Failure.non_retryable(
+                                "client error during deployment_versioning/routing_pinned: ${std.text.show(client_err)}",
+                                "ClientError",
+                            ),
+                        }
+                    },
+                )?
+            },
+        )?
+    } catch {
+        temporal.Failure { message, .. } => fail temporal.Failure.non_retryable(
+            message,
+            "ScenarioFailed",
+        ),
+        worker_err => fail temporal.Failure.non_retryable(
+            "worker error during deployment_versioning/routing_pinned: ${std.text.show(worker_err)}",
+            "WorkerError",
+        ),
+    }
+}
+
+priv fn validate_deployment_routing_pinned_history(history_json: str)
+    fails { temporal.Failure }
+{
+    let saw_signaled = false
+    let saw_completed = false
+    let wft_completed_count: i64 = 0
+
+    visit_history_events(history_json) { _, event =>
+        let etype = event_type_str(event)?
+        if etype == "EVENT_TYPE_WORKFLOW_TASK_COMPLETED" || etype == "WorkflowTaskCompleted" {
+            wft_completed_count += 1
+            let attrs = opt_event_attrs(
+                event,
+                "workflowTaskCompletedEventAttributes",
+                "workflow_task_completed_event_attributes",
+            )?
+            let .Some(wft_attrs) = attrs else {
+                fail temporal.Failure.non_retryable(
+                    "WorkflowTaskCompleted missing attributes",
+                    "HistoryValidationFailed",
+                )
+            }
+            let build_id = if opt_field_cursor(wft_attrs, "deploymentVersion")? is .Some(dv) {
+                opt_str_field(dv, "buildId")? ?? ""
+            } else if opt_field_cursor(wft_attrs, "deployment_version")? is .Some(dv) {
+                opt_str_field(dv, "build_id")? ?? ""
+            } else if opt_field_cursor(wft_attrs, "workerVersion")? is .Some(wv) {
+                opt_str_field(wv, "buildId")? ?? ""
+            } else {
+                ""
+            }
+            if build_id != "1.0" {
+                fail temporal.Failure.non_retryable(
+                    "expected WorkflowTaskCompleted buildId '1.0' (pinned), got '${build_id}'",
+                    "HistoryValidationFailed",
+                )
+            }
+        } else if etype == "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED"
+            || etype == "WorkflowExecutionSignaled"
+        {
+            saw_signaled = true
+        } else if etype == "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED"
+            || etype == "WorkflowExecutionCompleted"
+        {
+            saw_completed = true
+        }
+    }?
+
+    if wft_completed_count < 2 {
+        fail temporal.Failure.non_retryable(
+            "expected at least 2 WorkflowTaskCompleted events pinned to build 1.0, got ${wft_completed_count}",
+            "HistoryValidationFailed",
+        )
+    }
+    if !saw_signaled {
+        fail temporal.Failure.non_retryable("history missing WorkflowExecutionSignaled", "HistoryValidationFailed")
+    }
+    if !saw_completed {
+        fail temporal.Failure.non_retryable("history missing WorkflowExecutionCompleted", "HistoryValidationFailed")
+    }
+}

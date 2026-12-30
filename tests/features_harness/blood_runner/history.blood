@@ -1,0 +1,382 @@
+/// Live history export via Temporal CLI, JSON inspection helpers, and mandatory replay.
+namespace features_harness
+
+priv fn export_history(
+    options: LiveOptions,
+    handle: temporal.WorkflowHandle,
+) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, temporal.Failure }
+{
+    let temporal_bin = std.sys.Env.var("TEMPORAL_CLI_PATH") ?? "temporal"
+    let address = strip_url_scheme(options.server)
+
+    let wf_id = handle.workflow_id()
+    let run_id = handle.run_id()
+
+    let cmd = std.sys.command(temporal_bin)
+    std.sys.arg(mut cmd, "workflow")
+    std.sys.arg(mut cmd, "show")
+    std.sys.arg(mut cmd, "--address")
+    std.sys.arg(mut cmd, address)
+    std.sys.arg(mut cmd, "--namespace")
+    std.sys.arg(mut cmd, options.namespace_name)
+    std.sys.arg(mut cmd, "--workflow-id")
+    std.sys.arg(mut cmd, wf_id)
+    if !run_id.is_empty() {
+        std.sys.arg(mut cmd, "--run-id")
+        std.sys.arg(mut cmd, run_id)
+    }
+    std.sys.arg(mut cmd, "--output")
+    std.sys.arg(mut cmd, "json")
+    std.sys.timeout(mut cmd, 20_000 * 1_000_000)
+
+    let output = match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(out) => move out,
+        .Err(err) => fail temporal.Failure.non_retryable(
+            "failed to invoke temporal CLI for history export: ${std.text.show(err.kind)}",
+            "HistoryExportFailed",
+        ),
+    }
+
+    if output.timed_out {
+        fail temporal.Failure.non_retryable(
+            "temporal workflow show timed out after 20s for workflow ${wf_id}",
+            "HistoryExportTimeout",
+        )
+    }
+
+    let exit_ok = match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !exit_ok {
+        fail temporal.Failure.non_retryable(
+            "temporal workflow show failed for ${wf_id}: ${output.stderr}",
+            "HistoryExportFailed",
+        )
+    }
+
+    let history_json = output.stdout.clone()
+    if history_json.trim().is_empty() {
+        fail temporal.Failure.non_retryable(
+            "exported history JSON is empty for workflow ${wf_id}",
+            "HistoryExportEmpty",
+        )
+    }
+
+    if !options.history_path.is_empty() {
+        let bytes = std.bytes.of_str(history_json)
+        std.sys.Fs.write_atomic(options.history_path, bytes.view_of())?
+    }
+
+    move history_json
+}
+
+priv fn run_mandatory_replay(
+    scenario_id: str,
+    history_json: str,
+    execution: ScenarioExecution,
+) -> temporal.testing.ReplayReport
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure }
+{
+    let reg = replay_registry(scenario_id)?
+    let report = if scenario_id == "tracing/encoded_headers" {
+        provide {
+            XorWrappingCodec,
+            DecodedHeaderWorkflowInboundLayer,
+        } {
+            try {
+                replay_history(reg, history_json)?
+            } catch {
+                err => fail temporal.Failure.non_retryable(
+                    "mandatory history replay failed for ${scenario_id}: ${std.text.show(err)}",
+                    "ReplayFailed",
+                ),
+            }
+        }
+    } else {
+        try {
+            replay_history(reg, history_json)?
+        } catch {
+            err => fail temporal.Failure.non_retryable(
+                "mandatory history replay failed for ${scenario_id}: ${std.text.show(err)}",
+                "ReplayFailed",
+            ),
+        }
+    }
+    verify_replay_report(report, execution)?
+    move report
+}
+
+priv fn replay_history(
+    registry: temporal.WorkflowRegistry,
+    history_json: str,
+) -> temporal.testing.ReplayReport
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.testing.ReplayError }
+{
+    let replayer = temporal.testing.Replayer.new(registry)
+    replayer.replay_history_json(history_json)?
+}
+
+priv fn verify_replay_report(
+    report: temporal.testing.ReplayReport,
+    execution: ScenarioExecution,
+) fails { temporal.Failure } {
+    if report.turns_replayed == 0 {
+        fail temporal.Failure.non_retryable(
+            "replay completed with 0 turns_replayed",
+            "ReplayValidationFailed",
+        )
+    }
+    if report.commands_matched == 0 {
+        fail temporal.Failure.non_retryable(
+            "replay completed with 0 commands_matched",
+            "ReplayValidationFailed",
+        )
+    }
+    if !execution.expected_workflow_type.is_empty()
+        && report.workflow_type != execution.expected_workflow_type
+    {
+        fail temporal.Failure.non_retryable(
+            "replay workflow_type '${report.workflow_type}' != expected '${execution.expected_workflow_type}'",
+            "ReplayValidationFailed",
+        )
+    }
+}
+
+priv fn visit_history_events(
+    history_json: str,
+    on_event: (i64, std.json.Cursor) -> () fails E,
+) fails { temporal.Failure, E } {
+    let stream = std.json.Cursor.new(history_json)
+    let first_doc = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+            "exported history is not valid JSON",
+            "HistoryParseFailed",
+        ),
+    }
+    let .Some(root) = first_doc else {
+        fail temporal.Failure.non_retryable(
+            "exported history JSON document is empty",
+            "HistoryParseFailed",
+        )
+    }
+
+    let events_cursor = try {
+        root.opt_field("events")?
+    } catch {
+        std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+            "failed to read 'events' from exported history JSON",
+            "HistoryParseFailed",
+        ),
+    }
+
+    let .Some(arr) = events_cursor else {
+        fail temporal.Failure.non_retryable(
+            "exported history JSON missing 'events' array",
+            "HistoryParseFailed",
+        )
+    }
+
+    let iter = arr
+    let idx: i64 = 0
+    loop {
+        let next = try {
+            iter.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+                "exported history 'events' is not a valid JSON array",
+                "HistoryParseFailed",
+            ),
+        }
+        let .Some(elem) = next else {
+            break
+        }
+        on_event(idx, elem)?
+        idx += 1
+    }
+    if idx == 0 {
+        fail temporal.Failure.non_retryable(
+            "exported history 'events' array is empty",
+            "HistoryParseFailed",
+        )
+    }
+}
+
+priv fn event_type_str(event: std.json.Cursor) -> str
+    fails { temporal.Failure }
+{
+    if opt_str_field(event, "eventType")? is .Some(t) {
+        return move t
+    }
+    if opt_str_field(event, "event_type")? is .Some(t) {
+        return move t
+    }
+    fail temporal.Failure.non_retryable(
+        "history event missing eventType/event_type",
+        "HistoryParseFailed",
+    )
+}
+
+priv fn opt_event_attrs(
+    event: std.json.Cursor,
+    camel_key: str,
+    snake_key: str,
+) -> Option<std.json.Cursor>
+    fails { temporal.Failure }
+{
+    let first = try {
+        event.opt_field(camel_key)?
+    } catch {
+        std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+            "malformed JSON reading ${camel_key}",
+            "HistoryParseFailed",
+        ),
+    }
+    if first is .Some(found) {
+        return .Some(found)
+    }
+    try {
+        event.opt_field(snake_key)?
+    } catch {
+        std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+            "malformed JSON reading ${snake_key}",
+            "HistoryParseFailed",
+        ),
+    }
+}
+
+priv fn opt_str_field(cursor: std.json.Cursor, key: str) -> Option<str>
+    fails { temporal.Failure }
+{
+    let found = try {
+        cursor.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+            "malformed JSON reading field '${key}'",
+            "HistoryParseFailed",
+        ),
+    }
+    let .Some(val) = found else {
+        return .None
+    }
+    let kind = try {
+        val.kind()?
+    } catch {
+        std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+            "malformed JSON kind for field '${key}'",
+            "HistoryParseFailed",
+        ),
+    }
+    if kind == .Null {
+        return .None
+    }
+    let text = try {
+        val.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+            "expected string for field '${key}'",
+            "HistoryParseFailed",
+        ),
+    }
+    .Some(move text)
+}
+
+priv fn opt_field_cursor(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor>
+    fails { temporal.Failure }
+{
+    let found = try {
+        cursor.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+            "malformed JSON reading field '${key}'",
+            "HistoryParseFailed",
+        ),
+    }
+    let .Some(val) = found else {
+        return .None
+    }
+    let kind = try {
+        val.kind()?
+    } catch {
+        std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+            "malformed JSON kind for field '${key}'",
+            "HistoryParseFailed",
+        ),
+    }
+    if kind == .Null {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn opt_i64_field(cursor: std.json.Cursor, key: str) -> Option<i64>
+    fails { temporal.Failure }
+{
+    let .Some(val) = opt_field_cursor(cursor, key)? else {
+        return .None
+    }
+    let kind = try {
+        val.kind()?
+    } catch {
+        std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+            "malformed JSON kind for integer field '${key}'",
+            "HistoryParseFailed",
+        ),
+    }
+    if kind == .Number {
+        let n = try {
+            val.as_i64()?
+        } catch {
+            std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+                "expected integer for field '${key}'",
+                "HistoryParseFailed",
+            ),
+        }
+        return .Some(n)
+    }
+    if kind == .Str {
+        let s = try {
+            val.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail temporal.Failure.non_retryable(
+                "expected string integer for field '${key}'",
+                "HistoryParseFailed",
+            ),
+        }
+        let n = try {
+            std.text.parse_i64(s)?
+        } catch {
+            _ => fail temporal.Failure.non_retryable(
+                "invalid integer string '${s}' for field '${key}'",
+                "HistoryParseFailed",
+            ),
+        }
+        return .Some(n)
+    }
+    fail temporal.Failure.non_retryable(
+        "expected number or string integer for field '${key}'",
+        "HistoryParseFailed",
+    )
+}

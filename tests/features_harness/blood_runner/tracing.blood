@@ -1,0 +1,437 @@
+/// Live scenario: `tracing/encoded_headers`.
+///
+/// Upstream spec:
+/// - Codec wraps serialized protobuf Payload with XOR `0x5a` and sets
+///   `metadata.encoding = "binary/encrypted"`, rejecting double-encoding and
+///   unencoded inputs.
+/// - Client injects W3C `traceparent` in `_tracer-data` and encodes it with the codec.
+/// - Worker decodes `_tracer-data` before trace extraction, preserves caller's W3C
+///   `traceId`, and returns `{"message": "hello", "traceId": "<trace_id>"}`.
+/// - Exercises Blood->Blood (primary, exported & replayed) plus Blood->Go and
+///   Go->Blood cross-language pairs when `--peer-bin` is supplied.
+namespace features_harness
+
+@derive(temporal.Data, Eq, Show)
+pub struct EncodedHeadersResult {
+    pub message: str
+    pub traceId: str
+}
+
+priv fn extract_trace_id_from_headers(headers: Map<str, temporal.Payload>) -> str {
+    match temporal.tracing.extract_trace_header(headers) {
+        .Some(context) => {
+            // W3C traceparent format: "00-<32-hex-trace-id>-<16-hex-span-id>-<2-hex-flags>"
+            if context.traceparent.len() >= 35 && context.traceparent.starts_with("00-") {
+                context.traceparent[3..35].clone()
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+}
+
+@derive(temporal.WorkflowFn)
+pub fn encoded_headers_wf(message: str) -> EncodedHeadersResult
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let trace_id = extract_trace_id_from_headers(temporal.workflow.info().headers)
+    if trace_id.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "no active W3C trace context found in workflow headers",
+            "MissingTraceContext",
+        )
+    }
+    EncodedHeadersResult {
+        message: message.clone(),
+        traceId: move trace_id,
+    }
+}
+
+priv fn encoded_headers_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register_runner(
+            temporal.WorkflowRef<str, EncodedHeadersResult> { name: "workflow" },
+            encoded_headers_wf.serve,
+        )
+}
+
+priv fn wait_for_file_exists(path: str, timeout_ms: u64) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    let waited: u64 = 0
+    while waited < timeout_ms {
+        if try { std.sys.Fs.lstat(path)? } is .Ok(_) {
+            return true
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(25))? }
+        waited += 25
+    }
+    false
+}
+
+priv fn run_blood_to_go_pair(
+    client: temporal.Client,
+    options: LiveOptions,
+    tracer: temporal.tracing.MemoryTracer,
+) needs {
+    temporal.ClientEffects,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.tasks.Tasks,
+} fails { temporal.Failure } {
+    let go_tq = "${options.task_queue}-go-worker"
+    let ready_path = "/tmp/blood-tracing-peer-ready-${options.workflow_id}"
+    let stop_path = "/tmp/blood-tracing-peer-stop-${options.workflow_id}"
+    let _ = try { std.sys.Fs.remove(ready_path)? }
+    let _ = try { std.sys.Fs.remove(stop_path)? }
+
+    let cmd = std.sys.command(options.peer_bin)
+    std.sys.arg(mut cmd, "--role")
+    std.sys.arg(mut cmd, "worker")
+    std.sys.arg(mut cmd, "--server")
+    std.sys.arg(mut cmd, strip_url_scheme(options.server))
+    std.sys.arg(mut cmd, "--namespace")
+    std.sys.arg(mut cmd, options.namespace_name)
+    std.sys.arg(mut cmd, "--task-queue")
+    std.sys.arg(mut cmd, go_tq)
+    std.sys.arg(mut cmd, "--ready-file")
+    std.sys.arg(mut cmd, ready_path)
+    std.sys.arg(mut cmd, "--stop-file")
+    std.sys.arg(mut cmd, stop_path)
+
+    let worker_done = Shared.new_mutex(SyncFlag {})
+    let worker_done_bg = worker_done.share()
+    defer Shared.release_mutex(move worker_done)
+    defer Shared.release_mutex(move worker_done_bg)
+
+    let wf_ref = temporal.WorkflowRef<str, EncodedHeadersResult> { name: "workflow" }
+
+    scope {
+        let peer_task = fork {
+            let _ = try { std.sys.Process.run_status(cmd)? }
+            flag_set(worker_done_bg)
+        }
+        defer {
+            let _ = try { std.sys.Fs.write_atomic(stop_path, std.bytes.of_str("stop").view_of())? }
+            let _ = peer_task.join_ok()
+            let _ = try { std.sys.Fs.remove(ready_path)? }
+            let _ = try { std.sys.Fs.remove(stop_path)? }
+        }
+
+        if !wait_for_file_exists(ready_path, 15_000) {
+            fail temporal.Failure.non_retryable(
+                "Go tracing_peer worker failed to become ready within 15s",
+                "PeerStartupTimeout",
+            )
+        }
+
+        let start_options = temporal.StartWorkflowOptions.new(
+            "${options.workflow_id}-blood-to-go",
+            go_tq,
+        ).with_execution_timeout(std.time.seconds(30))
+
+        let (b2g_handle, result) = try {
+            let handle = client.start_workflow(wf_ref, "hello", start_options)?
+            let res = handle.result<EncodedHeadersResult>(client)?
+            (move handle, move res)
+        } catch {
+            temporal.Failure { message, .. } => fail temporal.Failure.non_retryable(
+                "Blood->Go tracing workflow failed: ${message}",
+                "CrossLangFailed",
+            ),
+            client_err => fail temporal.Failure.non_retryable(
+                "Blood->Go tracing client error: ${std.text.show(client_err)}",
+                "CrossLangFailed",
+            ),
+        }
+
+        if result.message != "hello" || result.traceId.len() != 32 {
+            fail temporal.Failure.non_retryable(
+                "Blood->Go tracing mismatch: message='${result.message}', traceId='${result.traceId}'",
+                "CrossLangFailed",
+            )
+        }
+
+        // Verify a Blood .Client span recorded this exact traceId.
+        let spans = tracer.spans()
+        let matched_client_span = false
+        for s in spans {
+            if s.kind == .Client && s.name == "StartWorkflow:workflow" && s.trace_id == result.traceId {
+                matched_client_span = true
+                break
+            }
+        }
+        if !matched_client_span {
+            fail temporal.Failure.non_retryable(
+                "Blood->Go traceId '${result.traceId}' did not match any Blood StartWorkflow client span",
+                "CrossLangFailed",
+            )
+        }
+
+        // Independently export and validate Blood->Go history (encoded _tracer-data + 0 WFT failures).
+        let b2g_options = LiveOptions {
+            history_path: "",
+            ..options.clone()
+        }
+        let b2g_history = try {
+            export_history(b2g_options, b2g_handle.into_untyped())?
+        } catch {
+            std.sys.IoError { kind, .. } => fail temporal.Failure.non_retryable(
+                "I/O error exporting Blood->Go history: ${std.text.show(kind)}",
+                "CrossLangFailed",
+            ),
+            _ => ?,
+        }
+        validate_tracing_encoded_headers_history(b2g_history)?
+    }
+}
+
+priv fn parse_go_peer_trace_id(stdout_text: str) -> str {
+    let prefix = "trace_id="
+    let i: u64 = 0
+    while i + prefix.len() + 32 <= stdout_text.len() {
+        if stdout_text[i..i + prefix.len()] == prefix {
+            return stdout_text[i + prefix.len()..i + prefix.len() + 32].clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn run_go_to_blood_pair(
+    options: LiveOptions,
+    tracer: temporal.tracing.MemoryTracer,
+) needs { std.sys.Process } fails { temporal.Failure } {
+    let cmd = std.sys.command(options.peer_bin)
+    std.sys.arg(mut cmd, "--role")
+    std.sys.arg(mut cmd, "client")
+    std.sys.arg(mut cmd, "--server")
+    std.sys.arg(mut cmd, strip_url_scheme(options.server))
+    std.sys.arg(mut cmd, "--namespace")
+    std.sys.arg(mut cmd, options.namespace_name)
+    std.sys.arg(mut cmd, "--task-queue")
+    std.sys.arg(mut cmd, options.task_queue)
+    std.sys.arg(mut cmd, "--workflow-id")
+    std.sys.arg(mut cmd, "${options.workflow_id}-go-to-blood")
+    std.sys.timeout(mut cmd, 30_000 * 1_000_000)
+
+    let output = match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(out) => move out,
+        .Err(err) => fail temporal.Failure.non_retryable(
+            "failed to invoke Go tracing_peer client: ${std.text.show(err.kind)}",
+            "CrossLangFailed",
+        ),
+    }
+    let exit_ok = match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !exit_ok {
+        fail temporal.Failure.non_retryable(
+            "Go->Blood tracing_peer client failed: ${output.stderr}",
+            "CrossLangFailed",
+        )
+    }
+
+    // Verify Blood's workflow worker actually recorded a .Server RunWorkflow span with Go's traceId.
+    let go_trace_id = parse_go_peer_trace_id(output.stdout)
+    if go_trace_id.len() != 32 {
+        fail temporal.Failure.non_retryable(
+            "Go->Blood peer output missing valid trace_id: '${output.stdout}'",
+            "CrossLangFailed",
+        )
+    }
+    let spans = tracer.spans()
+    let matched_wf_span = false
+    for s in spans {
+        if s.kind == .Server && s.name == "RunWorkflow:workflow" && s.trace_id == go_trace_id {
+            matched_wf_span = true
+            break
+        }
+    }
+    if !matched_wf_span {
+        fail temporal.Failure.non_retryable(
+            "Go->Blood Blood worker did not record RunWorkflow .Server span with trace_id '${go_trace_id}'",
+            "CrossLangFailed",
+        )
+    }
+}
+
+priv fn run_tracing_encoded_headers_live(
+    options: LiveOptions,
+) -> ScenarioExecution
+    needs {
+        temporal.WorkerEffects,
+        temporal.ClientInterceptor,
+        temporal.ActivityDispatch,
+        std.sys.Process,
+        std.sys.Fs,
+        std.sys.Env,
+    }
+    fails { temporal.Failure }
+{
+    let tracer = temporal.tracing.MemoryTracer.new()
+    let tracer_state = tracer.share_state()
+    defer temporal.tracing.MemoryTracer.release(move tracer)
+    defer temporal.tracing.release_memory_tracer_state(move tracer_state)
+
+    provide {
+        XorWrappingCodec,
+        temporal.tracing.Tracer.MemoryShared(tracer_state),
+        temporal.tracing.TracingClientLayer,
+        EncodedHeaderClientLayer,
+        temporal.tracing.TracingWorkflowInboundLayer,
+        DecodedHeaderWorkflowInboundLayer,
+    } {
+        let client = match try { connect_live_client(options)? } {
+            .Ok(c) => move c,
+            .Err(err) => fail temporal.Failure.non_retryable(
+                "failed to connect client for tracing/encoded_headers: ${std.text.show(err)}",
+                "ClientConnectFailed",
+            ),
+        }
+        let env = temporal.testing.ServerEnvironment.from_client(move client)
+        defer {
+            let _ = try { temporal.testing.ServerEnvironment.close(move env)? }
+        }
+
+        let worker_config = temporal.WorkerConfig {
+            namespace_name: options.namespace_name.clone(),
+            task_queue: options.task_queue.clone(),
+        }
+
+        try {
+            env.with_worker(
+                worker_config,
+                { => encoded_headers_registry() },
+                { c =>
+                    try {
+                        let wf_ref = temporal.WorkflowRef<str, EncodedHeadersResult> { name: "workflow" }
+                        let start_options = temporal.StartWorkflowOptions.new(
+                            options.workflow_id,
+                            options.task_queue,
+                        ).with_execution_timeout(std.time.seconds(30))
+
+                        // 1. Primary pair: Blood client -> Blood worker
+                        let handle = c.start_workflow(wf_ref, "hello", start_options)?
+                        let result = handle.result<EncodedHeadersResult>(c)?
+                        if result.message != "hello" || result.traceId.len() != 32 {
+                            fail temporal.Failure.non_retryable(
+                                "Blood->Blood tracing mismatch: message='${result.message}', traceId='${result.traceId}'",
+                                "AssertionFailed",
+                            )
+                        }
+
+                        // Verify recorded spans include BOTH .Client StartWorkflow AND .Server RunWorkflow with result.traceId.
+                        let spans = tracer.spans()
+                        let has_client_span = false
+                        let has_workflow_span = false
+                        for s in spans {
+                            if s.trace_id == result.traceId {
+                                if s.kind == .Client && s.name == "StartWorkflow:workflow" {
+                                    has_client_span = true
+                                } else if s.kind == .Server && s.name == "RunWorkflow:workflow" {
+                                    has_workflow_span = true
+                                }
+                            }
+                        }
+                        if !has_client_span || !has_workflow_span {
+                            fail temporal.Failure.non_retryable(
+                                "Blood->Blood missing linked client (${has_client_span}) or workflow (${has_workflow_span}) span for traceId '${result.traceId}'",
+                                "AssertionFailed",
+                            )
+                        }
+
+                        // 2 & 3. Cross-language pairs with official Go SDK peer (when --peer-bin is set)
+                        if !options.peer_bin.is_empty() {
+                            run_go_to_blood_pair(options, tracer)?
+                            run_blood_to_go_pair(c, options, tracer)?
+                        }
+
+                        ScenarioExecution {
+                            handle: handle.into_untyped(),
+                            expected_workflow_type: "workflow",
+                        }
+                    } catch {
+                        temporal.Failure { message, .. } => fail temporal.Failure.non_retryable(
+                            message,
+                            "ScenarioFailed",
+                        ),
+                        client_err => fail temporal.Failure.non_retryable(
+                            "client error during tracing/encoded_headers: ${std.text.show(client_err)}",
+                            "ClientError",
+                        ),
+                    }
+                },
+            )?
+        } catch {
+            temporal.Failure { message, .. } => fail temporal.Failure.non_retryable(
+                message,
+                "ScenarioFailed",
+            ),
+            worker_err => fail temporal.Failure.non_retryable(
+                "worker error during tracing/encoded_headers: ${std.text.show(worker_err)}",
+                "WorkerError",
+            ),
+        }
+    }
+}
+
+priv fn validate_tracing_encoded_headers_history(history_json: str)
+    fails { temporal.Failure }
+{
+    let saw_encoded_tracer_header = false
+    let saw_completed = false
+
+    visit_history_events(history_json) { _, event =>
+        let etype = event_type_str(event)?
+        if etype == "EVENT_TYPE_WORKFLOW_TASK_FAILED" || etype == "WorkflowTaskFailed" {
+            fail temporal.Failure.non_retryable(
+                "tracing/encoded_headers history must have 0 WorkflowTaskFailed events",
+                "HistoryValidationFailed",
+            )
+        } else if etype == "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED"
+            || etype == "WorkflowExecutionStarted"
+        {
+            if opt_event_attrs(
+                event,
+                "workflowExecutionStartedEventAttributes",
+                "workflow_execution_started_event_attributes",
+            )? is .Some(attrs) {
+                if opt_field_cursor(attrs, "header")? is .Some(hdr) {
+                    if opt_field_cursor(hdr, "fields")? is .Some(fields) {
+                        if opt_field_cursor(fields, "_tracer-data")? is .Some(tracer_payload) {
+                            if opt_field_cursor(tracer_payload, "metadata")? is .Some(meta) {
+                                // base64("binary/encrypted") == "YmluYXJ5L2VuY3J5cHRlZA=="
+                                let enc_b64 = opt_str_field(meta, "encoding")? ?? ""
+                                if enc_b64 == "YmluYXJ5L2VuY3J5cHRlZA==" {
+                                    saw_encoded_tracer_header = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if etype == "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED"
+            || etype == "WorkflowExecutionCompleted"
+        {
+            saw_completed = true
+        }
+    }?
+
+    if !saw_encoded_tracer_header {
+        fail temporal.Failure.non_retryable(
+            "history missing binary/encrypted _tracer-data header on WorkflowExecutionStarted",
+            "HistoryValidationFailed",
+        )
+    }
+    if !saw_completed {
+        fail temporal.Failure.non_retryable(
+            "history missing WorkflowExecutionCompleted",
+            "HistoryValidationFailed",
+        )
+    }
+}
