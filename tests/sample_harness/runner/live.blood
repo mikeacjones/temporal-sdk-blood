@@ -1,0 +1,383 @@
+/// Top-level live sample orchestrator and `live` CLI subcommand.
+namespace sample_harness.runner
+
+pub struct LiveSampleConfig {
+    pub sample_name: str,
+    pub sample_dir: str,
+    pub contract_path: str,
+    pub artifacts_dir: str,
+    pub server_addr: str,
+    pub worker_cmd: Option<Vec<str>>,
+    pub poller_timeout_ms: u64,
+}
+
+pub struct LiveCliOptions {
+    pub sample_name: str,
+    pub sample_dir: str,
+    pub contract_path: str,
+    pub artifacts_dir: str,
+    pub server_addr: Option<str>,
+    pub poller_timeout_ms: u64,
+    pub worker_cmd: Option<Vec<str>>,
+}
+
+priv fn has_nexus_setup(contract: std.json.Value) -> bool {
+    if contract.get_view("setup") is .Some(setup) {
+        if setup.is_object() {
+            if setup.get_view("nexus_endpoints") is .Some(eps) {
+                return eps.is_array() && eps.len() > 0
+            }
+        }
+    }
+    false
+}
+
+/// Load and validate `contract_path`, build and launch the sample worker, wait
+/// for codec and poller readiness, run setup, execute all contract scenarios,
+/// and tear down worker and setup resources cleanly on both success and failure.
+pub fn run_sample_live(
+    config: LiveSampleConfig,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { LiveHarnessError } {
+    let raw_contract = try { std.sys.Fs.read_text(config.contract_path)? } catch {
+        std.sys.IoError { kind, .. } => fail LiveHarnessError.new(
+            "failed to read contract '${config.contract_path}': ${std.text.show(kind)}",
+        ),
+        std.Malformed { .. } => fail LiveHarnessError.new(
+            "invalid UTF-8 in contract '${config.contract_path}'",
+        ),
+    }
+    let contract = match try { sample_harness.validate_contract_json(raw_contract)? } {
+        .Ok(doc) => doc,
+        .Err(err) => fail LiveHarnessError.new(
+            "invalid contract ${config.contract_path}: ${err.message}",
+        ),
+    }
+
+    ensure_dir(config.artifacts_dir)?
+    let worker_log = join_path(config.artifacts_dir, "worker.log")
+    let temporal_namespace = {
+        let raw_ns = extract_str_field(contract, "namespace", "namespace")
+        if raw_ns.is_empty() { "default" } else { raw_ns }
+    }
+    let default_timeout_ms = read_timeout_ms(contract, 60_000)
+    let suffix = make_unique_suffix()?
+    let base_task_queue = extract_str_field(contract, "task_queue", "task_queue")
+    let task_queue = if has_nexus_setup(contract) {
+        base_task_queue
+    } else {
+        "${base_task_queue}-${suffix}"
+    }
+    let workflow_type = extract_str_field(contract, "workflow_type", "workflow_type")
+
+    let codec_name = extract_str_field(contract, "codec", "codec")
+    let codec_port: Option<u16> = .None
+    let codec_endpoint: Option<str> = .None
+    let codec_verification: Option<std.json.Value> = match contract.get_view("codec_verification") {
+        .Some(cv) => .Some(cv.to_owned()),
+        .None => .None,
+    }
+    if !codec_name.is_empty() && codec_name != "identity" {
+        let port = find_free_port()?
+        codec_port = .Some(port)
+        codec_endpoint = .Some("http://127.0.0.1:${port}")
+        if codec_verification is .None {
+            codec_verification = .Some(
+                std.json.Value.Object { keys: std.buf.new(), values: std.buf.new() },
+            )
+        }
+    }
+
+    let prepared = prepare_worker(
+        config.sample_name,
+        config.sample_dir,
+        config.server_addr,
+        temporal_namespace,
+        task_queue,
+        codec_port,
+        config.worker_cmd,
+    )?
+    let built_binary = prepared.built_binary
+
+    let empty_env: Vec<(str, str)> = []
+    let worker_proc = match try {
+        ManagedProcess.spawn(
+            prepared.program,
+            prepared.args.view_of(),
+            config.sample_dir,
+            empty_env.view_of(),
+            worker_log,
+        )?
+    } {
+        .Ok(p) => p,
+        .Err(err) => {
+            cleanup_built_worker(built_binary)
+            fail move err
+        },
+    }
+
+    let cleanup_cmds: Vec<Vec<str>> = []
+    let run_res = try {
+        if codec_port is .Some(port) {
+            wait_for_tcp_port("127.0.0.1", port, mut worker_proc, config.poller_timeout_ms)?
+        }
+        wait_for_worker_pollers(
+            config.server_addr,
+            temporal_namespace,
+            task_queue,
+            mut worker_proc,
+            config.poller_timeout_ms,
+        )?
+
+        let schedules: Vec<ProvisionedSchedule> = []
+        if contract.get_view("setup") is .Some(setup_node) {
+            let prov = provision_setup(
+                setup_node.to_owned(),
+                config.server_addr,
+                temporal_namespace,
+                task_queue,
+                suffix,
+                codec_endpoint,
+            )?
+            cleanup_cmds = prov.cleanup_cmds
+            schedules = prov.schedules
+        }
+
+        let triggered_sched_id: Option<str> = .None
+        let s_idx: u64 = 0
+        while s_idx < schedules.len() {
+            if schedules[s_idx].trigger {
+                triggered_sched_id = .Some(schedules[s_idx].schedule_id.clone())
+                break
+            }
+            s_idx += 1
+        }
+
+        let has_primary = sample_harness.object_has_key(contract, "expected_history")
+            || sample_harness.object_has_key(contract, "expected_runs")
+        if has_primary {
+            run_single_scenario(
+                ScenarioRunConfig {
+                    scenario_label: "samples/${config.sample_name}",
+                    scenario: contract.clone(),
+                    default_workflow_type: workflow_type.clone(),
+                    server_addr: config.server_addr.clone(),
+                    temporal_namespace: temporal_namespace.clone(),
+                    task_queue: task_queue.clone(),
+                    workflow_id: "sample-${config.sample_name}-${suffix}",
+                    artifacts_dir: config.artifacts_dir.clone(),
+                    worker_log: worker_log.clone(),
+                    default_timeout_ms,
+                    codec_endpoint: codec_endpoint.clone(),
+                    codec_verification: codec_verification.clone(),
+                    triggered_schedule_id: triggered_sched_id.clone(),
+                },
+            )?
+        }
+
+        if contract.get_view("cases") is .Some(cases_node) {
+            if cases_node.is_array() {
+                let c_idx: u64 = 0
+                while c_idx < cases_node.len() {
+                    if cases_node.at_view(c_idx) is .Some(case_view) {
+                        let case_obj = case_view.to_owned()
+                        let case_name = extract_str_field(case_obj, "name", "name")
+                        run_single_scenario(
+                            ScenarioRunConfig {
+                                scenario_label: "samples/${config.sample_name}[${case_name}]",
+                                scenario: case_obj,
+                                default_workflow_type: workflow_type.clone(),
+                                server_addr: config.server_addr.clone(),
+                                temporal_namespace: temporal_namespace.clone(),
+                                task_queue: task_queue.clone(),
+                                workflow_id: "sample-${config.sample_name}-${case_name}-${suffix}",
+                                artifacts_dir: join_path(
+                                    config.artifacts_dir,
+                                    "case-${case_name}",
+                                ),
+                                worker_log: worker_log.clone(),
+                                default_timeout_ms,
+                                codec_endpoint: codec_endpoint.clone(),
+                                codec_verification: codec_verification.clone(),
+                                triggered_schedule_id: .None,
+                            },
+                        )?
+                    }
+                    c_idx += 1
+                }
+            }
+        }
+    }
+
+    ManagedProcess.terminate(move worker_proc, 5000)
+    cleanup_built_worker(built_binary)
+    run_cleanup_commands(cleanup_cmds.view_of())
+
+    match run_res {
+        .Ok(_) => {},
+        .Err(err) => fail move err,
+    }
+}
+
+priv fn parse_positive_seconds_to_ms(raw: str, flag: str) -> u64 fails { LiveHarnessError } {
+    match try { std.num.parse_f64(raw)? } {
+        .Ok(secs) if secs > 0.0 => {
+            let ms = (secs * 1000.0).to_i64()
+            if ms > 0 {
+                ms.to_u64()
+            } else {
+                1
+            }
+        },
+        _ => fail LiveHarnessError.new("${flag} must be a positive number, got '${raw}'"),
+    }
+}
+
+priv fn is_known_live_flag(arg: str) -> bool {
+    arg == "--sample-name"
+        || arg == "--sample"
+        || arg == "--sample-dir"
+        || arg == "--contract"
+        || arg == "--artifacts-dir"
+        || arg == "--histories-dir"
+        || arg == "--server"
+        || arg == "--poller-timeout"
+        || arg == "--worker-cmd"
+}
+
+/// Parse CLI flags for the `live` subcommand (args starting after `"live"`).
+pub fn parse_live_cli_args(args: [str]) -> LiveCliOptions fails { LiveHarnessError } {
+    let sample_name = ""
+    let sample_dir = ""
+    let contract_path = ""
+    let artifacts_dir = ""
+    let server_addr: Option<str> = .None
+    let poller_timeout_ms: u64 = 15_000
+    let worker_cmd: Option<Vec<str>> = .None
+
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--sample-name" || flag == "--sample" {
+            if i + 1 >= args.len() {
+                fail LiveHarnessError.new("${flag} requires a value")
+            }
+            sample_name = args[i + 1].clone()
+            i += 2
+        } else if flag == "--sample-dir" {
+            if i + 1 >= args.len() {
+                fail LiveHarnessError.new("--sample-dir requires a value")
+            }
+            sample_dir = args[i + 1].clone()
+            i += 2
+        } else if flag == "--contract" {
+            if i + 1 >= args.len() {
+                fail LiveHarnessError.new("--contract requires a value")
+            }
+            contract_path = args[i + 1].clone()
+            i += 2
+        } else if flag == "--artifacts-dir" || flag == "--histories-dir" {
+            if i + 1 >= args.len() {
+                fail LiveHarnessError.new("${flag} requires a value")
+            }
+            artifacts_dir = args[i + 1].clone()
+            i += 2
+        } else if flag == "--server" {
+            if i + 1 >= args.len() {
+                fail LiveHarnessError.new("--server requires a value")
+            }
+            let addr = args[i + 1].clone()
+            if !addr.is_empty() {
+                server_addr = .Some(addr)
+            }
+            i += 2
+        } else if flag == "--poller-timeout" {
+            if i + 1 >= args.len() {
+                fail LiveHarnessError.new("--poller-timeout requires a value")
+            }
+            poller_timeout_ms = parse_positive_seconds_to_ms(args[i + 1], "--poller-timeout")?
+            i += 2
+        } else if flag == "--worker-cmd" {
+            let cmd_parts: Vec<str> = []
+            i += 1
+            while i < args.len() && !is_known_live_flag(args[i]) {
+                cmd_parts.push(args[i].clone())
+                i += 1
+            }
+            if cmd_parts.is_empty() {
+                fail LiveHarnessError.new("--worker-cmd requires at least one argument")
+            }
+            worker_cmd = .Some(cmd_parts)
+        } else {
+            fail LiveHarnessError.new("unknown live flag: '${flag}'")
+        }
+    }
+
+    if sample_name.is_empty() {
+        fail LiveHarnessError.new("missing required flag --sample-name")
+    }
+    if sample_dir.is_empty() {
+        fail LiveHarnessError.new("missing required flag --sample-dir")
+    }
+    if contract_path.is_empty() {
+        fail LiveHarnessError.new("missing required flag --contract")
+    }
+    if artifacts_dir.is_empty() {
+        fail LiveHarnessError.new("missing required flag --artifacts-dir")
+    }
+
+    LiveCliOptions {
+        sample_name,
+        sample_dir,
+        contract_path,
+        artifacts_dir,
+        server_addr,
+        poller_timeout_ms,
+        worker_cmd,
+    }
+}
+
+/// Entrypoint for `sample_harness_runner live ...`.
+pub fn run_live_command(
+    args: [str],
+) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let options = match try { parse_live_cli_args(args)? } {
+        .Ok(parsed_options) => parsed_options,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            std.sys.Process.exit(2)
+            return
+        },
+    }
+
+    let server = match try { DevServer.start(options.artifacts_dir, options.server_addr)? } {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            std.sys.Process.exit(1)
+            return
+        },
+    }
+
+    let run_res = try {
+        run_sample_live(
+            LiveSampleConfig {
+                sample_name: options.sample_name,
+                sample_dir: options.sample_dir,
+                contract_path: options.contract_path,
+                artifacts_dir: options.artifacts_dir,
+                server_addr: server.address.clone(),
+                worker_cmd: options.worker_cmd,
+                poller_timeout_ms: options.poller_timeout_ms,
+            },
+        )?
+    }
+    DevServer.close(move server)
+
+    match run_res {
+        .Ok(_) => {},
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            std.sys.Process.exit(1)
+        },
+    }
+}

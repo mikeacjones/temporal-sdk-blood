@@ -1,0 +1,275 @@
+/// Single-scenario execution (start or schedule trigger, interactive steps,
+/// result verification, history/children/runs verification, schedule & codec checks).
+namespace sample_harness.runner
+
+pub struct ScenarioRunConfig {
+    pub scenario_label: str,
+    pub scenario: std.json.Value,
+    pub default_workflow_type: str,
+    pub server_addr: str,
+    pub temporal_namespace: str,
+    pub task_queue: str,
+    pub workflow_id: str,
+    pub artifacts_dir: str,
+    pub worker_log: str,
+    pub default_timeout_ms: u64,
+    pub codec_endpoint: Option<str>,
+    pub codec_verification: Option<std.json.Value>,
+    pub triggered_schedule_id: Option<str>,
+}
+
+priv fn make_schedule_start_json(
+    schedule_id: str,
+    workflow_id: str,
+    run_id: str,
+) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    keys.push("scheduleId")
+    values.push(std.json.Value.Str { value: schedule_id.clone() })
+    keys.push("workflowId")
+    values.push(std.json.Value.Str { value: workflow_id.clone() })
+    keys.push("runId")
+    values.push(std.json.Value.Str { value: run_id.clone() })
+    std.json.Value.Object { keys, values }
+}
+
+priv fn resolve_expected_output(scenario: std.json.Value) -> std.json.Value {
+    if scenario.get_view("expected_output") is .Some(out) {
+        return out.to_owned()
+    }
+    if scenario.get_view("expected_runs") is .Some(runs) {
+        if runs.is_array() && runs.len() > 0 {
+            if runs.at_view(runs.len() - 1) is .Some(last_run) {
+                if last_run.get_view("expected_output") is .Some(out) {
+                    return out.to_owned()
+                }
+            }
+        }
+    }
+    std.json.Value.Null
+}
+
+/// Execute one scenario (primary contract or a single `cases[i]` entry) end to end.
+pub fn run_single_scenario(
+    config: ScenarioRunConfig,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { LiveHarnessError } {
+    ensure_dir(config.artifacts_dir)?
+    let timeout_ms = read_timeout_ms(config.scenario, config.default_timeout_ms)
+    let cli_timeout_ms = if timeout_ms < 30_000 { timeout_ms } else { 30_000 }
+    let wf_type = {
+        let raw = extract_str_field(config.scenario, "workflow_type", "workflow_type")
+        if raw.is_empty() { config.default_workflow_type.clone() } else { raw }
+    }
+
+    let started_wf_id = ""
+    let started_run_id = ""
+    if config.triggered_schedule_id is .Some(sched_id) {
+        let ids = trigger_and_resolve_schedule(
+            config.server_addr,
+            config.temporal_namespace,
+            sched_id,
+            cli_timeout_ms,
+        )?
+        started_wf_id = ids.0
+        started_run_id = ids.1
+        let start_doc = make_schedule_start_json(sched_id, started_wf_id, started_run_id)
+        write_artifact_json(join_path(config.artifacts_dir, "start.json"), start_doc)?
+    } else {
+        let start_cmd: Vec<str> = [
+            "workflow",
+            "start",
+            "--address",
+            config.server_addr.clone(),
+            "--namespace",
+            config.temporal_namespace.clone(),
+            "--workflow-id",
+            config.workflow_id.clone(),
+            "--type",
+            wf_type,
+            "--task-queue",
+            config.task_queue.clone(),
+            "--output",
+            "json",
+        ]
+        append_codec_args(config.codec_endpoint, mut start_cmd)
+        append_input_args(config.scenario, mut start_cmd)
+        let start_res = run_temporal_cli(start_cmd.view_of(), cli_timeout_ms, true)?
+        let start_json = parse_json_stdout(
+            start_res.stdout,
+            "${config.scenario_label}: workflow start",
+        )?
+        write_artifact_json(join_path(config.artifacts_dir, "start.json"), start_json)?
+        let ids = extract_start_ids(start_json)?
+        started_wf_id = ids.0
+        started_run_id = ids.1
+    }
+
+    if config.scenario.get_view("steps") is .Some(steps_node) {
+        execute_steps(
+            steps_node.to_owned(),
+            config.server_addr,
+            config.temporal_namespace,
+            started_wf_id,
+            started_run_id,
+            config.codec_endpoint,
+        )?
+    }
+
+    let expected_status = {
+        let raw = extract_str_field(config.scenario, "expected_status", "expected_status")
+        if raw.is_empty() { "completed" } else { raw }
+    }
+    let result_cmd: Vec<str> = [
+        "workflow",
+        "result",
+        "--address",
+        config.server_addr.clone(),
+        "--namespace",
+        config.temporal_namespace.clone(),
+        "--workflow-id",
+        started_wf_id.clone(),
+        "--output",
+        "json",
+    ]
+    append_codec_args(config.codec_endpoint, mut result_cmd)
+    let result_res = run_temporal_cli(result_cmd.view_of(), timeout_ms, false)?
+
+    // Security invariant: NEVER persist decrypted sensitive output to disk when
+    // a remote codec endpoint is active.
+    if config.codec_endpoint is .None {
+        let payload_text = if !result_res.stdout.is_empty() {
+            result_res.stdout.clone()
+        } else {
+            result_res.stderr.clone()
+        }
+        write_artifact_text(join_path(config.artifacts_dir, "result.json"), "${payload_text}\n")?
+    }
+
+    if expected_status == "completed" {
+        if !exit_is_zero(result_res.status) {
+            let tail = read_log_tail(config.worker_log, 2000)
+            fail LiveHarnessError.new(
+                "${config.scenario_label}: workflow '${started_wf_id}' did not complete cleanly (rc=${format_exit(result_res.status)}):\nstdout: ${result_res.stdout.trim()}\nstderr: ${result_res.stderr.trim()}\nworker log:\n${tail}",
+            )
+        }
+        let result_json = parse_json_stdout(
+            result_res.stdout,
+            "${config.scenario_label}: workflow result",
+        )?
+        let actual_output = extract_cli_workflow_result(result_json)
+        let expected_output = resolve_expected_output(config.scenario)
+        let cmp_out = sample_harness.compare_outputs(expected_output, actual_output)
+        if !cmp_out.equal {
+            write_artifact_text(join_path(config.artifacts_dir, "comparison.diff"), cmp_out.diff)?
+            fail LiveHarnessError.new(
+                "${config.scenario_label}: workflow output mismatch:\n${cmp_out.diff}",
+            )
+        }
+    } else {
+        if exit_is_zero(result_res.status) {
+            fail LiveHarnessError.new(
+                "${config.scenario_label}: expected workflow status '${expected_status}', but workflow completed cleanly",
+            )
+        }
+        if config.scenario.get_view("expected_error") is .Some(err_spec) {
+            let needle = match err_spec {
+                .Str { value: s } => s.clone(),
+                .Object { .. } => extract_str_field(
+                    err_spec.to_owned(),
+                    "message_contains",
+                    "message_contains",
+                ),
+                _ => "",
+            }
+            let combined = "${result_res.stdout}\n${result_res.stderr}"
+            if !needle.is_empty() && !combined.contains(needle) {
+                fail LiveHarnessError.new(
+                    "${config.scenario_label}: expected error containing '${needle}', got:\n${combined.trim()}",
+                )
+            }
+        }
+    }
+
+    let raw_histories: Vec<std.json.Value> = []
+    if config.scenario.get_view("expected_history") is .Some(exp_hist) {
+        let parent_raw = verify_run_history(
+            config.server_addr,
+            config.temporal_namespace,
+            started_wf_id,
+            started_run_id,
+            exp_hist.to_owned(),
+            config.artifacts_dir,
+            cli_timeout_ms,
+        )?
+        if config.scenario.get_view("expected_children") is .Some(exp_children) {
+            verify_expected_children(
+                config.server_addr,
+                config.temporal_namespace,
+                parent_raw,
+                exp_children.to_owned(),
+                config.artifacts_dir,
+                cli_timeout_ms,
+            )?
+        }
+        raw_histories.push(move parent_raw)
+    } else if config.scenario.get_view("expected_runs") is .Some(exp_runs) {
+        raw_histories = verify_expected_runs(
+            config.server_addr,
+            config.temporal_namespace,
+            started_wf_id,
+            started_run_id,
+            exp_runs.to_owned(),
+            config.artifacts_dir,
+            cli_timeout_ms,
+        )?
+        if config.scenario.get_view("expected_children") is .Some(exp_children) {
+            if !raw_histories.is_empty() {
+                verify_expected_children(
+                    config.server_addr,
+                    config.temporal_namespace,
+                    raw_histories[raw_histories.len() - 1],
+                    exp_children.to_owned(),
+                    config.artifacts_dir,
+                    cli_timeout_ms,
+                )?
+            }
+        }
+    }
+
+    if config.triggered_schedule_id is .Some(sched_id) {
+        if !raw_histories.is_empty() {
+            let actual_sched = match try {
+                sample_harness.extract_schedule_id_from_history(raw_histories[0])?
+            } {
+                .Ok(v) => v,
+                .Err(err) => fail LiveHarnessError.new(
+                    "${config.scenario_label}: failed to extract TemporalScheduledById: ${err.message}",
+                ),
+            }
+            match actual_sched {
+                .Some(actual_id) if actual_id == sched_id => {},
+                .Some(actual_id) => fail LiveHarnessError.new(
+                    "${config.scenario_label}: expected TemporalScheduledById='${sched_id}' in workflow history, got '${actual_id}'",
+                ),
+                .None => fail LiveHarnessError.new(
+                    "${config.scenario_label}: expected TemporalScheduledById='${sched_id}' in workflow history, got none",
+                ),
+            }
+        }
+    }
+
+    if config.codec_verification is .Some(cv) {
+        if !raw_histories.is_empty() {
+            let encrypted_options = build_encrypted_options(cv)
+            match try {
+                sample_harness.verify_encrypted_history(raw_histories[0], encrypted_options)?
+            } {
+                .Ok(_) => {},
+                .Err(err) => fail LiveHarnessError.new(
+                    "${config.scenario_label}: encrypted history verification failed: ${err.message}",
+                ),
+            }
+        }
+    }
+}

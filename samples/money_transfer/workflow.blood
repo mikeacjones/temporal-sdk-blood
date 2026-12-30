@@ -1,0 +1,176 @@
+/// Iconic Temporal Money Transfer flagship workflow:
+/// stateful `@derive(temporal.Workflow)`, read-only `@temporal.Query` status,
+/// validated `@temporal.Update` compliance hold approval, and Saga refund
+/// compensation inside `with_detached_cancellation`.
+namespace samples.money_transfer
+
+/// Pure workflow state held inside `temporal.workflow.State<State>`.
+pub struct State {
+    pub reference_id: str = ""
+    pub stage: str = "initialized"
+    pub hold_approved: bool = false
+    pub approved_by: str = ""
+    pub withdrawn: bool = false
+    pub refunded: bool = false
+}
+
+/// Stateful Money Transfer workflow with Saga compensation, read-only status
+/// query, and validated compliance hold approval update.
+@derive(temporal.Workflow)
+pub service MoneyTransfer {
+    @temporal.Init
+    fn init(request: Request) -> State
+
+    fn run(
+        state: temporal.workflow.State<State>,
+        request: Request,
+    ) -> Receipt
+        fails { temporal.Failure }
+
+    @temporal.Query
+    fn status(state: State) -> str
+
+    @temporal.Update(validator: "validate_approval")
+    fn approve_hold(mut state: State, approver: str) -> str
+        fails { temporal.Failure }
+
+    fn validate_approval(state: State, approver: str)
+        fails { temporal.Failure }
+}
+
+priv fn activity_options() -> temporal.workflow.ActivityOptions {
+    temporal.workflow.ActivityOptions {
+        start_to_close_timeout: std.time.seconds(15),
+    }
+}
+
+/// Production implementation layer for [[MoneyTransfer]].
+pub layer MoneyTransferLive: MoneyTransfer
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(request: Request) -> State {
+        State {
+            reference_id: request.reference_id.clone(),
+            stage: if request.require_approval { "awaiting_approval" } else { "ready" },
+            hold_approved: !request.require_approval,
+            approved_by: if request.require_approval { "" } else { "auto" },
+            withdrawn: false,
+            refunded: false,
+        }
+    }
+
+    fn run(
+        state: temporal.workflow.State<State>,
+        request: Request,
+    ) -> Receipt
+        fails { temporal.Failure }
+    {
+        if request.require_approval {
+            temporal.workflow.wait_condition { =>
+                state.read { s => s.hold_approved }
+            }?
+        }
+
+        state.write { mut s => s.stage = "withdrawing" }
+        let withdraw_tx = temporal.workflow.execute_activity(
+            AccountActivities.withdraw,
+            AccountOp {
+                idempotency_key: "wd-${request.reference_id}",
+                account: request.source_account.clone(),
+                amount_cents: request.amount_cents,
+            },
+            activity_options(),
+        )?
+        state.write { mut s =>
+            s.withdrawn = true
+            s.stage = "depositing"
+        }
+
+        let deposit_tx = try {
+            temporal.workflow.execute_activity(
+                AccountActivities.deposit,
+                AccountOp {
+                    idempotency_key: "dep-${request.reference_id}",
+                    account: request.target_account.clone(),
+                    amount_cents: request.amount_cents,
+                },
+                activity_options(),
+            )?
+        } catch {
+            failure => {
+                temporal.workflow.with_detached_cancellation { =>
+                    let _ = temporal.workflow.execute_activity(
+                        AccountActivities.refund,
+                        AccountOp {
+                            idempotency_key: "ref-${request.reference_id}",
+                            account: request.source_account.clone(),
+                            amount_cents: request.amount_cents,
+                        },
+                        activity_options(),
+                    )?
+                }?
+                state.write { mut s =>
+                    s.refunded = true
+                    s.stage = "refunded"
+                }
+                fail move failure
+            },
+        }
+
+        temporal.workflow.wait_condition { =>
+            temporal.workflow.all_handlers_finished()
+        }?
+        state.write { mut s => s.stage = "completed" }
+
+        let approved_by = state.read { s => s.approved_by.clone() }
+        Receipt {
+            reference_id: request.reference_id.clone(),
+            withdraw_tx: move withdraw_tx,
+            deposit_tx: move deposit_tx,
+            approved_by: move approved_by,
+        }
+    }
+
+    fn status(state: State) -> str {
+        "${state.reference_id}:stage=${state.stage}:withdrawn=${state.withdrawn}:refunded=${state.refunded}:approved_by=${state.approved_by}"
+    }
+
+    fn validate_approval(state: State, approver: str) fails { temporal.Failure } {
+        if approver.is_empty() {
+            fail temporal.Failure.non_retryable("approver must not be empty", "InvalidApprover")
+        }
+        if state.hold_approved {
+            fail temporal.Failure.non_retryable("transfer hold already approved", "AlreadyApproved")
+        }
+    }
+
+    fn approve_hold(mut state: State, approver: str) -> str fails { temporal.Failure } {
+        state.hold_approved = true
+        state.approved_by = approver.clone()
+        state.stage = "approved"
+        "approved:${approver}"
+    }
+}
+
+priv fn serve_money_transfer(move session: temporal.workflow.CarrierSession) {
+    let (runtime, driver) = temporal.workflow.open_session(move session)
+    provide {
+        temporal.workflow.Session(move runtime),
+        temporal.workflow.View.FromWorkflow,
+        MoneyTransferLive,
+    } {
+        temporal.workflow.run_stateful(MoneyTransfer.start(move driver)) {
+            move context, state, run_state, move handlers =>
+            provide { MoneyTransferLive, MoneyTransfer.Handlers(state, run_state) } {
+                provide { temporal.workflow.EnableHandlers(move handlers), MoneyTransferLive } {
+                    MoneyTransfer.finish(move context)
+                }
+            }
+        }
+    }
+}
+
+/// Registration value for adding [[MoneyTransfer]] to a `temporal.WorkflowRegistry`.
+pub fn money_transfer_registration() -> temporal.WorkflowRegistration {
+    MoneyTransfer.registration(serve_money_transfer)
+}

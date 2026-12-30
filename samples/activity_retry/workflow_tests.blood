@@ -1,0 +1,314 @@
+/// Deterministic pure-Blood retry and heartbeat recovery tests for `samples.activity_retry`.
+namespace samples.activity_retry
+
+priv fn manual_retry_env() -> temporal.testing.WorkflowEnvironment
+    needs { temporal.testing.TestServices }
+{
+    let config = temporal.testing.TestEnvConfig {
+        initial_time_ms: 1_000,
+        simulate_activity_retries: true,
+        auto_time_skipping: false,
+    }
+    let env = temporal.testing.WorkflowEnvironment.new(
+        temporal.WorkflowRegistry.of([retry_batch.registration()]),
+        config,
+    )
+    env.hold_activity(process_batch.target())
+    move env
+}
+
+@tag("sample-hermetic")
+test "exponential retry schedules attempts at 1000ms 1100ms and 1300ms" {
+    provide { temporal.testing.TestServices } {
+        let env = manual_retry_env()
+        let run = env.start_workflow(retry_batch.target(), BatchInput { total: 5 })?
+
+        let attempt1 = env.pending_activity(run, process_batch.target())?
+        assert attempt1.attempt == 1
+        assert env.now() == temporal.timestamp_from_ms(1_000)
+
+        attempt1.fail(mut env, temporal.Failure.application("transient 1", "TransientBatch"))?
+        assert !env.has_pending_activity(run, process_batch.target())?
+
+        env.advance_time(std.time.millis(100))?
+        let attempt2 = env.pending_activity(run, process_batch.target())?
+        assert attempt2.attempt == 2
+        assert env.now() == temporal.timestamp_from_ms(1_100)
+
+        attempt2.fail(mut env, temporal.Failure.application("transient 2", "TransientBatch"))?
+        assert !env.has_pending_activity(run, process_batch.target())?
+
+        env.advance_time(std.time.millis(200))?
+        let attempt3 = env.pending_activity(run, process_batch.target())?
+        assert attempt3.attempt == 3
+        assert env.now() == temporal.timestamp_from_ms(1_300)
+
+        let expected = BatchReceipt { attempt: 3, resumed_from: 2, processed: 3 }
+        attempt3.complete(mut env, expected)?
+
+        let receipt = run.result(mut env)?
+        assert receipt == expected
+
+        let commands = env.recorded_commands(run)?
+        let schedule_count: u64 = 0
+        for cmd in commands {
+            if cmd is .ScheduleActivity { .. } {
+                schedule_count += 1
+            }
+        }
+        assert schedule_count == 1
+    }
+}
+
+@tag("sample-hermetic")
+test "backoff boundaries hold activity until exact retry deadline" {
+    provide { temporal.testing.TestServices } {
+        let env = manual_retry_env()
+        let run = env.start_workflow(retry_batch.target(), BatchInput { total: 5 })?
+
+        let attempt1 = env.pending_activity(run, process_batch.target())?
+        attempt1.fail(mut env, temporal.Failure.application("transient 1", "TransientBatch"))?
+
+        env.advance_time(std.time.millis(99))?
+        assert !env.has_pending_activity(run, process_batch.target())?
+        env.advance_time(std.time.millis(1))?
+        assert env.has_pending_activity(run, process_batch.target())?
+
+        let attempt2 = env.pending_activity(run, process_batch.target())?
+        assert attempt2.attempt == 2
+        attempt2.fail(mut env, temporal.Failure.application("transient 2", "TransientBatch"))?
+
+        env.advance_time(std.time.millis(199))?
+        assert !env.has_pending_activity(run, process_batch.target())?
+        env.advance_time(std.time.millis(1))?
+        assert env.has_pending_activity(run, process_batch.target())?
+
+        let attempt3 = env.pending_activity(run, process_batch.target())?
+        assert attempt3.attempt == 3
+        attempt3.complete(mut env, BatchReceipt { attempt: 3, resumed_from: 2, processed: 3 })?
+        let _ = run.result(mut env)?
+    }
+}
+
+@tag("sample-hermetic")
+test "maximum attempts terminates workflow on third retryable failure" {
+    provide { temporal.testing.TestServices } {
+        let env = manual_retry_env()
+        let run = env.start_workflow(retry_batch.target(), BatchInput { total: 5 })?
+
+        let attempt1 = env.pending_activity(run, process_batch.target())?
+        attempt1.fail(mut env, temporal.Failure.application("err-1", "TransientBatch"))?
+
+        env.advance_time(std.time.millis(100))?
+        let attempt2 = env.pending_activity(run, process_batch.target())?
+        attempt2.fail(mut env, temporal.Failure.application("err-2", "TransientBatch"))?
+
+        env.advance_time(std.time.millis(200))?
+        let attempt3 = env.pending_activity(run, process_batch.target())?
+        assert attempt3.attempt == 3
+        attempt3.fail(mut env, temporal.Failure.application("err-3", "TransientBatch"))?
+
+        let failed = try {
+            let _ = run.result(mut env)?
+            false
+        } catch {
+            temporal.Failure { message, info: .Application { error_type, .. }, .. } => {
+                assert error_type == "TransientBatch"
+                assert message.contains("err-3")
+                true
+            },
+            _ => ?,
+        }
+        assert failed
+        assert env.now() == temporal.timestamp_from_ms(1_300)
+    }
+}
+
+@tag("sample-hermetic")
+test "explicit non-retryable failure stops immediately without backoff" {
+    provide { temporal.testing.TestServices } {
+        let env = manual_retry_env()
+        let run = env.start_workflow(retry_batch.target(), BatchInput { total: 0 })?
+
+        let attempt1 = env.pending_activity(run, process_batch.target())?
+        attempt1.fail(
+            mut env,
+            temporal.Failure.non_retryable("total must be positive", "InvalidBatch"),
+        )?
+
+        let failed = try {
+            let _ = run.result(mut env)?
+            false
+        } catch {
+            temporal.Failure { message, info: .Application { error_type, .. }, .. } => {
+                assert error_type == "InvalidBatch"
+                assert message.contains("total must be positive")
+                true
+            },
+            _ => ?,
+        }
+        assert failed
+        assert env.now() == temporal.timestamp_from_ms(1_000)
+    }
+}
+
+@tag("sample-hermetic")
+test "policy non_retryable_error_types stops BatchTooLarge without backoff" {
+    provide { temporal.testing.TestServices } {
+        let env = manual_retry_env()
+        let run = env.start_workflow(retry_batch.target(), BatchInput { total: 101 })?
+
+        let attempt1 = env.pending_activity(run, process_batch.target())?
+        attempt1.fail(
+            mut env,
+            temporal.Failure.application("batch too large", "BatchTooLarge"),
+        )?
+
+        let failed = try {
+            let _ = run.result(mut env)?
+            false
+        } catch {
+            temporal.Failure { message, info: .Application { error_type, .. }, .. } => {
+                assert error_type == "BatchTooLarge"
+                assert message.contains("batch too large")
+                true
+            },
+            _ => ?,
+        }
+        assert failed
+        assert env.now() == temporal.timestamp_from_ms(1_000)
+    }
+}
+
+@tag("sample-hermetic")
+test "schedule_to_close timeout cuts off retry at 35s deadline" {
+    provide { temporal.testing.TestServices } {
+        let config = temporal.testing.TestEnvConfig {
+            initial_time_ms: 1_000,
+            simulate_activity_retries: true,
+            auto_time_skipping: true,
+        }
+        let env = temporal.testing.WorkflowEnvironment.new(
+            temporal.WorkflowRegistry.of([retry_batch.registration()]),
+            config,
+        )
+        env.mock_activity_callback(process_batch.target()) { _input =>
+            .Completed {
+                value: process_batch.encode_output(BatchReceipt {
+                    attempt: 1,
+                    resumed_from: 0,
+                    processed: 5,
+                }),
+                delay: std.time.seconds(36),
+            }
+        }
+
+        let timed_out = try {
+            let _ = env.execute_workflow(retry_batch.target(), BatchInput { total: 5 })?
+            false
+        } catch {
+            temporal.Failure { info: .Timeout { timeout_type: .ScheduleToClose }, .. } => true,
+            _ => ?,
+        }
+        assert timed_out
+        assert env.now() == temporal.timestamp_from_ms(36_000)
+    }
+}
+
+@tag("sample-hermetic")
+test "process_batch records checkpoint 2 and resumes items 3 4 5" {
+    let first_env = temporal.activity.TestEnvironment.new()
+        .with_info(temporal.activity.Info {
+            attempt: 1,
+            ..temporal.activity.TestEnvironment.default_info()
+        })
+    defer temporal.activity.TestEnvironment.close(move first_env)
+
+    let first_failed = try {
+        provide {
+            temporal.activity.Activity.Live(first_env.session()),
+        } {
+            let _ = process_batch(BatchInput { total: 5 })?
+        }
+        false
+    } catch {
+        temporal.Failure { info: .Application { error_type, non_retryable, .. }, .. } => {
+            assert error_type == "TransientBatch"
+            assert !non_retryable
+            true
+        },
+        _ => ?,
+    }
+    assert first_failed
+
+    let first_hbs = first_env.decoded_heartbeats<u64>()?
+    assert first_hbs == [2u64]
+    let checkpoint = first_hbs[0]
+
+    let attempt_env = temporal.activity.TestEnvironment.new()
+        .with_info(temporal.activity.Info {
+            attempt: 2,
+            ..temporal.activity.TestEnvironment.default_info()
+        })
+        .with_heartbeat_details<u64>(checkpoint)
+    defer temporal.activity.TestEnvironment.close(move attempt_env)
+
+    let receipt = provide {
+        temporal.activity.Activity.Live(attempt_env.session()),
+    } {
+        process_batch(BatchInput { total: 5 })?
+    }
+
+    assert receipt == BatchReceipt { attempt: 2, resumed_from: 2, processed: 3 }
+    assert attempt_env.decoded_heartbeats<u64>()? == [3u64, 4u64, 5u64]
+}
+
+@tag("sample-hermetic")
+test "process_batch rejects checkpoint exceeding total" {
+    let attempt_env = temporal.activity.TestEnvironment.new()
+        .with_info(temporal.activity.Info {
+            attempt: 2,
+            ..temporal.activity.TestEnvironment.default_info()
+        })
+        .with_heartbeat_details<u64>(6u64)
+    defer temporal.activity.TestEnvironment.close(move attempt_env)
+
+    let rejected = try {
+        provide {
+            temporal.activity.Activity.Live(attempt_env.session()),
+        } {
+            let _ = process_batch(BatchInput { total: 5 })?
+        }
+        false
+    } catch {
+        temporal.Failure { info: .Application { error_type, non_retryable, .. }, .. } => {
+            assert error_type == "InvalidCheckpoint"
+            assert non_retryable
+            true
+        },
+        _ => ?,
+    }
+    assert rejected
+    assert attempt_env.decoded_heartbeats<u64>()?.is_empty()
+}
+
+@tag("sample-hermetic")
+test "process_batch stops immediately when pre-canceled" {
+    let attempt_env = temporal.activity.TestEnvironment.new()
+    defer temporal.activity.TestEnvironment.close(move attempt_env)
+    attempt_env.request_cancel(.Cancelled)
+
+    let canceled = try {
+        provide {
+            temporal.activity.Activity.Live(attempt_env.session()),
+        } {
+            let _ = process_batch(BatchInput { total: 5 })?
+        }
+        false
+    } catch {
+        temporal.Failure { info: .Canceled { .. }, .. } => true,
+        _ => ?,
+    }
+    assert canceled
+    assert attempt_env.decoded_heartbeats<u64>()?.is_empty()
+}

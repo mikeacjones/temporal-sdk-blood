@@ -1,0 +1,384 @@
+/// Declarative interactive workflow step execution (`signal`, `cancel`,
+/// `terminate`, `wait_activity_started`, `query`, `wait_for_query`, `update`).
+namespace sample_harness.runner
+
+priv fn str_contains_case_insensitive_started(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    let raw = bytes.view_of()
+    let target: [u8; 7] = [83, 84, 65, 82, 84, 69, 68]
+    if raw.len() < 7 {
+        return false
+    }
+    let limit = raw.len() - 7
+    let i: u64 = 0
+    while i <= limit {
+        let j: u64 = 0
+        let matched = true
+        while j < 7 {
+            let b = raw[i + j]
+            let upper = if b >= 97 && b <= 122 { b - 32 } else { b }
+            if upper != target[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Check if a `workflow describe --output json` payload shows the target
+/// activity (or any activity when `activity_name` is `.None`) in started state.
+pub fn pending_activity_is_started(
+    desc: std.json.Value,
+    activity_name: Option<str>,
+) -> bool {
+    if !desc.is_object() {
+        return false
+    }
+    let pending_opt = match desc.get_view("pendingActivities") {
+        .Some(p) => Option.Some(p),
+        .None => desc.get_view("pending_activities"),
+    }
+    let .Some(pending) = pending_opt else {
+        return false
+    }
+    if !pending.is_array() {
+        return false
+    }
+    let i: u64 = 0
+    while i < pending.len() {
+        if pending.at_view(i) is .Some(act) {
+            if act.is_object() {
+                let matches_name = match activity_name {
+                    .None => true,
+                    .Some(expected_name) => {
+                        let at_opt = match act.get_view("activityType") {
+                            .Some(a) => Option.Some(a),
+                            .None => act.get_view("activity_type"),
+                        }
+                        match at_opt {
+                            .Some(at_obj) if at_obj.is_object() => {
+                                extract_str_field(at_obj.to_owned(), "name", "name") == expected_name
+                            },
+                            _ => false,
+                        }
+                    },
+                }
+                if matches_name {
+                    let state_str = match act.get_view("state") {
+                        .Some(.Str { value: s }) => s.clone(),
+                        .Some(.Number { value: n }) => n.text.clone(),
+                        _ => "",
+                    }
+                    let has_heartbeat = {
+                        let hb_opt = match act.get_view("lastHeartbeatTime") {
+                            .Some(h) => Option.Some(h),
+                            .None => act.get_view("last_heartbeat_time"),
+                        }
+                        match hb_opt {
+                            .Some(.Null) => false,
+                            .Some(.Str { value: s }) => !s.is_empty(),
+                            .Some(_) => true,
+                            .None => false,
+                        }
+                    }
+                    if str_contains_case_insensitive_started(state_str)
+                        || state_str == "2"
+                        || has_heartbeat
+                    {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn wait_for_activity_started(
+    server_addr: str,
+    temporal_namespace: str,
+    workflow_id: str,
+    run_id: str,
+    activity_name: Option<str>,
+    timeout_ms: u64,
+) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { LiveHarnessError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    while true {
+        let args: Vec<str> = [
+            "workflow",
+            "describe",
+            "--address",
+            server_addr.clone(),
+            "--namespace",
+            temporal_namespace.clone(),
+            "--workflow-id",
+            workflow_id.clone(),
+            "--run-id",
+            run_id.clone(),
+            "--output",
+            "json",
+        ]
+        if (try { run_temporal_cli(args.view_of(), 5000, false)? }) is .Ok(res) {
+            if exit_is_zero(res.status) && !res.stdout.trim().is_empty() {
+                if (try { std.json.Value.parse(res.stdout)? }) is .Ok(desc) {
+                    if pending_activity_is_started(desc, activity_name) {
+                        return
+                    }
+                }
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let target = match activity_name {
+        .Some(name) => " '${name}'",
+        .None => "",
+    }
+    fail LiveHarnessError.new(
+        "wait_activity_started${target} timed out after ${timeout_ms}ms for workflow '${workflow_id}'",
+    )
+}
+
+priv fn build_common_workflow_args(
+    server_addr: str,
+    temporal_namespace: str,
+    workflow_id: str,
+) -> Vec<str> {
+    [
+        "--address",
+        server_addr.clone(),
+        "--namespace",
+        temporal_namespace.clone(),
+        "--workflow-id",
+        workflow_id.clone(),
+    ]
+}
+
+priv fn append_all(mut dst: Vec<str>, src: [str]) {
+    let i: u64 = 0
+    while i < src.len() {
+        dst.push(src[i].clone())
+        i += 1
+    }
+}
+
+/// Execute a contract `steps` array sequentially against a running workflow.
+pub fn execute_steps(
+    steps: std.json.Value,
+    server_addr: str,
+    temporal_namespace: str,
+    workflow_id: str,
+    run_id: str,
+    codec_endpoint: Option<str>,
+) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { LiveHarnessError } {
+    if !steps.is_array() {
+        return
+    }
+    let common = build_common_workflow_args(server_addr, temporal_namespace, workflow_id)
+    let idx: u64 = 0
+    while idx < steps.len() {
+        if steps.at_view(idx) is .Some(step_view) {
+            let step = step_view.to_owned()
+            let action = extract_str_field(step, "action", "action")
+            let timeout_ms = read_timeout_ms(step, 20_000)
+
+            if action == "signal" {
+                let name = extract_str_field(step, "name", "name")
+                let cmd: Vec<str> = ["workflow", "signal"]
+                append_all(mut cmd, common.view_of())
+                append_codec_args(codec_endpoint, mut cmd)
+                cmd.push("--name")
+                cmd.push(name)
+                append_input_args(step, mut cmd)
+                let _ = run_temporal_cli(cmd.view_of(), timeout_ms, true)?
+            } else if action == "cancel" {
+                let cmd: Vec<str> = ["workflow", "cancel"]
+                append_all(mut cmd, common.view_of())
+                let _ = run_temporal_cli(cmd.view_of(), timeout_ms, true)?
+            } else if action == "terminate" {
+                let cmd: Vec<str> = ["workflow", "terminate"]
+                append_all(mut cmd, common.view_of())
+                let reason = extract_str_field(step, "reason", "reason")
+                if !reason.is_empty() {
+                    cmd.push("--reason")
+                    cmd.push(reason)
+                }
+                let _ = run_temporal_cli(cmd.view_of(), timeout_ms, true)?
+            } else if action == "wait_activity_started" {
+                let raw_name = extract_str_field(step, "name", "name")
+                let act_name: Option<str> = if raw_name.is_empty() {
+                    .None
+                } else {
+                    .Some(raw_name)
+                }
+                wait_for_activity_started(
+                    server_addr,
+                    temporal_namespace,
+                    workflow_id,
+                    run_id,
+                    act_name,
+                    timeout_ms,
+                )?
+            } else if action == "query" {
+                execute_query_step(idx, step, common.view_of(), codec_endpoint, timeout_ms)?
+            } else if action == "wait_for_query" {
+                execute_wait_for_query_step(
+                    idx,
+                    step,
+                    common.view_of(),
+                    codec_endpoint,
+                    timeout_ms,
+                )?
+            } else if action == "update" {
+                execute_update_step(idx, step, common.view_of(), codec_endpoint, timeout_ms)?
+            } else {
+                fail LiveHarnessError.new("steps[${idx}]: unsupported action '${action}'")
+            }
+        }
+        idx += 1
+    }
+}
+
+priv fn execute_query_step(
+    idx: u64,
+    step: std.json.Value,
+    common: [str],
+    codec_endpoint: Option<str>,
+    timeout_ms: u64,
+) needs { std.sys.Process, std.sys.Env } fails { LiveHarnessError } {
+    let name = extract_str_field(step, "name", "name")
+    let cmd: Vec<str> = ["workflow", "query"]
+    append_all(mut cmd, common)
+    append_codec_args(codec_endpoint, mut cmd)
+    cmd.push("--type")
+    cmd.push(name.clone())
+    cmd.push("--output")
+    cmd.push("json")
+    append_input_args(step, mut cmd)
+
+    let res = run_temporal_cli(cmd.view_of(), timeout_ms, false)?
+    if step.get_view("expected_error") is .Some(err_node) {
+        let expected_err = sample_harness.as_non_empty_str(err_node) ?? ""
+        let combined = "${res.stderr}${res.stdout}"
+        if exit_is_zero(res.status) || !combined.contains(expected_err) {
+            fail LiveHarnessError.new(
+                "steps[${idx}] query '${name}': expected error containing '${expected_err}', got rc=${format_exit(res.status)} stderr='${res.stderr.trim()}'",
+            )
+        }
+        return
+    }
+    if !exit_is_zero(res.status) {
+        fail LiveHarnessError.new(
+            "steps[${idx}] query '${name}' failed: ${res.stderr.trim()}",
+        )
+    }
+    let parsed = parse_json_stdout(res.stdout, "steps[${idx}].query")?
+    let actual = extract_cli_workflow_result(parsed)
+    if step.get_view("expected_output") is .Some(exp) {
+        let cmp = sample_harness.compare_outputs(exp.to_owned(), actual)
+        if !cmp.equal {
+            fail LiveHarnessError.new(
+                "steps[${idx}] query '${name}' output mismatch:\n${cmp.diff}",
+            )
+        }
+    }
+}
+
+priv fn execute_wait_for_query_step(
+    idx: u64,
+    step: std.json.Value,
+    common: [str],
+    codec_endpoint: Option<str>,
+    timeout_ms: u64,
+) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { LiveHarnessError } {
+    let name = extract_str_field(step, "name", "name")
+    let expected = match step.get_view("expected_output") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let last_actual = "null"
+    while true {
+        let cmd: Vec<str> = ["workflow", "query"]
+        append_all(mut cmd, common)
+        append_codec_args(codec_endpoint, mut cmd)
+        cmd.push("--type")
+        cmd.push(name.clone())
+        cmd.push("--output")
+        cmd.push("json")
+        append_input_args(step, mut cmd)
+        if (try { run_temporal_cli(cmd.view_of(), 5000, false)? }) is .Ok(res) {
+            if exit_is_zero(res.status) && !res.stdout.trim().is_empty() {
+                if (try { std.json.Value.parse(res.stdout)? }) is .Ok(parsed) {
+                    let actual = extract_cli_workflow_result(parsed)
+                    last_actual = actual.encode()
+                    let cmp = sample_harness.compare_outputs(expected, actual)
+                    if cmp.equal {
+                        return
+                    }
+                }
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail LiveHarnessError.new(
+        "steps[${idx}] wait_for_query '${name}' timed out after ${timeout_ms}ms (last value: ${last_actual})",
+    )
+}
+
+priv fn execute_update_step(
+    idx: u64,
+    step: std.json.Value,
+    common: [str],
+    codec_endpoint: Option<str>,
+    timeout_ms: u64,
+) needs { std.sys.Process, std.sys.Env } fails { LiveHarnessError } {
+    let name = extract_str_field(step, "name", "name")
+    let cmd: Vec<str> = ["workflow", "update", "execute"]
+    append_all(mut cmd, common)
+    append_codec_args(codec_endpoint, mut cmd)
+    cmd.push("--name")
+    cmd.push(name.clone())
+    cmd.push("--output")
+    cmd.push("json")
+    append_input_args(step, mut cmd)
+
+    let res = run_temporal_cli(cmd.view_of(), timeout_ms, false)?
+    if step.get_view("expected_error") is .Some(err_node) {
+        let expected_err = sample_harness.as_non_empty_str(err_node) ?? ""
+        let combined = "${res.stderr}${res.stdout}"
+        if exit_is_zero(res.status) || !combined.contains(expected_err) {
+            fail LiveHarnessError.new(
+                "steps[${idx}] update '${name}': expected error containing '${expected_err}', got rc=${format_exit(res.status)} stderr='${res.stderr.trim()}'",
+            )
+        }
+        return
+    }
+    if !exit_is_zero(res.status) {
+        fail LiveHarnessError.new(
+            "steps[${idx}] update '${name}' failed: ${res.stderr.trim()}",
+        )
+    }
+    if step.get_view("expected_output") is .Some(exp) {
+        let parsed = parse_json_stdout(res.stdout, "steps[${idx}].update")?
+        let actual = extract_cli_workflow_result(parsed)
+        let cmp = sample_harness.compare_outputs(exp.to_owned(), actual)
+        if !cmp.equal {
+            fail LiveHarnessError.new(
+                "steps[${idx}] update '${name}' output mismatch:\n${cmp.diff}",
+            )
+        }
+    }
+}

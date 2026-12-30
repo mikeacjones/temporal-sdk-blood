@@ -1,0 +1,160 @@
+/// Deterministic fan-out/fan-in, completion-order, and pick-first racing workflow
+/// for `samples.parallel_activities`.
+namespace samples.parallel_activities
+
+/// Plain request DTO selecting the fan-out strategy and branch inputs.
+@derive(Eq, Show)
+pub struct ParallelInput {
+    pub mode: str
+    pub items: Vec<i64>
+    pub park_first: bool
+}
+
+/// Plain response DTO holding activity outputs in strategy order.
+@derive(Eq, Show)
+pub struct ParallelOutput {
+    pub values: Vec<i64>
+}
+
+priv fn branch_options(park: bool, run_id: str) -> temporal.workflow.ActivityOptions {
+    if park {
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(10),
+            schedule_to_close_timeout: std.time.seconds(30),
+            task_queue: "unpolled-${run_id}",
+            cancellation_type: .WaitCancellationCompleted,
+            do_not_eagerly_execute: true,
+        }
+    } else {
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(10),
+            schedule_to_close_timeout: std.time.seconds(30),
+            cancellation_type: .WaitCancellationCompleted,
+        }
+    }
+}
+
+priv fn start_branches(
+    items: Vec<i64>,
+    park_first: bool,
+) -> Vec<temporal.workflow.ActivityHandle<i64>>
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let run_id = temporal.workflow.info().run_id
+    let handles: Vec<temporal.workflow.ActivityHandle<i64>> = Vec.with_capacity(items.len())
+    let idx: u64 = 0
+    while idx < items.len() {
+        let park = park_first && idx == 0
+        let options = branch_options(park, run_id)
+        let handle = temporal.workflow.start_activity(
+            echo_item.target(),
+            items[idx],
+            options,
+        )?
+        handles.push(handle)
+        idx += 1
+    }
+    move handles
+}
+
+/// Deterministic Temporal workflow demonstrating `join_all`, `completion_order`,
+/// and canceling `pickfirst` races over parallel remote activities.
+@derive(temporal.Workflow)
+pub fn run_parallel(input: ParallelInput) -> ParallelOutput
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    if input.mode != "join_all"
+        && input.mode != "completion_order"
+        && input.mode != "pickfirst"
+    {
+        fail temporal.Failure.non_retryable(
+            "unsupported mode '${input.mode}'",
+            "InvalidMode",
+        )
+    }
+    if input.mode == "pickfirst" && input.items.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "pickfirst requires at least one item",
+            "InvalidArguments",
+        )
+    }
+    if input.park_first && (input.mode != "pickfirst" || input.items.len() < 2) {
+        fail temporal.Failure.non_retryable(
+            "park_first is only valid for pickfirst with at least two items",
+            "InvalidArguments",
+        )
+    }
+
+    if input.mode == "join_all" {
+        let handles = start_branches(input.items, false)?
+        let values = temporal.workflow.join_all(handles)?
+        return ParallelOutput { values: move values }
+    }
+
+    if input.mode == "completion_order" {
+        let handles = start_branches(input.items, false)?
+        let values: Vec<i64> = Vec.with_capacity(handles.len())
+        while !handles.is_empty() {
+            let selected = temporal.workflow.select_any(handles)?
+            values.push(selected.value)
+            try {
+                let _ = handles.remove(selected.index)?
+            } catch {
+                std.NotFound { .. } => fail temporal.Failure.non_retryable(
+                    "select_any returned out-of-range index ${selected.index}",
+                    "SelectInvariantViolated",
+                ),
+            }
+        }
+        return ParallelOutput { values: move values }
+    }
+
+    temporal.workflow.with_cancel_scope { scope =>
+        let handles = start_branches(input.items, input.park_first)?
+        let first_failure: Option<temporal.Failure> = .None
+        let winner_index: Option<u64> = .None
+        let winner_value: i64 = 0
+
+        try {
+            let winner = temporal.workflow.select_any(handles)?
+            winner_index = .Some(winner.index)
+            winner_value = winner.value
+        } catch {
+            failure => {
+                first_failure = .Some(move failure)
+            },
+        }
+
+        scope.cancel()
+
+        let idx: u64 = 0
+        while idx < handles.len() {
+            if winner_index != .Some(idx) {
+                let _was_canceled = try {
+                    let _ = handles[idx].result()?
+                    false
+                } catch {
+                    failure => {
+                        if failure.is_canceled() {
+                            true
+                        } else {
+                            if first_failure.is_none() {
+                                first_failure = .Some(move failure)
+                            }
+                            false
+                        }
+                    },
+                }
+            }
+            idx += 1
+        }
+
+        if first_failure is .Some(err) {
+            fail move err
+        }
+
+        ParallelOutput { values: [winner_value] }
+    }?
+}

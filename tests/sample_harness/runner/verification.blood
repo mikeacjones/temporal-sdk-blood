@@ -1,0 +1,360 @@
+/// History, child-workflow, Continue-As-New chain, and encrypted-wire
+/// verification for the native Blood live sample runner.
+namespace sample_harness.runner
+
+priv fn json_array_to_vec(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value.is_array() {
+        let i: u64 = 0
+        while i < value.len() {
+            if value.at_view(i) is .Some(item) {
+                out.push(item.to_owned())
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn collapse_inputs(move inputs: Vec<std.json.Value>) -> std.json.Value {
+    if inputs.is_empty() {
+        return std.json.Value.Null
+    }
+    if inputs.len() == 1 {
+        return inputs[0].clone()
+    }
+    let items: buf<std.json.Value> = std.buf.new()
+    for item in move inputs {
+        items.push(move item)
+    }
+    std.json.Value.List { items }
+}
+
+/// Fetch raw history for `(workflow_id, run_id)`, save raw and normalized
+/// artifacts into `out_dir`, and compare strictly against `expected_history`.
+pub fn verify_run_history(
+    server_addr: str,
+    temporal_namespace: str,
+    workflow_id: str,
+    run_id: str,
+    expected_history: std.json.Value,
+    out_dir: str,
+    timeout_ms: u64,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { LiveHarnessError } {
+    let show_args: Vec<str> = [
+        "workflow",
+        "show",
+        "--address",
+        server_addr.clone(),
+        "--namespace",
+        temporal_namespace.clone(),
+        "--workflow-id",
+        workflow_id.clone(),
+        "--run-id",
+        run_id.clone(),
+        "--output",
+        "json",
+    ]
+    let show_res = run_temporal_cli(show_args.view_of(), timeout_ms, true)?
+    let raw_history = parse_json_stdout(show_res.stdout, "workflow show")?
+    write_artifact_json(join_path(out_dir, "history.raw.json"), raw_history)?
+
+    let normalized = match try { sample_harness.normalize_history(raw_history)? } {
+        .Ok(norm) => norm,
+        .Err(err) => {
+            write_artifact_text(
+                join_path(out_dir, "comparison.diff"),
+                "normalization error: ${err.message}\n",
+            )?
+            fail LiveHarnessError.new("history normalization failed: ${err.message}")
+        },
+    }
+
+    let norm_buf: buf<std.json.Value> = std.buf.new()
+    let i: u64 = 0
+    while i < normalized.len() {
+        norm_buf.push(normalized[i].clone())
+        i += 1
+    }
+    write_artifact_json(
+        join_path(out_dir, "history.normalized.json"),
+        std.json.Value.List { items: norm_buf },
+    )?
+
+    let expected_vec = json_array_to_vec(expected_history)
+    let cmp = sample_harness.compare_histories(expected_vec.view_of(), normalized.view_of())
+    if !cmp.equal {
+        write_artifact_text(join_path(out_dir, "comparison.diff"), cmp.diff)?
+        fail LiveHarnessError.new("normalized event history mismatch:\n${cmp.diff}")
+    }
+    raw_history
+}
+
+/// Verify all `expected_children` executions started by `parent_raw_history`.
+pub fn verify_expected_children(
+    server_addr: str,
+    temporal_namespace: str,
+    parent_raw_history: std.json.Value,
+    expected_children: std.json.Value,
+    artifacts_dir: str,
+    timeout_ms: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { LiveHarnessError } {
+    if !expected_children.is_array() {
+        return
+    }
+    let started_children = match try {
+        sample_harness.extract_child_executions(parent_raw_history)?
+    } {
+        .Ok(list) => list,
+        .Err(err) => fail LiveHarnessError.new(
+            "failed to extract child executions from parent history: ${err.message}",
+        ),
+    }
+
+    if started_children.len() != expected_children.len() {
+        let names: Vec<str> = []
+        let k: u64 = 0
+        while k < started_children.len() {
+            names.push(started_children[k].workflow_type.clone())
+            k += 1
+        }
+        let joined = sample_harness.join_strings(names.view_of(), ", ")
+        fail LiveHarnessError.new(
+            "expected ${expected_children.len()} child workflow(s), but parent history started ${started_children.len()}: [${joined}]",
+        )
+    }
+
+    let idx: u64 = 0
+    while idx < started_children.len() {
+        let child_num = idx + 1
+        let child_label = "child-${format_two_digit(child_num)}"
+        let child_info = started_children[idx]
+        let .Some(child_expect_view) = expected_children.at_view(idx) else {
+            idx += 1
+            continue
+        }
+        let child_expect = child_expect_view.to_owned()
+        let exp_wf_type = extract_str_field(child_expect, "workflow_type", "workflow_type")
+        if child_info.workflow_type != exp_wf_type {
+            fail LiveHarnessError.new(
+                "${child_label}: expected workflow_type '${exp_wf_type}', got '${child_info.workflow_type}'",
+            )
+        }
+        let child_dir = join_path(artifacts_dir, child_label)
+        ensure_dir(child_dir)?
+        let exp_hist = match child_expect.get_view("expected_history") {
+            .Some(h) => h.to_owned(),
+            .None => std.json.Value.List { items: std.buf.new() },
+        }
+        let child_raw = verify_run_history(
+            server_addr,
+            temporal_namespace,
+            child_info.workflow_id,
+            child_info.run_id,
+            exp_hist,
+            child_dir,
+            timeout_ms,
+        )?
+
+        if child_expect.get_view("expected_input") is .Some(exp_in) {
+            let c_inputs = match try { sample_harness.extract_started_inputs(child_raw)? } {
+                .Ok(v) => v,
+                .Err(err) => fail LiveHarnessError.new(
+                    "${child_label}: failed to extract child inputs: ${err.message}",
+                ),
+            }
+            let actual_in = collapse_inputs(move c_inputs)
+            let cmp_in = sample_harness.compare_outputs(exp_in.to_owned(), actual_in)
+            if !cmp_in.equal {
+                write_artifact_text(join_path(child_dir, "comparison.diff"), cmp_in.diff)?
+                fail LiveHarnessError.new(
+                    "${child_label} (${child_info.workflow_id}) input mismatch:\n${cmp_in.diff}",
+                )
+            }
+        }
+
+        let completed = match try { sample_harness.extract_completed_output(child_raw)? } {
+            .Ok(c) => c,
+            .Err(err) => fail LiveHarnessError.new(
+                "${child_label}: failed to extract child output: ${err.message}",
+            ),
+        }
+        if child_expect.get_view("expected_output") is .Some(exp_out) {
+            if !completed.found {
+                fail LiveHarnessError.new(
+                    "${child_label} (${child_info.workflow_id}): expected output ${exp_out.encode()}, but child did not emit WorkflowExecutionCompleted",
+                )
+            }
+            let cmp_out = sample_harness.compare_outputs(exp_out.to_owned(), completed.value)
+            if !cmp_out.equal {
+                write_artifact_text(join_path(child_dir, "comparison.diff"), cmp_out.diff)?
+                fail LiveHarnessError.new(
+                    "${child_label} (${child_info.workflow_id}) output mismatch:\n${cmp_out.diff}",
+                )
+            }
+        }
+        if child_info.has_completed_result && completed.found {
+            let cmp_parent = sample_harness.compare_outputs(
+                child_info.completed_result,
+                completed.value,
+            )
+            if !cmp_parent.equal {
+                write_artifact_text(join_path(child_dir, "comparison.diff"), cmp_parent.diff)?
+                fail LiveHarnessError.new(
+                    "${child_label} (${child_info.workflow_id}) output does not match parent's ChildWorkflowExecutionCompleted result:\n${cmp_parent.diff}",
+                )
+            }
+        }
+        idx += 1
+    }
+}
+
+/// Verify a Continue-As-New chain (`expected_runs`) with cycle detection.
+pub fn verify_expected_runs(
+    server_addr: str,
+    temporal_namespace: str,
+    workflow_id: str,
+    first_run_id: str,
+    expected_runs: std.json.Value,
+    artifacts_dir: str,
+    timeout_ms: u64,
+) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { LiveHarnessError } {
+    let raw_histories: Vec<std.json.Value> = []
+    if !expected_runs.is_array() {
+        return raw_histories
+    }
+    let current_run = first_run_id.clone()
+    let seen_runs: std.Set<str> = std.Set.new()
+    let total_runs = expected_runs.len()
+
+    let idx: u64 = 0
+    while idx < total_runs {
+        let run_num = idx + 1
+        let run_label = "run-${format_two_digit(run_num)}"
+        if seen_runs.contains_str(current_run) {
+            fail LiveHarnessError.new(
+                "${run_label}: cyclic ContinueAsNew chain detected (runId '${current_run}' already visited)",
+            )
+        }
+        let _ = seen_runs.insert(current_run.clone())
+
+        let run_dir = join_path(artifacts_dir, run_label)
+        ensure_dir(run_dir)?
+
+        let .Some(run_expect_view) = expected_runs.at_view(idx) else {
+            idx += 1
+            continue
+        }
+        let run_expect = run_expect_view.to_owned()
+        let exp_hist = match run_expect.get_view("expected_history") {
+            .Some(h) => h.to_owned(),
+            .None => std.json.Value.List { items: std.buf.new() },
+        }
+        let raw_hist = verify_run_history(
+            server_addr,
+            temporal_namespace,
+            workflow_id,
+            current_run,
+            exp_hist,
+            run_dir,
+            timeout_ms,
+        )?
+
+        if run_expect.get_view("expected_input") is .Some(exp_in) {
+            let inputs = match try { sample_harness.extract_started_inputs(raw_hist)? } {
+                .Ok(v) => v,
+                .Err(err) => fail LiveHarnessError.new(
+                    "${run_label}: failed to extract carried input: ${err.message}",
+                ),
+            }
+            let actual_in = collapse_inputs(move inputs)
+            let cmp_in = sample_harness.compare_outputs(exp_in.to_owned(), actual_in)
+            if !cmp_in.equal {
+                write_artifact_text(join_path(run_dir, "comparison.diff"), cmp_in.diff)?
+                fail LiveHarnessError.new(
+                    "${run_label}: carried input mismatch:\n${cmp_in.diff}",
+                )
+            }
+        }
+
+        if run_expect.get_view("expected_output") is .Some(exp_out) {
+            let completed = match try { sample_harness.extract_completed_output(raw_hist)? } {
+                .Ok(c) => c,
+                .Err(err) => fail LiveHarnessError.new(
+                    "${run_label}: failed to extract output: ${err.message}",
+                ),
+            }
+            if !completed.found {
+                fail LiveHarnessError.new(
+                    "${run_label}: expected output ${exp_out.encode()}, but run did not emit WorkflowExecutionCompleted",
+                )
+            }
+            let cmp_out = sample_harness.compare_outputs(exp_out.to_owned(), completed.value)
+            if !cmp_out.equal {
+                write_artifact_text(join_path(run_dir, "comparison.diff"), cmp_out.diff)?
+                fail LiveHarnessError.new(
+                    "${run_label}: output mismatch:\n${cmp_out.diff}",
+                )
+            }
+        }
+
+        let next_run_opt = match try { sample_harness.extract_continued_as_new_run_id(raw_hist)? } {
+            .Ok(r) => r,
+            .Err(err) => fail LiveHarnessError.new(
+                "${run_label}: failed to inspect ContinueAsNew transition: ${err.message}",
+            ),
+        }
+        if run_num < total_runs {
+            match next_run_opt {
+                .Some(next_id) if !next_id.is_empty() => current_run = next_id,
+                _ => fail LiveHarnessError.new(
+                    "${run_label}: expected WorkflowExecutionContinuedAsNew with newExecutionRunId, found none",
+                ),
+            }
+        } else {
+            if next_run_opt is .Some(unexpected) {
+                fail LiveHarnessError.new(
+                    "${run_label}: unexpected ContinueAsNew transition to runId '${unexpected}' after final expected run",
+                )
+            }
+        }
+
+        raw_histories.push(move raw_hist)
+        idx += 1
+    }
+    raw_histories
+}
+
+/// Build `EncryptedHistoryOptions` from a contract's `codec_verification` object.
+pub fn build_encrypted_options(
+    codec_verification: std.json.Value,
+) -> sample_harness.EncryptedHistoryOptions {
+    let options = sample_harness.EncryptedHistoryOptions.default()
+    if !codec_verification.is_object() {
+        return options
+    }
+    let enc = extract_str_field(codec_verification, "encoding", "encoding")
+    if !enc.is_empty() {
+        options.expected_encoding = enc
+    }
+    let kid = extract_str_field(codec_verification, "key_id_metadata", "key_id_metadata")
+    if !kid.is_empty() {
+        options.key_id_metadata = kid
+    }
+    if codec_verification.get_view("plaintext_sentinels") is .Some(sentinels) {
+        if sentinels.is_array() {
+            let list: Vec<str> = []
+            let i: u64 = 0
+            while i < sentinels.len() {
+                if sentinels.at_view(i) is .Some(item) {
+                    if sample_harness.as_non_empty_str(item) is .Some(s) {
+                        list.push(s)
+                    }
+                }
+                i += 1
+            }
+            options.plaintext_sentinels = list
+        }
+    }
+    options
+}

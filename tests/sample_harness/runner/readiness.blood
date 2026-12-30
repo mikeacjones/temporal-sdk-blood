@@ -1,0 +1,222 @@
+/// Ephemeral loopback port allocation and readiness polling (TCP, Temporal server,
+/// and task-queue worker pollers) for the native Blood live runner.
+namespace sample_harness.runner
+
+/// Allocate a free ephemeral TCP port on `127.0.0.1` by binding port `0` and
+/// closing the listener immediately.
+pub fn find_free_port() -> u16 needs { std.sys.Net } fails { LiveHarnessError } {
+    let addr = std.sys.SocketAddr.localhost(0)
+    let options = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 16,
+        v6_only: .None,
+    }
+    let fd = match try { std.sys.Net.listen(addr, options)? } {
+        .Ok(sock) => sock,
+        .Err(err) => fail LiveHarnessError.new(
+            "failed to bind ephemeral loopback port: ${std.text.show(err.kind)}",
+        ),
+    }
+    let port_res = try { std.sys.Net.local_port(fd)? }
+    std.sys.Net.close_quiet(move fd)
+    match port_res {
+        .Ok(port) if port > 0 => port,
+        .Ok(_) => fail LiveHarnessError.new("kernel returned ephemeral port 0"),
+        .Err(err) => fail LiveHarnessError.new(
+            "failed to read ephemeral local port: ${std.text.show(err.kind)}",
+        ),
+    }
+}
+
+/// Poll until a TCP server accepts connections on `host:port`, aborting early
+/// if the owning `worker_proc` exits prematurely.
+pub fn wait_for_tcp_port(
+    host: str,
+    port: u16,
+    mut worker_proc: ManagedProcess,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { LiveHarnessError } {
+    let addr = match try { std.sys.SocketAddr.parse_ip(host, port)? } {
+        .Ok(a) => a,
+        .Err(_) => fail LiveHarnessError.new("invalid TCP host/port: ${host}:${port}"),
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let connect_timeout = std.os.Timespec { sec: 0, nsec: 250_000_000 }
+    while true {
+        if worker_proc.try_wait() is .Some(exit) {
+            let tail = read_log_tail(worker_proc.log_path(), 2000)
+            fail LiveHarnessError.new(
+                "sample worker exited prematurely (rc=${format_exit(exit)}) before codec server bound ${host}:${port}:\n${tail}",
+            )
+        }
+        match try { std.sys.Net.connect(addr, .Some(connect_timeout))? } {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return
+            },
+            .Err(_) => {},
+        }
+        if std.sys.Clock.now() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let tail = read_log_tail(worker_proc.log_path(), 2000)
+    fail LiveHarnessError.new(
+        "codec server did not start listening on ${host}:${port} within ${timeout_ms}ms:\n${tail}",
+    )
+}
+
+/// Return true if a `temporal task-queue describe --output json` payload reports
+/// at least one active poller.
+pub fn has_poller_in_describe(describe_json: std.json.Value) -> bool {
+    if !describe_json.is_object() {
+        return false
+    }
+    let keys = ["pollers", "workflowPollers", "activityPollers"]
+    let i: u64 = 0
+    while i < keys.len() {
+        if describe_json.get_view(keys[i]) is .Some(node) {
+            if node.is_array() && node.len() > 0 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn probe_server_namespace(
+    server_addr: str,
+    temporal_namespace: str,
+) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = [
+        "operator",
+        "namespace",
+        "describe",
+        "--address",
+        server_addr.clone(),
+        "--namespace",
+        temporal_namespace.clone(),
+    ]
+    match try { run_temporal_cli(args.view_of(), 5000, false)? } {
+        .Ok(out) => {
+            if exit_is_zero(out.status) {
+                (true, "")
+            } else {
+                let err_msg = if !out.stderr.trim().is_empty() {
+                    out.stderr.trim().clone()
+                } else {
+                    out.stdout.trim().clone()
+                }
+                (false, err_msg)
+            }
+        },
+        .Err(err) => (false, err.message),
+    }
+}
+
+/// Poll an external Temporal server until `operator namespace describe` succeeds.
+pub fn wait_for_external_server_ready(
+    server_addr: str,
+    temporal_namespace: str,
+    timeout_ms: u64,
+) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { LiveHarnessError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let last_err = ""
+    while true {
+        let probe = probe_server_namespace(server_addr, temporal_namespace)
+        if probe.0 {
+            return
+        }
+        last_err = probe.1
+        if std.sys.Clock.now() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail LiveHarnessError.new(
+        "temporal server at ${server_addr} did not become ready within ${timeout_ms}ms: ${last_err}",
+    )
+}
+
+/// Poll an owned Temporal dev server until `operator namespace describe` succeeds,
+/// aborting early if `server_proc` exits prematurely.
+pub fn wait_for_owned_server_ready(
+    server_addr: str,
+    temporal_namespace: str,
+    mut server_proc: ManagedProcess,
+    timeout_ms: u64,
+) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { LiveHarnessError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let last_err = ""
+    while true {
+        if server_proc.try_wait() is .Some(exit) {
+            fail LiveHarnessError.new(
+                "temporal dev server exited prematurely with code ${format_exit(exit)}",
+            )
+        }
+        let probe = probe_server_namespace(server_addr, temporal_namespace)
+        if probe.0 {
+            return
+        }
+        last_err = probe.1
+        if std.sys.Clock.now() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail LiveHarnessError.new(
+        "temporal server at ${server_addr} did not become ready within ${timeout_ms}ms: ${last_err}",
+    )
+}
+
+/// Poll `temporal task-queue describe` until an active worker poller appears on
+/// `task_queue`, failing early if `worker_proc` exits prematurely.
+pub fn wait_for_worker_pollers(
+    server_addr: str,
+    temporal_namespace: str,
+    task_queue: str,
+    mut worker_proc: ManagedProcess,
+    timeout_ms: u64,
+) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { LiveHarnessError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    while true {
+        if worker_proc.try_wait() is .Some(exit) {
+            let tail = read_log_tail(worker_proc.log_path(), 2000)
+            fail LiveHarnessError.new(
+                "sample worker exited prematurely (rc=${format_exit(exit)}) before polling task queue '${task_queue}':\n${tail}",
+            )
+        }
+        let args: Vec<str> = [
+            "task-queue",
+            "describe",
+            "--address",
+            server_addr.clone(),
+            "--namespace",
+            temporal_namespace.clone(),
+            "--task-queue",
+            task_queue.clone(),
+            "--output",
+            "json",
+        ]
+        if (try { run_temporal_cli(args.view_of(), 5000, false)? }) is .Ok(out) {
+            if exit_is_zero(out.status) && !out.stdout.trim().is_empty() {
+                if (try { std.json.Value.parse(out.stdout)? }) is .Ok(parsed) {
+                    if has_poller_in_describe(parsed) {
+                        return
+                    }
+                }
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let tail = read_log_tail(worker_proc.log_path(), 2000)
+    fail LiveHarnessError.new(
+        "no active worker poller appeared on task queue '${task_queue}' within ${timeout_ms}ms:\n${tail}",
+    )
+}

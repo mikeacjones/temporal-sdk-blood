@@ -1,0 +1,230 @@
+/// Stateful `@derive(temporal.Workflow)` service demonstrating safe message
+/// handlers: serialized admission with a workflow-local lock, read-only update
+/// validation, explicit FIFO settlement, and draining all accepted work before
+/// workflow completion.
+namespace samples.safe_message_handlers
+
+const MAX_INITIAL_BALANCE: i64 = 1_000_000
+const MAX_CREDIT_AMOUNT: i64 = 1_000
+const MAX_ACCEPTED_CREDITS: u64 = 100
+
+priv fn is_valid_initial(initial: i64) -> bool {
+    initial >= 0 && initial <= MAX_INITIAL_BALANCE
+}
+
+priv fn is_valid_credit(amount: i64) -> bool {
+    amount >= 1 && amount <= MAX_CREDIT_AMOUNT
+}
+
+/// Plain zero-derive input DTO specifying the starting ledger balance.
+@derive(Copy, Eq, Show)
+pub struct LedgerInput {
+    pub initial: i64
+}
+
+/// Immutable observable snapshot of [[CreditLedger]] progress.
+@derive(Copy, temporal.Data, Eq, Show)
+pub struct LedgerSnapshot {
+    pub balance: i64
+    pub accepted: u64
+    pub applied: u64
+    pub busy: bool
+}
+
+/// Internal mutable state owned by a [[CreditLedger]] workflow execution.
+pub struct LedgerState {
+    pub balance: i64
+    pub accepted: u64
+    pub applied: u64
+    pub gate: temporal.workflow.Lock
+    pub active: Option<i64>
+    pub pending: temporal.workflow.Queue<i64>
+    pub closing: bool
+}
+
+priv fn new_ledger_state(initial: i64) -> LedgerState {
+    LedgerState {
+        balance: initial,
+        accepted: 0,
+        applied: 0,
+        gate: temporal.workflow.Lock.new(),
+        active: .None,
+        pending: temporal.workflow.Queue.new(),
+        closing: false,
+    }
+}
+
+priv fn snapshot_of(state: LedgerState) -> LedgerSnapshot {
+    LedgerSnapshot {
+        balance: state.balance,
+        accepted: state.accepted,
+        applied: state.applied,
+        busy: state.gate.is_locked(),
+    }
+}
+
+/// Non-blocking FIFO admission shared by both `credit` signal and `post` update.
+priv fn admit(mut state: LedgerState, amount: i64) -> u64 {
+    if state.gate.try_lock() {
+        state.active = .Some(amount)
+    } else {
+        state.pending.push(amount)
+    }
+    state.accepted += 1
+    state.accepted
+}
+
+/// Apply the currently active credit and promote the oldest queued credit, if any.
+priv fn settle_one(mut state: LedgerState) -> bool {
+    let amount = match state.active {
+        .Some(value) => value,
+        .None => return false,
+    }
+
+    state.balance += amount
+    state.applied += 1
+    state.active = .None
+    state.gate.unlock()
+
+    if !state.pending.is_empty() && state.gate.try_lock() {
+        if state.pending.try_pop() is .Some(next) {
+            state.active = .Some(next)
+        } else {
+            state.gate.unlock()
+        }
+    }
+    true
+}
+
+/// Compile-time read-only query helper requiring only `temporal.workflow.View`.
+pub fn read_ledger_snapshot(state: LedgerState) -> LedgerSnapshot
+    needs { temporal.workflow.View }
+{
+    let _ = temporal.workflow.View.is_canceled()
+    snapshot_of(state)
+}
+
+/// Stateful credit ledger workflow accepting `credit` signals and validated
+/// `post` updates, serializing settlement via a workflow-local lock, and
+/// draining all accepted work on `finish`.
+@derive(temporal.Workflow)
+pub service CreditLedger {
+    @temporal.Init
+    fn init(input: LedgerInput) -> LedgerState
+
+    fn run(state: temporal.workflow.State<LedgerState>, input: LedgerInput) -> LedgerSnapshot
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn credit(mut state: LedgerState, amount: i64)
+
+    fn validate_post(state: LedgerState, amount: i64)
+        fails { temporal.Failure }
+
+    @temporal.Update(validator: "validate_post")
+    fn post(mut state: LedgerState, amount: i64) -> u64
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn settle(mut state: LedgerState)
+
+    @temporal.Query
+    fn snapshot(state: LedgerState) -> LedgerSnapshot
+
+    @temporal.Signal(name: "finish")
+    fn close(mut state: LedgerState)
+}
+
+/// Pure production implementation layer for [[CreditLedger]].
+pub layer CreditLedgerLive: CreditLedger
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(input: LedgerInput) -> LedgerState {
+        new_ledger_state(input.initial)
+    }
+
+    fn run(state: temporal.workflow.State<LedgerState>, input: LedgerInput) -> LedgerSnapshot
+        fails { temporal.Failure }
+    {
+        if !is_valid_initial(input.initial) {
+            fail temporal.Failure.non_retryable(
+                "initial balance out of range",
+                "InvalidInitialBalance",
+            )
+        }
+
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.closing } && temporal.workflow.all_handlers_finished()
+        }?
+
+        state.write { mut s =>
+            let steps: u64 = 0
+            while steps <= MAX_ACCEPTED_CREDITS && settle_one(mut s) {
+                steps += 1
+            }
+        }
+
+        state.read { s => snapshot_of(s) }
+    }
+
+    fn credit(mut state: LedgerState, amount: i64) {
+        if state.closing || !is_valid_credit(amount) || state.accepted >= MAX_ACCEPTED_CREDITS {
+            return
+        }
+        let _ticket = admit(mut state, amount)
+    }
+
+    fn validate_post(state: LedgerState, amount: i64)
+        fails { temporal.Failure }
+    {
+        if state.closing {
+            fail temporal.Failure.non_retryable("ledger admission closed", "LedgerClosed")
+        }
+        if !is_valid_credit(amount) {
+            fail temporal.Failure.non_retryable("invalid credit", "InvalidCredit")
+        }
+        if state.accepted >= MAX_ACCEPTED_CREDITS {
+            fail temporal.Failure.non_retryable("ledger capacity reached", "LedgerFull")
+        }
+    }
+
+    fn post(mut state: LedgerState, amount: i64) -> u64
+        fails { temporal.Failure }
+    {
+        admit(mut state, amount)
+    }
+
+    fn settle(mut state: LedgerState) {
+        let _settled = settle_one(mut state)
+    }
+
+    fn snapshot(state: LedgerState) -> LedgerSnapshot {
+        read_ledger_snapshot(state)
+    }
+
+    fn close(mut state: LedgerState) {
+        state.closing = true
+    }
+}
+
+/// Registration value for adding [[CreditLedger]] to a `temporal.WorkflowRegistry`.
+pub fn credit_ledger_registration() -> temporal.WorkflowRegistration {
+    CreditLedger.registration { move session =>
+        let (runtime, driver) = temporal.workflow.open_session(move session)
+        provide {
+            temporal.workflow.Session(move runtime),
+            temporal.workflow.View.FromWorkflow,
+        } {
+            let .Some(context) = provide { CreditLedgerLive } { CreditLedger.start(move driver) } else {
+                return
+            }
+            let (state, run_state, handlers) = temporal.workflow.share_stateful_handles(context)
+            defer temporal.workflow.release_stateful_handles(move state, move run_state)
+            provide { CreditLedgerLive, CreditLedger.Handlers(state, run_state) } {
+                provide { temporal.workflow.EnableHandlers(move handlers), CreditLedgerLive } {
+                    CreditLedger.finish(move context)
+                }
+            }
+        }
+    }
+}

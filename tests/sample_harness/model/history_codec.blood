@@ -1,0 +1,211 @@
+/// Encrypted wire-payload verification for raw Temporal event histories.
+namespace sample_harness
+
+pub struct EncryptedHistoryOptions {
+    pub expected_encoding: str,
+    pub key_id_metadata: str,
+    pub plaintext_sentinels: Vec<str>,
+}
+
+pub fn EncryptedHistoryOptions.default() -> EncryptedHistoryOptions {
+    EncryptedHistoryOptions {
+        expected_encoding: "binary/encrypted",
+        key_id_metadata: "encryption-key-id",
+        plaintext_sentinels: [],
+    }
+}
+
+priv struct WirePayloadRef {
+    location: str,
+    payload: std.json.Value,
+}
+
+priv fn bytes_contains_subslice(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len()
+    let i: u64 = 0
+    while i <= limit {
+        let j: u64 = 0
+        let matched = true
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn str_contains_substr(haystack: str, needle: str) -> bool {
+    let hay = std.bytes.of_str(haystack)
+    let ndl = std.bytes.of_str(needle)
+    bytes_contains_subslice(hay.view_of(), ndl.view_of())
+}
+
+priv fn target_payload_field(event_type: str) -> Option<str> {
+    if event_type == "WorkflowExecutionStarted" || event_type == "ActivityTaskScheduled" {
+        return .Some("input")
+    }
+    if event_type == "WorkflowExecutionCompleted" || event_type == "ActivityTaskCompleted" {
+        return .Some("result")
+    }
+    .None
+}
+
+priv fn collect_wire_payloads(
+    raw_history: std.json.Value,
+) -> Vec<WirePayloadRef> fails { HistoryNormalizationError } {
+    let events = extract_events_list_view(raw_history)?
+    let found: Vec<WirePayloadRef> = []
+
+    let idx: u64 = 0
+    while idx < events.len() {
+        let raw_event = events[idx]
+        let default_id = idx.to_i64() + 1
+        let event_id = if get_field_view(raw_event, "eventId", "event_id") is .Some(raw_id) {
+            parse_int_id(raw_id, "eventId", default_id)?
+        } else {
+            default_id
+        }
+        let ev_type = parse_event_type(raw_event, event_id)?
+        if target_payload_field(ev_type) is .Some(field) {
+            if extract_attributes_view(raw_event, ev_type) is .Some(attrs) {
+                if attrs.get_view(field) is .Some(container) {
+                    if container.is_object() {
+                        if container.get_view("payloads") is .Some(payloads) {
+                            if payloads.is_array() {
+                                let p_idx: u64 = 0
+                                while p_idx < payloads.len() {
+                                    if payloads.at_view(p_idx) is .Some(payload) {
+                                        if payload.is_object() {
+                                            found.push(
+                                                WirePayloadRef {
+                                                    location: "${ev_type}#${event_id}.${field}[${p_idx}]",
+                                                    payload: payload.to_owned(),
+                                                },
+                                            )
+                                        }
+                                    }
+                                    p_idx += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        idx += 1
+    }
+
+    found
+}
+
+/// Verify raw history wire payloads are encrypted and contain no plaintext sentinels.
+pub fn verify_encrypted_history(
+    raw_history: std.json.Value,
+    options: EncryptedHistoryOptions,
+) fails { HistoryNormalizationError } {
+    let wire_payloads = collect_wire_payloads(raw_history)?
+    if wire_payloads.is_empty() {
+        fail HistoryNormalizationError.new(
+            "raw encrypted history contained no workflow/activity wire payloads to verify",
+        )
+    }
+
+    let i: u64 = 0
+    while i < wire_payloads.len() {
+        let loc = wire_payloads[i].location
+        let payload = wire_payloads[i].payload
+        let .Some(meta) = payload.get_view("metadata") else {
+            fail HistoryNormalizationError.new("${loc}: wire payload missing 'metadata' object")
+        }
+        if !meta.is_object() {
+            fail HistoryNormalizationError.new("${loc}: wire payload missing 'metadata' object")
+        }
+        let encoding = if meta.get_view("encoding") is .Some(enc_val) {
+            decode_metadata_str(enc_val)
+        } else {
+            ""
+        }
+        if encoding != options.expected_encoding {
+            fail HistoryNormalizationError.new(
+                "${loc}: expected wire payload encoding '${options.expected_encoding}', got '${encoding}'",
+            )
+        }
+        if !options.key_id_metadata.is_empty() {
+            let key_id = if meta.get_view(options.key_id_metadata) is .Some(kid_val) {
+                decode_metadata_str(kid_val)
+            } else {
+                ""
+            }
+            if key_id.is_empty() {
+                fail HistoryNormalizationError.new(
+                    "${loc}: wire payload missing non-empty metadata key '${options.key_id_metadata}'",
+                )
+            }
+        }
+        let raw_data: Option<str> = if payload.get_view("data") is .Some(data_val) {
+            as_non_empty_str(data_val)
+        } else {
+            .None
+        }
+        let .Some(encoded_data) = raw_data else {
+            fail HistoryNormalizationError.new(
+                "${loc}: encrypted wire payload missing non-empty 'data'",
+            )
+        }
+        let encoded_bytes = std.bytes.of_str(encoded_data)
+        let cipher_bytes = match try {
+            std.enc.base64_decode_vec(encoded_bytes.view_of(), .Standard)?
+        } {
+            .Ok(bytes) => bytes,
+            .Err(err) => fail HistoryNormalizationError.new(
+                "${loc}: invalid base64 ciphertext data: ${std.text.show(err)}",
+            ),
+        }
+        if cipher_bytes.len() < 28 {
+            fail HistoryNormalizationError.new(
+                "${loc}: encrypted payload too short (${cipher_bytes.len()} bytes, need >= 28 for nonce+tag)",
+            )
+        }
+        let s_idx: u64 = 0
+        while s_idx < options.plaintext_sentinels.len() {
+            let sentinel = options.plaintext_sentinels[s_idx]
+            let sentinel_bytes = std.bytes.of_str(sentinel)
+            if bytes_contains_subslice(cipher_bytes.view_of(), sentinel_bytes.view_of())
+                || str_contains_substr(encoded_data, sentinel)
+            {
+                fail HistoryNormalizationError.new(
+                    "${loc}: plaintext sentinel '${sentinel}' leaked into encrypted wire payload",
+                )
+            }
+            s_idx += 1
+        }
+        i += 1
+    }
+
+    if !options.plaintext_sentinels.is_empty() {
+        let raw_dump = raw_history.encode()
+        let s_idx: u64 = 0
+        while s_idx < options.plaintext_sentinels.len() {
+            let sentinel = options.plaintext_sentinels[s_idx]
+            if str_contains_substr(raw_dump, sentinel) {
+                fail HistoryNormalizationError.new(
+                    "plaintext sentinel '${sentinel}' leaked into raw history JSON",
+                )
+            }
+            s_idx += 1
+        }
+    }
+}
