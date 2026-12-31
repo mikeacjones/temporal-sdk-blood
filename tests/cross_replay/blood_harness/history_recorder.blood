@@ -1,0 +1,713 @@
+/// Drives the real ADR-0003 Blood `temporal.workflow.Engine` for each cross-replay
+/// scenario, captures the actual `WorkflowCommand` sequence emitted by the Blood
+/// workflow on every activation turn, and exports canonical Temporal Protobuf History
+/// JSON (`temporal.api.history.v1.History`) consumable by Rust's `WorkflowReplayer`
+/// (`temporalio-sdk-core`) and Blood's `Replayer`.
+namespace cross_replay
+
+priv fn b64_bytes(bytes: Vec<u8>) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+priv fn b64_str(text: str) -> str {
+    std.enc.base64_str(text, std.enc.Base64.Standard)
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = s.replace("\\", "\\\\")
+    let out = out.replace("\"", "\\\"")
+    let out = out.replace("\n", "\\n")
+    out.replace("\r", "\\r")
+}
+
+priv fn payload_to_json(payload: temporal.Payload) -> str {
+    let meta_parts: Vec<str> = []
+    let keys = payload.metadata.keys()
+    keys.sort()
+    for k in keys {
+        if payload.metadata.get_view(k) is .Some(v) {
+            let ek = json_escape(k)
+            let ev = b64_bytes(v.clone())
+            meta_parts.push("\"${ek}\":\"${ev}\"")
+        }
+    }
+    let meta_json = std.text.join(meta_parts, ",")
+    let data_b64 = b64_bytes(payload.data)
+    "{\"metadata\":{${meta_json}},\"data\":\"${data_b64}\"}"
+}
+
+priv fn payloads_to_json(payloads: Vec<temporal.Payload>) -> str {
+    let parts: Vec<str> = []
+    for p in payloads {
+        parts.push(payload_to_json(p))
+    }
+    "{\"payloads\":[${std.text.join(parts, ",")}]}"
+}
+
+priv fn json_plain_payload(json_body: str) -> temporal.Payload {
+    let meta: Map<str, Vec<u8>> = Map.new()
+    meta.insert("encoding", std.bytes.of_str("json/plain"))
+    temporal.Payload {
+        metadata: move meta,
+        data: std.bytes.of_str(json_body),
+    }
+}
+
+priv struct HistoryBuilder {
+    pub events: Vec<str>
+    pub next_id: i64
+    pub sec_offset: i64
+}
+
+priv fn HistoryBuilder.new() -> HistoryBuilder {
+    HistoryBuilder {
+        events: [],
+        next_id: 1,
+        sec_offset: 0,
+    }
+}
+
+priv fn HistoryBuilder.timestamp(mut builder: HistoryBuilder) -> str {
+    let s = builder.sec_offset
+    builder.sec_offset += 1
+    let mins = s / 60
+    let secs = s % 60
+    let mm = if mins < 10 { "0${mins}" } else { "${mins}" }
+    let ss = if secs < 10 { "0${secs}" } else { "${secs}" }
+    "2026-01-15T12:${mm}:${ss}Z"
+}
+
+priv fn HistoryBuilder.push(
+    mut builder: HistoryBuilder,
+    event_type: str,
+    attr_key: str,
+    attr_body: str,
+) -> i64 {
+    let id = builder.next_id
+    builder.next_id += 1
+    let ts = builder.timestamp()
+    let ev = if attr_key.is_empty() {
+        "{\"eventId\":\"${id}\",\"eventTime\":\"${ts}\",\"eventType\":\"${event_type}\"}"
+    } else {
+        "{\"eventId\":\"${id}\",\"eventTime\":\"${ts}\",\"eventType\":\"${event_type}\",\"${attr_key}\":{${attr_body}}}"
+    }
+    builder.events.push(move ev)
+    id
+}
+
+priv fn HistoryBuilder.push_wft(mut builder: HistoryBuilder) -> (i64, i64, i64) {
+    let sched = builder.push(
+        "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+        "workflowTaskScheduledEventAttributes",
+        "\"taskQueue\":{\"name\":\"cross-replay-blood\",\"kind\":\"TASK_QUEUE_KIND_NORMAL\"},\"startToCloseTimeout\":\"10s\",\"attempt\":1",
+    )
+    let start = builder.push(
+        "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+        "workflowTaskStartedEventAttributes",
+        "\"scheduledEventId\":\"${sched}\",\"identity\":\"blood-cross-replay\",\"requestId\":\"req-${sched}\"",
+    )
+    let comp = builder.push(
+        "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+        "workflowTaskCompletedEventAttributes",
+        "\"scheduledEventId\":\"${sched}\",\"startedEventId\":\"${start}\",\"identity\":\"blood-cross-replay\"",
+    )
+    (sched, start, comp)
+}
+
+priv fn HistoryBuilder.to_json(builder: HistoryBuilder) -> str {
+    "{\"events\":[${std.text.join(builder.events, ",")}]}"
+}
+
+priv fn run_engine_turns(
+    workflow_type: str,
+    workflow_id: str,
+    run_id: str,
+    activations: Vec<temporal.activation.WorkflowActivation>,
+) -> Vec<Vec<temporal.activation.WorkflowCommand>>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.WorkflowInbound,
+        temporal.ExternalStorageDriver,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure }
+{
+    let reg = build_record_registry()
+    let .Some(runner) = reg.lookup(workflow_type) else {
+        fail temporal.Failure.non_retryable("unknown workflow type: ${workflow_type}", "UnknownWorkflow")
+    }
+
+    let (engine, handoff) = temporal.workflow.Engine.new(temporal.workflow.EngineConfig {
+        max_cached_workflows: 1,
+    })
+    defer temporal.workflow.release_carrier_handoff(move handoff)
+
+    let engine_ch = std.sync.Channel.new<temporal.workflow.Engine>(1)
+    let acts_ch = std.sync.Channel.new<Vec<temporal.activation.WorkflowActivation>>(1)
+    let out_ch = std.sync.Channel.new<Result<Vec<Vec<temporal.activation.WorkflowCommand>>, temporal.Failure>>(1)
+    defer std.sync.Channel.close_drain(move engine_ch) { move eng =>
+        temporal.workflow.Engine.close(move eng)
+    }
+    defer std.sync.Channel.release(move acts_ch)
+    defer std.sync.Channel.release(move out_ch)
+
+    match engine_ch.try_send(move engine) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) => temporal.workflow.Engine.close(move item),
+        .Err(.Full { item }) => temporal.workflow.Engine.close(move item),
+    }
+    let _ = acts_ch.try_send(activations.clone())
+
+    scope {
+        let driver = fork {
+            let eng = std.sync.Channel.recv(engine_ch) catch {
+                _ => fail temporal.Failure.non_retryable("engine channel closed", "ChannelClosed"),
+            }
+            defer temporal.workflow.Engine.close(move eng)
+            let acts = std.sync.Channel.recv(acts_ch) catch {
+                _ => fail temporal.Failure.non_retryable("acts channel closed", "ChannelClosed"),
+            }
+            let collected: Vec<Vec<temporal.activation.WorkflowCommand>> = []
+            let first_err: Option<temporal.Failure> = .None
+            for act in acts {
+                match eng.activate(act) {
+                    .Successful { commands, .. } => collected.push(move commands),
+                    .Failed { failure, .. } => {
+                        first_err = .Some(move failure)
+                        break
+                    },
+                }
+            }
+            if move first_err is .Some(err) {
+                let _ = out_ch.try_send(.Err(move err))
+            } else {
+                let _ = out_ch.try_send(.Ok(move collected))
+            }
+        }
+
+        match try { temporal.workflow.take_carrier(handoff)? } {
+            .Ok(session) => runner(move session),
+            .Err(_) => {},
+        }
+        let _ = driver.join()
+    }
+
+    let res = std.sync.Channel.recv(out_ch) catch {
+        _ => fail temporal.Failure.non_retryable("no result from engine driver", "NoResult"),
+    }
+    match move res {
+        .Ok(cmds) => move cmds,
+        .Err(err) => fail move err,
+    }
+}
+
+priv fn init_job(
+    workflow_type: str,
+    workflow_id: str,
+    arguments: Vec<temporal.Payload>,
+) -> temporal.activation.ActivationJob {
+    temporal.activation.ActivationJob.InitializeWorkflow {
+        workflow_type: workflow_type.clone(),
+        workflow_id: workflow_id.clone(),
+        namespace_name: "default",
+        task_queue: "cross-replay-blood",
+        arguments: arguments.clone(),
+        randomness_seed: 42,
+        headers: Map.new(),
+    }
+}
+
+priv fn find_schedule_activity(
+    commands: Vec<temporal.activation.WorkflowCommand>,
+) -> (u32, str, Vec<temporal.Payload>) fails { temporal.Failure } {
+    for cmd in commands {
+        if cmd is .ScheduleActivity { seq, activity_type, arguments, .. } {
+            return (seq, activity_type.clone(), arguments.clone())
+        }
+    }
+    fail temporal.Failure.non_retryable("expected ScheduleActivity command", "MissingCommand")
+}
+
+priv fn find_complete_workflow(
+    commands: Vec<temporal.activation.WorkflowCommand>,
+) -> temporal.Payload fails { temporal.Failure } {
+    for cmd in commands {
+        if cmd is .CompleteWorkflowExecution { result } {
+            return result.clone()
+        }
+    }
+    fail temporal.Failure.non_retryable("expected CompleteWorkflowExecution command", "MissingCommand")
+}
+
+priv fn emit_activity_scheduled(
+    mut b: HistoryBuilder,
+    wft_comp: i64,
+    seq: u32,
+    activity_type: str,
+    args: Vec<temporal.Payload>,
+) -> i64 {
+    let input_json = payloads_to_json(args)
+    b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED",
+        "activityTaskScheduledEventAttributes",
+        "\"activityId\":\"${seq}\",\"activityType\":{\"name\":\"${activity_type}\"},\"taskQueue\":{\"name\":\"cross-replay-blood\",\"kind\":\"TASK_QUEUE_KIND_NORMAL\"},\"input\":${input_json},\"startToCloseTimeout\":\"10s\",\"workflowTaskCompletedEventId\":\"${wft_comp}\"",
+    )
+}
+
+priv fn emit_workflow_started(
+    mut b: HistoryBuilder,
+    workflow_type: str,
+    workflow_id: str,
+    run_id: str,
+    args: Vec<temporal.Payload>,
+) -> i64 {
+    let input_json = payloads_to_json(args)
+    b.push(
+        "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+        "workflowExecutionStartedEventAttributes",
+        "\"workflowType\":{\"name\":\"${workflow_type}\"},\"taskQueue\":{\"name\":\"cross-replay-blood\",\"kind\":\"TASK_QUEUE_KIND_NORMAL\"},\"input\":${input_json},\"originalExecutionRunId\":\"${run_id}\",\"firstExecutionRunId\":\"${run_id}\",\"attempt\":1,\"workflowId\":\"${workflow_id}\"",
+    )
+}
+
+priv fn emit_workflow_completed(
+    mut b: HistoryBuilder,
+    wft_comp: i64,
+    result: temporal.Payload,
+) -> i64 {
+    let res_json = payloads_to_json([result.clone()])
+    b.push(
+        "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED",
+        "workflowExecutionCompletedEventAttributes",
+        "\"result\":${res_json},\"workflowTaskCompletedEventId\":\"${wft_comp}\"",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1: Activity Retries
+// ---------------------------------------------------------------------------
+
+pub fn record_activity_retries() -> str
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.WorkflowInbound,
+        temporal.ExternalStorageDriver,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure }
+{
+    let wf_id = "blood-cr-activity-retries"
+    let run_id = "blood-run-activity-retries"
+    let wf_in = json_plain_payload("\"job-1\"")
+    let act_out = json_plain_payload("\"succeeded-on-attempt-3:job-1\"")
+
+    let turns = run_engine_turns("ActivityRetryWorkflow", wf_id, run_id, [
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_400_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [init_job("ActivityRetryWorkflow", wf_id, [wf_in.clone()])],
+        },
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_405_000,
+            is_replaying: false,
+            history_length: 9,
+            jobs: [
+                temporal.activation.ActivationJob.ResolveActivity {
+                    seq: 1,
+                    result: .Completed { result: act_out.clone() },
+                },
+            ],
+        },
+    ])?
+
+    let (seq, act_type, act_args) = find_schedule_activity(turns[0])?
+    let wf_result = find_complete_workflow(turns[1])?
+
+    let b = HistoryBuilder.new()
+    let _ = emit_workflow_started(mut b, "ActivityRetryWorkflow", wf_id, run_id, [move wf_in])
+    let (_, _, wft1) = b.push_wft()
+    let sched_id = emit_activity_scheduled(mut b, wft1, seq, act_type, act_args)
+    let start_id = b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_STARTED",
+        "activityTaskStartedEventAttributes",
+        "\"scheduledEventId\":\"${sched_id}\",\"identity\":\"blood-cross-replay\",\"attempt\":3,\"lastFailure\":{\"message\":\"transient failure on attempt 2 for job-1\",\"applicationFailureInfo\":{\"type\":\"ApplicationError\",\"nonRetryable\":false}}",
+    )
+    let _ = b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_COMPLETED",
+        "activityTaskCompletedEventAttributes",
+        "\"result\":${payloads_to_json([move act_out])},\"scheduledEventId\":\"${sched_id}\",\"startedEventId\":\"${start_id}\",\"identity\":\"blood-cross-replay\"",
+    )
+    let (_, _, wft2) = b.push_wft()
+    let _ = emit_workflow_completed(mut b, wft2, wf_result)
+    b.to_json()
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2: Workflow / Activity Cancellation with Detached Cleanup
+// ---------------------------------------------------------------------------
+
+pub fn record_cancel_with_cleanup() -> str
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.WorkflowInbound,
+        temporal.ExternalStorageDriver,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure }
+{
+    let wf_id = "blood-cr-cancel-cleanup"
+    let run_id = "blood-run-cancel-cleanup"
+    let wf_in = json_plain_payload("\"res-9\"")
+    let cleanup_out = json_plain_payload("\"cleaned-up:res-9\"")
+
+    let turns = run_engine_turns("CancelWithCleanupWorkflow", wf_id, run_id, [
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_400_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [init_job("CancelWithCleanupWorkflow", wf_id, [wf_in.clone()])],
+        },
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_402_000,
+            is_replaying: false,
+            history_length: 8,
+            jobs: [
+                temporal.activation.ActivationJob.CancelWorkflow {
+                    reason: "cross-replay-cancel",
+                },
+            ],
+        },
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_404_000,
+            is_replaying: false,
+            history_length: 13,
+            jobs: [
+                temporal.activation.ActivationJob.ResolveActivity {
+                    seq: 1,
+                    result: .Cancelled { failure: temporal.Failure.canceled("activity canceled") },
+                },
+            ],
+        },
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_406_000,
+            is_replaying: false,
+            history_length: 18,
+            jobs: [
+                temporal.activation.ActivationJob.ResolveActivity {
+                    seq: 2,
+                    result: .Completed { result: cleanup_out.clone() },
+                },
+            ],
+        },
+    ])?
+
+    let (seq1, act1_type, act1_args) = find_schedule_activity(turns[0])?
+    let has_cancel_req = false
+    for cmd in turns[1] {
+        if cmd is .RequestCancelActivity { seq } && seq == seq1 {
+            has_cancel_req = true
+        }
+    }
+    if !has_cancel_req {
+        fail temporal.Failure.non_retryable("expected RequestCancelActivity(seq=1)", "MissingCommand")
+    }
+    let (seq2, act2_type, act2_args) = find_schedule_activity(turns[2])?
+    let wf_result = find_complete_workflow(turns[3])?
+
+    let b = HistoryBuilder.new()
+    let _ = emit_workflow_started(mut b, "CancelWithCleanupWorkflow", wf_id, run_id, [move wf_in])
+    let (_, _, wft1) = b.push_wft()
+    let sched1 = emit_activity_scheduled(mut b, wft1, seq1, act1_type, act1_args)
+    let start1 = b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_STARTED",
+        "activityTaskStartedEventAttributes",
+        "\"scheduledEventId\":\"${sched1}\",\"identity\":\"blood-cross-replay\",\"attempt\":1",
+    )
+    let _ = b.push(
+        "EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED",
+        "workflowExecutionCancelRequestedEventAttributes",
+        "\"cause\":\"cross-replay-cancel\",\"identity\":\"blood-cross-replay\"",
+    )
+    let (_, _, wft2) = b.push_wft()
+    let cancel_req_id = b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED",
+        "activityTaskCancelRequestedEventAttributes",
+        "\"scheduledEventId\":\"${sched1}\",\"workflowTaskCompletedEventId\":\"${wft2}\"",
+    )
+    let _ = b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_CANCELED",
+        "activityTaskCanceledEventAttributes",
+        "\"latestCancelRequestedEventId\":\"${cancel_req_id}\",\"scheduledEventId\":\"${sched1}\",\"startedEventId\":\"${start1}\",\"identity\":\"blood-cross-replay\"",
+    )
+    let (_, _, wft3) = b.push_wft()
+    let sched2 = emit_activity_scheduled(mut b, wft3, seq2, act2_type, act2_args)
+    let start2 = b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_STARTED",
+        "activityTaskStartedEventAttributes",
+        "\"scheduledEventId\":\"${sched2}\",\"identity\":\"blood-cross-replay\",\"attempt\":1",
+    )
+    let _ = b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_COMPLETED",
+        "activityTaskCompletedEventAttributes",
+        "\"result\":${payloads_to_json([move cleanup_out])},\"scheduledEventId\":\"${sched2}\",\"startedEventId\":\"${start2}\",\"identity\":\"blood-cross-replay\"",
+    )
+    let (_, _, wft4) = b.push_wft()
+    let _ = emit_workflow_completed(mut b, wft4, wf_result)
+    b.to_json()
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: Signals, Queries, and Updates
+// ---------------------------------------------------------------------------
+
+pub fn record_signal_query_update() -> str
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.WorkflowInbound,
+        temporal.ExternalStorageDriver,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure }
+{
+    let wf_id = "blood-cr-signal-query-update"
+    let run_id = "blood-run-signal-query-update"
+    let wf_in = json_plain_payload("10")
+    let sig_in = json_plain_payload("4")
+    let upd_in = json_plain_payload("10")
+
+    let turns = run_engine_turns("SignalQueryUpdateWorkflow", wf_id, run_id, [
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_400_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [init_job("SignalQueryUpdateWorkflow", wf_id, [wf_in.clone()])],
+        },
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_402_000,
+            is_replaying: false,
+            history_length: 7,
+            jobs: [
+                temporal.activation.ActivationJob.SignalWorkflow {
+                    signal_name: "increment",
+                    input: [sig_in.clone()],
+                    headers: Map.new(),
+                },
+            ],
+        },
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_404_000,
+            is_replaying: false,
+            history_length: 10,
+            jobs: [
+                temporal.activation.ActivationJob.DoUpdate {
+                    id: "upd-1",
+                    protocol_instance_id: "upd-proto-1",
+                    name: "set_counter",
+                    input: [upd_in.clone()],
+                    headers: Map.new(),
+                    run_validator: true,
+                },
+            ],
+        },
+    ])?
+
+    let upd_result: Option<temporal.Payload> = .None
+    for cmd in turns[2] {
+        if cmd is .UpdateResponse { response: .Completed { result }, .. } {
+            upd_result = .Some(result.clone())
+        }
+    }
+    let wf_result = find_complete_workflow(turns[2])?
+
+    let b = HistoryBuilder.new()
+    let _ = emit_workflow_started(mut b, "SignalQueryUpdateWorkflow", wf_id, run_id, [move wf_in])
+    let (_, _, _) = b.push_wft()
+    let _ = b.push(
+        "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED",
+        "workflowExecutionSignaledEventAttributes",
+        "\"signalName\":\"increment\",\"input\":${payloads_to_json([move sig_in])},\"identity\":\"blood-cross-replay\"",
+    )
+    let (_, _, _) = b.push_wft()
+    let (wft3_sched, _, wft3_comp) = b.push_wft()
+    let acc_id = b.push(
+        "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED",
+        "workflowExecutionUpdateAcceptedEventAttributes",
+        "\"protocolInstanceId\":\"upd-proto-1\",\"acceptedRequestMessageId\":\"upd-msg-1\",\"acceptedRequestSequencingEventId\":\"${wft3_sched}\",\"acceptedRequest\":{\"meta\":{\"updateId\":\"upd-1\",\"identity\":\"blood-cross-replay\"},\"input\":{\"name\":\"set_counter\",\"args\":${payloads_to_json([move upd_in])}}}",
+    )
+    let upd_out_json = match move upd_result {
+        .Some(p) => payloads_to_json([move p]),
+        .None => "{\"payloads\":[]}",
+    }
+    let _ = b.push(
+        "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED",
+        "workflowExecutionUpdateCompletedEventAttributes",
+        "\"meta\":{\"updateId\":\"upd-1\",\"identity\":\"blood-cross-replay\"},\"acceptedEventId\":\"${acc_id}\",\"outcome\":{\"success\":${upd_out_json}}",
+    )
+    let _ = emit_workflow_completed(mut b, wft3_comp, wf_result)
+    b.to_json()
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 4: Continue-As-New
+// ---------------------------------------------------------------------------
+
+pub fn record_continue_as_new() -> str
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.WorkflowInbound,
+        temporal.ExternalStorageDriver,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure }
+{
+    let wf_id = "blood-cr-continue-as-new"
+    let run_id = "blood-run-continue-as-new-1"
+    let wf_in = json_plain_payload("0")
+    let step_out = json_plain_payload("\"step-0\"")
+
+    let turns = run_engine_turns("ContinueAsNewWorkflow", wf_id, run_id, [
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_400_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [init_job("ContinueAsNewWorkflow", wf_id, [wf_in.clone()])],
+        },
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_404_000,
+            is_replaying: false,
+            history_length: 9,
+            jobs: [
+                temporal.activation.ActivationJob.ResolveActivity {
+                    seq: 1,
+                    result: .Completed { result: step_out.clone() },
+                },
+            ],
+        },
+    ])?
+
+    let (seq, act_type, act_args) = find_schedule_activity(turns[0])?
+    let can_args: Vec<temporal.Payload> = []
+    let found_can = false
+    for cmd in turns[1] {
+        if cmd is .ContinueAsNewWorkflowExecution { arguments, .. } {
+            can_args = arguments.clone()
+            found_can = true
+        }
+    }
+    if !found_can {
+        fail temporal.Failure.non_retryable("expected ContinueAsNewWorkflowExecution command", "MissingCommand")
+    }
+
+    let b = HistoryBuilder.new()
+    let _ = emit_workflow_started(mut b, "ContinueAsNewWorkflow", wf_id, run_id, [move wf_in])
+    let (_, _, wft1) = b.push_wft()
+    let sched_id = emit_activity_scheduled(mut b, wft1, seq, act_type, act_args)
+    let start_id = b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_STARTED",
+        "activityTaskStartedEventAttributes",
+        "\"scheduledEventId\":\"${sched_id}\",\"identity\":\"blood-cross-replay\",\"attempt\":1",
+    )
+    let _ = b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_COMPLETED",
+        "activityTaskCompletedEventAttributes",
+        "\"result\":${payloads_to_json([move step_out])},\"scheduledEventId\":\"${sched_id}\",\"startedEventId\":\"${start_id}\",\"identity\":\"blood-cross-replay\"",
+    )
+    let (_, _, wft2) = b.push_wft()
+    let _ = b.push(
+        "EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW",
+        "workflowExecutionContinuedAsNewEventAttributes",
+        "\"newExecutionRunId\":\"blood-run-continue-as-new-2\",\"workflowType\":{\"name\":\"ContinueAsNewWorkflow\"},\"taskQueue\":{\"name\":\"cross-replay-blood\",\"kind\":\"TASK_QUEUE_KIND_NORMAL\"},\"input\":${payloads_to_json(can_args)},\"workflowTaskCompletedEventId\":\"${wft2}\",\"initiator\":\"CONTINUE_AS_NEW_INITIATOR_WORKFLOW\"",
+    )
+    b.to_json()
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5: Compatible Workflow Evolution (recorded with V1)
+// ---------------------------------------------------------------------------
+
+pub fn record_compatible_evolution() -> str
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.WorkflowInbound,
+        temporal.ExternalStorageDriver,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { temporal.Failure }
+{
+    let wf_id = "blood-cr-compatible-evolution"
+    let run_id = "blood-run-compatible-evolution"
+    let wf_in = json_plain_payload("\"v1-payload\"")
+    let act_out = json_plain_payload("\"evolved:v1-payload\"")
+
+    let turns = run_engine_turns("CompatibleEvolutionWorkflow", wf_id, run_id, [
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_400_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [init_job("CompatibleEvolutionWorkflow", wf_id, [wf_in.clone()])],
+        },
+        temporal.activation.WorkflowActivation {
+            run_id: run_id.clone(),
+            timestamp_ms: 1_768_478_404_000,
+            is_replaying: false,
+            history_length: 9,
+            jobs: [
+                temporal.activation.ActivationJob.ResolveActivity {
+                    seq: 1,
+                    result: .Completed { result: act_out.clone() },
+                },
+            ],
+        },
+    ])?
+
+    let (seq, act_type, act_args) = find_schedule_activity(turns[0])?
+    let wf_result = find_complete_workflow(turns[1])?
+
+    let b = HistoryBuilder.new()
+    let _ = emit_workflow_started(mut b, "CompatibleEvolutionWorkflow", wf_id, run_id, [move wf_in])
+    let (_, _, wft1) = b.push_wft()
+    let sched_id = emit_activity_scheduled(mut b, wft1, seq, act_type, act_args)
+    let start_id = b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_STARTED",
+        "activityTaskStartedEventAttributes",
+        "\"scheduledEventId\":\"${sched_id}\",\"identity\":\"blood-cross-replay\",\"attempt\":1",
+    )
+    let _ = b.push(
+        "EVENT_TYPE_ACTIVITY_TASK_COMPLETED",
+        "activityTaskCompletedEventAttributes",
+        "\"result\":${payloads_to_json([move act_out])},\"scheduledEventId\":\"${sched_id}\",\"startedEventId\":\"${start_id}\",\"identity\":\"blood-cross-replay\"",
+    )
+    let (_, _, wft2) = b.push_wft()
+    let _ = emit_workflow_completed(mut b, wft2, wf_result)
+    b.to_json()
+}
