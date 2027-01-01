@@ -95,16 +95,16 @@ Package {
     deps: [
         Dep {
             name: "temporal"
-            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0", path: "pkg/temporal" }
+            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.1", path: "pkg/temporal" }
         },
         Dep {
             name: "temporal.worker"
-            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0", path: "pkg/temporal.worker" }
+            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.1", path: "pkg/temporal.worker" }
             caps: [.Scheduler]
         },
         Dep {
             name: "temporal.core"
-            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0", path: "pkg/temporal.core" }
+            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.1", path: "pkg/temporal.core" }
             caps: [.Clock, .Scheduler]
             allow_ffi: true
             allow_callbacks: ["temporal_blood_on_callback"]
@@ -113,7 +113,7 @@ Package {
     test_deps: [
         Dep {
             name: "temporal.testing"
-            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0", path: "pkg/temporal.testing" }
+            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.1", path: "pkg/temporal.testing" }
             caps: [.Scheduler]
         },
     ]

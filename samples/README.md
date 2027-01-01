@@ -1,6 +1,6 @@
 # Samples (`temporal-sdk-blood`)
 
-Each of the **16 canonical directories** under `samples/<name>/` is a **standalone runnable Blood project** with its own `package.blood` (importing `temporal-sdk-blood` via `.Git` tags), `package.lock`, `main.blood`, `workflow.blood`, `workflow_tests.blood`, `expected.json`, and `README.md`. `package.blood` pins `tag: "v0.1.0"`; during local development and CI, `scripts/run-samples.sh` transparently rewrites the `.Git` sources to a local mirror of the current checkout. Once `v0.1.0` is published and sample lockfiles are refreshed against that tag, copying any `samples/<name>/` directory runs `blood test` or `blood run` standalone with zero edits, zero build scripts, and zero Rust toolchain.
+Each of the **16 canonical directories** under `samples/<name>/` is a **standalone runnable Blood project** with its own `package.blood` (importing `temporal-sdk-blood` via `.Git` tags), `package.lock`, `main.blood`, `workflow.blood`, `workflow_tests.blood`, `expected.json`, and `README.md`. `package.blood` pins `tag: "v0.1.0-alpha.1"`; during local development and CI, `scripts/run-samples.sh` transparently rewrites the `.Git` sources to a local mirror of the current checkout. Once `v0.1.0-alpha.1` is published and sample lockfiles are refreshed against that tag, copying any `samples/<name>/` directory runs `blood test` or `blood run` standalone with zero edits, zero build scripts, and zero Rust toolchain.
 
 See [Sample concept coverage](../docs/sample-parity.md) for the complete catalog of Temporal sample patterns.
 

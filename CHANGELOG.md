@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 > [!WARNING]
 > Both `temporal-sdk-blood` and the Blood programming language (`0.0.28`) are in pre-alpha development. APIs and ABI boundaries may change without backward compatibility prior to `1.0.0`.
 
-## [0.1.0] - 2027-01-01
+## [0.1.0-alpha.1] - 2027-01-01
 
 Initial pre-alpha release of `temporal-sdk-blood` on Blood `0.0.28` with **115/115** applicable GA features supported in [PARITY.md](PARITY.md), **8** workspace packages, **16** standalone runnable contract samples, live + mandatory-replay `temporalio/features` conformance, TLA+ TLC formal verification, and Blood / Rust / Go cross-SDK replay verification.
 
@@ -33,4 +33,4 @@ Initial pre-alpha release of `temporal-sdk-blood` on Blood `0.0.28` with **115/1
 - **Architecture & Research Docs:**
   - Locked ADRs `0001`–`0006` (`docs/adr/`), `docs/architecture.md`, `docs/prebuilt-binaries.md`, `docs/sample-parity.md`, `COMPATIBILITY.md`, `PARITY.md`, `THIRD_PARTY_NOTICES.md`, and cross-SDK & Blood research notes (`docs/research/`).
 
-[0.1.0]: https://github.com/mikeacjones/temporal-sdk-blood/releases/tag/v0.1.0
+[0.1.0-alpha.1]: https://github.com/mikeacjones/temporal-sdk-blood/releases/tag/v0.1.0-alpha.1

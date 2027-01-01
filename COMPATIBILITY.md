@@ -10,11 +10,11 @@ This document is the authoritative version compatibility map for **`temporal-sdk
 | SDK Version | Blood Toolchain | `temporalio/sdk-core` (`third_party/sdk-rust`) | Temporal Server / CLI | Support Status |
 |---|---|---|---|---|
 | `0.1.0` (`main`) | `0.0.28` | `temporalio-sdk-core` `0.13.0` (`604a6201278458fe01a76e86ec8efcaa353ba2f4`) | `default` (`Core.start_dev_server` / `TEMPORAL_CLI_PATH`) | `pre-alpha` (active development) |
-| `v0.1.0` | `0.0.28` | `temporalio-sdk-core` `0.13.0` (`604a6201278458fe01a76e86ec8efcaa353ba2f4`) | `default` (`Core.start_dev_server` / `TEMPORAL_CLI_PATH`) | `pre-alpha` (initial GA-feature release) |
+| `v0.1.0-alpha.1` | `0.0.28` | `temporalio-sdk-core` `0.13.0` (`604a6201278458fe01a76e86ec8efcaa353ba2f4`) | `default` (`Core.start_dev_server` / `TEMPORAL_CLI_PATH`) | `pre-alpha` (initial GA-feature release) |
 
-### Live `main` & `v0.1.0` Pin Details
+### Live `main` & `v0.1.0-alpha.1` Pin Details
 
-- **SDK packages (`0.1.0`, tagged `v0.1.0`):** Pinned in `pkg/temporal/package.blood`, `pkg/temporal.worker/package.blood`, `pkg/temporal.testing/package.blood`, `pkg/temporal.codec_server/package.blood`, `pkg/temporal.core/package.blood`, `pkg/temporal.env/package.blood`, `pkg/temporal.storage/package.blood`, `pkg/temporal.integration/package.blood`, and `samples/*/package.blood`. See [CHANGELOG.md](CHANGELOG.md) for the `v0.1.0` release summary.
+- **SDK packages (`0.1.0`, tagged `v0.1.0-alpha.1`):** Pinned in `pkg/temporal/package.blood`, `pkg/temporal.worker/package.blood`, `pkg/temporal.testing/package.blood`, `pkg/temporal.codec_server/package.blood`, `pkg/temporal.core/package.blood`, `pkg/temporal.env/package.blood`, `pkg/temporal.storage/package.blood`, `pkg/temporal.integration/package.blood`, and `samples/*/package.blood`. See [CHANGELOG.md](CHANGELOG.md) for the `v0.1.0-alpha.1` release summary.
 - **Blood toolchain (`0.0.28`):** Pinned in `workspace.blood` (`toolchain: "0.0.28"`), `.github/workflows/ci.yml` (`BLOOD_VERSION: "0.0.28"`), and `package.lock` (`refs/tags/v0.0.28` for `verify`).
 - **`temporalio/sdk-core` (`third_party/sdk-rust`):**
   - Git submodule commit: `604a6201278458fe01a76e86ec8efcaa353ba2f4` (also enforced in `scripts/build-core.sh`, along with vendored C header SHA-256 `11cd4b7aa5aa22ab9c8cb69cafe7bbaea2d4df6845e28d6951b6f03a60c20e70`).
@@ -32,17 +32,17 @@ This document is the authoritative version compatibility map for **`temporal-sdk
 
 ## Prebuilt Native Core Artifacts Matrix
 
-`pkg/temporal` is pure Blood (`caps: []`, zero FFI) and does not require a native artifact. Applications and live integration tests that wire `pkg/temporal.core` (`temporal.core.Runtime`) link `libtemporalio_sdk_core_c_bridge.a`, which can be built locally from `third_party/sdk-rust` via `scripts/build-core.sh`, staged from a prebuilt release archive via `TEMPORAL_CORE_LIB_DIR`, or fetched automatically once `Ffi.archives` in `pkg/temporal.core/package.blood` is populated from published `v0.1.0` `SHA256SUMS.txt` via `scripts/update-ffi-archives.sh`.
+`pkg/temporal` is pure Blood (`caps: []`, zero FFI) and does not require a native artifact. Applications and live integration tests that wire `pkg/temporal.core` (`temporal.core.Runtime`) link `libtemporalio_sdk_core_c_bridge.a`, which can be built locally from `third_party/sdk-rust` via `scripts/build-core.sh`, staged from a prebuilt release archive via `TEMPORAL_CORE_LIB_DIR`, or fetched automatically once `Ffi.archives` in `pkg/temporal.core/package.blood` is populated from published `v0.1.0-alpha.1` `SHA256SUMS.txt` via `scripts/update-ffi-archives.sh`.
 
 > [!NOTE]
-> `v0.1.0` prebuilt native core archives and `SHA256SUMS.txt` are published as GitHub Release assets for `v0.1.0` using `.github/workflows/release-core.yml` and `scripts/build-core-release.sh`. Every archive contains regular files only (zero symlinks) as required by Blood's `Ffi.archives` extractor.
+> `v0.1.0-alpha.1` prebuilt native core archives and `SHA256SUMS.txt` are published as GitHub Release assets for `v0.1.0-alpha.1` using `.github/workflows/release-core.yml` and `scripts/build-core-release.sh`. Every archive contains regular files only (zero symlinks) as required by Blood's `Ffi.archives` extractor.
 
 | Target Triple | Platform | Archive Filename (`scripts/build-core-release.sh`) | Status |
 |---|---|---|---|
-| `aarch64-unknown-linux-gnu` | Linux ARM64 (glibc) | `libtemporal_blood_core-linux-arm64.tar.gz` | Packaged by `release-core.yml` for `v0.1.0` |
-| `x86_64-unknown-linux-gnu` | Linux x86-64 (glibc) | `libtemporal_blood_core-linux-x86_64.tar.gz` | Packaged by `release-core.yml` for `v0.1.0` |
-| `aarch64-apple-darwin` | macOS Apple Silicon (arm64) | `libtemporal_blood_core-macos-arm64.tar.gz` | Packaged by `release-core.yml` for `v0.1.0` |
-| `x86_64-apple-darwin` | macOS Intel (x86_64) | `libtemporal_blood_core-macos-x86_64.tar.gz` | Packaged by `release-core.yml` for `v0.1.0` |
+| `aarch64-unknown-linux-gnu` | Linux ARM64 (glibc) | `libtemporal_blood_core-linux-arm64.tar.gz` | Packaged by `release-core.yml` for `v0.1.0-alpha.1` |
+| `x86_64-unknown-linux-gnu` | Linux x86-64 (glibc) | `libtemporal_blood_core-linux-x86_64.tar.gz` | Packaged by `release-core.yml` for `v0.1.0-alpha.1` |
+| `aarch64-apple-darwin` | macOS Apple Silicon (arm64) | `libtemporal_blood_core-macos-arm64.tar.gz` | Packaged by `release-core.yml` for `v0.1.0-alpha.1` |
+| `x86_64-apple-darwin` | macOS Intel (x86_64) | `libtemporal_blood_core-macos-x86_64.tar.gz` | Packaged by `release-core.yml` for `v0.1.0-alpha.1` |
 
 ### Archive Layout & Verification (`SHA256SUMS.txt`)
 

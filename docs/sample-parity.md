@@ -26,7 +26,7 @@ This catalog tracks **95 deduplicated Temporal teaching concepts** across offici
 - **11** preview, partial, or verification-dependent concepts.
 - **7** architecture-specific or out-of-scope concepts.
 
-> **Standalone dependency note:** All sample manifests pin `tag: "v0.1.0"`. `scripts/run-samples.sh` transparently mirrors the current checkout during both `--hermetic` and `--live` verification; after `v0.1.0` is published on GitHub, regenerating `samples/*/package.lock` against the published tag completes standalone copy-and-run lockfile pinning.
+> **Standalone dependency note:** All sample manifests pin `tag: "v0.1.0-alpha.1"`. `scripts/run-samples.sh` transparently mirrors the current checkout during both `--hermetic` and `--live` verification; after `v0.1.0-alpha.1` is published on GitHub, regenerating `samples/*/package.lock` against the published tag completes standalone copy-and-run lockfile pinning.
 
 ## Existing canonical concepts
 
