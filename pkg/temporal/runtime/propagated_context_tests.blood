@@ -515,3 +515,254 @@ test "propagated_context external-storage hydration preserves InitializeWorkflow
         } && got_upd == .Some(upd_prop)
     }
 }
+
+priv fn pc_format_context(context: temporal.SerializationContext) -> str {
+    match context {
+        .Unspecified => "unspecified",
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            "wf:${namespace_name}:${workflow_id}:${workflow_type}"
+        },
+        .Activity { activity_id, activity_type, .. } => {
+            "act:${activity_id}:${activity_type}"
+        },
+        .Nexus { endpoint, service, operation, is_input } => {
+            "nx:${endpoint}:${service}:${operation}:${is_input}"
+        },
+    }
+}
+
+priv struct PcCodecStats {
+    pub encode_calls: u64 = 0
+    pub encode_contexts: Vec<str> = []
+}
+
+priv layer PcRecordingCodec(
+    stats: Shared<Mutex<PcCodecStats>>,
+): temporal.PayloadCodec {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let tag = pc_format_context(context)
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            if payload.encoding()? == .Some("binary/pc-bound") {
+                fail temporal.PayloadError.CodecError {
+                    codec: "PcRecordingCodec",
+                    detail: "double encode under ${tag}",
+                }
+            }
+            let meta: Map<str, Vec<u8>> = Map.new()
+            meta.insert("encoding", std.bytes.of_str("binary/pc-bound"))
+            meta.insert("x-pc-ctx", std.bytes.of_str(tag))
+            out.push(temporal.Payload {
+                metadata: move meta,
+                data: temporal.proto.encode_payload(payload),
+            })
+        }
+        Shared.with_mutex(stats) { mut s =>
+            s.encode_calls = s.encode_calls + 1
+            s.encode_contexts.push(tag)
+        }
+        move out
+    }
+
+    fn decode(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        move payloads
+    }
+}
+
+test "propagated_context encodes UpdateResponse (A, B, native C), CompleteWorkflowExecution, and FailWorkflowExecution under exact outbound contexts with zero double pass" {
+    let stats = Shared.new_mutex(PcCodecStats {})
+    defer Shared.release_mutex(move stats)
+    let store = temporal.MemoryExternalStore.new()
+    defer temporal.MemoryExternalStore.release(move store)
+
+    let wf_prop = make_context("ep-w", "svc-w", "op-w")
+    let ctx_a = make_context("ep-a", "svc-a", "op-a")
+    let ctx_b = make_context("ep-b", "svc-b", "op-b")
+    let converter = temporal.DataConverter.default().with_external_storage(
+        temporal.ExternalStorageConfig.default().with_payload_size_threshold(8),
+    )
+
+    let codec_stats = stats.share()
+    defer Shared.release_mutex(move codec_stats)
+    provide {
+        temporal.PayloadConverter.Default,
+        PcRecordingCodec(codec_stats),
+        temporal.FailureConverter.Default,
+        temporal.ExternalStorageDriver.WithMemoryStore(store),
+        temporal.WorkflowInbound.Identity,
+        std.Log.Null,
+    } {
+        let (engine, handoff) = Engine.new(EngineConfig { data_converter: converter })
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let session = match try { take_carrier(handoff)? } {
+            .Ok(s) => move s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let (state, wake_rx, turn_tx, driver) = session.split()
+        defer CarrierDriver.release(move driver)
+        defer Shared.release_mutex(move state)
+        defer std.sync.Channel.release(move wake_rx)
+        defer std.sync.Sink.release(move turn_tx)
+
+        Shared.with_mutex(state) { mut run =>
+            run.info = Info {
+                workflow_id: "wf-out-1",
+                run_id: "run-out-1",
+                workflow_type: "OutWf",
+                namespace_name: "default",
+                task_queue: "tq-out",
+            }
+            run.propagated_nexus_serialization_context = .Some(wf_prop.clone())
+        }
+
+        // Stage Update A (completed), Update B (rejected), Update C (context-free native),
+        // and a Query (must stay strictly native Workflow context).
+        register_update_context(state, "p-a", .Some(ctx_a.clone()))
+        register_update_context(state, "p-b", .Some(ctx_b.clone()))
+        register_update_context(state, "p-c", .None)
+        complete_update(state, "p-a", temporal.Data.to_payload_value<str>("large-update-a-result"))
+        reject_update(
+            state,
+            "p-b",
+            temporal.Failure.application("rej-b", "RejB")
+                .with_details([temporal.Payload.from_json("large-detail-b")]),
+        )
+        complete_update(state, "p-c", temporal.Data.to_payload_value<str>("large-update-c-native"))
+        respond_query_ok(state, "q-1", temporal.Data.to_payload_value<str>("query-native"))
+
+        let (cmds, markers) = try {
+            flush_pending_commands(state, mut engine.codec_contexts)?
+        } catch {
+            err => {
+                assert false
+                return
+            },
+        }
+        assert engine.codec_contexts.update_responses.get_cloned("p-a") == .Some(
+            .Nexus { endpoint: "ep-a", service: "svc-a", operation: "op-a", is_input: false },
+        )
+        assert engine.codec_contexts.update_responses.get_cloned("p-b") == .Some(
+            .Nexus { endpoint: "ep-b", service: "svc-b", operation: "op-b", is_input: false },
+        )
+        assert engine.codec_contexts.update_responses.get_cloned("p-c") == .Some(
+            .Workflow { namespace_name: "default", workflow_id: "wf-out-1", workflow_type: "OutWf" },
+        )
+
+        let drained_upd = std.mem.replace(mut engine.codec_contexts.update_responses, Map.new())
+        let finalized_upd = finalize_outbound_completion_with_storage(
+            converter,
+            .Workflow { namespace_name: "default", workflow_id: "wf-out-1", workflow_type: "OutWf" },
+            "tq-out",
+            .Successful {
+                run_id: "run-out-1",
+                commands: move cmds,
+                command_event_group_markers: move markers,
+            },
+            .None,
+            .Some(move drained_upd),
+        )
+        assert finalized_upd is .Successful { .. }
+
+        // Complete workflow execution under W's Nexus output context and verify clearing.
+        let (done_comp, wf_res_ctx) = complete_finished_turn(
+            state,
+            "run-out-1",
+            [],
+            Map.new(),
+            Outcome.Completed {
+                result: temporal.Data.to_payload_value<str>("large-workflow-result"),
+            },
+        )
+        assert wf_res_ctx == .Some(
+            .Nexus { endpoint: "ep-w", service: "svc-w", operation: "op-w", is_input: false },
+        )
+        let after_done = Shared.with_mutex(state) { run =>
+            run.propagated_nexus_serialization_context.clone()
+        }
+        assert after_done == .None
+        let finalized_wf = finalize_outbound_completion_with_storage(
+            converter,
+            .Workflow { namespace_name: "default", workflow_id: "wf-out-1", workflow_type: "OutWf" },
+            "tq-out",
+            move done_comp,
+            wf_res_ctx,
+            .None,
+        )
+        assert finalized_wf is .Successful { .. }
+
+        // FailWorkflow uses W's Nexus output context on its own run; clears context after recording.
+        let (fail_engine, fail_handoff) = Engine.new(EngineConfig { data_converter: converter })
+        defer Engine.close(move fail_engine)
+        defer release_carrier_handoff(move fail_handoff)
+        let fail_session = match try { take_carrier(fail_handoff)? } {
+            .Ok(s) => move s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let (fail_state, fail_wake_rx, fail_turn_tx, fail_driver) = fail_session.split()
+        defer CarrierDriver.release(move fail_driver)
+        defer Shared.release_mutex(move fail_state)
+        defer std.sync.Channel.release(move fail_wake_rx)
+        defer std.sync.Sink.release(move fail_turn_tx)
+        Shared.with_mutex(fail_state) { mut run =>
+            run.info = Info {
+                workflow_id: "wf-out-1",
+                run_id: "run-out-2",
+                workflow_type: "OutWf",
+                namespace_name: "default",
+                task_queue: "tq-out",
+            }
+            run.propagated_nexus_serialization_context = .Some(wf_prop.clone())
+        }
+        let (fail_comp, fail_ctx) = complete_finished_turn(
+            fail_state,
+            "run-out-2",
+            [],
+            Map.new(),
+            Outcome.Failed {
+                failure: temporal.Failure.non_retryable("wf-boom", "WfBoom")
+                    .with_details([temporal.Payload.from_json("large-detail-wf")]),
+            },
+        )
+        assert fail_ctx == .Some(
+            .Nexus { endpoint: "ep-w", service: "svc-w", operation: "op-w", is_input: false },
+        )
+        let finalized_fail = finalize_outbound_completion_with_storage(
+            converter,
+            .Workflow { namespace_name: "default", workflow_id: "wf-out-1", workflow_type: "OutWf" },
+            "tq-out",
+            move fail_comp,
+            fail_ctx,
+            .None,
+        )
+        assert finalized_fail is .Successful { .. }
+        let after_fail = Shared.with_mutex(fail_state) { run =>
+            run.propagated_nexus_serialization_context.clone()
+        }
+        assert after_fail == .None
+    }
+
+    let final_stats = Shared.with_mutex(stats) { s => s.encode_contexts.clone() }
+    assert final_stats == [
+        "nx:ep-a:svc-a:op-a:false",
+        "nx:ep-b:svc-b:op-b:false",
+        "wf:default:wf-out-1:OutWf",
+        "wf:default:wf-out-1:OutWf",
+        "nx:ep-w:svc-w:op-w:false",
+        "nx:ep-w:svc-w:op-w:false",
+    ]
+}
+

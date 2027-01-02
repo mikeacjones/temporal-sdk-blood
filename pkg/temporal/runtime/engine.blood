@@ -87,6 +87,7 @@ pub fn Engine.is_finished(engine: Engine) -> bool {
 /// Close activation channels (waking any parked carrier to exit cleanly) and
 /// release all linear resources owned by `engine`.
 pub fn Engine.close(move engine: Engine) {
+    engine.codec_contexts.update_responses = Map.new()
     let Engine { state, init_tx, wake_tx, turn_rx, .. } = move engine
     Shared.with_mutex(state) { mut run =>
         run.evicted = true
@@ -119,7 +120,25 @@ pub fn Engine.activate(
         std.Log,
     }
 {
+    let (completion, _workflow_result_context) = engine.activate_inner(activation)
+    move completion
+}
+
+priv fn Engine.activate_inner(
+    mut engine: Engine,
+    activation: temporal.activation.WorkflowActivation,
+) -> (temporal.activation.WorkflowActivationCompletion, Option<temporal.SerializationContext>)
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+    }
+{
     let run_id = activation.run_id.clone()
+    engine.codec_contexts.update_responses = Map.new()
 
     // Check for RemoveFromCache eviction first: abort parked carrier cleanly with ZERO commands.
     let is_eviction = for job in activation.jobs {
@@ -130,6 +149,7 @@ pub fn Engine.activate(
         false
     }
     if is_eviction {
+        engine.codec_contexts.update_responses = Map.new()
         Shared.with_mutex(engine.state) { mut run =>
             run.evicted = true
             run.pending_commands = []
@@ -155,49 +175,58 @@ pub fn Engine.activate(
             }
             engine.finished = true
         }
-        return .Successful { run_id, commands: [] }
+        return (.Successful { run_id, commands: [] }, .None)
     }
 
     if engine.finished {
         if activation_has_external_storage_reference(activation) {
-            return step_error_to_completion(
-                move run_id,
-                .ExternalStorage { detail: temporal.ExternalStorageError.NotConfigured.message() },
+            return (
+                step_error_to_completion(
+                    move run_id,
+                    .ExternalStorage { detail: temporal.ExternalStorageError.NotConfigured.message() },
+                ),
+                .None,
             )
         }
         let _ = try {
             apply_activation_jobs(engine.state, mut engine.codec_contexts, activation)?
         } catch {
-            err => return step_error_to_completion(move run_id, err),
+            err => return (step_error_to_completion(move run_id, err), .None),
         }
         drain_unhandled_queries_on_engine(engine.state)
         let (query_cmds, query_markers) = try {
             flush_pending_commands(engine.state, mut engine.codec_contexts)?
         } catch {
-            err => return step_error_to_completion(move run_id, err),
+            err => return (step_error_to_completion(move run_id, err), .None),
         }
         flush_pending_logs(engine.state)
-        return .Successful {
-            run_id,
-            commands: move query_cmds,
-            command_event_group_markers: move query_markers,
-        }
+        return (
+            .Successful {
+                run_id,
+                commands: move query_cmds,
+                command_event_group_markers: move query_markers,
+            },
+            .None,
+        )
     }
 
     if activation_has_external_storage_reference(activation) {
-        return step_error_to_completion(
-            move run_id,
-            .ExternalStorage { detail: temporal.ExternalStorageError.NotConfigured.message() },
+        return (
+            step_error_to_completion(
+                move run_id,
+                .ExternalStorage { detail: temporal.ExternalStorageError.NotConfigured.message() },
+            ),
+            .None,
         )
     }
 
     let apply_outcome = try {
         apply_activation_jobs(engine.state, mut engine.codec_contexts, activation)?
     } catch {
-        err => return step_error_to_completion(move run_id, err),
+        err => return (step_error_to_completion(move run_id, err), .None),
     }
     if move apply_outcome.workflow_failure is .Some(failure) {
-        let completion = complete_finished_turn(
+        let (completion, wf_result_context) = complete_finished_turn(
             engine.state,
             move run_id,
             [],
@@ -222,18 +251,21 @@ pub fn Engine.activate(
                 engine.finished = true
             }
         }
-        return move completion
+        return (move completion, move wf_result_context)
     }
     let saw_initialize = apply_outcome.saw_initialize
 
     if !engine.carrier_started {
         if !saw_initialize {
-            return .Failed {
-                run_id,
-                failure: TaskFailure.invalid_state(
-                    "first activation must include InitializeWorkflow",
-                ).to_failure(),
-            }
+            return (
+                .Failed {
+                    run_id,
+                    failure: TaskFailure.invalid_state(
+                        "first activation must include InitializeWorkflow",
+                    ).to_failure(),
+                },
+                .None,
+            )
         }
         engine.carrier_started = true
         let _ = engine.init_tx.send(.Initialize)
@@ -245,14 +277,18 @@ pub fn Engine.activate(
         .Ok(reply) => move reply,
         .Err(_) => {
             engine.finished = true
-            return .Failed {
-                run_id,
-                failure: TaskFailure.invalid_state("workflow carrier exited unexpectedly").to_failure(),
-            }
+            return (
+                .Failed {
+                    run_id,
+                    failure: TaskFailure.invalid_state("workflow carrier exited unexpectedly").to_failure(),
+                },
+                .None,
+            )
         },
     }
 
     if take_pending_task_failure(engine.state) is .Some(tf) {
+        engine.codec_contexts.update_responses = Map.new()
         Shared.with_mutex(engine.state) { mut run =>
             run.task_aborted = true
             run.pending_commands = []
@@ -271,7 +307,7 @@ pub fn Engine.activate(
             }
         }
         engine.finished = true
-        return .Failed { run_id, failure: tf.to_failure() }
+        return (.Failed { run_id, failure: tf.to_failure() }, .None)
     }
 
     drain_unhandled_updates_on_engine(engine.state)
@@ -281,15 +317,18 @@ pub fn Engine.activate(
     let (commands, command_markers) = try {
         flush_pending_commands(engine.state, mut engine.codec_contexts)?
     } catch {
-        err => return step_error_to_completion(move run_id, err),
+        err => return (step_error_to_completion(move run_id, err), .None),
     }
 
     match move turn {
-        .Suspended => .Successful {
-            run_id,
-            commands: move commands,
-            command_event_group_markers: move command_markers,
-        },
+        .Suspended => (
+            .Successful {
+                run_id,
+                commands: move commands,
+                command_event_group_markers: move command_markers,
+            },
+            .None,
+        ),
         .Finished { outcome } => {
             engine.finished = true
             complete_finished_turn(
@@ -354,10 +393,14 @@ priv fn activate_with_storage_inner(
             )
         }
     }
-    let raw_completion = match move resolved_activation {
-        .Some(resolved) => engine.activate(resolved),
-        .None => engine.activate(activation),
+    let (raw_completion, workflow_result_context) = match move resolved_activation {
+        .Some(resolved) => engine.activate_inner(resolved),
+        .None => engine.activate_inner(activation),
     }
+    let update_response_contexts = std.mem.replace(
+        mut engine.codec_contexts.update_responses,
+        Map.new(),
+    )
     if deferred_limits {
         Shared.with_mutex(engine.state) { mut run =>
             run.data_converter = converter
@@ -371,11 +414,19 @@ priv fn activate_with_storage_inner(
     let (post_context, workflow_task_queue) = Shared.with_mutex(engine.state) { run =>
         (state_workflow_context(run), run.info.task_queue.clone())
     }
+    let opt_update_contexts: Option<Map<str, temporal.SerializationContext>> =
+        if update_response_contexts.is_empty() {
+            .None
+        } else {
+            .Some(move update_response_contexts)
+        }
     finalize_outbound_completion_with_storage(
         converter,
         post_context,
         workflow_task_queue,
         move raw_completion,
+        workflow_result_context,
+        opt_update_contexts,
     )
 }
 
@@ -426,13 +477,18 @@ pub fn Engine.replay_with_storage(
 }
 
 /// Finalize a completed/failed/canceled/evicted workflow turn according to ADR-0005.
+///
+/// Returns `(completion, workflow_result_context)` where `workflow_result_context` is
+/// populated only for `CompleteWorkflowExecution` and `FailWorkflowExecution` so
+/// outbound external storage offloading and size checks use the exact same context
+/// after `run.propagated_nexus_serialization_context` is cleared.
 priv fn complete_finished_turn(
     state: view Shared<Mutex<RunState>>,
     move run_id: str,
     move commands: Vec<temporal.activation.WorkflowCommand>,
     move command_markers: Map<u64, Vec<temporal.activation.EventGroupMarker>>,
     move outcome: Outcome,
-) -> temporal.activation.WorkflowActivationCompletion
+) -> (temporal.activation.WorkflowActivationCompletion, Option<temporal.SerializationContext>)
     needs {
         temporal.PayloadConverter,
         temporal.PayloadCodec,
@@ -443,30 +499,36 @@ priv fn complete_finished_turn(
 {
     let out_commands = move commands
     let out_markers = move command_markers
-    let (workflow_context, converter, policy, workflow_canceled, evicted) = Shared.with_mutex(state) { mut run =>
-        (
-            state_workflow_context(run),
-            run.data_converter,
-            run.failure_routing_policy.clone(),
-            run.workflow_canceled,
-            run.evicted,
-        )
-    }
+    let (workflow_context, propagated_context, converter, policy, workflow_canceled, evicted) =
+        Shared.with_mutex(state) { mut run =>
+            (
+                state_workflow_context(run),
+                run.propagated_nexus_serialization_context.clone(),
+                run.data_converter,
+                run.failure_routing_policy.clone(),
+                run.workflow_canceled,
+                run.evicted,
+            )
+        }
     if evicted {
-        return .Successful { run_id, commands: [] }
+        return (.Successful { run_id, commands: [] }, .None)
     }
+    let workflow_result_context = outbound_nexus_or_fallback(propagated_context, workflow_context)
 
     match move outcome {
-        .Evicted => .Successful { run_id, commands: [] },
+        .Evicted => (.Successful { run_id, commands: [] }, .None),
         .Completed { result } => {
             let wire_payload = try {
-                converter.to_payload(workflow_context, result)?
+                converter.to_payload(workflow_result_context, result)?
             } catch {
                 err => {
-                    return .Failed {
-                        run_id,
-                        failure: TaskFailure.codec_error(std.text.show(err)).to_failure(),
-                    }
+                    return (
+                        .Failed {
+                            run_id,
+                            failure: TaskFailure.codec_error(std.text.show(err)).to_failure(),
+                        },
+                        .None,
+                    )
                 },
             }
             let cmd = temporal.activation.WorkflowCommand.CompleteWorkflowExecution {
@@ -476,21 +538,28 @@ priv fn complete_finished_turn(
                 Shared.with_mutex(state) { mut run =>
                     run.ledger.record_command(cmd.clone())?
                     run.completed = true
+                    run.propagated_nexus_serialization_context = .None
                 }
             } catch {
                 err => {
-                    return .Failed {
-                        run_id,
-                        failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
-                    }
+                    return (
+                        .Failed {
+                            run_id,
+                            failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
+                        },
+                        .None,
+                    )
                 },
             }
             out_commands.push(move cmd)
-            .Successful {
-                run_id,
-                commands: move out_commands,
-                command_event_group_markers: move out_markers,
-            }
+            (
+                .Successful {
+                    run_id,
+                    commands: move out_commands,
+                    command_event_group_markers: move out_markers,
+                },
+                .Some(move workflow_result_context),
+            )
         },
         .Failed { failure } => {
             if failure.is_continue_as_new() {
@@ -501,17 +570,20 @@ priv fn complete_finished_turn(
                     )
                 }
                 let .Some(spec) = move staged_can else {
-                    return .Failed {
-                        run_id,
-                        failure: TaskFailure.invalid_state(
-                            "continue_as_new unwound without staged ContinueAsNewSpec",
-                        ).to_failure(),
-                    }
+                    return (
+                        .Failed {
+                            run_id,
+                            failure: TaskFailure.invalid_state(
+                                "continue_as_new unwound without staged ContinueAsNewSpec",
+                            ).to_failure(),
+                        },
+                        .None,
+                    )
                 }
                 let cmd = try {
                     encode_continue_as_new_command(workflow_context, converter, move spec)?
                 } catch {
-                    err => return step_error_to_completion(move run_id, err),
+                    err => return (step_error_to_completion(move run_id, err), .None),
                 }
                 if !event_group_snapshot_is_empty(staged_can_groups) {
                     let encoded_can_markers = try {
@@ -521,9 +593,12 @@ priv fn complete_finished_turn(
                             move staged_can_groups,
                         )?
                     } catch {
-                        err => return step_error_to_completion(
-                            move run_id,
-                            .Codec { detail: std.text.show(err) },
+                        err => return (
+                            step_error_to_completion(
+                                move run_id,
+                                .Codec { detail: std.text.show(err) },
+                            ),
+                            .None,
                         ),
                     }
                     out_markers.insert(out_commands.len(), move encoded_can_markers)
@@ -532,21 +607,28 @@ priv fn complete_finished_turn(
                     Shared.with_mutex(state) { mut run =>
                         run.ledger.record_command(cmd.clone())?
                         run.completed = true
+                        run.propagated_nexus_serialization_context = .None
                     }
                 } catch {
                     err => {
-                        return .Failed {
-                            run_id,
-                            failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
-                        }
+                        return (
+                            .Failed {
+                                run_id,
+                                failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
+                            },
+                            .None,
+                        )
                     },
                 }
                 out_commands.push(move cmd)
-                return .Successful {
-                    run_id,
-                    commands: move out_commands,
-                    command_event_group_markers: move out_markers,
-                }
+                return (
+                    .Successful {
+                        run_id,
+                        commands: move out_commands,
+                        command_event_group_markers: move out_markers,
+                    },
+                    .None,
+                )
             }
             match policy.classify(failure, workflow_canceled) {
                 .CancelWorkflow => {
@@ -555,31 +637,41 @@ priv fn complete_finished_turn(
                         Shared.with_mutex(state) { mut run =>
                             run.ledger.record_command(cmd.clone())?
                             run.completed = true
+                            run.propagated_nexus_serialization_context = .None
                         }
                     } catch {
                         err => {
-                            return .Failed {
-                                run_id,
-                                failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
-                            }
+                            return (
+                                .Failed {
+                                    run_id,
+                                    failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
+                                },
+                                .None,
+                            )
                         },
                     }
                     out_commands.push(move cmd)
-                    .Successful {
-                        run_id,
-                        commands: move out_commands,
-                        command_event_group_markers: move out_markers,
-                    }
+                    (
+                        .Successful {
+                            run_id,
+                            commands: move out_commands,
+                            command_event_group_markers: move out_markers,
+                        },
+                        .None,
+                    )
                 },
                 .FailWorkflow => {
                     let wire_failure = try {
-                        converter.encode_failure(workflow_context, failure)?
+                        converter.encode_failure(workflow_result_context, failure)?
                     } catch {
                         err => {
-                            return .Failed {
-                                run_id,
-                                failure: TaskFailure.codec_error(std.text.show(err)).to_failure(),
-                            }
+                            return (
+                                .Failed {
+                                    run_id,
+                                    failure: TaskFailure.codec_error(std.text.show(err)).to_failure(),
+                                },
+                                .None,
+                            )
                         },
                     }
                     let cmd = temporal.activation.WorkflowCommand.FailWorkflowExecution {
@@ -589,21 +681,28 @@ priv fn complete_finished_turn(
                         Shared.with_mutex(state) { mut run =>
                             run.ledger.record_command(cmd.clone())?
                             run.completed = true
+                            run.propagated_nexus_serialization_context = .None
                         }
                     } catch {
                         err => {
-                            return .Failed {
-                                run_id,
-                                failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
-                            }
+                            return (
+                                .Failed {
+                                    run_id,
+                                    failure: TaskFailure.non_determinism(std.text.show(err)).to_failure(),
+                                },
+                                .None,
+                            )
                         },
                     }
                     out_commands.push(move cmd)
-                    .Successful {
-                        run_id,
-                        commands: move out_commands,
-                        command_event_group_markers: move out_markers,
-                    }
+                    (
+                        .Successful {
+                            run_id,
+                            commands: move out_commands,
+                            command_event_group_markers: move out_markers,
+                        },
+                        .Some(move workflow_result_context),
+                    )
                 },
                 .FailTask => {
                     let wire_failure = try {
@@ -613,22 +712,25 @@ priv fn complete_finished_turn(
                             .with_cause(move failure)
                             .to_failure(),
                     }
-                    .Failed { run_id, failure: move wire_failure }
+                    (.Failed { run_id, failure: move wire_failure }, .None)
                 },
             }
         },
         .PayloadFailed { error } => {
-            .Failed {
-                run_id,
-                failure: TaskFailure.codec_error(std.text.show(error)).to_failure(),
-            }
+            (
+                .Failed {
+                    run_id,
+                    failure: TaskFailure.codec_error(std.text.show(error)).to_failure(),
+                },
+                .None,
+            )
         },
         .TaskFailed { failure } => {
             let force_cause: temporal.WorkflowTaskFailedCause = match failure.kind {
                 .ExternalStorageFailure => .ExternalStorageFailure,
                 _ => .Unspecified,
             }
-            .Failed { run_id, failure: failure.to_failure(), force_cause }
+            (.Failed { run_id, failure: failure.to_failure(), force_cause }, .None)
         },
     }
 }
