@@ -92,3 +92,244 @@ test "registration chain crosses PoolTasks forks with scoped ActivityContext and
         assert temporal.nexus.Context.current().endpoint.is_empty()
     }
 }
+
+@derive(temporal.NexusService)
+priv service WorkerDynOnly {
+    @temporal.NexusOperation(dynamic: true)
+    fn handle(
+        operation: str,
+        input: temporal.PayloadValue,
+    ) -> str fails { temporal.nexus.HandlerError }
+}
+
+priv layer WorkerDynOnlyLive: WorkerDynOnly {
+    fn handle(
+        operation: str,
+        input: temporal.PayloadValue,
+    ) -> str fails { temporal.nexus.HandlerError } {
+        let _ = input
+        "dyn-only:${operation}"
+    }
+}
+
+@derive(temporal.NexusService)
+priv service WorkerDynMixed {
+    fn exact_op() -> str
+
+    @temporal.NexusOperation(dynamic: true)
+    fn fallback(
+        operation: str,
+        input: temporal.PayloadValue,
+    ) -> str fails { temporal.nexus.HandlerError }
+}
+
+priv layer WorkerDynMixedLive: WorkerDynMixed {
+    fn exact_op() -> str {
+        "mixed-exact"
+    }
+
+    fn fallback(
+        operation: str,
+        input: temporal.PayloadValue,
+    ) -> str fails { temporal.nexus.HandlerError } {
+        let _ = input
+        "mixed-dyn:${operation}"
+    }
+}
+
+test "WorkerOptions enables Nexus polling for dynamic-only and mixed services and rejects invalid dynamic registrations before Core allocation" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+
+        // Dynamic-only (via register and register_dynamic) and mixed services enable Nexus polling.
+        let dyn_only = Worker.from_options(
+            client,
+            temporal.WorkerOptions.new("dyn-only-tq")
+                .register_nexus_service(WorkerDynOnly.registration()),
+        )?
+        defer dyn_only.close()?
+        assert dyn_only.config().enable_nexus
+
+        let dyn_manual = Worker.from_options(
+            client,
+            temporal.WorkerOptions.new("dyn-manual-tq")
+                .register_dynamic_nexus_operation("ManualService"),
+        )?
+        defer dyn_manual.close()?
+        assert dyn_manual.config().enable_nexus
+
+        let dyn_mixed = Worker.from_options(
+            client,
+            temporal.WorkerOptions.new("dyn-mixed-tq")
+                .register_nexus_service(WorkerDynMixed.registration()),
+        )?
+        defer dyn_mixed.close()?
+        assert dyn_mixed.config().enable_nexus
+
+        assert control.allocated_worker_count() == 3
+
+        // Disabled dynamic registration contributes no membership.
+        match try Worker.from_options(
+            client,
+            temporal.WorkerOptions.new("disabled-dyn")
+                .register_dynamic_nexus_operation("ManualService", false),
+        ) {
+            .Ok(worker) => {
+                worker.close()?
+                assert false
+            },
+            .Err(.InvalidConfig { detail }) => assert detail.contains("requires"),
+            .Err(err) => fail move err,
+        }
+
+        // Duplicate dynamic registrations fail before allocating a Core worker.
+        match try Worker.from_options(
+            client,
+            temporal.WorkerOptions.new("dup-dyn")
+                .register_dynamic_nexus_operation("ManualService")
+                .register_dynamic_nexus_operation("ManualService"),
+        ) {
+            .Ok(worker) => {
+                worker.close()?
+                assert false
+            },
+            .Err(.InvalidConfig { detail }) => assert detail.contains("duplicate"),
+            .Err(err) => fail move err,
+        }
+
+        match try Worker.from_options(
+            client,
+            temporal.WorkerOptions.new("dup-svc-dyn")
+                .register_nexus_service(WorkerDynOnly.registration())
+                .register_dynamic_nexus_operation("WorkerDynOnly"),
+        ) {
+            .Ok(worker) => {
+                worker.close()?
+                assert false
+            },
+            .Err(.InvalidConfig { detail }) => assert detail.contains("duplicate"),
+            .Err(err) => fail move err,
+        }
+
+        assert control.allocated_worker_count() == 3
+    }
+    assert control.allocated_worker_count() == 0
+}
+
+test "Two workers sharing a client and dispatch stack isolate dynamic fallbacks and make zero RPCs for unknown services" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        temporal.nexus.Context.Static(temporal.nexus.OperationContext.empty(), false),
+        temporal.nexus.Dispatch.Empty,
+        WorkerDynOnlyLive,
+        WorkerDynOnly.NexusDispatch,
+        WorkerDynMixedLive,
+        WorkerDynMixed.NexusDispatch,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+
+        let worker_a_options = temporal.WorkerOptions.new("queue-a")
+            .register_nexus_service(WorkerDynOnly.registration())
+        let worker_b_options = temporal.WorkerOptions.new("queue-b")
+            .register_nexus_service(WorkerDynMixed.registration())
+
+        let reg_a = worker_a_options.nexus.clone()
+        let reg_b = worker_b_options.nexus.clone()
+
+        let worker_a = Worker.from_options(client, move worker_a_options)?
+        defer worker_a.close()?
+        let worker_b = Worker.from_options(client, move worker_b_options)?
+        defer worker_b.close()?
+
+        provide { temporal.NexusRegistry.Dispatch(reg_a) } {
+            let ok = temporal.nexus.Dispatch.dispatch_start(
+                "WorkerDynOnly",
+                "any-op",
+                temporal.PayloadValue.null(),
+            )?
+            assert match ok {
+                .Sync { value, .. } => temporal.Data.from_payload_value<str>(value)? == "dyn-only:any-op",
+                _ => false,
+            }
+            let cross = try {
+                let _ = temporal.nexus.Dispatch.dispatch_start(
+                    "WorkerDynMixed",
+                    "any-op",
+                    temporal.PayloadValue.null(),
+                )?
+                false
+            } catch {
+                temporal.nexus.HandlerError { error_type: .NotFound, .. } => true,
+                _ => ?,
+            }
+            assert cross
+            let unknown_start = try {
+                let _ = temporal.nexus.Dispatch.dispatch_start(
+                    "NoSuchService",
+                    "op",
+                    temporal.PayloadValue.null(),
+                )?
+                false
+            } catch {
+                temporal.nexus.HandlerError { error_type: .NotFound, .. } => true,
+                _ => ?,
+            }
+            let unknown_cancel = try {
+                temporal.nexus.Dispatch.dispatch_cancel("NoSuchService", "op", "tok")?
+                false
+            } catch {
+                temporal.nexus.HandlerError { error_type: .NotFound, .. } => true,
+                _ => ?,
+            }
+            assert unknown_start && unknown_cancel
+        }
+
+        provide { temporal.NexusRegistry.Dispatch(reg_b) } {
+            let exact = temporal.nexus.Dispatch.dispatch_start(
+                "WorkerDynMixed",
+                "exact_op",
+                temporal.PayloadValue.null(),
+            )?
+            assert match exact {
+                .Sync { value, .. } => temporal.Data.from_payload_value<str>(value)? == "mixed-exact",
+                _ => false,
+            }
+            let dyn_res = temporal.nexus.Dispatch.dispatch_start(
+                "WorkerDynMixed",
+                "other",
+                temporal.PayloadValue.null(),
+            )?
+            assert match dyn_res {
+                .Sync { value, .. } => temporal.Data.from_payload_value<str>(value)? == "mixed-dyn:other",
+                _ => false,
+            }
+            let cross = try {
+                let _ = temporal.nexus.Dispatch.dispatch_start(
+                    "WorkerDynOnly",
+                    "any-op",
+                    temporal.PayloadValue.null(),
+                )?
+                false
+            } catch {
+                temporal.nexus.HandlerError { error_type: .NotFound, .. } => true,
+                _ => ?,
+            }
+            assert cross
+        }
+
+        assert control.recorded_rpc_calls().is_empty()
+    }
+    assert control.allocated_worker_count() == 0
+}

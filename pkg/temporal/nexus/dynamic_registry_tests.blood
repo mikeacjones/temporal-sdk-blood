@@ -1,0 +1,535 @@
+/// Hermetic unit and `std.Tape` property tests for dynamic Nexus operation
+/// registration, precedence, isolation, and start/cancel parity.
+namespace temporal
+
+@derive(Eq, Show, Data)
+priv struct DynEchoResponse {
+    pub operation: str
+    pub raw_kind: str
+}
+
+// Declaration order: dynamic BEFORE static. Exact static arm must still win.
+@derive(NexusService)
+priv service DynamicFirst {
+    @NexusOperation(dynamic: true)
+    fn fallback(operation: str, input: PayloadValue) -> DynEchoResponse fails { nexus.HandlerError }
+
+    fn exact_op(input: str) -> str
+}
+
+priv layer DynamicFirstLive: DynamicFirst {
+    fn fallback(operation: str, input: PayloadValue) -> DynEchoResponse fails { nexus.HandlerError } {
+        let raw_kind = match input {
+            .Bytes { .. } => "bytes",
+            .Custom { encoding, .. } => encoding.clone(),
+            .Json { .. } => "json",
+            .Null => "null",
+            .Proto { .. } => "proto",
+            .Raw { .. } => "raw",
+        }
+        DynEchoResponse { operation: operation.clone(), raw_kind: move raw_kind }
+    }
+
+    fn exact_op(input: str) -> str {
+        "exact:${input}"
+    }
+}
+
+// Declaration order: static BEFORE dynamic, with async OperationOutcome return.
+@derive(NexusService)
+priv service AsyncDynamic {
+    fn ping() -> str
+
+    @NexusOperation(dynamic: true)
+    fn handle_any(
+        operation: str,
+        input: PayloadValue,
+    ) -> nexus.OperationOutcome<str> fails { nexus.HandlerError, Failure }
+}
+
+priv layer AsyncDynamicLive: AsyncDynamic needs { nexus.Context } {
+    fn ping() -> str {
+        "pong"
+    }
+
+    fn handle_any(
+        operation: str,
+        input: PayloadValue,
+    ) -> nexus.OperationOutcome<str> fails { nexus.HandlerError, Failure } {
+        let _ = input
+        let context = nexus.Context.current()
+        let token = nexus.WorkflowOperationToken.new(
+            context.namespace_name,
+            "wf-${operation}",
+        ).encode()?
+        .WorkflowRun {
+            token: move token,
+            execution: WorkflowExecution {
+                workflow_id: "wf-${operation}",
+                run_id: "run-${operation}",
+            },
+        }
+    }
+}
+
+// Dynamic-only service (emits empty descriptor struct with no named OperationRefs).
+@derive(NexusService)
+priv service DynamicOnly {
+    @NexusOperation(dynamic: true)
+    fn route(operation: str, input: PayloadValue) -> PayloadValue fails { nexus.HandlerError }
+}
+
+priv layer DynamicOnlyLive: DynamicOnly {
+    fn route(operation: str, input: PayloadValue) -> PayloadValue fails { nexus.HandlerError } {
+        let _ = operation
+        input.clone()
+    }
+}
+
+// Explicit dynamic: false behaves as a normal named operation.
+@derive(NexusService)
+priv service ExplicitStatic {
+    @NexusOperation(dynamic: false)
+    fn named_op(input: str) -> str
+}
+
+priv layer ExplicitStaticLive: ExplicitStatic {
+    fn named_op(input: str) -> str {
+        "named:${input}"
+    }
+}
+
+// Legacy NexusDefinition implementer omitting has_dynamic (must default to false).
+@derive(Copy)
+priv struct LegacyServiceDef {}
+
+impl NexusDefinition for LegacyServiceDef {
+    fn service_name(_handler: LegacyServiceDef) -> str {
+        "LegacyService"
+    }
+
+    fn operations(_handler: LegacyServiceDef) -> Vec<str> {
+        ["legacy_op"]
+    }
+}
+
+priv layer CountingDispatch(
+    calls: Shared<Mutex<Vec<str>>>,
+): nexus.Dispatch {
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        _input: PayloadValue,
+    ) -> nexus.DispatchOutcome fails { nexus.HandlerError, Failure, PayloadError } {
+        Shared.with_mutex(calls) { mut list =>
+            list.push("start:${service_name}/${operation_name}")
+        }
+        .Sync { value: PayloadValue.from_json("inner:${service_name}/${operation_name}"), links: [] }
+    }
+
+    fn dispatch_cancel(
+        service_name: str,
+        operation_name: str,
+        _operation_token: str,
+    ) fails { nexus.HandlerError, Failure } {
+        Shared.with_mutex(calls) { mut list =>
+            list.push("cancel:${service_name}/${operation_name}")
+        }
+    }
+}
+
+test "dynamic Nexus service descriptor excludes fallback and preserves legacy defaults" {
+    let dyn_first = DynamicFirst.registration()
+    assert NexusDefinition.service_name(dyn_first) == "DynamicFirst"
+    assert NexusDefinition.operations(dyn_first) == ["exact_op"]
+    assert NexusDefinition.has_dynamic(dyn_first)
+    assert DynamicFirstNexus.exact_op == nexus.OperationRef.new<str, str>("DynamicFirst", "exact_op")
+
+    let dyn_only = DynamicOnly.registration()
+    assert NexusDefinition.service_name(dyn_only) == "DynamicOnly"
+    assert NexusDefinition.operations(dyn_only).is_empty()
+    assert NexusDefinition.has_dynamic(dyn_only)
+
+    let explicit_static = ExplicitStatic.registration()
+    assert NexusDefinition.operations(explicit_static) == ["named_op"]
+    assert !NexusDefinition.has_dynamic(explicit_static)
+    assert ExplicitStaticNexus.named_op == nexus.OperationRef.new<str, str>("ExplicitStatic", "named_op")
+
+    let legacy = LegacyServiceDef {}
+    assert !NexusDefinition.has_dynamic(legacy)
+
+    let desc = NexusServiceDescriptor {
+        service_name: "DescriptorSvc",
+        operations: ["alpha"],
+        has_dynamic: true,
+        notification_routes: ["on_complete"],
+    }
+    assert NexusDefinition.service_name(desc) == "DescriptorSvc"
+    assert NexusDefinition.operations(desc) == ["alpha"]
+    assert NexusDefinition.has_dynamic(desc)
+    assert desc.notification_routes == ["on_complete"]
+}
+
+test "dynamic Nexus dispatch preserves exact precedence, raw input, and service isolation" {
+    let context = nexus.OperationContext {
+        namespace_name: "ns-dyn",
+        ..nexus.OperationContext.empty()
+    }
+    let async_token = nexus.WorkflowOperationToken.new("ns-dyn", "wf-x").encode()?
+
+    let registry = NexusRegistry.new()
+        .register(DynamicFirst.registration())
+        .register(AsyncDynamic.registration())
+        .register(ExplicitStatic.registration())
+        .register(LegacyServiceDef {})
+    registry.validate()?
+
+    assert registry.resolve("DynamicFirst", "exact_op") == .Exact
+    assert registry.resolve("DynamicFirst", "anything-else") == .Dynamic
+    assert registry.resolve("DynamicFirst", "") == .NotFound
+    assert registry.resolve("", "anything-else") == .NotFound
+    assert registry.resolve("ExplicitStatic", "named_op") == .Exact
+    assert registry.resolve("ExplicitStatic", "other") == .NotFound
+    assert registry.resolve("LegacyService", "legacy_op") == .Exact
+    assert registry.resolve("LegacyService", "other") == .NotFound
+    assert registry.resolve("UnknownService", "anything") == .NotFound
+    assert NexusRoute.is_found(.Exact)
+    assert NexusRoute.is_found(.Dynamic)
+    assert !NexusRoute.is_found(.NotFound)
+
+    provide {
+        nexus.Context.Static(context, false),
+        nexus.Dispatch.Empty,
+        DynamicFirstLive,
+        DynamicFirst.NexusDispatch,
+        AsyncDynamicLive,
+        AsyncDynamic.NexusDispatch,
+        ExplicitStaticLive,
+        ExplicitStatic.NexusDispatch,
+    } {
+        provide { NexusRegistry.Dispatch(registry.clone()) } {
+            // Exact arm beats dynamic fallback even though dynamic was declared first.
+            let exact_out = nexus.Dispatch.dispatch_start(
+                "DynamicFirst",
+                "exact_op",
+                PayloadValue.from_json("hi"),
+            )?
+            assert match exact_out {
+                .Sync { value, .. } => Data.from_payload_value<str>(value)? == "exact:hi",
+                _ => false,
+            }
+
+            // Dynamic fallback receives exact requested operation name and raw PayloadValue.
+            let raw_input = PayloadValue.custom(
+                "application/x-custom",
+                Map.new(),
+                [1u8, 2u8, 3u8],
+            )
+            let dyn_out = nexus.Dispatch.dispatch_start("DynamicFirst", "custom/op-9", raw_input)?
+            assert match dyn_out {
+                .Sync { value, .. } => {
+                    let decoded = Data.from_payload_value<DynEchoResponse>(value)?
+                    decoded.operation == "custom/op-9" && decoded.raw_kind == "application/x-custom"
+                },
+                _ => false,
+            }
+
+            // Sync-only dynamic operation rejects cancellation.
+            let sync_cancel = try {
+                nexus.Dispatch.dispatch_cancel("DynamicFirst", "custom/op-9", async_token.clone())?
+                false
+            } catch {
+                nexus.HandlerError { error_type: .BadRequest, .. } => true,
+                _ => ?,
+            }
+            assert sync_cancel
+
+            // Async dynamic operation returns Async token and validates cancel token.
+            let async_out = nexus.Dispatch.dispatch_start(
+                "AsyncDynamic",
+                "start-job",
+                PayloadValue.null(),
+            )?
+            assert match async_out {
+                .Async { token, .. } => token.len() > 0,
+                _ => false,
+            }
+            nexus.Dispatch.dispatch_cancel("AsyncDynamic", "start-job", async_token)?
+
+            // Service isolation: dynamic fallback on DynamicFirst never handles ExplicitStatic.
+            let isolated = try {
+                let _ = nexus.Dispatch.dispatch_start(
+                    "ExplicitStatic",
+                    "missing",
+                    PayloadValue.null(),
+                )?
+                false
+            } catch {
+                nexus.HandlerError { error_type: .NotFound, .. } => true,
+                _ => ?,
+            }
+            assert isolated
+        }
+    }
+}
+
+test "NexusRegistry validates dynamic duplicates, empty names, and start/cancel gating" {
+    // Dynamic-only registry is non-empty; disabled registration is empty.
+    let disabled_only = NexusRegistry.new()
+        .register_dynamic("DynSvc", false)
+        .register_dynamic("", false)
+    disabled_only.validate()?
+    assert disabled_only.is_empty()
+    assert disabled_only.resolve("DynSvc", "any") == .NotFound
+
+    let dyn_only = NexusRegistry.new().register_dynamic("DynSvc")
+    dyn_only.validate()?
+    assert !dyn_only.is_empty()
+    assert dyn_only.resolve("DynSvc", "any") == .Dynamic
+
+    // Empty enabled dynamic service name fails validation.
+    let empty_name = NexusRegistry.new().register_dynamic("")
+    assert try { empty_name.validate()? } is .Err(.InvalidConfig { .. })
+
+    // Duplicate dynamic registrations fail regardless of order.
+    let dup_dyn = NexusRegistry.new()
+        .register_dynamic("DynSvc")
+        .register_dynamic("DynSvc")
+    assert try { dup_dyn.validate()? } is .Err(.InvalidConfig { .. })
+
+    let dup_svc_then_dyn = NexusRegistry.new()
+        .register(DynamicOnly.registration())
+        .register_dynamic("DynamicOnly")
+    assert try { dup_svc_then_dyn.validate()? } is .Err(.InvalidConfig { .. })
+
+    let dup_dyn_then_svc = NexusRegistry.new()
+        .register_dynamic("DynamicOnly")
+        .register(DynamicOnly.registration())
+    assert try { dup_dyn_then_svc.validate()? } is .Err(.InvalidConfig { .. })
+
+    // Static service + register_dynamic merges identically in either order.
+    let static_then_dyn = NexusRegistry.new()
+        .register(ExplicitStatic.registration())
+        .register_dynamic("ExplicitStatic")
+    static_then_dyn.validate()?
+    let dyn_then_static = NexusRegistry.new()
+        .register_dynamic("ExplicitStatic")
+        .register(ExplicitStatic.registration())
+    dyn_then_static.validate()?
+    for reg in [static_then_dyn.clone(), dyn_then_static.clone()] {
+        assert reg.resolve("ExplicitStatic", "named_op") == .Exact
+        assert reg.resolve("ExplicitStatic", "other") == .Dynamic
+        assert reg.resolve("Other", "named_op") == .NotFound
+    }
+
+    // Start and cancel share identical gating before inner dispatch runs.
+    let calls = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move calls)
+    provide { CountingDispatch(calls) } {
+        provide { NexusRegistry.Dispatch(static_then_dyn) } {
+            let _ = nexus.Dispatch.dispatch_start("ExplicitStatic", "named_op", PayloadValue.null())?
+            nexus.Dispatch.dispatch_cancel("ExplicitStatic", "named_op", "tok")?
+            let _ = nexus.Dispatch.dispatch_start("ExplicitStatic", "dyn-op", PayloadValue.null())?
+            nexus.Dispatch.dispatch_cancel("ExplicitStatic", "dyn-op", "tok")?
+
+            let blocked_start = try {
+                let _ = nexus.Dispatch.dispatch_start("Unknown", "dyn-op", PayloadValue.null())?
+                false
+            } catch {
+                nexus.HandlerError { error_type: .NotFound, .. } => true,
+                _ => ?,
+            }
+            let blocked_cancel = try {
+                nexus.Dispatch.dispatch_cancel("Unknown", "dyn-op", "tok")?
+                false
+            } catch {
+                nexus.HandlerError { error_type: .NotFound, .. } => true,
+                _ => ?,
+            }
+            assert blocked_start && blocked_cancel
+        }
+    }
+    let recorded = Shared.with_mutex(calls) { list => list.clone() }
+    assert recorded.len() == 4
+    assert recorded[0] == "start:ExplicitStatic/named_op"
+    assert recorded[1] == "cancel:ExplicitStatic/named_op"
+    assert recorded[2] == "start:ExplicitStatic/dyn-op"
+    assert recorded[3] == "cancel:ExplicitStatic/dyn-op"
+}
+
+priv struct ModelServiceState {
+    priv has_service: bool
+    priv ops: Vec<str>
+    priv has_dynamic: bool
+}
+
+priv fn model_resolve(
+    model: Map<str, ModelServiceState>,
+    service_name: str,
+    operation: str,
+) -> NexusRoute {
+    if service_name.is_empty() || operation.is_empty() {
+        return .NotFound
+    }
+    match model.get_view(service_name) {
+        .Some(entry) => {
+            if entry.ops.contains(operation) {
+                .Exact
+            } else if entry.has_dynamic {
+                .Dynamic
+            } else {
+                .NotFound
+            }
+        },
+        .None => .NotFound,
+    }
+}
+
+@tag("property")
+test "NexusRegistry dynamic registration permutations match reference model" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let services = ["SvcA", "SvcB", "SvcC"]
+    let ops = ["alpha", "beta", "gamma", ""]
+    let registry = NexusRegistry.new()
+    let model: Map<str, ModelServiceState> = Map.new()
+    let expect_invalid = false
+
+    let steps = random.uint_span(1, 20)
+    for _ in 0..steps {
+        let svc_idx = random.pick(services.len() + 1)
+        let svc = if svc_idx == services.len() { "" } else { services[svc_idx].clone() }
+        let enabled = random.bool()
+        let kind = random.pick(3) // 0=static service, 1=dynamic service, 2=register_dynamic
+        match kind {
+            0 => {
+                let op_name = if svc == "SvcA" { "alpha" } else { "beta" }
+                let desc = NexusServiceDescriptor {
+                    service_name: svc.clone(),
+                    operations: [op_name.clone()],
+                    has_dynamic: false,
+                }
+                registry = registry.register(desc, enabled)
+                if enabled {
+                    match model.get_view(svc) {
+                        .Some(existing) => {
+                            if existing.has_service {
+                                expect_invalid = true
+                            } else {
+                                model.insert(svc.clone(), ModelServiceState {
+                                    has_service: true,
+                                    ops: [op_name.clone()],
+                                    has_dynamic: existing.has_dynamic,
+                                })
+                            }
+                        },
+                        .None => {
+                            model.insert(svc.clone(), ModelServiceState {
+                                has_service: true,
+                                ops: [op_name],
+                                has_dynamic: false,
+                            })
+                        },
+                    }
+                }
+            },
+            1 => {
+                let desc = NexusServiceDescriptor {
+                    service_name: svc.clone(),
+                    operations: ["alpha"],
+                    has_dynamic: true,
+                }
+                registry = registry.register(desc, enabled)
+                if enabled {
+                    match model.get_view(svc) {
+                        .Some(existing) => {
+                            if existing.has_service || existing.has_dynamic {
+                                expect_invalid = true
+                            } else {
+                                model.insert(svc.clone(), ModelServiceState {
+                                    has_service: true,
+                                    ops: ["alpha"],
+                                    has_dynamic: true,
+                                })
+                            }
+                        },
+                        .None => {
+                            model.insert(svc.clone(), ModelServiceState {
+                                has_service: true,
+                                ops: ["alpha"],
+                                has_dynamic: true,
+                            })
+                        },
+                    }
+                }
+            },
+            _ => {
+                registry = registry.register_dynamic(svc, enabled)
+                if enabled {
+                    if svc.is_empty() {
+                        expect_invalid = true
+                    } else {
+                        match model.get_view(svc) {
+                            .Some(existing) => {
+                                if existing.has_dynamic {
+                                    expect_invalid = true
+                                } else {
+                                    model.insert(svc.clone(), ModelServiceState {
+                                        has_service: existing.has_service,
+                                        ops: existing.ops.clone(),
+                                        has_dynamic: true,
+                                    })
+                                }
+                            },
+                            .None => {
+                                model.insert(svc.clone(), ModelServiceState {
+                                    has_service: false,
+                                    ops: [],
+                                    has_dynamic: true,
+                                })
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    let valid = try { registry.validate()? }
+    assert (valid is .Err(.InvalidConfig { .. })) == expect_invalid
+
+    if !expect_invalid {
+        assert registry.is_empty() == model.is_empty()
+        let calls = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move calls)
+        provide { CountingDispatch(calls) } {
+            provide { NexusRegistry.Dispatch(registry.clone()) } {
+                for svc in ["SvcA", "SvcB", "SvcC", "Missing", ""] {
+                    for op in ops {
+                        let expected = model_resolve(model, svc, op)
+                        assert registry.resolve(svc, op) == expected
+                        assert registry.has_operation(svc, op) == expected.is_found()
+
+                        let start_res = try {
+                            let _ = nexus.Dispatch.dispatch_start(svc, op, PayloadValue.null())?
+                            true
+                        } catch {
+                            nexus.HandlerError { error_type: .NotFound, .. } => false,
+                            _ => ?,
+                        }
+                        let cancel_res = try {
+                            nexus.Dispatch.dispatch_cancel(svc, op, "tok")?
+                            true
+                        } catch {
+                            nexus.HandlerError { error_type: .NotFound, .. } => false,
+                            _ => ?,
+                        }
+                        assert start_res == expected.is_found()
+                        assert cancel_res == expected.is_found()
+                    }
+                }
+            }
+        }
+    }
+}
