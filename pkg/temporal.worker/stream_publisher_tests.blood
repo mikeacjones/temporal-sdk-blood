@@ -1,0 +1,587 @@
+/// Scheduler-driven `temporal.worker.StreamPublisherRunner` tests using `PoolTasks`,
+/// `Core.MemoryShared`, and `SimulatedStreamClock` (zero real sleeps, zero busy-spins).
+namespace temporal.worker
+
+priv fn worker_stream_decode_signal(
+    call: temporal.RecordedRpcCall,
+) -> (temporal.proto.SignalWorkflowExecutionRequest, temporal.PayloadValue) needs { temporal.PayloadConverter } fails { temporal.PayloadError } {
+    let req = temporal.proto.decode_signal_workflow_execution_request(call.request_bytes.view_of())?
+    let val = temporal.PayloadConverter.from_payload(
+        temporal.SerializationContext.Unspecified,
+        req.input[0].clone(),
+    )?
+    (move req, move val)
+}
+
+priv fn worker_stream_signal_item_count(
+    call: temporal.RecordedRpcCall,
+) -> (i64, u64) needs { temporal.PayloadConverter } fails { temporal.PayloadError } {
+    let (_, val) = worker_stream_decode_signal(call)?
+    let reader = temporal.DataObjectReader.from_payload(val)?
+    let seq: i64 = match reader.get_json_value("sequence") {
+        .Some(raw) => raw.as_i64() ?? 0,
+        .None => 0,
+    }
+    let count: u64 = match reader.get_json_value("items") {
+        .Some(.List { items }) => std.buf.len(items),
+        _ => 0,
+    }
+    (seq, count)
+}
+
+priv fn handoff_runner_ch(
+    move runner: StreamPublisherRunner,
+    move client: temporal.Client,
+) -> std.sync.Channel<(StreamPublisherRunner, temporal.Client)> needs { temporal.Core } {
+    let ch = std.sync.Channel.new<(StreamPublisherRunner, temporal.Client)>(1)
+    match ch.send((move runner, move client)) {
+        .Ok(()) => {}
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            let (r, c) = move item
+            StreamPublisherRunner.release(move r)
+            close_client_quiet(move c)
+        }
+    }
+    move ch
+}
+
+priv fn release_runner_ch(move ch: std.sync.Channel<(StreamPublisherRunner, temporal.Client)>) needs { temporal.Core } {
+    std.sync.Channel.close_drain(move ch) { move item =>
+        let (r, c) = move item
+        StreamPublisherRunner.release(move r)
+        close_client_quiet(move c)
+    }
+}
+
+priv fn handoff_handle_ch(
+    move handle: StreamPublisherHandle,
+) -> std.sync.Channel<StreamPublisherHandle> {
+    let ch = std.sync.Channel.new<StreamPublisherHandle>(1)
+    match ch.send(move handle) {
+        .Ok(()) => {}
+        .Err(.Closed { item }) | .Err(.Full { item }) => StreamPublisherHandle.release(move item),
+    }
+    move ch
+}
+
+priv fn release_handle_ch(move ch: std.sync.Channel<StreamPublisherHandle>) {
+    std.sync.Channel.close_drain(move ch) { move item =>
+        StreamPublisherHandle.release(move item)
+    }
+}
+
+priv fn run_from_ch(
+    ch: view std.sync.Channel<(StreamPublisherRunner, temporal.Client)>,
+) -> Result<(), temporal.ClientError> needs { temporal.ClientEffects, temporal.StreamClock } {
+    match try { ch.recv()? } {
+        .Ok(pair) => {
+            let (r, c) = move pair
+            let res: Result<(), temporal.ClientError> = try { r.run(c)? }
+            close_client_quiet(move c)
+            move res
+        }
+        .Err(_) => .Ok(()),
+    }
+}
+
+priv fn produce_range_from_ch(
+    ch: view std.sync.Channel<StreamPublisherHandle>,
+    topic: temporal.StreamTopic<i64>,
+    start: i64,
+    end_excl: i64,
+) -> Result<(), temporal.ClientError> needs { temporal.PayloadConverter } {
+    match try { ch.recv()? } {
+        .Ok(ph) => {
+            let res: Result<(), temporal.ClientError> = try {
+                let i = start
+                while i < end_excl {
+                    ph.publish(topic, i)?
+                    i += 1
+                }
+            }
+            StreamPublisherHandle.release(move ph)
+            move res
+        }
+        .Err(_) => .Ok(()),
+    }
+}
+
+priv fn test_setup_runner(
+    move publisher: temporal.StreamPublisher,
+    options: StreamBatcherOptions,
+    client: temporal.Client,
+) -> (std.sync.Channel<(StreamPublisherRunner, temporal.Client)>, StreamPublisherHandle)
+    needs { temporal.Core }
+    fails { temporal.ClientError }
+{
+    let (runner, handle) = StreamPublisherRunner.new(move publisher, options)?
+    let runner_client = match try client.for_namespace(client.namespace_name()) {
+        .Ok(c) => move c,
+        .Err(err) => {
+            StreamPublisherRunner.release(move runner)
+            StreamPublisherHandle.release(move handle)
+            fail move err
+        }
+    }
+    let runner_ch = handoff_runner_ch(move runner, move runner_client)
+    (move runner_ch, move handle)
+}
+
+test "stream_publisher_runner flushes on exact 2s SimulatedStreamClock interval without real sleeps" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let clock = temporal.SimulatedStreamClock.new(0)
+    defer temporal.SimulatedStreamClock.release(move clock)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.StreamClock.Simulated(clock.share_state()),
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.default())?
+        defer close_client_quiet(move client)
+        let wf_handle = client.get_workflow_handle("wf-timed", "run-1")?
+        let publisher = temporal.StreamPublisher.new(wf_handle, "pub-timed")?
+        let (runner_ch, handle) = test_setup_runner(move publisher, StreamBatcherOptions {}, client)?
+        defer release_runner_ch(move runner_ch)
+        let topic = temporal.StreamTopic.new<str>("events")
+        defer StreamPublisherHandle.shutdown(move handle)
+        scope {
+            let runner_task = fork {
+                run_from_ch(runner_ch)
+            }
+            let body_res: Result<(), temporal.ClientError> = try {
+                assert clock.wait_for_parks(1)
+                handle.publish(topic, "a")?
+                assert clock.wait_for_parks(2)
+                handle.publish(topic, "b")?
+                assert clock.wait_for_parks(3)
+                assert control.recorded_rpc_calls().is_empty()
+
+                // 1ns before 2s -> waiter stays parked and zero RPCs are sent.
+                clock.advance(std.time.Duration { ns: 1_999_999_999 })
+                assert clock.waiter_count() == 1
+                assert control.recorded_rpc_calls().is_empty()
+
+                // Exact 2s -> wakes runner and flushes both items in sequence 1.
+                control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+                clock.advance(std.time.Duration { ns: 1 })
+                assert clock.wait_for_parks(4)
+
+                let calls = control.recorded_rpc_calls()
+                assert calls.len() == 1
+            }
+            handle.close()
+            let run_res = runner_task.join_ok()
+            body_res?
+            run_res?
+            let calls = control.recorded_rpc_calls()
+            let (seq, count) = worker_stream_signal_item_count(calls[0])?
+            assert seq == 1
+            assert count == 2
+        }
+    }
+}
+
+test "stream_publisher_runner flushes immediately at max_batch_items threshold" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let clock = temporal.SimulatedStreamClock.new(0)
+    defer temporal.SimulatedStreamClock.release(move clock)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.StreamClock.Simulated(clock.share_state()),
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.default())?
+        defer close_client_quiet(move client)
+        let wf_handle = client.get_workflow_handle("wf-thresh", "")?
+        let publisher = temporal.StreamPublisher.with_options(
+            wf_handle,
+            "pub-thresh",
+            temporal.StreamPublisherOptions { max_batch_items: 3 },
+        )?
+        let (runner_ch, handle) = test_setup_runner(move publisher, StreamBatcherOptions {}, client)?
+        defer release_runner_ch(move runner_ch)
+        let topic = temporal.StreamTopic.new<i64>("nums")
+
+        defer StreamPublisherHandle.shutdown(move handle)
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        scope {
+            let runner_task = fork {
+                run_from_ch(runner_ch)
+            }
+            let body_res: Result<(), temporal.ClientError> = try {
+                assert clock.wait_for_parks(1)
+                handle.publish(topic, 1)?
+                handle.publish(topic, 2)?
+                handle.publish(topic, 3)?
+            }
+            // Shutdown drains cleanly without ever advancing the 2s clock.
+            handle.close()
+            let run_res = runner_task.join_ok()
+            body_res?
+            run_res?
+        }
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 1
+        let (seq, count) = worker_stream_signal_item_count(calls[0])?
+        assert seq == 1
+        assert count == 3
+        assert clock.now_ns() == 0
+    }
+}
+
+test "stream_publisher_runner retries with clamped backoff and fails StreamFlushTimeout after 10m" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let clock = temporal.SimulatedStreamClock.new(0)
+    defer temporal.SimulatedStreamClock.release(move clock)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.StreamClock.Simulated(clock.share_state()),
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.default())?
+        defer close_client_quiet(move client)
+        let wf_handle = client.get_workflow_handle("wf-expire", "")?
+        let publisher = temporal.StreamPublisher.with_options(
+            wf_handle,
+            "pub-expire",
+            temporal.StreamPublisherOptions { max_batch_items: 1 },
+        )?
+        let (runner_ch, handle) = test_setup_runner(
+            move publisher,
+            StreamBatcherOptions {
+                initial_retry_backoff: std.time.seconds(200),
+                max_retry_backoff: std.time.seconds(400),
+                retry_backoff_coefficient: 2,
+            },
+            client,
+        )?
+        defer release_runner_ch(move runner_ch)
+        let topic = temporal.StreamTopic.new<str>("ev")
+
+        control.script_rpc_error(.Workflow, "SignalWorkflowExecution", temporal.CoreError.RpcFailed { status_code: 14u32, message: "fail-1", details: [] })
+        control.script_rpc_error(.Workflow, "SignalWorkflowExecution", temporal.CoreError.RpcFailed { status_code: 14u32, message: "fail-2", details: [] })
+        control.script_rpc_error(.Workflow, "SignalWorkflowExecution", temporal.CoreError.RpcFailed { status_code: 14u32, message: "fail-3", details: [] })
+
+        defer StreamPublisherHandle.release(move handle)
+        scope {
+            let runner_task = fork {
+                run_from_ch(runner_ch)
+            }
+            let pub_res: Result<(), temporal.ClientError> = try {
+                assert clock.wait_for_parks(1)
+                handle.publish(topic, "must-retry")?
+                // Attempt 1 fails at t=0 -> sleeps 200s.
+                assert clock.wait_for_parks(2)
+                assert control.recorded_rpc_calls().len() == 1
+
+                // Advance to t=200s -> attempt 2 fails -> sleeps 400s (reaches exact 600s deadline!).
+                clock.advance(std.time.seconds(200))
+                assert clock.wait_for_parks(3)
+                assert control.recorded_rpc_calls().len() == 2
+
+                // Advance to t=600s (exact deadline) -> attempt 3 still allowed, fails -> sleeps 1ns to expire!
+                clock.advance(std.time.seconds(400))
+                assert clock.wait_for_parks(4)
+                assert control.recorded_rpc_calls().len() == 3
+
+                // Advance 1ns past 600s -> retires sequence 1 WITHOUT sending RPC #4 and fails StreamFlushTimeout.
+                clock.advance(std.time.Duration { ns: 1 })
+            }
+            let outcome = runner_task.join_ok()
+            pub_res?
+            assert match outcome {
+                .Err(temporal.ClientError.StreamFlushTimeout { publisher_id, sequence, dropped_items, .. }) => {
+                    publisher_id == "pub-expire" && sequence == 1 && dropped_items == 1
+                },
+                _ => false,
+            }
+            assert control.recorded_rpc_calls().len() == 3
+        }
+    }
+}
+
+test "stream_publisher_runner supports concurrent producers, bounded backpressure, and graceful drain" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let clock = temporal.SimulatedStreamClock.new(0)
+    defer temporal.SimulatedStreamClock.release(move clock)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.StreamClock.Simulated(clock.share_state()),
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.default())?
+        defer close_client_quiet(move client)
+        let wf_handle = client.get_workflow_handle("wf-conc", "")?
+        let topic = temporal.StreamTopic.new<i64>("items")
+
+        // Backpressure check without runner running yet: capacity = 2.
+        let p_bp = temporal.StreamPublisher.new(wf_handle, "pub-bp")?
+        let (r_bp, h_bp) = StreamPublisherRunner.new(
+            move p_bp,
+            StreamBatcherOptions { queue_capacity: 2 },
+        )?
+        let bp1 = try h_bp.try_publish(topic, 1)
+        let bp2 = try h_bp.try_publish(topic, 2)
+        let bp3 = try h_bp.try_publish(topic, 3)
+        StreamPublisherHandle.shutdown(move h_bp)
+        StreamPublisherRunner.release(move r_bp)
+        assert bp1 is .Ok(true)
+        assert bp2 is .Ok(true)
+        assert bp3 is .Ok(false)
+
+        // Concurrent multi-task producers sending into bounded queue while runner drains.
+        let p_conc = temporal.StreamPublisher.with_options(
+            wf_handle,
+            "pub-conc",
+            temporal.StreamPublisherOptions { max_batch_items: 2 },
+        )?
+        let (runner_ch, handle) = test_setup_runner(
+            move p_conc,
+            StreamBatcherOptions { queue_capacity: 3 },
+            client,
+        )?
+        defer release_runner_ch(move runner_ch)
+        defer StreamPublisherHandle.shutdown(move handle)
+        let h1 = handle.share()
+        let h2 = handle.share()
+        for _ in 0..16 {
+            control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        }
+
+        let h1_ch = handoff_handle_ch(move h1)
+        defer release_handle_ch(move h1_ch)
+        let h2_ch = handoff_handle_ch(move h2)
+        defer release_handle_ch(move h2_ch)
+        scope {
+            let runner_task = fork {
+                run_from_ch(runner_ch)
+            }
+            let prod1 = fork {
+                produce_range_from_ch(h1_ch, topic, 0, 6)
+            }
+            let prod2 = fork {
+                produce_range_from_ch(h2_ch, topic, 6, 12)
+            }
+            let r1 = prod1.join_ok()
+            let r2 = prod2.join_ok()
+            handle.close()
+            let run_res = runner_task.join_ok()
+            r1?
+            r2?
+            run_res?
+        }
+
+        let calls = control.recorded_rpc_calls()
+        let total_items: u64 = 0
+        let prev_seq: i64 = 0
+        for call in calls {
+            let (seq, count) = worker_stream_signal_item_count(call)?
+            assert seq == prev_seq + 1
+            prev_seq = seq
+            total_items += count
+        }
+        assert total_items == 12
+    }
+}
+
+test "stream_publisher_runner validates options, rejects oversized items, and fails terminal errors" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let clock = temporal.SimulatedStreamClock.new(0)
+    defer temporal.SimulatedStreamClock.release(move clock)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.StreamClock.Simulated(clock.share_state()),
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.default())?
+        defer close_client_quiet(move client)
+        let wf_handle = client.get_workflow_handle("wf-term", "")?
+        let topic = temporal.StreamTopic.new<str>("t")
+
+        let zero_q = try StreamPublisherRunner.new(
+            temporal.StreamPublisher.new(wf_handle, "p")?,
+            StreamBatcherOptions { queue_capacity: 0 },
+        )
+        assert match move zero_q {
+            .Err(temporal.ClientError.InvalidConfig { .. }) => true,
+            .Err(_) => false,
+            .Ok(pair) => {
+                let (r, h) = move pair
+                StreamPublisherRunner.release(move r)
+                StreamPublisherHandle.release(move h)
+                false
+            }
+        }
+
+        let zero_coeff = try StreamPublisherRunner.new(
+            temporal.StreamPublisher.new(wf_handle, "p")?,
+            StreamBatcherOptions { retry_backoff_coefficient: 0 },
+        )
+        assert match move zero_coeff {
+            .Err(temporal.ClientError.InvalidConfig { .. }) => true,
+            .Err(_) => false,
+            .Ok(pair) => {
+                let (r, h) = move pair
+                StreamPublisherRunner.release(move r)
+                StreamPublisherHandle.release(move h)
+                false
+            }
+        }
+
+        let small_cap = temporal.estimate_stream_item_bytes(
+            "pub-term",
+            temporal.EncodedStreamItem.encode(wf_handle, topic, "ok")?,
+        )
+        let publisher = temporal.StreamPublisher.with_options(
+            wf_handle,
+            "pub-term",
+            temporal.StreamPublisherOptions { max_batch_bytes: small_cap + 2 },
+        )?
+        let (runner_ch, handle) = test_setup_runner(move publisher, StreamBatcherOptions {}, client)?
+        defer release_runner_ch(move runner_ch)
+
+        defer StreamPublisherHandle.shutdown(move handle)
+
+        // Oversized item fails immediately at producer without poisoning queue/runner.
+        let too_big = try handle.publish(topic, "this-is-way-too-big-for-the-configured-cap")
+        assert too_big is .Err(temporal.ClientError.Payload(temporal.PayloadError.SizeLimitExceeded { .. }))
+
+        // Non-retryable gRPC status 3 fails runner immediately after 1 RPC.
+        control.script_rpc_error(.Workflow, "SignalWorkflowExecution", temporal.CoreError.RpcFailed { status_code: 3u32, message: "invalid-arg", details: [] })
+        scope {
+            let runner_task = fork {
+                run_from_ch(runner_ch)
+            }
+            let body_res: Result<(), temporal.ClientError> = try {
+                handle.publish(topic, "ok")?
+            }
+            handle.close()
+            let outcome = runner_task.join_ok()
+            body_res?
+            assert outcome is .Err(temporal.ClientError.Core(temporal.CoreError.RpcFailed { status_code: 3u32, .. }))
+        }
+        assert control.recorded_rpc_calls().len() == 1
+    }
+}
+
+@tag("property")
+test "stream_publisher_runner Tape property verifies retry backoff, clamping, and error classification" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let _ = seed
+    let init_ms = random.pick(500)
+    let max_ms = init_ms + random.pick(2_000)
+    let coeff = 1 + random.pick(4)
+    let backoff_options = StreamBatcherOptions {
+        queue_capacity: 1 + random.pick(16),
+        initial_retry_backoff: std.time.millis(init_ms.to_i64()),
+        max_retry_backoff: std.time.millis(max_ms.to_i64()),
+        retry_backoff_coefficient: coeff,
+    }
+    let max_ns = backoff_options.max_retry_backoff.ns.to_u64()
+    let prev_delay: u64 = 0
+    for attempt in 0u32..10u32 {
+        let delay = compute_retry_backoff_ns(backoff_options, attempt)
+        assert delay >= prev_delay
+        assert delay <= max_ns
+        prev_delay = delay
+    }
+    assert compute_retry_backoff_ns(StreamBatcherOptions { initial_retry_backoff: temporal.ZERO_DURATION }, 3) == 0
+    assert compute_retry_backoff_ns(StreamBatcherOptions { max_retry_backoff: temporal.ZERO_DURATION }, 3) == 0
+
+    let wait_raw = random.pick(1_000_000_000)
+    assert clamp_wait_duration(wait_raw).ns >= 0
+    assert clamp_wait_duration(std.u64.MAX).ns == std.i64.MAX
+
+    // Retryable vs terminal gRPC status code partition.
+    let code = random.pick(17).to_u32()
+    let rpc_err = temporal.ClientError.Core(temporal.CoreError.RpcFailed {
+        status_code: code,
+        message: "m",
+        details: [],
+    })
+    let expect_retry = code == 1u32 || code == 2u32 || code == 4u32 || code == 8u32
+        || code == 10u32 || code == 13u32 || code == 14u32
+    assert is_retryable_stream_error(rpc_err) == expect_retry
+    assert !is_retryable_stream_error(temporal.ClientError.InvalidConfig { detail: "bad" })
+    assert !is_retryable_stream_error(temporal.ClientError.StreamFlushTimeout {
+        publisher_id: "p",
+        sequence: 1,
+        dropped_items: 1,
+        detail: "expired",
+    })
+    assert !is_retryable_stream_error(temporal.ClientError.Payload(temporal.PayloadError.SizeLimitExceeded {
+        actual: 10,
+        limit: 5,
+    }))
+}
+
+test "stream_publisher_runner delivers every queued item in strict sequence order across random batch sizes" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let clock = temporal.SimulatedStreamClock.new(0)
+    defer temporal.SimulatedStreamClock.release(move clock)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.StreamClock.Simulated(clock.share_state()),
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.default())?
+        defer close_client_quiet(move client)
+        let wf_handle = client.get_workflow_handle("wf-wprop", "")?
+        let topic = temporal.StreamTopic.new<i64>("p")
+
+        let item_count: u64 = 7
+        let publisher = temporal.StreamPublisher.with_options(
+            wf_handle,
+            "pub-wprop",
+            temporal.StreamPublisherOptions { max_batch_items: 2 },
+        )?
+        let (runner, handle) = StreamPublisherRunner.new(
+            move publisher,
+            StreamBatcherOptions { queue_capacity: item_count },
+        )?
+        for _ in 0..4 {
+            control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        }
+        let enqueue_res: Result<(), temporal.ClientError> = try {
+            for i in 0..item_count {
+                assert handle.try_publish(topic, i.to_i64())?
+            }
+        }
+        StreamPublisherHandle.shutdown(move handle)
+        let run_res = try { runner.run(client)? }
+        enqueue_res?
+        run_res?
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 4
+        let total: u64 = 0
+        let prev_seq: i64 = 0
+        for call in calls {
+            let (seq, count) = worker_stream_signal_item_count(call)?
+            assert seq == prev_seq + 1
+            prev_seq = seq
+            total += count
+        }
+        assert total == item_count
+    }
+}

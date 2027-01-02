@@ -1,0 +1,984 @@
+/// Droppable client-side Workflow Streams publisher, batching state, retry-window
+/// enforcement, Activity parent-workflow helpers, and pure `StreamClock` service.
+///
+/// Follows Go `contrib/workflowstreams@v0.1.1` wire and batching semantics:
+/// - Default batch interval: 2 seconds (`DEFAULT_STREAM_BATCH_INTERVAL`).
+/// - Default maximum retry duration: 10 minutes (`DEFAULT_STREAM_MAX_RETRY_DURATION`).
+///   This MUST remain strictly shorter than the workflow-side publisher deduplication
+///   TTL (15 minutes upstream) so a retired sequence is never evicted and accidentally
+///   re-applied while retries are still running.
+/// - First sequence number is `1` and increments strictly by `1` per sealed batch.
+/// - Once sealed into `in_flight`, a batch's `(publisher_id, sequence, items, request_id)`
+///   stays immutable across retries; new `publish()` calls append only to the separate buffer.
+/// - When elapsed retry time strictly exceeds `max_retry_duration`, the timed-out sequence
+///   is retired without resending it and `ClientError.StreamFlushTimeout` is returned while
+///   subsequently buffered items remain intact.
+/// - Activity attempt boundary: `StreamPublisher.from_activity` and
+///   `StreamPublisher.from_activity_info` target the parent workflow with `run_id: ""`
+///   (following Continue-As-New) and scope `publisher_id` with `:attempt-<attempt>` so a
+///   retried Activity attempt cannot collide with sequences from an earlier attempt. To
+///   deliberately continue an identity across attempts, persist and restore the full
+///   `StreamPublisherCheckpoint` (identity + sequence + pending batch + buffer) via
+///   `StreamPublisher.from_activity_checkpoint` or `StreamPublisher.restore`.
+/// - Clock boundary: `StreamPublisher` holds NO `Client`, NO `linear` resource, and NO
+///   ambient host clock. Standalone `StreamPublisher.flush` cannot measure elapsed time;
+///   use `flush_at`, `flush_with_clock`, or the `temporal.worker` batching runner for
+///   deadline enforcement.
+/// - Wire-byte stability note: `WorkflowHandle.signal` encodes the outer `PublishInput`
+///   envelope on each send. Randomized `PayloadCodec` layers or `ExternalStorageDriver`
+///   implementations may produce different outer wire bytes across retries even though the
+///   inner Base64 payloads, `publisher_id`, `sequence`, and `request_id` remain identical.
+namespace temporal
+
+/// Default timed-flush interval (2s), retry window (10m < Go 15m TTL), batch byte cap (1.5 MiB), and item cap.
+priv const STREAM_BATCH_INTERVAL: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+priv const STREAM_MAX_RETRY_DURATION: std.time.Duration = std.time.Duration { ns: 600_000_000_000 }
+priv const STREAM_MAX_BATCH_BYTES: u64 = 1_572_864
+priv const STREAM_MAX_BATCH_ITEMS: u64 = 1_000
+
+// ============================================================================
+// Pure `StreamClock` Service & Deterministic `SimulatedStreamClock`
+// ============================================================================
+
+/// Monotonic host clock and interruptible waiter service for Workflow Streams batching
+/// and retry deadlines. Defines no `default` layer and reads no ambient host clock.
+pub service StreamClock {
+    /// Return the current monotonic clock reading in nanoseconds.
+    fn now_ns() -> u64
+    /// Block until `duration` has elapsed on this clock.
+    fn sleep(duration: std.time.Duration)
+    /// Block until `duration` has elapsed on this clock OR `signal` is notified.
+    fn wait_for(duration: std.time.Duration, move signal: Shared<std.sync.WaitFlag>)
+}
+
+priv linear struct SimStreamClockWaiter {
+    id: u64
+    deadline_ns: u64
+    signal: Shared<std.sync.WaitFlag>
+}
+
+priv linear struct SimStreamClockState {
+    now_ns: u64
+    next_waiter_id: u64
+    park_count: u64
+    waiters: Vec<SimStreamClockWaiter>
+    waiter_count_changed: Shared<std.sync.WaitFlag>
+}
+
+/// Deterministic `WaitFlag`-backed test clock for [[StreamClock]] with zero busy-spin
+/// and zero real OS sleeps.
+pub linear struct SimulatedStreamClock {
+    priv state: Shared<Mutex<SimStreamClockState>>
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn release_wait_flag_shared(move flag: Shared<std.sync.WaitFlag>) {
+    Shared.release_with(move flag) { move inner => std.sync.WaitFlag.close(move inner) }
+}
+
+priv fn notify_and_release_wait_flag(move flag: Shared<std.sync.WaitFlag>) {
+    Shared.with(flag) { inner => inner.notify_all() }
+    release_wait_flag_shared(move flag)
+}
+
+priv fn swap_waiter_changed_flag(mut inner: SimStreamClockState) -> Shared<std.sync.WaitFlag> {
+    std.mem.replace(mut inner.waiter_count_changed, Shared.new(std.sync.WaitFlag.new()))
+}
+
+/// Construct a new [[SimulatedStreamClock]] starting at `initial_ns` (default `0`).
+pub fn SimulatedStreamClock.new(initial_ns: u64 = 0) -> SimulatedStreamClock {
+    SimulatedStreamClock {
+        state: Shared.new_mutex(SimStreamClockState {
+            now_ns: initial_ns,
+            next_waiter_id: 1,
+            park_count: 0,
+            waiters: [],
+            waiter_count_changed: Shared.new(std.sync.WaitFlag.new()),
+        }),
+    }
+}
+
+/// Share a handle to the same [[SimulatedStreamClock]] state across tasks.
+pub fn SimulatedStreamClock.share(clock: SimulatedStreamClock) -> SimulatedStreamClock {
+    SimulatedStreamClock { state: Shared.share(clock.state) }
+}
+
+/// Read the current virtual monotonic timestamp in nanoseconds.
+pub fn SimulatedStreamClock.now_ns(clock: SimulatedStreamClock) -> u64 {
+    Shared.with_mutex(clock.state) { mut inner => inner.now_ns }
+}
+
+/// Return the number of tasks currently parked in `sleep` or `wait_for`.
+pub fn SimulatedStreamClock.waiter_count(clock: SimulatedStreamClock) -> u64 {
+    Shared.with_mutex(clock.state) { mut inner => inner.waiters.len() }
+}
+
+/// Return the total number of times tasks have entered `sleep` or `wait_for` on this clock.
+pub fn SimulatedStreamClock.park_count(clock: SimulatedStreamClock) -> u64 {
+    Shared.with_mutex(clock.state) { mut inner => inner.park_count }
+}
+
+/// Advance the virtual clock by `delta` and immediately wake every due waiter.
+pub fn SimulatedStreamClock.advance(clock: SimulatedStreamClock, delta: std.time.Duration) {
+    if delta.ns <= 0 { return }
+    let due: Vec<Shared<std.sync.WaitFlag>> = []
+    Shared.with_mutex(clock.state) { mut inner =>
+        inner.now_ns = saturating_add_u64(inner.now_ns, delta.ns.to_u64())
+        let old_waiters = std.mem.replace(mut inner.waiters, [])
+        let keep: Vec<SimStreamClockWaiter> = []
+        for waiter in move old_waiters {
+            let SimStreamClockWaiter { id, deadline_ns, signal } = move waiter
+            if deadline_ns <= inner.now_ns { due.push(move signal) } else { keep.push(SimStreamClockWaiter { id, deadline_ns, signal: move signal }) }
+        }
+        let leftover = std.mem.replace(mut inner.waiters, move keep)
+        for waiter in move leftover {
+            let SimStreamClockWaiter { signal, .. } = move waiter
+            due.push(move signal)
+        }
+    }
+    for flag in move due { notify_and_release_wait_flag(move flag) }
+}
+
+priv fn wait_for_sim_clock_condition(
+    clock: SimulatedStreamClock,
+    min_waiters: u64,
+    min_parks: u64,
+    timeout: std.time.Duration,
+) -> bool {
+    let wait_ns: u64 = if timeout.ns <= 0 { 0 } else { timeout.ns.to_u64() }
+    while true {
+        let wait_flag: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(clock.state) { mut inner =>
+            if inner.waiters.len() >= min_waiters && inner.park_count >= min_parks {
+                .None
+            } else {
+                .Some(Shared.share(inner.waiter_count_changed))
+            }
+        }
+        let .Some(flag) = move wait_flag else { return true }
+        let woken = Shared.with(flag) { inner => inner.wait_timeout(wait_ns) }
+        release_wait_flag_shared(move flag)
+        if !woken {
+            return clock.waiter_count() >= min_waiters && clock.park_count() >= min_parks
+        }
+    }
+    false
+}
+
+/// Wait deterministically (via `WaitFlag`) until at least `target` tasks are parked.
+pub fn SimulatedStreamClock.wait_for_waiters(
+    clock: SimulatedStreamClock,
+    target: u64,
+    timeout: std.time.Duration = std.time.seconds(5),
+) -> bool {
+    wait_for_sim_clock_condition(clock, target, 0, timeout)
+}
+
+/// Wait deterministically (via `WaitFlag`) until at least `target` total parks occurred.
+pub fn SimulatedStreamClock.wait_for_parks(
+    clock: SimulatedStreamClock,
+    target: u64,
+    timeout: std.time.Duration = std.time.seconds(5),
+) -> bool {
+    wait_for_sim_clock_condition(clock, 0, target, timeout)
+}
+
+/// Wake all parked waiters (if any) and release this [[SimulatedStreamClock]] handle.
+pub fn SimulatedStreamClock.release(move clock: SimulatedStreamClock) {
+    let remaining: Vec<Shared<std.sync.WaitFlag>> = []
+    let notify_flag: Option<Shared<std.sync.WaitFlag>> = if Shared.strong_count(clock.state) == 1 {
+        Shared.with_mutex(clock.state) { mut inner =>
+            let old_waiters = std.mem.replace(mut inner.waiters, [])
+            for waiter in move old_waiters {
+                let SimStreamClockWaiter { signal, .. } = move waiter
+                remaining.push(move signal)
+            }
+            .Some(swap_waiter_changed_flag(mut inner))
+        }
+    } else { .None }
+    for flag in move remaining { notify_and_release_wait_flag(move flag) }
+    match move notify_flag {
+        .Some(flag) => notify_and_release_wait_flag(move flag),
+        .None => {}
+    }
+    let SimulatedStreamClock { state } = move clock
+    Shared.release_mutex_with(move state) { move inner =>
+        let SimStreamClockState { waiters, waiter_count_changed, .. } = move inner
+        for waiter in move waiters {
+            let SimStreamClockWaiter { signal, .. } = move waiter
+            notify_and_release_wait_flag(move signal)
+        }
+        notify_and_release_wait_flag(move waiter_count_changed)
+    }
+}
+
+priv fn sim_clock_wait_for(
+    state: view Shared<Mutex<SimStreamClockState>>,
+    duration: std.time.Duration,
+    move signal: Shared<std.sync.WaitFlag>,
+) {
+    if duration.ns <= 0 || (Shared.with(signal) { inner => inner.is_set() }) {
+        release_wait_flag_shared(move signal)
+        return
+    }
+    let local_signal = Shared.share(signal)
+    let (waiter_id, notified_flag): (Option<u64>, Option<Shared<std.sync.WaitFlag>>) = Shared.with_mutex(state) { mut inner =>
+        let deadline_ns = saturating_add_u64(inner.now_ns, duration.ns.to_u64())
+        if deadline_ns <= inner.now_ns {
+            release_wait_flag_shared(move signal)
+            (.None, .None)
+        } else {
+            let id = inner.next_waiter_id
+            inner.next_waiter_id += 1
+            inner.park_count += 1
+            inner.waiters.push(SimStreamClockWaiter { id, deadline_ns, signal: move signal })
+            (.Some(id), .Some(swap_waiter_changed_flag(mut inner)))
+        }
+    }
+    match move notified_flag {
+        .Some(changed) => notify_and_release_wait_flag(move changed),
+        .None => {}
+    }
+    let .Some(id) = waiter_id else {
+        release_wait_flag_shared(move local_signal)
+        return
+    }
+    Shared.with(local_signal) { inner => let _ = inner.wait_timeout(std.u64.MAX) }
+    release_wait_flag_shared(move local_signal)
+    let (removed, changed_after): (Option<Shared<std.sync.WaitFlag>>, Option<Shared<std.sync.WaitFlag>>) = Shared.with_mutex(state) { mut inner =>
+        let old_waiters = std.mem.replace(mut inner.waiters, [])
+        let keep: Vec<SimStreamClockWaiter> = []
+        let found: Option<Shared<std.sync.WaitFlag>> = .None
+        for waiter in move old_waiters {
+            let SimStreamClockWaiter { id: wid, deadline_ns, signal: wsig } = move waiter
+            if wid == id {
+                match move found {
+                    .Some(prev) => release_wait_flag_shared(move prev),
+                    .None => {}
+                }
+                found = .Some(move wsig)
+            } else {
+                keep.push(SimStreamClockWaiter { id: wid, deadline_ns, signal: move wsig })
+            }
+        }
+        let leftover = std.mem.replace(mut inner.waiters, move keep)
+        for waiter in move leftover {
+            let SimStreamClockWaiter { signal: lsig, .. } = move waiter
+            release_wait_flag_shared(move lsig)
+        }
+        let changed: Option<Shared<std.sync.WaitFlag>> = if found.is_some() { .Some(swap_waiter_changed_flag(mut inner)) } else { .None }
+        (move found, move changed)
+    }
+    match move removed {
+        .Some(flag) => release_wait_flag_shared(move flag),
+        .None => {}
+    }
+    match move changed_after {
+        .Some(flag) => notify_and_release_wait_flag(move flag),
+        .None => {}
+    }
+}
+
+priv fn release_sim_clock_state(move state: Shared<Mutex<SimStreamClockState>>) {
+    Shared.release_mutex_with(move state) { move inner =>
+        let SimStreamClockState { waiters, waiter_count_changed, .. } = move inner
+        for waiter in move waiters {
+            let SimStreamClockWaiter { signal, .. } = move waiter
+            notify_and_release_wait_flag(move signal)
+        }
+        notify_and_release_wait_flag(move waiter_count_changed)
+    }
+}
+
+/// Provide a [[StreamClock]] backed by a shared [[SimulatedStreamClock]] state.
+pub layer StreamClock.Simulated(move state: Shared<Mutex<SimStreamClockState>>): StreamClock {
+    defer release_sim_clock_state(move state)
+    fn now_ns() -> u64 { Shared.with_mutex(state) { mut inner => inner.now_ns } }
+    fn sleep(duration: std.time.Duration) {
+        if duration.ns > 0 { sim_clock_wait_for(state, duration, Shared.new(std.sync.WaitFlag.new())) }
+    }
+    fn wait_for(duration: std.time.Duration, move signal: Shared<std.sync.WaitFlag>) {
+        sim_clock_wait_for(state, duration, move signal)
+    }
+}
+
+/// Share the underlying mutex state for `provide { StreamClock.Simulated(clock.share_state()) }`.
+pub fn SimulatedStreamClock.share_state(clock: SimulatedStreamClock) -> Shared<Mutex<SimStreamClockState>> {
+    Shared.share(clock.state)
+}
+
+// ============================================================================
+// Options, Encoded Items & Checkpoints
+// ============================================================================
+
+/// Configuration controlling [[StreamPublisher]] batching and retry-window limits.
+///
+/// Defaults match Go `contrib/workflowstreams@v0.1.1`: 2s `batch_interval`,
+/// 10m `max_retry_duration`, `1_572_864` `max_batch_bytes` (`0` disables), and
+/// `1_000` `max_batch_items` (`0` disables).
+@derive(Copy, Eq, Show)
+pub struct StreamPublisherOptions {
+    pub batch_interval: std.time.Duration = STREAM_BATCH_INTERVAL
+    pub max_retry_duration: std.time.Duration = STREAM_MAX_RETRY_DURATION
+    pub max_batch_bytes: u64 = STREAM_MAX_BATCH_BYTES
+    pub max_batch_items: u64 = STREAM_MAX_BATCH_ITEMS
+}
+
+priv fn validate_stream_publisher_options(
+    options: StreamPublisherOptions,
+) fails { ClientError } {
+    if !duration_is_positive(options.batch_interval) {
+        fail ClientError.InvalidConfig {
+            detail: "stream publisher batch_interval must be > 0",
+        }
+    }
+    if duration_is_negative(options.max_retry_duration) {
+        fail ClientError.InvalidConfig {
+            detail: "stream publisher max_retry_duration must be >= 0",
+        }
+    }
+}
+
+/// Pre-encoded Workflow Streams item carrying a topic name and Base64 protobuf `Payload`.
+@derive(Eq, Show)
+pub struct EncodedStreamItem {
+    pub topic: str
+    pub data: str
+}
+
+/// Synchronously encode `value` through [[PayloadConverter]] into an [[EncodedStreamItem]]
+/// suitable for queueing into a `temporal.worker` batching runner.
+pub fn EncodedStreamItem.encode<T: Data>(
+    handle: WorkflowHandle,
+    topic: StreamTopic<T>,
+    value: T,
+) -> EncodedStreamItem needs { PayloadConverter } fails { ClientError } {
+    if topic.name.is_empty() {
+        fail ClientError.InvalidConfig { detail: "stream topic name must not be empty" }
+    }
+    let context = workflow_serialization_context(
+        handle.namespace_name,
+        handle.workflow_id,
+        handle.workflow_type,
+    )
+    let encoded_data = try {
+        encode_stream_data<T>(context, value)?
+    } catch {
+        err => fail map_payload_error(move err),
+    }
+    EncodedStreamItem {
+        topic: topic.name.clone(),
+        data: move encoded_data,
+    }
+}
+
+/// Immutable snapshot of an in-flight batch preserved identically across retries.
+@derive(Eq, Show)
+pub struct PendingStreamBatch {
+    priv input: PublishInput
+    pub request_id: str
+    pub first_attempt_ns: Option<u64>
+    pub encoded_bytes: u64
+}
+
+/// Return the sequence number assigned to this pending batch.
+pub fn PendingStreamBatch.sequence(batch: PendingStreamBatch) -> i64 {
+    batch.input.sequence
+}
+
+/// Return the publisher ID carried by this pending batch.
+pub fn PendingStreamBatch.publisher_id(batch: PendingStreamBatch) -> str {
+    batch.input.publisher_id.clone()
+}
+
+/// Return the number of items frozen inside this pending batch.
+pub fn PendingStreamBatch.item_count(batch: PendingStreamBatch) -> u64 {
+    batch.input.items.len()
+}
+
+/// Serializable checkpoint capturing the exact publisher identity, sequence counter,
+/// optional in-flight batch, and buffered items for deliberate cross-attempt restore.
+@derive(Eq, Show)
+pub struct StreamPublisherCheckpoint {
+    pub publisher_id: str
+    pub next_sequence: i64
+    pub in_flight: Option<PendingStreamBatch>
+    pub buffer: Vec<EncodedStreamItem>
+}
+
+// ============================================================================
+// Wire-Size Estimation Helpers (Pure, Zero Allocation)
+// ============================================================================
+
+priv fn json_escaped_str_len(value: str) -> u64 {
+    let total: u64 = 0
+    for b in std.bytes.of_str(value) {
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            total += 2
+        } else if b < 0x20u8 {
+            total += 6
+        } else {
+            total += 1
+        }
+    }
+    total
+}
+
+priv fn estimate_entry_json_bytes(topic: str, data: str) -> u64 {
+    // {"topic":"<escaped>","data":"<escaped>"}
+    23 + json_escaped_str_len(topic) + json_escaped_str_len(data)
+}
+
+priv fn estimate_envelope_overhead_bytes(publisher_id: str) -> u64 {
+    // {"items":[],"publisher_id":"<escaped>","sequence":-9223372036854775808}
+    // Using 20 bytes for sequence keeps the estimate conservative and independent of digit count.
+    62 + json_escaped_str_len(publisher_id)
+}
+
+priv fn estimate_single_item_batch_bytes(publisher_id: str, topic: str, data: str) -> u64 {
+    estimate_envelope_overhead_bytes(publisher_id) + estimate_entry_json_bytes(topic, data)
+}
+
+/// Compute the conservative serialized JSON byte estimate for a single `EncodedStreamItem`
+/// published under `publisher_id`.
+pub fn estimate_stream_item_bytes(publisher_id: str, item: EncodedStreamItem) -> u64 {
+    estimate_single_item_batch_bytes(publisher_id, item.topic, item.data)
+}
+
+priv fn check_single_item_size_limit(
+    options: StreamPublisherOptions,
+    publisher_id: str,
+    topic: str,
+    data: str,
+) fails { ClientError } {
+    if options.max_batch_bytes == 0 {
+        return
+    }
+    let estimated = estimate_single_item_batch_bytes(publisher_id, topic, data)
+    if estimated > options.max_batch_bytes {
+        fail ClientError.Payload(PayloadError.SizeLimitExceeded {
+            actual: estimated,
+            limit: options.max_batch_bytes,
+        })
+    }
+}
+
+// ============================================================================
+// Droppable `StreamPublisher`
+// ============================================================================
+
+/// Droppable client-side Workflow Streams publisher state with explicit flush.
+///
+/// Holds no `Client`, no `linear` resources, and no ambient host clock. Pass a borrowed
+/// `Client` to `flush`, `flush_at`, `flush_with_clock`, or `flush_next_batch_at`.
+@derive(Eq, Show)
+pub struct StreamPublisher {
+    priv handle: WorkflowHandle
+    priv publisher_id: str
+    priv options: StreamPublisherOptions
+    priv buffer: Vec<PublishEntry>
+    priv buffered_bytes: u64
+    priv in_flight: Option<PendingStreamBatch>
+    priv next_sequence: i64
+    priv sequence_exhausted: bool
+}
+
+priv fn scope_activity_publisher_id(publisher_id: str, attempt: u32) -> str fails { ClientError } {
+    if publisher_id.is_empty() {
+        fail ClientError.InvalidConfig { detail: "stream publisher_id must not be empty" }
+    }
+    if attempt == 0 {
+        fail ClientError.InvalidConfig { detail: "activity attempt must be >= 1" }
+    }
+    "${publisher_id}:attempt-${attempt}"
+}
+
+priv fn parent_workflow_handle_from_activity_info(
+    client: Client,
+    info: temporal.activity.Info,
+) -> WorkflowHandle fails { ClientError } {
+    let .Some(execution) = info.workflow_execution else {
+        fail ClientError.InvalidConfig {
+            detail: "activity info has no parent workflow_execution",
+        }
+    }
+    if execution.workflow_id.is_empty() {
+        fail ClientError.InvalidConfig {
+            detail: "activity parent workflow_id must not be empty",
+        }
+    }
+    if !info.workflow_namespace.is_empty() && info.workflow_namespace != client.namespace_name() {
+        fail ClientError.InvalidConfig {
+            detail: "client namespace '${client.namespace_name()}' does not match activity workflow namespace '${info.workflow_namespace}'",
+        }
+    }
+    // Intentionally pass run_id: "" so Continue-As-New chains remain reachable (matching Go).
+    client.get_workflow_handle(execution.workflow_id, "")?
+}
+
+priv fn build_stream_publisher(
+    handle: WorkflowHandle,
+    publisher_id: str,
+    options: StreamPublisherOptions,
+) -> StreamPublisher fails { ClientError } {
+    if handle.workflow_id.is_empty() {
+        fail ClientError.InvalidConfig { detail: "stream target workflow_id must not be empty" }
+    }
+    if publisher_id.is_empty() {
+        fail ClientError.InvalidConfig { detail: "stream publisher_id must not be empty" }
+    }
+    validate_stream_publisher_options(options)?
+    StreamPublisher {
+        handle: handle.clone(),
+        publisher_id: publisher_id.clone(),
+        options,
+        buffer: [],
+        buffered_bytes: 0,
+        in_flight: .None,
+        next_sequence: 1,
+        sequence_exhausted: false,
+    }
+}
+
+/// Construct a new [[StreamPublisher]] with default options (`2s` interval, `10m` retry window).
+pub fn StreamPublisher.new(
+    handle: WorkflowHandle,
+    publisher_id: str,
+) -> StreamPublisher fails { ClientError } {
+    build_stream_publisher(handle, publisher_id, StreamPublisherOptions {})?
+}
+
+/// Construct a new [[StreamPublisher]] with explicit [[StreamPublisherOptions]].
+pub fn StreamPublisher.with_options(
+    handle: WorkflowHandle,
+    publisher_id: str,
+    options: StreamPublisherOptions,
+) -> StreamPublisher fails { ClientError } {
+    build_stream_publisher(handle, publisher_id, options)?
+}
+
+/// Restore a [[StreamPublisher]] from a previously captured [[StreamPublisherCheckpoint]].
+///
+/// Validates that `next_sequence >= 1`, `publisher_id` is non-empty, and any pending batch
+/// carries the same `publisher_id` with a strictly lower sequence than `next_sequence`.
+pub fn StreamPublisher.restore(
+    handle: WorkflowHandle,
+    checkpoint: StreamPublisherCheckpoint,
+    options: StreamPublisherOptions = StreamPublisherOptions {},
+) -> StreamPublisher fails { ClientError } {
+    if handle.workflow_id.is_empty() {
+        fail ClientError.InvalidConfig { detail: "stream target workflow_id must not be empty" }
+    }
+    if checkpoint.publisher_id.is_empty() {
+        fail ClientError.InvalidConfig { detail: "stream publisher_id must not be empty" }
+    }
+    if checkpoint.next_sequence < 1 {
+        fail ClientError.InvalidConfig {
+            detail: "stream checkpoint next_sequence must be >= 1",
+        }
+    }
+    validate_stream_publisher_options(options)?
+    if checkpoint.in_flight is .Some(pending) {
+        if pending.input.publisher_id != checkpoint.publisher_id {
+            fail ClientError.InvalidConfig {
+                detail: "stream checkpoint pending publisher_id does not match checkpoint publisher_id",
+            }
+        }
+        if pending.input.sequence < 1 {
+            fail ClientError.InvalidConfig {
+                detail: "stream checkpoint pending sequence must be >= 1",
+            }
+        }
+        if pending.input.sequence >= checkpoint.next_sequence {
+            fail ClientError.InvalidConfig {
+                detail: "stream checkpoint pending sequence must be < next_sequence",
+            }
+        }
+        if pending.request_id.is_empty() {
+            fail ClientError.InvalidConfig {
+                detail: "stream checkpoint pending request_id must not be empty",
+            }
+        }
+    }
+    let buffer: Vec<PublishEntry> = Vec.with_capacity(checkpoint.buffer.len())
+    let buffered_bytes: u64 = 0
+    for item in checkpoint.buffer {
+        if item.topic.is_empty() {
+            fail ClientError.InvalidConfig { detail: "stream topic name must not be empty" }
+        }
+        let entry_bytes = estimate_entry_json_bytes(item.topic, item.data)
+        if !buffer.is_empty() {
+            buffered_bytes += 1
+        }
+        buffered_bytes += entry_bytes
+        buffer.push(PublishEntry { topic: item.topic.clone(), data: item.data.clone() })
+    }
+    StreamPublisher {
+        handle: handle.clone(),
+        publisher_id: checkpoint.publisher_id.clone(),
+        options,
+        buffer: move buffer,
+        buffered_bytes,
+        in_flight: checkpoint.in_flight.clone(),
+        next_sequence: checkpoint.next_sequence,
+        sequence_exhausted: false,
+    }
+}
+
+/// Construct a [[StreamPublisher]] inside an Activity targeting its parent workflow with
+/// `run_id: ""` (follows Continue-As-New) and an attempt-scoped `publisher_id`
+/// (`"<publisher_id>:attempt-<attempt>"`).
+pub fn StreamPublisher.from_activity(
+    client: Client,
+    publisher_id: str,
+) -> StreamPublisher needs { temporal.activity.Activity } fails { ClientError } {
+    StreamPublisher.from_activity_info(client, temporal.activity.info(), publisher_id)?
+}
+
+/// Construct a [[StreamPublisher]] from explicit Activity [[temporal.activity.Info]],
+/// targeting the parent workflow with `run_id: ""` and scoping `publisher_id` by attempt.
+pub fn StreamPublisher.from_activity_info(
+    client: Client,
+    info: temporal.activity.Info,
+    publisher_id: str,
+) -> StreamPublisher fails { ClientError } {
+    let scoped_id = scope_activity_publisher_id(publisher_id, info.attempt)?
+    let handle = parent_workflow_handle_from_activity_info(client, info)?
+    StreamPublisher.new(handle, scoped_id)?
+}
+
+/// Restore a [[StreamPublisher]] inside an Activity from an explicit
+/// [[StreamPublisherCheckpoint]], preserving the checkpointed identity and sequence verbatim
+/// across retries while targeting the parent workflow with `run_id: ""`.
+pub fn StreamPublisher.from_activity_checkpoint(
+    client: Client,
+    checkpoint: StreamPublisherCheckpoint,
+    options: StreamPublisherOptions = StreamPublisherOptions {},
+) -> StreamPublisher needs { temporal.activity.Activity } fails { ClientError } {
+    let handle = parent_workflow_handle_from_activity_info(client, temporal.activity.info())?
+    StreamPublisher.restore(handle, checkpoint, options)?
+}
+
+/// Return the target [[WorkflowHandle]].
+pub fn StreamPublisher.handle(publisher: StreamPublisher) -> WorkflowHandle {
+    publisher.handle.clone()
+}
+
+/// Return the effective publisher ID (attempt-scoped when created via `from_activity*`).
+pub fn StreamPublisher.publisher_id(publisher: StreamPublisher) -> str {
+    publisher.publisher_id.clone()
+}
+
+/// Return the publisher's [[StreamPublisherOptions]].
+pub fn StreamPublisher.options(publisher: StreamPublisher) -> StreamPublisherOptions {
+    publisher.options
+}
+
+/// Return the next sequence number that will be assigned when a new batch is sealed.
+pub fn StreamPublisher.next_sequence(publisher: StreamPublisher) -> i64 {
+    publisher.next_sequence
+}
+
+/// Return whether an in-flight batch is currently awaiting acknowledgement or retry.
+pub fn StreamPublisher.has_pending(publisher: StreamPublisher) -> bool {
+    publisher.in_flight.is_some()
+}
+
+/// Return the sequence number of the in-flight batch, if any.
+pub fn StreamPublisher.pending_sequence(publisher: StreamPublisher) -> Option<i64> {
+    match publisher.in_flight {
+        .Some(batch) => .Some(batch.input.sequence),
+        .None => .None,
+    }
+}
+
+/// Return the number of unsealed items waiting in the local buffer.
+pub fn StreamPublisher.buffered_len(publisher: StreamPublisher) -> u64 {
+    publisher.buffer.len()
+}
+
+/// Return the estimated serialized JSON byte size of the unsealed buffer (including overhead).
+pub fn StreamPublisher.buffered_bytes(publisher: StreamPublisher) -> u64 {
+    if publisher.buffer.is_empty() {
+        0
+    } else {
+        estimate_envelope_overhead_bytes(publisher.publisher_id) + publisher.buffered_bytes
+    }
+}
+
+/// Return whether both the in-flight slot and local buffer are empty.
+pub fn StreamPublisher.is_empty(publisher: StreamPublisher) -> bool {
+    publisher.in_flight.is_none() && publisher.buffer.is_empty()
+}
+
+/// Return whether the local buffer has reached `max_batch_items` or `max_batch_bytes`.
+pub fn StreamPublisher.should_flush(publisher: StreamPublisher) -> bool {
+    if publisher.buffer.is_empty() {
+        return false
+    }
+    if publisher.options.max_batch_items > 0
+        && publisher.buffer.len() >= publisher.options.max_batch_items {
+        return true
+    }
+    if publisher.options.max_batch_bytes > 0
+        && publisher.buffered_bytes() >= publisher.options.max_batch_bytes {
+        return true
+    }
+    false
+}
+
+/// Return the monotonic retry deadline in nanoseconds for the current in-flight batch, if known.
+pub fn StreamPublisher.retry_deadline_ns(publisher: StreamPublisher) -> Option<u64> {
+    let .Some(batch) = publisher.in_flight else {
+        return .None
+    }
+    let .Some(started_ns) = batch.first_attempt_ns else {
+        return .None
+    }
+    .Some(saturating_add_u64(started_ns, publisher.options.max_retry_duration.ns.to_u64()))
+}
+
+/// Return remaining retry-window nanoseconds relative to `now_ns` for the in-flight batch.
+pub fn StreamPublisher.remaining_retry_ns(publisher: StreamPublisher, now_ns: u64) -> Option<u64> {
+    let .Some(deadline_ns) = publisher.retry_deadline_ns() else {
+        return .None
+    }
+    if now_ns >= deadline_ns {
+        .Some(0)
+    } else {
+        .Some(deadline_ns - now_ns)
+    }
+}
+
+/// Capture a [[StreamPublisherCheckpoint]] preserving identity, sequence, pending batch, and buffer.
+pub fn StreamPublisher.checkpoint(publisher: StreamPublisher) -> StreamPublisherCheckpoint {
+    let buffer: Vec<EncodedStreamItem> = Vec.with_capacity(publisher.buffer.len())
+    for entry in publisher.buffer {
+        buffer.push(EncodedStreamItem {
+            topic: entry.topic.clone(),
+            data: entry.data.clone(),
+        })
+    }
+    StreamPublisherCheckpoint {
+        publisher_id: publisher.publisher_id.clone(),
+        next_sequence: publisher.next_sequence,
+        in_flight: publisher.in_flight.clone(),
+        buffer: move buffer,
+    }
+}
+
+/// Synchronously encode `value` through [[PayloadConverter]] and append it to the
+/// publisher's unsealed buffer without mutating any in-flight batch.
+pub fn StreamPublisher.publish<T: Data>(
+    mut publisher: StreamPublisher,
+    topic: StreamTopic<T>,
+    value: T,
+) needs { PayloadConverter } fails { ClientError } {
+    let encoded = EncodedStreamItem.encode<T>(publisher.handle, topic, value)?
+    publisher.publish_encoded(move encoded)?
+}
+
+/// Append a pre-encoded [[EncodedStreamItem]] to the unsealed buffer without mutating
+/// any in-flight batch. Rejects empty topic names and single items exceeding `max_batch_bytes`.
+pub fn StreamPublisher.publish_encoded(
+    mut publisher: StreamPublisher,
+    move item: EncodedStreamItem,
+) fails { ClientError } {
+    if item.topic.is_empty() {
+        fail ClientError.InvalidConfig { detail: "stream topic name must not be empty" }
+    }
+    check_single_item_size_limit(
+        publisher.options,
+        publisher.publisher_id,
+        item.topic,
+        item.data,
+    )?
+    let entry_bytes = estimate_entry_json_bytes(item.topic, item.data)
+    if !publisher.buffer.is_empty() {
+        publisher.buffered_bytes += 1
+    }
+    publisher.buffered_bytes += entry_bytes
+    publisher.buffer.push(PublishEntry {
+        topic: move item.topic,
+        data: move item.data,
+    })
+}
+
+priv fn recompute_buffer_bytes(entries: Vec<PublishEntry>) -> u64 {
+    let total: u64 = 0
+    for i in 0..entries.len() {
+        if i > 0 {
+            total += 1
+        }
+        total += estimate_entry_json_bytes(entries[i].topic, entries[i].data)
+    }
+    total
+}
+
+priv fn seal_next_batch(
+    mut publisher: StreamPublisher,
+    now_ns_opt: Option<u64>,
+) -> bool fails { ClientError } {
+    if publisher.in_flight.is_some() || publisher.buffer.is_empty() {
+        return false
+    }
+    if publisher.sequence_exhausted || publisher.next_sequence < 1 {
+        fail ClientError.InvalidConfig {
+            detail: "stream publisher sequence overflowed i64::MAX",
+        }
+    }
+    let sequence = publisher.next_sequence
+    let overhead = estimate_envelope_overhead_bytes(publisher.publisher_id)
+    let max_bytes = publisher.options.max_batch_bytes
+    let max_items = publisher.options.max_batch_items
+
+    let old_buffer = std.mem.replace(mut publisher.buffer, [])
+    let batch_items: Vec<PublishEntry> = []
+    let remaining: Vec<PublishEntry> = []
+    let batch_entries_bytes: u64 = 0
+    let splitting = false
+
+    for entry in move old_buffer {
+        if splitting {
+            remaining.push(move entry)
+            continue
+        }
+        let entry_bytes = estimate_entry_json_bytes(entry.topic, entry.data)
+        let next_entries_bytes = if batch_items.is_empty() {
+            entry_bytes
+        } else {
+            batch_entries_bytes + 1 + entry_bytes
+        }
+        let exceeds_items = max_items > 0 && batch_items.len() >= max_items
+        let exceeds_bytes = max_bytes > 0
+            && !batch_items.is_empty()
+            && overhead + next_entries_bytes > max_bytes
+        if exceeds_items || exceeds_bytes {
+            splitting = true
+            remaining.push(move entry)
+        } else {
+            batch_entries_bytes = next_entries_bytes
+            batch_items.push(move entry)
+        }
+    }
+
+    publisher.buffered_bytes = recompute_buffer_bytes(remaining)
+    publisher.buffer = move remaining
+
+    if sequence == std.i64.MAX {
+        publisher.sequence_exhausted = true
+    } else {
+        publisher.next_sequence = sequence + 1
+    }
+
+    let request_id = resolve_request_id("")
+    publisher.in_flight = .Some(PendingStreamBatch {
+        input: PublishInput {
+            items: move batch_items,
+            publisher_id: publisher.publisher_id.clone(),
+            sequence,
+        },
+        request_id: move request_id,
+        first_attempt_ns: now_ns_opt,
+        encoded_bytes: overhead + batch_entries_bytes,
+    })
+    true
+}
+
+priv fn flush_one_batch_internal(
+    mut publisher: StreamPublisher,
+    client: Client,
+    now_ns_opt: Option<u64>,
+) -> bool needs { ClientEffects } fails { ClientError } {
+    // Check retry exhaustion BEFORE resending any pending batch.
+    if publisher.in_flight is .Some(existing) {
+        if now_ns_opt is .Some(now_ns) {
+            match existing.first_attempt_ns {
+                .Some(started_ns) => {
+                    let max_retry_ns = publisher.options.max_retry_duration.ns.to_u64()
+                    if now_ns > started_ns && now_ns - started_ns > max_retry_ns {
+                        let retired_seq = existing.input.sequence
+                        let dropped = existing.input.items.len()
+                        let elapsed_ns = now_ns - started_ns
+                        let pub_id = publisher.publisher_id.clone()
+                        publisher.in_flight = .None
+                        fail ClientError.StreamFlushTimeout {
+                            publisher_id: move pub_id,
+                            sequence: retired_seq,
+                            dropped_items: dropped,
+                            detail: "stream publish batch exceeded max retry duration (elapsed_ns=${elapsed_ns}, max_retry_ns=${max_retry_ns})",
+                        }
+                    }
+                }
+                .None => {
+                    let updated = PendingStreamBatch {
+                        input: existing.input.clone(),
+                        request_id: existing.request_id.clone(),
+                        first_attempt_ns: .Some(now_ns),
+                        encoded_bytes: existing.encoded_bytes,
+                    }
+                    publisher.in_flight = .Some(move updated)
+                }
+            }
+        }
+    } else {
+        if !seal_next_batch(mut publisher, now_ns_opt)? {
+            return false
+        }
+    }
+
+    let .Some(batch) = publisher.in_flight else {
+        return false
+    }
+    let send_input = batch.input.clone()
+    let send_request_id = batch.request_id.clone()
+    let send_options = SignalWorkflowOptions.default().with_request_id(send_request_id)
+    publisher.handle.signal(client, STREAM_PUBLISH_SIGNAL, send_input, send_options)?
+    publisher.in_flight = .None
+    true
+}
+
+/// Send at most one batch (retrying `in_flight` first if present) using caller-supplied
+/// monotonic timestamp `now_ns` for retry-window enforcement.
+///
+/// Returns `true` if a batch was delivered, or `false` if both `in_flight` and buffer were empty.
+pub fn StreamPublisher.flush_next_batch_at(
+    mut publisher: StreamPublisher,
+    client: Client,
+    now_ns: u64,
+) -> bool needs { ClientEffects } fails { ClientError } {
+    flush_one_batch_internal(mut publisher, client, .Some(now_ns))?
+}
+
+/// Drain all pending and buffered items in FIFO batch order using caller-supplied
+/// monotonic timestamp `now_ns` for retry-window enforcement.
+pub fn StreamPublisher.flush_at(
+    mut publisher: StreamPublisher,
+    client: Client,
+    now_ns: u64,
+) needs { ClientEffects } fails { ClientError } {
+    while flush_one_batch_internal(mut publisher, client, .Some(now_ns))? {}
+}
+
+/// Drain all pending and buffered items using the injected [[StreamClock]] service for
+/// retry-window enforcement.
+pub fn StreamPublisher.flush_with_clock(
+    mut publisher: StreamPublisher,
+    client: Client,
+) needs { ClientEffects, StreamClock } fails { ClientError } {
+    while flush_one_batch_internal(mut publisher, client, .Some(StreamClock.now_ns()))? {}
+}
+
+/// Drain all pending and buffered items without an ambient host clock.
+///
+/// Because `ClientEffects` carries no clock, standalone `flush` cannot independently
+/// measure elapsed retry time. Use `flush_at`, `flush_with_clock`, or the
+/// `temporal.worker` batching runner for retry-window deadline enforcement.
+pub fn StreamPublisher.flush(
+    mut publisher: StreamPublisher,
+    client: Client,
+) needs { ClientEffects } fails { ClientError } {
+    while flush_one_batch_internal(mut publisher, client, .None)? {}
+}

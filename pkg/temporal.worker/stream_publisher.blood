@@ -1,0 +1,571 @@
+/// Bounded scheduler-driven host batching adapter for `temporal.StreamPublisher`.
+///
+/// Keeps `pkg/temporal.worker` strictly `caps: [.Scheduler]` with zero ambient host clock:
+/// all monotonic timing and timed-flush waits flow through `temporal.StreamClock`.
+///
+/// Ownership model:
+/// - `StreamPublisherRunner` owns the droppable `temporal.StreamPublisher`, bounded FIFO
+///   input channel, and backpressure `Semaphore`. It stores NO `linear` `temporal.Client`.
+/// - `StreamPublisherRunner.run(client)` borrows `client` for the duration of the loop,
+///   flushing on the 2-second batch interval, `max_batch_items` / `max_batch_bytes`
+///   thresholds, retry backoff, and graceful shutdown drain.
+/// - `StreamPublisherHandle` is a shareable producer handle with bounded FIFO backpressure
+///   (`publish` blocks on `Semaphore`; `try_publish` returns `false` when full).
+namespace temporal.worker
+
+/// Host batching and retry-backoff options for [[StreamPublisherRunner]].
+///
+/// Batch interval, retry window, byte cap, and item cap live on
+/// `temporal.StreamPublisherOptions` inside the wrapped `temporal.StreamPublisher`.
+@derive(Copy, Eq, Show)
+pub struct StreamBatcherOptions {
+    pub queue_capacity: u64 = 1_024
+    pub initial_retry_backoff: std.time.Duration = std.time.millis(100)
+    pub max_retry_backoff: std.time.Duration = std.time.seconds(10)
+    pub retry_backoff_coefficient: u64 = 2
+}
+
+priv fn validate_stream_batcher_options(
+    options: StreamBatcherOptions,
+) fails { temporal.ClientError } {
+    if options.queue_capacity == 0 {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "stream batcher queue_capacity must be > 0",
+        }
+    }
+    if temporal.duration_is_negative(options.initial_retry_backoff) {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "stream batcher initial_retry_backoff must be >= 0",
+        }
+    }
+    if temporal.duration_is_negative(options.max_retry_backoff) {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "stream batcher max_retry_backoff must be >= 0",
+        }
+    }
+    if options.retry_backoff_coefficient == 0 {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "stream batcher retry_backoff_coefficient must be >= 1",
+        }
+    }
+}
+
+priv linear struct StreamPublisherControlState {
+    closed: bool
+    wake_flag: Option<Shared<std.sync.WaitFlag>>
+}
+
+priv fn release_stream_wake_flag(move flag: Shared<std.sync.WaitFlag>) {
+    Shared.release_with(move flag) { move inner =>
+        std.sync.WaitFlag.close(move inner)
+    }
+}
+
+priv fn notify_stream_wake_flag(control: view Shared<Mutex<StreamPublisherControlState>>) {
+    let wake: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(control) { mut inner =>
+        match inner.wake_flag {
+            .Some(flag) => .Some(Shared.share(flag)),
+            .None => .None,
+        }
+    }
+    match move wake {
+        .Some(flag) => {
+            Shared.with(flag) { inner =>
+                inner.notify_all()
+            }
+            release_stream_wake_flag(move flag)
+        }
+        .None => {}
+    }
+}
+
+priv fn replace_stream_wake_flag(
+    control: view Shared<Mutex<StreamPublisherControlState>>,
+    move next: Option<Shared<std.sync.WaitFlag>>,
+) {
+    let previous = Shared.with_mutex(control) { mut inner =>
+        std.mem.replace(mut inner.wake_flag, move next)
+    }
+    match move previous {
+        .Some(flag) => release_stream_wake_flag(move flag),
+        .None => {}
+    }
+}
+
+priv fn release_stream_control(move control: Shared<Mutex<StreamPublisherControlState>>) {
+    Shared.release_mutex_with(move control) { move inner =>
+        let StreamPublisherControlState { wake_flag, .. } = move inner
+        match move wake_flag {
+            .Some(flag) => {
+                Shared.with(flag) { f => f.notify_all() }
+                release_stream_wake_flag(move flag)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Shareable producer handle pushing items into a bounded [[StreamPublisherRunner]] queue.
+///
+/// Holds no `temporal.Client` and no clock; callers encode values synchronously via
+/// `temporal.PayloadConverter` before enqueueing.
+pub linear struct StreamPublisherHandle {
+    priv workflow_handle: temporal.WorkflowHandle
+    priv publisher_id: str
+    priv publisher_options: temporal.StreamPublisherOptions
+    priv tx: std.sync.Sink<temporal.EncodedStreamItem>
+    priv permits: Shared<std.sync.Semaphore>
+    priv control: Shared<Mutex<StreamPublisherControlState>>
+}
+
+/// Single-owner background runner draining a bounded FIFO queue into a `temporal.StreamPublisher`.
+///
+/// Stores NO `temporal.Client`; pass a borrowed `client` to `StreamPublisherRunner.run`.
+pub linear struct StreamPublisherRunner {
+    priv publisher: temporal.StreamPublisher
+    priv options: StreamBatcherOptions
+    priv input: std.sync.Channel<temporal.EncodedStreamItem>
+    priv permits: Shared<std.sync.Semaphore>
+    priv control: Shared<Mutex<StreamPublisherControlState>>
+}
+
+/// Create a paired [[StreamPublisherRunner]] and producer [[StreamPublisherHandle]].
+///
+/// Rejects `queue_capacity == 0`, negative backoff durations, and `retry_backoff_coefficient == 0`.
+pub fn StreamPublisherRunner.new(
+    move publisher: temporal.StreamPublisher,
+    options: StreamBatcherOptions = StreamBatcherOptions {},
+) -> (StreamPublisherRunner, StreamPublisherHandle) fails { temporal.ClientError } {
+    validate_stream_batcher_options(options)?
+    let input = std.sync.Channel.new<temporal.EncodedStreamItem>(options.queue_capacity)
+    let tx = input.sink()
+    let permits = Shared.new(std.sync.Semaphore.new(options.queue_capacity))
+    let control = Shared.new_mutex(StreamPublisherControlState {
+        closed: false,
+        wake_flag: .None,
+    })
+    let handle = StreamPublisherHandle {
+        workflow_handle: publisher.handle(),
+        publisher_id: publisher.publisher_id(),
+        publisher_options: publisher.options(),
+        tx: move tx,
+        permits: Shared.share(permits),
+        control: Shared.share(control),
+    }
+    let runner = StreamPublisherRunner {
+        publisher: move publisher,
+        options,
+        input: move input,
+        permits: move permits,
+        control: move control,
+    }
+    (move runner, move handle)
+}
+
+/// Share a producer [[StreamPublisherHandle]] across concurrent tasks.
+pub fn StreamPublisherHandle.share(handle: StreamPublisherHandle) -> StreamPublisherHandle {
+    StreamPublisherHandle {
+        workflow_handle: handle.workflow_handle.clone(),
+        publisher_id: handle.publisher_id.clone(),
+        publisher_options: handle.publisher_options,
+        tx: std.sync.Sink.share(handle.tx),
+        permits: Shared.share(handle.permits),
+        control: Shared.share(handle.control),
+    }
+}
+
+priv fn stream_handle_is_closed(handle: StreamPublisherHandle) -> bool {
+    Shared.with_mutex(handle.control) { mut inner =>
+        inner.closed
+    }
+}
+
+priv fn validate_encoded_item_for_handle(
+    handle: StreamPublisherHandle,
+    item: temporal.EncodedStreamItem,
+) fails { temporal.ClientError } {
+    if item.topic.is_empty() {
+        fail temporal.ClientError.InvalidConfig { detail: "stream topic name must not be empty" }
+    }
+    if handle.publisher_options.max_batch_bytes > 0 {
+        let estimated = temporal.estimate_stream_item_bytes(handle.publisher_id, item)
+        if estimated > handle.publisher_options.max_batch_bytes {
+            fail temporal.ClientError.Payload(temporal.PayloadError.SizeLimitExceeded {
+                actual: estimated,
+                limit: handle.publisher_options.max_batch_bytes,
+            })
+        }
+    }
+}
+
+/// Enqueue a pre-encoded item, blocking on bounded queue backpressure if full.
+pub fn StreamPublisherHandle.publish_encoded(
+    handle: StreamPublisherHandle,
+    move item: temporal.EncodedStreamItem,
+) fails { temporal.ClientError } {
+    validate_encoded_item_for_handle(handle, item)?
+    if stream_handle_is_closed(handle) {
+        fail temporal.ClientError.InvalidConfig { detail: "stream publisher is closed" }
+    }
+    Shared.with(handle.permits) { s => s.acquire(1) }
+    if stream_handle_is_closed(handle) {
+        Shared.with(handle.permits) { s => s.release(1) }
+        fail temporal.ClientError.InvalidConfig { detail: "stream publisher is closed" }
+    }
+    match handle.tx.send(move item) {
+        .Ok(()) => {
+            notify_stream_wake_flag(handle.control)
+        }
+        .Err(.Closed { .. }) => {
+            Shared.with(handle.permits) { s => s.release(1) }
+            fail temporal.ClientError.InvalidConfig { detail: "stream publisher is closed" }
+        }
+        .Err(.Full { .. }) => {
+            Shared.with(handle.permits) { s => s.release(1) }
+            fail temporal.ClientError.InvalidConfig { detail: "stream publisher queue is full" }
+        }
+    }
+}
+
+/// Attempt to enqueue a pre-encoded item without blocking.
+///
+/// Returns `true` when accepted into the FIFO queue, or `false` when the queue is at capacity.
+pub fn StreamPublisherHandle.try_publish_encoded(
+    handle: StreamPublisherHandle,
+    move item: temporal.EncodedStreamItem,
+) -> bool fails { temporal.ClientError } {
+    validate_encoded_item_for_handle(handle, item)?
+    if stream_handle_is_closed(handle) {
+        fail temporal.ClientError.InvalidConfig { detail: "stream publisher is closed" }
+    }
+    if !(Shared.with(handle.permits) { s => s.try_acquire_one() }) {
+        return false
+    }
+    if stream_handle_is_closed(handle) {
+        Shared.with(handle.permits) { s => s.release(1) }
+        fail temporal.ClientError.InvalidConfig { detail: "stream publisher is closed" }
+    }
+    match handle.tx.try_send(move item) {
+        .Ok(()) => {
+            notify_stream_wake_flag(handle.control)
+            true
+        }
+        .Err(.Full { .. }) => {
+            Shared.with(handle.permits) { s => s.release(1) }
+            false
+        }
+        .Err(.Closed { .. }) => {
+            Shared.with(handle.permits) { s => s.release(1) }
+            fail temporal.ClientError.InvalidConfig { detail: "stream publisher is closed" }
+        }
+    }
+}
+
+/// Synchronously encode `value` through `temporal.PayloadConverter` and enqueue it,
+/// blocking on bounded FIFO backpressure when the queue is full.
+pub fn StreamPublisherHandle.publish<T: temporal.Data>(
+    handle: StreamPublisherHandle,
+    topic: temporal.StreamTopic<T>,
+    value: T,
+) needs { temporal.PayloadConverter } fails { temporal.ClientError } {
+    let encoded = temporal.EncodedStreamItem.encode<T>(handle.workflow_handle, topic, value)?
+    handle.publish_encoded(move encoded)?
+}
+
+/// Synchronously encode `value` through `temporal.PayloadConverter` and attempt to enqueue
+/// it without blocking, returning `false` when the queue is full.
+pub fn StreamPublisherHandle.try_publish<T: temporal.Data>(
+    handle: StreamPublisherHandle,
+    topic: temporal.StreamTopic<T>,
+    value: T,
+) -> bool needs { temporal.PayloadConverter } fails { temporal.ClientError } {
+    let encoded = temporal.EncodedStreamItem.encode<T>(handle.workflow_handle, topic, value)?
+    handle.try_publish_encoded(move encoded)?
+}
+
+/// Signal graceful shutdown so the runner drains all accepted items, flushes pending and
+/// buffered batches, and exits. Idempotent.
+pub fn StreamPublisherHandle.close(handle: StreamPublisherHandle) {
+    Shared.with_mutex(handle.control) { mut inner =>
+        inner.closed = true
+    }
+    std.sync.Sink.close(handle.tx)
+    notify_stream_wake_flag(handle.control)
+}
+
+/// Release this producer handle without closing sibling handles or the stream.
+pub fn StreamPublisherHandle.release(move handle: StreamPublisherHandle) {
+    let StreamPublisherHandle { tx, permits, control, .. } = move handle
+    std.sync.Sink.release(move tx)
+    Shared.release(move permits)
+    release_stream_control(move control)
+}
+
+/// Signal graceful shutdown and release this producer handle.
+pub fn StreamPublisherHandle.shutdown(move handle: StreamPublisherHandle) {
+    handle.close()
+    StreamPublisherHandle.release(move handle)
+}
+
+/// Close and release a [[StreamPublisherRunner]] that will not be run.
+pub fn StreamPublisherRunner.release(move runner: StreamPublisherRunner) {
+    let StreamPublisherRunner { input, permits, control, .. } = move runner
+    std.sync.Channel.close_drain(move input) { move _ => {} }
+    Shared.release(move permits)
+    release_stream_control(move control)
+}
+
+priv fn saturating_add_ns(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn is_retryable_stream_error(error: temporal.ClientError) -> bool {
+    match error {
+        .Core(.RpcFailed { status_code, .. }) => {
+            // Retry ambiguous / transient gRPC codes:
+            // CANCELLED(1), UNKNOWN(2), DEADLINE_EXCEEDED(4), RESOURCE_EXHAUSTED(8),
+            // ABORTED(10), INTERNAL(13), UNAVAILABLE(14).
+            status_code == 1u32
+                || status_code == 2u32
+                || status_code == 4u32
+                || status_code == 8u32
+                || status_code == 10u32
+                || status_code == 13u32
+                || status_code == 14u32
+        }
+        .Core(.ConnectionFailed { .. })
+        | .Core(.Internal { .. })
+        | .Core(.Cancelled) => true,
+        _ => false,
+    }
+}
+
+priv fn compute_retry_backoff_ns(options: StreamBatcherOptions, attempt: u32) -> u64 {
+    let initial_ns: u64 = if options.initial_retry_backoff.ns <= 0 {
+        0
+    } else {
+        options.initial_retry_backoff.ns.to_u64()
+    }
+    let max_ns: u64 = if options.max_retry_backoff.ns <= 0 {
+        0
+    } else {
+        options.max_retry_backoff.ns.to_u64()
+    }
+    if initial_ns == 0 || max_ns == 0 {
+        return 0
+    }
+    let delay = initial_ns
+    let i: u32 = 0
+    while i < attempt && delay < max_ns {
+        delay = saturating_mul_u64(delay, options.retry_backoff_coefficient)
+        i += 1
+    }
+    if delay > max_ns { max_ns } else { delay }
+}
+
+priv fn clamp_wait_duration(wait_ns: u64) -> std.time.Duration {
+    let max_i64_u64 = std.i64.MAX.to_u64()
+    let clamped = if wait_ns > max_i64_u64 { max_i64_u64 } else { wait_ns }
+    std.time.Duration { ns: clamped.to_i64() }
+}
+
+priv fn drain_input_into_publisher(
+    input: view std.sync.Channel<temporal.EncodedStreamItem>,
+    permits: view Shared<std.sync.Semaphore>,
+    mut publisher: temporal.StreamPublisher,
+) -> bool fails { temporal.ClientError } {
+    let ingested_any = false
+    while true {
+        match input.try_recv() {
+            .Ok(item) => {
+                Shared.with(permits) { s => s.release(1) }
+                let owned = temporal.EncodedStreamItem {
+                    topic: item.topic.clone(),
+                    data: item.data.clone(),
+                }
+                publisher.publish_encoded(move owned)?
+                ingested_any = true
+            }
+            .Err(.Empty) | .Err(.Closed) => break,
+        }
+    }
+    ingested_any
+}
+
+priv fn runner_is_closed(
+    input: view std.sync.Channel<temporal.EncodedStreamItem>,
+    control: view Shared<Mutex<StreamPublisherControlState>>,
+) -> bool {
+    if input.is_closed() {
+        return true
+    }
+    Shared.with_mutex(control) { mut inner =>
+        inner.closed
+    }
+}
+
+/// Run the bounded batching, timed-flush, exponential-retry, and graceful-drain loop,
+/// borrowing `client` for the duration of execution without storing it.
+///
+/// Returns `.Ok(())` after the producer handle closes and every accepted item has been
+/// flushed. Returns terminal errors (including `ClientError.StreamFlushTimeout` once an
+/// in-flight batch exceeds `max_retry_duration`) directly to the caller.
+pub fn StreamPublisherRunner.run(
+    move runner: StreamPublisherRunner,
+    client: temporal.Client,
+) needs { temporal.ClientEffects, temporal.StreamClock } fails { temporal.ClientError } {
+    let StreamPublisherRunner {
+        publisher,
+        options,
+        input,
+        permits,
+        control,
+    } = move runner
+    defer {
+        replace_stream_wake_flag(control, .None)
+        std.sync.Channel.close_drain(move input) { move _ => {
+            Shared.with(permits) { s => s.release(1) }
+        } }
+        Shared.release(move permits)
+        release_stream_control(move control)
+    }
+
+    let publisher_options = publisher.options()
+    let batch_interval_ns: u64 = if publisher_options.batch_interval.ns <= 0 {
+        0
+    } else {
+        publisher_options.batch_interval.ns.to_u64()
+    }
+    let flush_deadline_ns: Option<u64> = .None
+    let retry_attempt: u32 = 0
+    let next_retry_ns: Option<u64> = .None
+
+    while true {
+        let was_empty = publisher.buffered_len() == 0
+        let ingested = drain_input_into_publisher(input, permits, mut publisher)?
+        let now_ns = temporal.StreamClock.now_ns()
+        if ingested && was_empty && publisher.buffered_len() > 0 && flush_deadline_ns.is_none() {
+            flush_deadline_ns = .Some(saturating_add_ns(now_ns, batch_interval_ns))
+        }
+
+        let is_closed = runner_is_closed(input, control)
+
+        let should_send = if publisher.has_pending() {
+            match publisher.remaining_retry_ns(now_ns) {
+                .Some(0) => {
+                    match publisher.retry_deadline_ns() {
+                        .Some(dl) if now_ns > dl => true,
+                        _ => match next_retry_ns {
+                            .Some(rt) => now_ns >= rt,
+                            .None => true,
+                        },
+                    }
+                }
+                _ => match next_retry_ns {
+                    .Some(rt) => now_ns >= rt,
+                    .None => true,
+                },
+            }
+        } else if publisher.should_flush() {
+            true
+        } else if is_closed && !publisher.is_empty() {
+            true
+        } else {
+            match flush_deadline_ns {
+                .Some(dl) => now_ns >= dl && !publisher.is_empty(),
+                .None => false,
+            }
+        }
+
+        if should_send {
+            match try publisher.flush_next_batch_at(client, now_ns) {
+                .Ok(true) => {
+                    retry_attempt = 0
+                    next_retry_ns = .None
+                    if publisher.buffered_len() == 0 {
+                        flush_deadline_ns = .None
+                    } else {
+                        flush_deadline_ns = .Some(saturating_add_ns(now_ns, batch_interval_ns))
+                    }
+                    continue
+                }
+                .Ok(false) => {
+                    retry_attempt = 0
+                    next_retry_ns = .None
+                    flush_deadline_ns = .None
+                    continue
+                }
+                .Err(err) => {
+                    if !is_retryable_stream_error(err) {
+                        fail err.clone()
+                    }
+                    let after_ns = temporal.StreamClock.now_ns()
+                    let raw_backoff = compute_retry_backoff_ns(options, retry_attempt)
+                    let clamped_backoff = match publisher.remaining_retry_ns(after_ns) {
+                        .Some(0) => {
+                            // Still within window at exact deadline; wake 1ns later to retire.
+                            match publisher.retry_deadline_ns() {
+                                .Some(dl) if after_ns > dl => 0,
+                                _ => 1,
+                            }
+                        }
+                        .Some(rem) => if raw_backoff > rem { rem } else { raw_backoff },
+                        .None => raw_backoff,
+                    }
+                    retry_attempt += 1
+                    next_retry_ns = .Some(saturating_add_ns(after_ns, clamped_backoff))
+                    if clamped_backoff == 0 {
+                        continue
+                    }
+                }
+            }
+        }
+
+        if is_closed && publisher.is_empty() {
+            // Final check in case an item landed right as closed became visible.
+            let late = drain_input_into_publisher(input, permits, mut publisher)?
+            if !late {
+                return
+            }
+            continue
+        }
+
+        let wait_now = temporal.StreamClock.now_ns()
+        let wait_ns: u64 = match next_retry_ns {
+            .Some(rt) => if rt > wait_now { rt - wait_now } else { 0 },
+            .None => match flush_deadline_ns {
+                .Some(dl) => if dl > wait_now { dl - wait_now } else { 0 },
+                .None => std.i64.MAX.to_u64(),
+            },
+        }
+        if wait_ns == 0 {
+            continue
+        }
+
+        let flag = Shared.new(std.sync.WaitFlag.new())
+        replace_stream_wake_flag(control, .Some(Shared.share(flag)))
+        let wake_early = input.len() > 0 || (!is_closed && runner_is_closed(input, control))
+        if wake_early {
+            replace_stream_wake_flag(control, .None)
+            release_stream_wake_flag(move flag)
+            continue
+        }
+        temporal.StreamClock.wait_for(clamp_wait_duration(wait_ns), move flag)
+        replace_stream_wake_flag(control, .None)
+    }
+}
