@@ -1,5 +1,6 @@
 #include "temporal_blood_bridge.h"
 #include "secrets.h"
+#include "slot_events.h"
 #include "temporal-sdk-core-c-bridge.h"
 
 #include <pthread.h>
@@ -341,6 +342,7 @@ typedef struct TemporalBloodWorker {
     TemporalBloodRuntime *rt;
     struct TemporalCoreWorker *raw;
     TemporalBloodCustomSlotState *custom_slots[4];
+    TemporalBloodSlotEventQueue *slot_queue;
     pthread_mutex_t op_mu;
     uint64_t active_ops;
     bool finalize_requested;
@@ -431,13 +433,15 @@ static void worker_release(TemporalBloodWorker *worker, bool from_callback) {
         /*
          * Pinned sdk-rust 604a6201 holds raw *const CustomSlotSupplierCallbacks
          * and never invokes callbacks.free on Drop. Release owned custom slot
-         * states here after temporal_core_worker_free finishes dropping Core.
+         * states and event queue here after temporal_core_worker_free finishes.
          */
+        temporal_blood_slot_queue_shutdown(worker->slot_queue);
         for (size_t i = 0; i < 4; i++) {
             if (worker->custom_slots[i] != NULL) {
                 custom_slot_state_shutdown_and_release(worker->custom_slots[i]);
             }
         }
+        temporal_blood_slot_queue_release(worker->slot_queue);
         pthread_mutex_destroy(&worker->op_mu);
         free(worker);
         rt_release(rt, from_callback);
@@ -1153,6 +1157,7 @@ struct TemporalBloodCustomSlotState {
     bool report_available_slots;
     uint64_t active_slots;
     uint64_t next_permit_id;
+    TemporalBloodSlotRoute *route; /* non-NULL in handler-bound event queue mode */
     TemporalCoreCustomSlotSupplierCallbacks callbacks;
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -1162,6 +1167,15 @@ struct TemporalBloodCustomSlotState {
     PendingSlotReserve *pending_head;
     PendingSlotReserve *pending_tail;
 };
+
+static uint8_t slot_deliver_poll_cb(
+    uint64_t box_id,
+    uint8_t code,
+    const uint8_t *data,
+    size_t len
+) {
+    return temporal_blood_on_poll_result(box_id, code, data, len);
+}
 
 static inline void custom_slot_state_retain(TemporalBloodCustomSlotState *state) {
     atomic_fetch_add_explicit(&state->refs, 1, memory_order_relaxed);
@@ -1178,6 +1192,7 @@ static void custom_slot_state_release(TemporalBloodCustomSlotState *state) {
             free(cur);
             cur = next;
         }
+        temporal_blood_slot_route_free(state->route);
         pthread_cond_destroy(&state->cv);
         pthread_mutex_destroy(&state->mu);
         free(state);
@@ -1505,8 +1520,69 @@ static void custom_slot_free_noop(const struct TemporalCoreCustomSlotSupplierCal
     (void)cb;
 }
 
+static void bound_slot_reserve_cb(
+    const struct TemporalCoreSlotReserveCtx *ctx,
+    const struct TemporalCoreSlotReserveCompletionCtx *completion_ctx,
+    void *user_data
+) {
+    TemporalBloodCustomSlotState *state = (TemporalBloodCustomSlotState *)user_data;
+    if (state != NULL && state->route != NULL) {
+        temporal_blood_slot_events_reserve(state->route, ctx, completion_ctx);
+    }
+}
+
+static void bound_slot_cancel_reserve_cb(
+    const struct TemporalCoreSlotReserveCompletionCtx *completion_ctx,
+    void *user_data
+) {
+    TemporalBloodCustomSlotState *state = (TemporalBloodCustomSlotState *)user_data;
+    if (state != NULL && state->route != NULL) {
+        temporal_blood_slot_events_cancel_reserve(state->route, completion_ctx);
+    }
+}
+
+static uintptr_t bound_slot_try_reserve_cb(
+    const struct TemporalCoreSlotReserveCtx *ctx,
+    void *user_data
+) {
+    TemporalBloodCustomSlotState *state = (TemporalBloodCustomSlotState *)user_data;
+    if (state == NULL || state->route == NULL) {
+        return 0;
+    }
+    return temporal_blood_slot_events_try_reserve(state->route, ctx);
+}
+
+static void bound_slot_mark_used_cb(
+    const struct TemporalCoreSlotMarkUsedCtx *ctx,
+    void *user_data
+) {
+    TemporalBloodCustomSlotState *state = (TemporalBloodCustomSlotState *)user_data;
+    if (state != NULL && state->route != NULL) {
+        temporal_blood_slot_events_mark_used(state->route, ctx);
+    }
+}
+
+static void bound_slot_release_cb(
+    const struct TemporalCoreSlotReleaseCtx *ctx,
+    void *user_data
+) {
+    TemporalBloodCustomSlotState *state = (TemporalBloodCustomSlotState *)user_data;
+    if (state != NULL && state->route != NULL) {
+        temporal_blood_slot_events_release(state->route, ctx);
+    }
+}
+
+static bool bound_slot_available_slots_cb(uintptr_t *available_slots, void *user_data) {
+    TemporalBloodCustomSlotState *state = (TemporalBloodCustomSlotState *)user_data;
+    if (state == NULL || state->route == NULL) {
+        return false;
+    }
+    return temporal_blood_slot_events_available_slots(state->route, available_slots);
+}
+
 static TemporalBloodCustomSlotState *custom_slot_state_new(
-    const TemporalBloodSlotSupplierScalars *spec
+    const TemporalBloodSlotSupplierScalars *spec,
+    TemporalBloodSlotRoute *route
 ) {
     TemporalBloodCustomSlotState *state =
         (TemporalBloodCustomSlotState *)calloc(1, sizeof(TemporalBloodCustomSlotState));
@@ -1523,19 +1599,33 @@ static TemporalBloodCustomSlotState *custom_slot_state_new(
         return NULL;
     }
     atomic_init(&state->refs, 1);
-    state->max_slots = (spec->custom_max_slots > 0) ? spec->custom_max_slots : 100;
+    state->route = route;
+    state->max_slots = (route != NULL)
+        ? spec->custom_max_slots
+        : ((spec->custom_max_slots > 0) ? spec->custom_max_slots : 100);
     state->reserve_delay_ms = spec->custom_reserve_delay_ms;
     state->report_available_slots = (spec->custom_report_available_slots != 0);
     state->active_slots = 0;
     state->next_permit_id = 1;
-    state->callbacks.reserve = custom_slot_reserve_cb;
-    state->callbacks.cancel_reserve = custom_slot_cancel_reserve_cb;
-    state->callbacks.try_reserve = custom_slot_try_reserve_cb;
-    state->callbacks.mark_used = custom_slot_mark_used_cb;
-    state->callbacks.release = custom_slot_release_cb;
-    state->callbacks.available_slots = state->report_available_slots
-        ? custom_slot_available_slots_cb
-        : NULL;
+    if (route != NULL) {
+        state->callbacks.reserve = bound_slot_reserve_cb;
+        state->callbacks.cancel_reserve = bound_slot_cancel_reserve_cb;
+        state->callbacks.try_reserve = bound_slot_try_reserve_cb;
+        state->callbacks.mark_used = bound_slot_mark_used_cb;
+        state->callbacks.release = bound_slot_release_cb;
+        state->callbacks.available_slots = state->report_available_slots
+            ? bound_slot_available_slots_cb
+            : NULL;
+    } else {
+        state->callbacks.reserve = custom_slot_reserve_cb;
+        state->callbacks.cancel_reserve = custom_slot_cancel_reserve_cb;
+        state->callbacks.try_reserve = custom_slot_try_reserve_cb;
+        state->callbacks.mark_used = custom_slot_mark_used_cb;
+        state->callbacks.release = custom_slot_release_cb;
+        state->callbacks.available_slots = state->report_available_slots
+            ? custom_slot_available_slots_cb
+            : NULL;
+    }
     state->callbacks.free = custom_slot_free_noop;
     state->callbacks.user_data = state;
     return state;
@@ -1549,8 +1639,29 @@ static TemporalCoreSlotSupplier fixed_slot_supplier(uint64_t slots) {
     return ss;
 }
 
+static bool read_optional_supplier_names(
+    BlobReader *reader,
+    TemporalCoreByteArrayRef out_names[4]
+) {
+    for (size_t i = 0; i < 4; i++) {
+        out_names[i] = empty_byte_ref();
+    }
+    if (reader->pos == reader->len) {
+        return true;
+    }
+    for (size_t i = 0; i < 4; i++) {
+        if (!read_slice(reader, &out_names[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool build_slot_supplier(
     const TemporalBloodSlotSupplierScalars *spec,
+    uint8_t slot_kind,
+    TemporalCoreByteArrayRef supplier_name,
+    TemporalBloodSlotEventQueue **worker_slot_queue,
     uint64_t fallback_fixed_slots,
     TemporalBloodCustomSlotState **out_custom_state,
     TemporalCoreSlotSupplier *out_supplier
@@ -1571,8 +1682,33 @@ static bool build_slot_supplier(
         return true;
     }
     if (spec->kind == 2) {
-        TemporalBloodCustomSlotState *state = custom_slot_state_new(spec);
+        TemporalBloodSlotRoute *route = NULL;
+        if (spec->custom_use_handler != 0) {
+            if (*worker_slot_queue == NULL) {
+                TemporalBloodSlotEventOps ops;
+                memset(&ops, 0, sizeof(ops));
+                ops.complete_reserve = temporal_core_complete_async_reserve;
+                ops.complete_cancel_reserve = temporal_core_complete_async_cancel_reserve;
+                ops.deliver_poll = slot_deliver_poll_cb;
+                *worker_slot_queue = temporal_blood_slot_queue_new(&ops);
+                if (*worker_slot_queue == NULL) {
+                    return false;
+                }
+            }
+            route = temporal_blood_slot_route_new(
+                *worker_slot_queue,
+                slot_kind,
+                supplier_name.data,
+                supplier_name.size,
+                spec->custom_report_available_slots != 0
+            );
+            if (route == NULL) {
+                return false;
+            }
+        }
+        TemporalBloodCustomSlotState *state = custom_slot_state_new(spec, route);
         if (state == NULL) {
+            temporal_blood_slot_route_free(route);
             return false;
         }
         *out_custom_state = state;
@@ -1624,6 +1760,7 @@ void temporal_blood_worker_new(
     uint64_t box_id
 ) {
     TemporalBloodCustomSlotState *custom_slots[4] = {NULL, NULL, NULL, NULL};
+    TemporalBloodSlotEventQueue *slot_queue = NULL;
     TemporalBloodClient *client = (TemporalBloodClient *)(uintptr_t)client_handle;
     if (client == NULL || client->raw == NULL || scalars == NULL) {
         deliver_handle_error_str(box_id, "invalid client or worker options");
@@ -1643,6 +1780,7 @@ void temporal_blood_worker_new(
     TemporalCorePluginInfo *plugins_alloc = NULL;
     TemporalCoreByteArrayRefArray storage_drivers;
     TemporalCoreByteArrayRef *storage_drivers_alloc = NULL;
+    TemporalCoreByteArrayRef supplier_names[4];
 
     if (!read_slice(&reader, &namespace_ref)
         || !read_slice(&reader, &task_queue_ref)
@@ -1652,7 +1790,8 @@ void temporal_blood_worker_new(
         || !read_slice(&reader, &deployment_build_id_ref)
         || !decode_metadata_refs(&reader, &nd_fail_types, &nd_fail_types_alloc)
         || !decode_plugin_infos(&reader, &plugins, &plugins_alloc)
-        || !decode_metadata_refs(&reader, &storage_drivers, &storage_drivers_alloc)) {
+        || !decode_metadata_refs(&reader, &storage_drivers, &storage_drivers_alloc)
+        || !read_optional_supplier_names(&reader, supplier_names)) {
         free(storage_drivers_alloc);
         free(plugins_alloc);
         free(nd_fail_types_alloc);
@@ -1688,24 +1827,36 @@ void temporal_blood_worker_new(
 
     if (!build_slot_supplier(
             &scalars->workflow_slot,
+            TEMPORAL_BLOOD_SLOT_KIND_WORKFLOW,
+            supplier_names[0],
+            &slot_queue,
             scalars->max_outstanding_workflow_tasks,
             &custom_slots[0],
             &opts.tuner.workflow_slot_supplier
         )
         || !build_slot_supplier(
             &scalars->activity_slot,
+            TEMPORAL_BLOOD_SLOT_KIND_ACTIVITY,
+            supplier_names[1],
+            &slot_queue,
             scalars->max_outstanding_activities,
             &custom_slots[1],
             &opts.tuner.activity_slot_supplier
         )
         || !build_slot_supplier(
             &scalars->local_activity_slot,
+            TEMPORAL_BLOOD_SLOT_KIND_LOCAL_ACTIVITY,
+            supplier_names[2],
+            &slot_queue,
             scalars->max_outstanding_local_activities,
             &custom_slots[2],
             &opts.tuner.local_activity_slot_supplier
         )
         || !build_slot_supplier(
             &scalars->nexus_slot,
+            TEMPORAL_BLOOD_SLOT_KIND_NEXUS,
+            supplier_names[3],
+            &slot_queue,
             100,
             &custom_slots[3],
             &opts.tuner.nexus_task_slot_supplier
@@ -1713,7 +1864,9 @@ void temporal_blood_worker_new(
         free(storage_drivers_alloc);
         free(plugins_alloc);
         free(nd_fail_types_alloc);
+        temporal_blood_slot_queue_shutdown(slot_queue);
         cleanup_custom_slots(custom_slots);
+        temporal_blood_slot_queue_release(slot_queue);
         deliver_handle_error_str(box_id, "out of memory allocating custom slot supplier");
         return;
     }
@@ -1783,12 +1936,16 @@ void temporal_blood_worker_new(
         if (res.worker != NULL) {
             temporal_core_worker_free(res.worker);
         }
+        temporal_blood_slot_queue_shutdown(slot_queue);
         cleanup_custom_slots(custom_slots);
+        temporal_blood_slot_queue_release(slot_queue);
         return;
     }
 
     if (res.worker == NULL) {
+        temporal_blood_slot_queue_shutdown(slot_queue);
         cleanup_custom_slots(custom_slots);
+        temporal_blood_slot_queue_release(slot_queue);
         deliver_handle_error_str(box_id, "temporal_core_worker_new returned null worker");
         return;
     }
@@ -1796,14 +1953,18 @@ void temporal_blood_worker_new(
     TemporalBloodWorker *worker = (TemporalBloodWorker *)calloc(1, sizeof(TemporalBloodWorker));
     if (worker == NULL) {
         temporal_core_worker_free(res.worker);
+        temporal_blood_slot_queue_shutdown(slot_queue);
         cleanup_custom_slots(custom_slots);
+        temporal_blood_slot_queue_release(slot_queue);
         deliver_handle_error_str(box_id, "out of memory allocating worker wrapper");
         return;
     }
     if (pthread_mutex_init(&worker->op_mu, NULL) != 0) {
         free(worker);
         temporal_core_worker_free(res.worker);
+        temporal_blood_slot_queue_shutdown(slot_queue);
         cleanup_custom_slots(custom_slots);
+        temporal_blood_slot_queue_release(slot_queue);
         deliver_handle_error_str(box_id, "failed to initialize worker op mutex");
         return;
     }
@@ -1811,6 +1972,7 @@ void temporal_blood_worker_new(
     rt_retain(client->rt);
     worker->rt = client->rt;
     worker->raw = res.worker;
+    worker->slot_queue = slot_queue;
     for (size_t i = 0; i < 4; i++) {
         worker->custom_slots[i] = custom_slots[i];
     }
@@ -1833,6 +1995,7 @@ struct WorkerOpCtx {
     uint64_t box_id;
     uint8_t *payload_buf;
     bool counts_as_active_op;
+    bool is_finalize;
 };
 
 static void on_worker_void(void *user_data, const struct TemporalCoreByteArray *fail);
@@ -1885,6 +2048,10 @@ static void on_worker_void(void *user_data, const struct TemporalCoreByteArray *
     WorkerOpCtx *ctx = (WorkerOpCtx *)user_data;
     struct TemporalCoreRuntime *raw_rt = ctx->worker->rt->raw;
     uint64_t box_id = ctx->box_id;
+
+    if (ctx->is_finalize) {
+        temporal_blood_slot_queue_shutdown(ctx->worker->slot_queue);
+    }
 
     if (fail != NULL) {
         (void)temporal_blood_on_void_result(
@@ -2205,6 +2372,7 @@ void temporal_blood_worker_finalize_shutdown(uint64_t worker_handle, uint64_t bo
         deliver_error_str(box_id, "out of memory allocating finalize shutdown context");
         return;
     }
+    ctx->is_finalize = true;
 
     bool dispatch_now = false;
     bool already_finalizing = false;
@@ -2264,6 +2432,42 @@ void temporal_blood_worker_replace_client(
         (void)temporal_blood_on_void_result(box_id, 1, NULL, 0);
     }
     worker_end_op(worker);
+}
+
+void temporal_blood_slot_next(uint64_t worker_handle, uint64_t box_id) {
+    TemporalBloodWorker *worker = (TemporalBloodWorker *)(uintptr_t)worker_handle;
+    if (worker == NULL || worker->raw == NULL) {
+        deliver_poll_error_str(box_id, "invalid worker handle");
+        return;
+    }
+    TemporalBloodSlotEventQueue *queue = worker->slot_queue;
+    if (queue == NULL) {
+        deliver_poll_error_str(box_id, "worker has no bound custom slot suppliers");
+        return;
+    }
+    /* Never hold worker->active_ops while waiting for slot events. */
+    temporal_blood_slot_queue_retain(queue);
+    temporal_blood_slot_events_next(queue, box_id);
+    temporal_blood_slot_queue_release(queue);
+}
+
+uint8_t temporal_blood_slot_reply(
+    uint64_t worker_handle,
+    uint64_t request_id,
+    uint64_t permit_id
+) {
+    TemporalBloodWorker *worker = (TemporalBloodWorker *)(uintptr_t)worker_handle;
+    if (worker == NULL || worker->raw == NULL) {
+        return TEMPORAL_BLOOD_SLOT_REPLY_INVALID;
+    }
+    TemporalBloodSlotEventQueue *queue = worker->slot_queue;
+    if (queue == NULL) {
+        return TEMPORAL_BLOOD_SLOT_REPLY_INVALID;
+    }
+    temporal_blood_slot_queue_retain(queue);
+    uint8_t status = temporal_blood_slot_events_reply(queue, request_id, permit_id);
+    temporal_blood_slot_queue_release(queue);
+    return status;
 }
 
 /* --------------------------------------------------------------------------

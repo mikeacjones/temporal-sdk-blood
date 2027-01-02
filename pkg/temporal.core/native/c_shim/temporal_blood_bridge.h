@@ -66,7 +66,7 @@ typedef struct TemporalBloodSlotSupplierScalars {
     uint64_t custom_reserve_delay_ms;
     uint8_t kind; /* 0 = FixedSize, 1 = ResourceBased, 2 = Custom */
     uint8_t custom_report_available_slots;
-    uint8_t pad0;
+    uint8_t custom_use_handler;
     uint8_t pad1;
     uint8_t pad2;
     uint8_t pad3;
@@ -351,6 +351,12 @@ void temporal_blood_worker_replace_client(
     uint64_t worker,
     uint64_t new_client,
     uint64_t box_id
+);
+void temporal_blood_slot_next(uint64_t worker, uint64_t box_id);
+uint8_t temporal_blood_slot_reply(
+    uint64_t worker,
+    uint64_t request_id,
+    uint64_t permit_id
 );
 
 /* Ephemeral local dev and time-skipping test server lifecycle. */
