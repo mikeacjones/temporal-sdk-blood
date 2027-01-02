@@ -1,0 +1,797 @@
+/// Deterministic runtime tests for Workflow Streams rollover across Continue-As-New:
+/// `detach_pollers`, `StreamDraining` late-poll rejection, late publish Signal
+/// preservation, `truncate` boundary checks, read-only guards, TTL-pruned `snapshot`,
+/// terminal same-name Queries during draining and after close, and a `@tag("property")`
+/// `std.Tape` fuzzer covering interleaved rollover operations.
+namespace temporal.workflow
+
+priv fn rollover_test_json_str_field(val: std.json.Value, key: str) -> str {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Str { value } {
+                        return value.clone()
+                    }
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+priv fn rollover_test_json_i64_field(val: std.json.Value, key: str) -> i64 {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return values[i].as_i64() ?? -1
+                }
+            }
+            -1
+        },
+        _ => -1,
+    }
+}
+
+priv fn rollover_test_json_bool_field(val: std.json.Value, key: str) -> bool {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return values[i].as_bool() ?? false
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn rollover_test_json_has_map_key(val: std.json.Value, map_key: str, entry_key: str) -> bool {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == map_key {
+                    if values[i] is .Object { keys: inner_keys, .. } {
+                        for k in std.buf.view_of(inner_keys) {
+                            if k == entry_key {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn rollover_test_decode_state_json(state: temporal.WorkflowStreamState) -> std.json.Value {
+    let encoded = temporal.Data.to_payload_value<temporal.WorkflowStreamState>(state)
+    let .Json { data } = move encoded else {
+        assert false
+        return std.json.Value.Null
+    }
+    let text = std.text.from_utf8_lossy(data.view_of())
+    match try { std.json.decode<std.json.Value>(text)? } {
+        .Ok(val) => move val,
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn rollover_test_decode_payload_value_json(value: temporal.PayloadValue) -> std.json.Value {
+    let .Json { data } = value else {
+        assert false
+        return std.json.Value.Null
+    }
+    let text = std.text.from_utf8_lossy(data.view_of())
+    match try { std.json.decode<std.json.Value>(text)? } {
+        .Ok(val) => move val,
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn rollover_test_snapshot_failure_type(
+    mut run: RunState,
+    stream_id: u32,
+    ttl: std.time.Duration,
+) -> str {
+    try {
+        let _ = state_stream_snapshot(mut run, stream_id, ttl)?
+        ""
+    } catch {
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            }.error_type()
+        },
+    }
+}
+
+priv fn rollover_test_truncate_failure_type(
+    mut run: RunState,
+    stream_id: u32,
+    up_to_offset: i64,
+) -> str {
+    try {
+        state_stream_truncate(mut run, stream_id, up_to_offset)?
+        ""
+    } catch {
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            }.error_type()
+        },
+    }
+}
+
+test "detach_pollers wakes pending polls FIFO, is idempotent, rejects late polls with StreamDraining, and preserves late signals" {
+    provide { temporal.DataServices } {
+        let state = Shared.new_mutex(RunState.new(EngineConfig.default()))
+        defer Shared.release_mutex(move state)
+
+        let verified = Shared.with_mutex(state) { mut run =>
+            run.info.workflow_id = "wf-drain"
+            run.info.run_id = "run-1"
+            run.info.workflow_type = "StreamWf"
+            run.now = std.time.Timestamp { ns: 1_000_000_000_000 }
+            let stream_id = try { state_open_stream(mut run, .None)? } catch {
+                _ => {
+                    assert false
+                    0u32
+                },
+            }
+            assert stream_id == 1u32
+
+            // Append one initial item on "orders" (offset 0) so offset is 1.
+            let _ = try {
+                state_stream_publish(mut run, stream_id, "orders", temporal.Data.to_payload_value<str>("hi"))?
+            } catch { _ => { assert false } }
+
+            // Park two waiters that match nothing currently retained.
+            run.ledger.apply_do_update("p-1", true) catch { _ => { assert false } }
+            run.ledger.apply_do_update("p-2", false) catch { _ => { assert false } }
+            handle_stream_poll_update_locked(
+                mut run,
+                IncomingUpdate {
+                    id: "u-1",
+                    protocol_instance_id: "p-1",
+                    name: temporal.STREAM_POLL_UPDATE,
+                    args: [temporal.PayloadValue.json_raw(stream_test_poll_json(["orders"], 1))],
+                    run_validator: true,
+                },
+            )
+            handle_stream_poll_update_locked(
+                mut run,
+                IncomingUpdate {
+                    id: "u-2",
+                    protocol_instance_id: "p-2",
+                    name: temporal.STREAM_POLL_UPDATE,
+                    args: [temporal.PayloadValue.json_raw(stream_test_poll_json(["audit"], 0))],
+                    run_validator: false,
+                },
+            )
+            assert run.stream.pending_polls.len() == 2
+            assert run.active_handler_count == 2
+            run.pending_commands = []
+
+            // detach_pollers wakes both in FIFO order with empty final pages and zeroes handler count.
+            state_stream_detach_pollers(mut run, stream_id)
+            assert run.stream.draining
+            assert run.stream.pending_polls.is_empty()
+            assert run.active_handler_count == 0
+            assert run.pending_commands.len() == 2
+
+            if run.pending_commands[0].command is .UpdateResponse {
+                protocol_instance_id: "p-1",
+                outcome: .Completed { result },
+                ..
+            } {
+                let parsed = rollover_test_decode_payload_value_json(result)
+                assert stream_test_json_item_count(parsed) == 0
+                assert stream_test_json_next_offset(parsed) == 1
+                assert !rollover_test_json_bool_field(parsed, "more_ready")
+            } else {
+                assert false
+            }
+            if run.pending_commands[1].command is .UpdateResponse {
+                protocol_instance_id: "p-2",
+                outcome: .Completed { result },
+                ..
+            } {
+                let parsed = rollover_test_decode_payload_value_json(result)
+                assert stream_test_json_item_count(parsed) == 0
+                assert stream_test_json_next_offset(parsed) == 1
+                assert !rollover_test_json_bool_field(parsed, "more_ready")
+            } else {
+                assert false
+            }
+            run.pending_commands = []
+
+            // Calling detach_pollers again is an idempotent no-op.
+            state_stream_detach_pollers(mut run, stream_id)
+            assert run.pending_commands.is_empty()
+            assert run.active_handler_count == 0
+
+            // Late poll with run_validator=true rejects directly with StreamDraining.
+            run.ledger.apply_do_update("p-late-val", true) catch { _ => { assert false } }
+            handle_stream_poll_update_locked(
+                mut run,
+                IncomingUpdate {
+                    id: "u-late-val",
+                    protocol_instance_id: "p-late-val",
+                    name: temporal.STREAM_POLL_UPDATE,
+                    args: [temporal.PayloadValue.json_raw(stream_test_poll_json(["orders"], 0))],
+                    run_validator: true,
+                },
+            )
+            assert run.stream.pending_polls.is_empty()
+            assert run.active_handler_count == 0
+            assert run.pending_commands.len() == 1
+            if run.pending_commands[0].command is .UpdateResponse {
+                protocol_instance_id: "p-late-val",
+                outcome: .Rejected { failure },
+                ..
+            } {
+                assert failure.error_type() == temporal.STREAM_ERROR_DRAINING
+            } else {
+                assert false
+            }
+            run.pending_commands = []
+
+            // Late poll with run_validator=false accepts once then rejects with StreamDraining.
+            run.ledger.apply_do_update("p-late-noval", false) catch { _ => { assert false } }
+            handle_stream_poll_update_locked(
+                mut run,
+                IncomingUpdate {
+                    id: "u-late-noval",
+                    protocol_instance_id: "p-late-noval",
+                    name: temporal.STREAM_POLL_UPDATE,
+                    args: [temporal.PayloadValue.json_raw(stream_test_poll_json(["orders"], 0))],
+                    run_validator: false,
+                },
+            )
+            assert run.stream.pending_polls.is_empty()
+            assert run.active_handler_count == 0
+            assert run.pending_commands.len() == 2
+            assert run.pending_commands[0].command is .UpdateResponse {
+                protocol_instance_id: "p-late-noval",
+                outcome: .Accepted,
+                ..
+            }
+            if run.pending_commands[1].command is .UpdateResponse {
+                protocol_instance_id: "p-late-noval",
+                outcome: .Rejected { failure },
+                ..
+            } {
+                assert failure.error_type() == temporal.STREAM_ERROR_DRAINING
+            } else {
+                assert false
+            }
+            run.pending_commands = []
+
+            // Accepted publish signals continue appending & deduplicating while draining.
+            run.now = std.time.Timestamp { ns: 1_010_000_000_000 }
+            let late_sig_raw = stream_test_publish_json("orders", TEST_STREAM_ITEM_HI, "pub-late", 1)
+            handle_stream_publish_signal_locked(
+                mut run,
+                IncomingSignal {
+                    name: temporal.STREAM_PUBLISH_SIGNAL,
+                    args: [temporal.PayloadValue.json_raw(late_sig_raw.clone())],
+                },
+            )
+            // Duplicate sequence is deduplicated.
+            handle_stream_publish_signal_locked(
+                mut run,
+                IncomingSignal {
+                    name: temporal.STREAM_PUBLISH_SIGNAL,
+                    args: [temporal.PayloadValue.json_raw(late_sig_raw)],
+                },
+            )
+            assert temporal.stream_state_end_offset(run.stream.log) == 2
+
+            // Terminal same-name queries answer immediately while draining (RespondToQuery only).
+            assert try_respond_stream_query_locked(
+                mut run,
+                IncomingQuery {
+                    query_id: "q-off",
+                    query_type: temporal.STREAM_OFFSET_QUERY,
+                    args: [],
+                },
+            )
+            assert try_respond_stream_query_locked(
+                mut run,
+                IncomingQuery {
+                    query_id: "q-poll",
+                    query_type: temporal.STREAM_POLL_UPDATE,
+                    args: [temporal.PayloadValue.json_raw(stream_test_poll_json(["orders"], 0))],
+                },
+            )
+            assert run.pending_commands.len() == 2
+            for staged in run.pending_commands {
+                assert staged.command is .RespondToQuery { .. }
+            }
+            if run.pending_commands[0].command is .RespondToQuery {
+                query_id: "q-off",
+                outcome: .Ok(value),
+            } {
+                let .Json { data } = value else {
+                    assert false
+                    return false
+                }
+                assert std.text.from_utf8_lossy(data.view_of()) == "2"
+            } else {
+                assert false
+            }
+            if run.pending_commands[1].command is .RespondToQuery {
+                query_id: "q-poll",
+                outcome: .Ok(value),
+            } {
+                let parsed = rollover_test_decode_payload_value_json(value)
+                assert stream_test_json_item_count(parsed) == 2
+                assert stream_test_json_next_offset(parsed) == 2
+            } else {
+                assert false
+            }
+
+            // Snapshot preserves the late signal and deduplication state across restore.
+            let snap = try {
+                state_stream_snapshot(mut run, stream_id, temporal.duration_from_ms(900_000))?
+            } catch {
+                _ => {
+                    assert false
+                    temporal.stream_state_empty()
+                },
+            }
+            let snap_json = rollover_test_decode_state_json(snap)
+            assert rollover_test_json_has_map_key(snap_json, "publisher_sequences", "pub-late")
+            assert temporal.stream_state_end_offset(snap) == 2
+            true
+        }
+        assert verified
+    }
+}
+
+test "snapshot enforces TTL boundaries, negative rejection, non-destructive copy, and dedup continuity" {
+    provide { temporal.DataServices } {
+        let state = Shared.new_mutex(RunState.new(EngineConfig.default()))
+        defer Shared.release_mutex(move state)
+
+        let verified = Shared.with_mutex(state) { mut run =>
+            let stream_id = try { state_open_stream(mut run, .None)? } catch {
+                _ => {
+                    assert false
+                    0u32
+                },
+            }
+
+            // t = 100s: pub-expired seq=5.
+            run.now = std.time.Timestamp { ns: 100_000_000_000 }
+            handle_stream_publish_signal_locked(
+                mut run,
+                IncomingSignal {
+                    name: temporal.STREAM_PUBLISH_SIGNAL,
+                    args: [temporal.PayloadValue.json_raw(stream_test_publish_json("t", TEST_STREAM_ITEM_HI, "pub-expired", 5))],
+                },
+            )
+            // t = 101s: pub-boundary seq=7 (exact cutoff when now=1001s, ttl=900s).
+            run.now = std.time.Timestamp { ns: 101_000_000_000 }
+            handle_stream_publish_signal_locked(
+                mut run,
+                IncomingSignal {
+                    name: temporal.STREAM_PUBLISH_SIGNAL,
+                    args: [temporal.PayloadValue.json_raw(stream_test_publish_json("t", TEST_STREAM_ITEM_HI, "pub-boundary", 7))],
+                },
+            )
+            // t = 1001s: pub-fresh seq=3 (exact now when ttl=0s).
+            run.now = std.time.Timestamp { ns: 1_001_000_000_000 }
+            handle_stream_publish_signal_locked(
+                mut run,
+                IncomingSignal {
+                    name: temporal.STREAM_PUBLISH_SIGNAL,
+                    args: [temporal.PayloadValue.json_raw(stream_test_publish_json("t", TEST_STREAM_ITEM_HI, "pub-fresh", 3))],
+                },
+            )
+
+            // Negative TTL fails with InvalidPublisherTTL.
+            assert rollover_test_snapshot_failure_type(
+                mut run,
+                stream_id,
+                std.time.Duration { ns: -1 },
+            ) == "InvalidPublisherTTL"
+
+            // Default 15m TTL (900_000ms): cutoff = 101s -> prunes pub-expired (100s), keeps pub-boundary (101s) and pub-fresh (1001s).
+            let snap_15m = try {
+                state_stream_snapshot(mut run, stream_id, temporal.duration_from_ms(900_000))?
+            } catch {
+                _ => {
+                    assert false
+                    temporal.stream_state_empty()
+                },
+            }
+            let json_15m = rollover_test_decode_state_json(snap_15m)
+            assert !rollover_test_json_has_map_key(json_15m, "publisher_sequences", "pub-expired")
+            assert !rollover_test_json_has_map_key(json_15m, "publisher_last_seen", "pub-expired")
+            assert rollover_test_json_has_map_key(json_15m, "publisher_sequences", "pub-boundary")
+            assert rollover_test_json_has_map_key(json_15m, "publisher_last_seen", "pub-boundary")
+            assert rollover_test_json_has_map_key(json_15m, "publisher_sequences", "pub-fresh")
+            assert rollover_test_json_has_map_key(json_15m, "publisher_last_seen", "publisher_last_seen") == false
+            assert rollover_test_json_has_map_key(json_15m, "publisher_last_seen", "pub-fresh")
+
+            // Snapshot is non-destructive: active log still retains pub-expired.
+            let active_json = rollover_test_decode_state_json(run.stream.log)
+            assert rollover_test_json_has_map_key(active_json, "publisher_sequences", "pub-expired")
+            assert rollover_test_json_has_map_key(active_json, "publisher_last_seen", "pub-expired")
+
+            // 0s TTL keeps ONLY pub-fresh (seen == now == 1001s).
+            let snap_0s = try {
+                state_stream_snapshot(mut run, stream_id, temporal.duration_from_ms(0))?
+            } catch {
+                _ => {
+                    assert false
+                    temporal.stream_state_empty()
+                },
+            }
+            let json_0s = rollover_test_decode_state_json(snap_0s)
+            assert !rollover_test_json_has_map_key(json_0s, "publisher_sequences", "pub-expired")
+            assert !rollover_test_json_has_map_key(json_0s, "publisher_sequences", "pub-boundary")
+            assert rollover_test_json_has_map_key(json_0s, "publisher_sequences", "pub-fresh")
+
+            // Restore snap_15m into a fresh run and verify dedup continuity.
+            let restored_state = Shared.new_mutex(RunState.new(EngineConfig.default()))
+            defer Shared.release_mutex(move restored_state)
+            Shared.with_mutex(restored_state) { mut run2 =>
+                run2.now = std.time.Timestamp { ns: 1_002_000_000_000 }
+                let s2 = try { state_open_stream(mut run2, .Some(snap_15m))? } catch {
+                    _ => {
+                        assert false
+                        0u32
+                    },
+                }
+                assert s2 == 1u32
+                assert !run2.stream.draining
+                assert temporal.stream_state_end_offset(run2.stream.log) == 3
+
+                // Duplicate pub-boundary seq=7 is still deduplicated.
+                handle_stream_publish_signal_locked(
+                    mut run2,
+                    IncomingSignal {
+                        name: temporal.STREAM_PUBLISH_SIGNAL,
+                        args: [temporal.PayloadValue.json_raw(stream_test_publish_json("t", TEST_STREAM_ITEM_HI, "pub-boundary", 7))],
+                    },
+                )
+                assert temporal.stream_state_end_offset(run2.stream.log) == 3
+
+                // Pruned pub-expired seq=5 is now accepted as fresh.
+                handle_stream_publish_signal_locked(
+                    mut run2,
+                    IncomingSignal {
+                        name: temporal.STREAM_PUBLISH_SIGNAL,
+                        args: [temporal.PayloadValue.json_raw(stream_test_publish_json("t", TEST_STREAM_ITEM_HI, "pub-expired", 5))],
+                    },
+                )
+                assert temporal.stream_state_end_offset(run2.stream.log) == 4
+            }
+            true
+        }
+        assert verified
+    }
+}
+
+test "truncate validates handle and range, and read-only guard rejects truncate, detach_pollers, and snapshot" {
+    provide { temporal.DataServices } {
+        let state = Shared.new_mutex(RunState.new(EngineConfig.default()))
+        defer Shared.release_mutex(move state)
+
+        let verified = Shared.with_mutex(state) { mut run =>
+            let stream_id = try { state_open_stream(mut run, .None)? } catch {
+                _ => {
+                    assert false
+                    0u32
+                },
+            }
+            let _ = try {
+                state_stream_publish(mut run, stream_id, "t", temporal.Data.to_payload_value<str>("a"))?
+            } catch { _ => { assert false } }
+
+            // Wrong stream_id rejected with StreamNotOpen.
+            assert rollover_test_truncate_failure_type(mut run, 99u32, 0) == "StreamNotOpen"
+            assert rollover_test_snapshot_failure_type(mut run, 99u32, temporal.duration_from_ms(0)) == "StreamNotOpen"
+
+            // Negative and past-end offsets rejected with TruncateOutOfRange.
+            assert rollover_test_truncate_failure_type(mut run, stream_id, -1) == "TruncateOutOfRange"
+            assert rollover_test_truncate_failure_type(mut run, stream_id, 2) == "TruncateOutOfRange"
+
+            // Read-only guard rejects truncate, detach_pollers, and snapshot.
+            run.handlers.in_read_only_callback = true
+            let _ = rollover_test_truncate_failure_type(mut run, stream_id, 1)
+            assert run.handlers.read_only_violation.is_some()
+            run.handlers.read_only_violation = .None
+
+            state_stream_detach_pollers(mut run, stream_id)
+            assert !run.stream.draining
+            assert run.handlers.read_only_violation.is_some()
+            run.handlers.read_only_violation = .None
+
+            let _ = rollover_test_snapshot_failure_type(mut run, stream_id, temporal.duration_from_ms(0))
+            assert run.handlers.read_only_violation.is_some()
+            run.handlers.in_read_only_callback = false
+            run.handlers.read_only_violation = .None
+            true
+        }
+        assert verified
+    }
+}
+
+test "terminal same-name poll and offset queries succeed after detach and close with zero mutating commands" {
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                match try { take_carrier(handoff)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            serve_driver_fn(move driver) { _args =>
+                                let stream = try { open_stream()? } catch {
+                                    err => return .Failed { failure: move err },
+                                }
+                                let topic = temporal.StreamTopic.new<str>("orders")
+                                try {
+                                    stream.publish(topic, "hi")?
+                                } catch {
+                                    err => return .Failed { failure: move err },
+                                }
+                                stream.detach_pollers()
+                                let _ = try { stream.snapshot()? } catch {
+                                    err => return .Failed { failure: move err },
+                                }
+                                .Ok { value: "drained-done" }
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let c1 = engine.activate(stream_test_activation(
+                "run-term",
+                1000,
+                false,
+                [stream_test_init("wf-term")],
+            ))
+            assert c1 is .Successful { .. }
+            assert engine.is_finished()
+
+            let c2 = engine.activate(stream_test_activation(
+                "run-term",
+                2000,
+                false,
+                [
+                    stream_test_offset_query("q-end"),
+                    stream_test_poll_query("q-final", ["orders"], 0),
+                ],
+            ))
+            let .Successful { commands, .. } = move c2 else {
+                assert false
+                return
+            }
+            assert commands.len() == 2
+            for cmd in commands {
+                assert cmd is .RespondToQuery { .. }
+            }
+            if commands[0] is .RespondToQuery { query_id: "q-end", result: .Succeeded { response } } {
+                assert std.text.from_utf8_lossy(response.data.view_of()) == "1"
+            } else {
+                assert false
+            }
+            if commands[1] is .RespondToQuery { query_id: "q-final", result: .Succeeded { response } } {
+                let parsed = stream_test_decode_poll_result_json(response)
+                assert stream_test_json_item_count(parsed) == 1
+                assert stream_test_json_next_offset(parsed) == 1
+            } else {
+                assert false
+            }
+            let _ = try { carrier.join()? }
+        }
+    }
+}
+
+@tag("property")
+test "property: rollover detach, late signals, truncation, TTL pruning, and restore dedup invariants" (
+    _seed: u64,
+    mut tape: std.Tape,
+) {
+    provide { temporal.DataServices } {
+        let state = Shared.new_mutex(RunState.new(EngineConfig.default()))
+        defer Shared.release_mutex(move state)
+
+        let captured_snap: temporal.WorkflowStreamState = temporal.stream_state_empty()
+        let expected_end: i64 = 0
+        let expected_base: i64 = 0
+        let expected_seqs: Map<str, i64> = Map.new()
+        let expected_seen: Map<str, i64> = Map.new()
+        let now_sec: i64 = 1_000
+        let ttl_sec: i64 = tape.uint_span(0, 600).to_i64()
+
+        Shared.with_mutex(state) { mut run =>
+            run.info.workflow_id = "wf-prop-rollover"
+            run.info.run_id = "run-1"
+            run.info.workflow_type = "StreamWf"
+            let stream_id = try { state_open_stream(mut run, .None)? } catch {
+                _ => {
+                    assert false
+                    0u32
+                },
+            }
+
+            let next_poll: u64 = 0
+            let detached = false
+            let steps = tape.uint_span(2, 24)
+            for _ in 0..steps {
+                now_sec += tape.uint_span(0, 120).to_i64()
+                run.now = std.time.Timestamp { ns: now_sec * 1_000_000_000 }
+                run.pending_commands = []
+                let op = tape.uint_span(0, 5)
+                if op == 0 {
+                    let pub_id = if tape.bool() { "pub-a" } else { "pub-b" }
+                    let seq = tape.uint_span(1, 8).to_i64()
+                    let prev = expected_seqs.get_cloned(pub_id) ?? 0
+                    handle_stream_publish_signal_locked(
+                        mut run,
+                        IncomingSignal {
+                            name: temporal.STREAM_PUBLISH_SIGNAL,
+                            args: [temporal.PayloadValue.json_raw(stream_test_publish_json("t", TEST_STREAM_ITEM_HI, pub_id, seq))],
+                        },
+                    )
+                    if seq > prev {
+                        expected_end += 1
+                        expected_seqs.insert(pub_id.clone(), seq)
+                        expected_seen.insert(pub_id.clone(), now_sec)
+                    }
+                } else if op == 1 {
+                    let pid = "p-${next_poll}"
+                    next_poll += 1
+                    let run_val = tape.bool()
+                    let from_offset = tape.uint_span(0, (expected_end + 1).to_u64()).to_i64()
+                    run.ledger.apply_do_update(pid, run_val) catch { _ => { assert false } }
+                    handle_stream_poll_update_locked(
+                        mut run,
+                        IncomingUpdate {
+                            id: "u-${pid}",
+                            protocol_instance_id: pid,
+                            name: temporal.STREAM_POLL_UPDATE,
+                            args: [temporal.PayloadValue.json_raw(stream_test_poll_json(["t"], from_offset))],
+                            run_validator: run_val,
+                        },
+                    )
+                    if detached {
+                        assert run.stream.pending_polls.is_empty()
+                        let saw_draining = false
+                        for staged in run.pending_commands {
+                            if staged.command is .UpdateResponse { outcome: .Rejected { failure }, .. } {
+                                assert failure.error_type() == temporal.STREAM_ERROR_DRAINING
+                                saw_draining = true
+                            }
+                        }
+                        assert saw_draining
+                    }
+                } else if op == 2 {
+                    state_stream_detach_pollers(mut run, stream_id)
+                    detached = true
+                    assert run.stream.pending_polls.is_empty()
+                    assert run.active_handler_count == 0
+                } else if op == 3 {
+                    if expected_end > expected_base {
+                        let target = expected_base + tape.uint_span(0, (expected_end - expected_base).to_u64()).to_i64()
+                        let _ = try { state_stream_truncate(mut run, stream_id, target)? } catch { _ => { assert false } }
+                        expected_base = target
+                    }
+                } else {
+                    assert try_respond_stream_query_locked(
+                        mut run,
+                        IncomingQuery {
+                            query_id: "q-check",
+                            query_type: temporal.STREAM_OFFSET_QUERY,
+                            args: [],
+                        },
+                    )
+                    for staged in run.pending_commands {
+                        assert staged.command is .RespondToQuery { .. }
+                    }
+                }
+
+                assert temporal.stream_state_base_offset(run.stream.log) == expected_base
+                assert temporal.stream_state_end_offset(run.stream.log) == expected_end
+                assert run.active_handler_count == run.stream.pending_polls.len().to_u32()
+            }
+
+            if !detached {
+                state_stream_detach_pollers(mut run, stream_id)
+            }
+            assert run.active_handler_count == 0
+            captured_snap = try {
+                state_stream_snapshot(mut run, stream_id, std.time.Duration { ns: ttl_sec * 1_000_000_000 })?
+            } catch {
+                _ => {
+                    assert false
+                    temporal.stream_state_empty()
+                },
+            }
+        }
+
+        // Verify TTL pruning and dedup continuity on successor run.
+        let cutoff = now_sec - ttl_sec
+        let snap_json = rollover_test_decode_state_json(captured_snap)
+        for pub_id in ["pub-a", "pub-b"] {
+            match expected_seen.get_view(pub_id) {
+                .Some(seen) => {
+                    let expected_kept = seen >= cutoff
+                    assert rollover_test_json_has_map_key(snap_json, "publisher_sequences", pub_id) == expected_kept
+                    assert rollover_test_json_has_map_key(snap_json, "publisher_last_seen", pub_id) == expected_kept
+                },
+                .None => {
+                    assert !rollover_test_json_has_map_key(snap_json, "publisher_sequences", pub_id)
+                },
+            }
+        }
+
+        let succ_state = Shared.new_mutex(RunState.new(EngineConfig.default()))
+        defer Shared.release_mutex(move succ_state)
+        Shared.with_mutex(succ_state) { mut run2 =>
+            run2.now = std.time.Timestamp { ns: now_sec * 1_000_000_000 }
+            let _ = try { state_open_stream(mut run2, .Some(captured_snap))? } catch { _ => { assert false } }
+            assert temporal.stream_state_base_offset(run2.stream.log) == expected_base
+            assert temporal.stream_state_end_offset(run2.stream.log) == expected_end
+            for pub_id in ["pub-a", "pub-b"] {
+                if expected_seen.get_view(pub_id) is .Some(seen) {
+                    if expected_seqs.get_view(pub_id) is .Some(seq) {
+                        let before = temporal.stream_state_end_offset(run2.stream.log)
+                        handle_stream_publish_signal_locked(
+                            mut run2,
+                            IncomingSignal {
+                                name: temporal.STREAM_PUBLISH_SIGNAL,
+                                args: [temporal.PayloadValue.json_raw(stream_test_publish_json("t", TEST_STREAM_ITEM_HI, pub_id, seq))],
+                            },
+                        )
+                        let after = temporal.stream_state_end_offset(run2.stream.log)
+                        if seen >= cutoff {
+                            assert after == before
+                        } else {
+                            assert after == before + 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

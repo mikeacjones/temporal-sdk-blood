@@ -1,0 +1,441 @@
+/// `WorkflowEnvironment` and `Replayer` end-to-end tests for Workflow Streams
+/// rollover across Continue-As-New:
+/// - Run 1 -> Continue-As-New -> Run 2 -> Continue-As-New -> Run 3 carrying
+///   `WorkflowStreamState` as ordinary workflow input, verifying truncation,
+///   `detach_pollers` + `wait_condition { => all_handlers_finished() }`, 15m TTL
+///   pruning of idle vs active publishers, offset and dedup continuity, terminal
+///   same-name poll and offset queries on completed Run 3, and
+///   `Replayer.replay_activations` on every single run.
+/// - Late poll Update rejection with `StreamDraining` and late Signal preservation
+///   during draining.
+namespace temporal.testing
+
+priv const ENV_STREAM_ITEM_HI: str = "ChYKCGVuY29kaW5nEgpqc29uL3BsYWluEgQiaGki"
+
+priv struct RolloverInput {
+    pub generation: u64
+    pub prior: Option<temporal.WorkflowStreamState> = .None
+}
+
+impl temporal.Data for RolloverInput {
+    fn to_payload_value(value: RolloverInput) -> temporal.PayloadValue {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("generation", value.generation)
+        w.key("prior")
+        match value.prior {
+            .Some(prior_state) => {
+                let encoded = temporal.Data.to_payload_value<temporal.WorkflowStreamState>(prior_state)
+                if encoded is .Json { data } {
+                    let _ = try w.raw(std.text.from_utf8_lossy(data.view_of()))
+                } else {
+                    w.null()
+                }
+            },
+            .None => w.null(),
+        }
+        w.end_object()
+        temporal.PayloadValue.json_raw(w.finish())
+    }
+
+    fn from_payload_value(value: temporal.PayloadValue) -> RolloverInput fails { temporal.PayloadError } {
+        let reader = temporal.DataObjectReader.from_payload(value)?
+        let generation = match reader.get_json_value("generation") {
+            .Some(raw) => raw.as_u64() ?? 0,
+            .None => 0,
+        }
+        let prior: Option<temporal.WorkflowStreamState> = match reader.get_json_value("prior") {
+            .Some(.Null) | .None => .None,
+            .Some(inner) => {
+                let text = std.json.encode<std.json.Value>(inner)
+                .Some(temporal.Data.from_payload_value<temporal.WorkflowStreamState>(
+                    temporal.PayloadValue.json_raw(text),
+                )?)
+            },
+        }
+        RolloverInput { generation, prior: move prior }
+    }
+}
+
+priv fn env_stream_publish_json(
+    topic: str,
+    base64_payload: str,
+    publisher_id: str,
+    sequence: i64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("topic", topic)
+    w.field_str("data", base64_payload)
+    w.end_object()
+    w.end_array()
+    w.field_str("publisher_id", publisher_id)
+    w.field_i64("sequence", sequence)
+    w.end_object()
+    w.finish()
+}
+
+priv fn env_stream_poll_json(topics: [str], from_offset: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("topics")
+    w.begin_array()
+    for t in topics {
+        w.str(t)
+    }
+    w.end_array()
+    w.field_i64("from_offset", from_offset)
+    w.end_object()
+    w.finish()
+}
+
+priv fn env_stream_decode_json(move raw: temporal.PayloadValue) -> std.json.Value {
+    let .Json { data } = move raw else {
+        assert false
+        return std.json.Value.Null
+    }
+    let text = std.text.from_utf8_lossy(data.view_of())
+    match try { std.json.decode<std.json.Value>(text)? } {
+        .Ok(val) => move val,
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn env_stream_json_item_count(val: std.json.Value) -> u64 {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "items" {
+                    if values[i] is .List { items } {
+                        return std.buf.len(items)
+                    }
+                }
+            }
+            0
+        },
+        _ => 0,
+    }
+}
+
+priv fn env_stream_json_next_offset(val: std.json.Value) -> i64 {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "next_offset" {
+                    return values[i].as_i64() ?? -1
+                }
+            }
+            -1
+        },
+        _ => -1,
+    }
+}
+
+priv fn env_stream_json_item_offset(val: std.json.Value, index: u64) -> i64 {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "items" {
+                    if values[i] is .List { items } {
+                        let list = std.buf.view_of(items)
+                        if index < list.len() {
+                            if list[index] is .Object { keys: item_keys, values: item_values } {
+                                for j in 0..item_keys.len() {
+                                    if item_keys[j] == "offset" {
+                                        return item_values[j].as_i64() ?? -1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            -1
+        },
+        _ => -1,
+    }
+}
+
+priv fn rollover_stream_wf(input: RolloverInput) -> i64
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let stream = temporal.workflow.open_stream(input.prior)?
+    let topic = temporal.StreamTopic.new<str>("orders")
+
+    if input.generation == 0 {
+        // Run 1: publish offset 0, wait for idle signal (offset 1), advance 16m so idle
+        // expires past default 15m TTL, publish active item (offset 2), truncate offset 0,
+        // detach pollers, wait_condition all_handlers_finished, snapshot, CAN -> Run 2.
+        stream.publish(topic, "run1-a")?
+        temporal.workflow.sleep(std.time.seconds(960))?
+        stream.publish(topic, "run1-b")?
+        stream.truncate(1)?
+        stream.detach_pollers()
+        temporal.workflow.wait_condition { => temporal.workflow.all_handlers_finished() }?
+        let snap = stream.snapshot()?
+        temporal.workflow.continue_as_new<RolloverInput, i64>(RolloverInput {
+            generation: 1,
+            prior: .Some(move snap),
+        })?
+    } else if input.generation == 1 {
+        // Run 2: publish offset 3 (wait for duplicate/fresh signals in test), truncate
+        // up to 2, detach, wait, snapshot, CAN -> Run 3.
+        stream.publish(topic, "run2-a")?
+        temporal.workflow.sleep(std.time.seconds(60))?
+        stream.truncate(2)?
+        stream.detach_pollers()
+        temporal.workflow.wait_condition { => temporal.workflow.all_handlers_finished() }?
+        let snap = stream.snapshot()?
+        temporal.workflow.continue_as_new<RolloverInput, i64>(RolloverInput {
+            generation: 2,
+            prior: .Some(move snap),
+        })?
+    } else {
+        // Run 3: publish final item and sleep briefly for dedup signal checks, then finish.
+        stream.publish(topic, "run3-final")?
+        temporal.workflow.sleep(std.time.seconds(10))?
+        temporal.workflow.info().history_length.to_i64()
+    }
+}
+
+priv fn serve_rollover_stream_wf(move session: temporal.workflow.CarrierSession) {
+    let (st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.workflow.serve_driver_fn(move driver) { args =>
+            let input = try {
+                temporal.workflow.decode_workflow_args<RolloverInput>(args)?
+            } catch {
+                err => return .PayloadFailed { error: move err },
+            }
+            try {
+                .Ok { value: rollover_stream_wf(input)? }
+            } catch {
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                    .Failed {
+                        failure: temporal.Failure {
+                            message: move message,
+                            source: move source,
+                            stack_trace: move stack_trace,
+                            encoded_attributes: move encoded_attributes,
+                            cause: move cause,
+                            info: move info,
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn draining_gate_wf(_tag: str) -> i64
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let stream = temporal.workflow.open_stream()?
+    let topic = temporal.StreamTopic.new<str>("orders")
+    stream.publish(topic, "initial")?
+    stream.detach_pollers()
+    temporal.workflow.wait_condition { => temporal.workflow.all_handlers_finished() }?
+    // Stay open long enough for late poll Update (StreamDraining) and late Signal arrival.
+    temporal.workflow.sleep(std.time.seconds(30))?
+    let snap = stream.snapshot()?
+    let reopen_error = try {
+        let _ = temporal.workflow.open_stream(.Some(move snap))?
+        ""
+    } catch {
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            }.error_type()
+        },
+    }
+    assert reopen_error == "StreamAlreadyOpen"
+    0
+}
+
+test "WorkflowEnvironment rolls WorkflowStreamState across two Continue-As-New successors with TTL pruning, dedup, terminal queries, and Replayer parity" {
+    provide { TestServices } {
+        let wf_ref: temporal.WorkflowRef<RolloverInput, i64> = temporal.WorkflowRef.new("RolloverStreamWf")
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(wf_ref, serve_rollover_stream_wf)
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { initial_time_ms: 1_000_000, auto_time_skipping: false },
+        )
+
+        let handle = env.start_workflow(
+            wf_ref,
+            RolloverInput { generation: 0, prior: .None },
+        )?
+
+        // In Run 1 at t=1000s, send pub-idle seq=1 -> offset 1.
+        env.signal(
+            handle,
+            temporal.STREAM_PUBLISH_SIGNAL,
+            temporal.PayloadValue.json_raw(env_stream_publish_json("orders", ENV_STREAM_ITEM_HI, "pub-idle", 1)),
+        )?
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 2
+
+        // Advance 960s -> Run 1 publishes run1-b, truncates to 1, detaches, snapshots (default 15m TTL
+        // prunes pub-idle seen at 1000s, since cutoff is 1960 - 900 = 1060s), CAN -> Run 2.
+        // Wait: deliver pub-active at t=1500s first so it is strictly inside the 15m window.
+        env.advance_time(std.time.seconds(500))?
+        env.signal(
+            handle,
+            temporal.STREAM_PUBLISH_SIGNAL,
+            temporal.PayloadValue.json_raw(env_stream_publish_json("orders", ENV_STREAM_ITEM_HI, "pub-active", 2)),
+        )?
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 3
+
+        // Finish Run 1's 960s sleep -> CAN -> Run 2 (at t=1960s).
+        env.advance_time(std.time.seconds(460))?
+
+        // Run 2 should now be active with end offset 4 (0=run1-a, 1=pub-idle, 2=pub-active, 3=run1-b, 4=run2-a -> end=5).
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 5
+
+        // Duplicate pub-active seq=2 MUST be deduplicated in Run 2 (end stays 5).
+        env.signal(
+            handle,
+            temporal.STREAM_PUBLISH_SIGNAL,
+            temporal.PayloadValue.json_raw(env_stream_publish_json("orders", ENV_STREAM_ITEM_HI, "pub-active", 2)),
+        )?
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 5
+
+        // Pruned pub-idle seq=1 MUST be accepted again in Run 2 (end advances to 6).
+        env.signal(
+            handle,
+            temporal.STREAM_PUBLISH_SIGNAL,
+            temporal.PayloadValue.json_raw(env_stream_publish_json("orders", ENV_STREAM_ITEM_HI, "pub-idle", 1)),
+        )?
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 6
+
+        // Advance 60s -> Run 2 truncates to 2, detaches, snapshots, CAN -> Run 3 (publishes run3-final -> end=7).
+        env.advance_time(std.time.seconds(60))?
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 7
+
+        // Finish Run 3.
+        env.advance_time(std.time.seconds(10))?
+        let _ = env.result(handle)?
+
+        // Terminal same-name offset and poll Queries on completed Run 3.
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 7
+        let page_raw = env.query<temporal.PayloadValue, temporal.PayloadValue, str, i64>(
+            handle,
+            temporal.STREAM_POLL_UPDATE,
+            temporal.PayloadValue.json_raw(env_stream_poll_json(["orders"], 0)),
+        )?
+        let page = env_stream_decode_json(page_raw)
+        // Truncated to base_offset=2 -> 5 retained entries (offsets 2..6), next_offset=7.
+        assert env_stream_json_item_count(page) == 5
+        assert env_stream_json_item_offset(page, 0) == 2
+        assert env_stream_json_item_offset(page, 4) == 6
+        assert env_stream_json_next_offset(page) == 7
+
+        // Replay ALL THREE runs (Run 1, Run 2, Run 3) with Replayer.replay_activations.
+        let run_ids: Vec<str> = []
+        let cur = handle.run_id.clone()
+        while !cur.is_empty() {
+            run_ids.push(cur.clone())
+            match env.runs.get_view(cur) {
+                .Some(run) => {
+                    match run.state {
+                        .Closed { outcome: .ContinuedAsNew { run_id: next_run_id } } => {
+                            cur = next_run_id.clone()
+                        },
+                        _ => cur = "",
+                    }
+                },
+                .None => cur = "",
+            }
+        }
+        assert run_ids.len() == 3
+
+        let replayer = Replayer.new(reg)
+        for rid in run_ids {
+            let turns: Vec<temporal.history.HistoryTurn> = match env.runs.get_view(rid) {
+                .Some(run) => run.recorded_turns.clone(),
+                .None => {
+                    assert false
+                    []
+                },
+            }
+            assert !turns.is_empty()
+            let _ = replayer.replay_activations(turns)?
+        }
+    }
+}
+
+test "WorkflowEnvironment rejects late poll Update with StreamDraining while preserving late Signals" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(draining_gate_wf_workflow, draining_gate_wf.serve)
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { initial_time_ms: 500_000, auto_time_skipping: false },
+        )
+
+        let handle = env.start_workflow(draining_gate_wf_workflow, "go")?
+        // After start_workflow, workflow has published offset 0 and called detach_pollers().
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 1
+
+        // Late poll Update is rejected with StreamDraining.
+        let poll_error_type = try {
+            let _ = env.execute_update<temporal.PayloadValue, temporal.PayloadValue, str, i64>(
+                handle,
+                temporal.STREAM_POLL_UPDATE,
+                temporal.PayloadValue.json_raw(env_stream_poll_json(["orders"], 0)),
+            )?
+            ""
+        } catch {
+            temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                temporal.Failure {
+                    message: move message,
+                    source: move source,
+                    stack_trace: move stack_trace,
+                    encoded_attributes: move encoded_attributes,
+                    cause: move cause,
+                    info: move info,
+                }.error_type()
+            },
+            err => std.text.show(err),
+        }
+        assert poll_error_type == temporal.STREAM_ERROR_DRAINING
+
+        // Late signal arriving during draining is still accepted and visible via offset + poll Query.
+        env.signal(
+            handle,
+            temporal.STREAM_PUBLISH_SIGNAL,
+            temporal.PayloadValue.json_raw(env_stream_publish_json("orders", ENV_STREAM_ITEM_HI, "pub-drain", 1)),
+        )?
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 2
+
+        let page_raw = env.query<temporal.PayloadValue, temporal.PayloadValue, str, i64>(
+            handle,
+            temporal.STREAM_POLL_UPDATE,
+            temporal.PayloadValue.json_raw(env_stream_poll_json(["orders"], 0)),
+        )?
+        let page = env_stream_decode_json(page_raw)
+        assert env_stream_json_item_count(page) == 2
+        assert env_stream_json_next_offset(page) == 2
+
+        env.advance_time(std.time.seconds(30))?
+        assert env.result(handle)? == 0
+    }
+}
