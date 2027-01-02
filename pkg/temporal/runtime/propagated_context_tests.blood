@@ -1,0 +1,517 @@
+/// Runtime preservation tests for `PropagatedNexusSerializationContext`:
+/// isolating workflow context `W` from concurrent update contexts `A`, `B`, and
+/// context-free update `C`, retaining across acceptance/suspension, consuming on
+/// completion/rejection into `PendingCommand.UpdateResponse`, eviction cleanup,
+/// and external-storage hydration preservation.
+namespace temporal.workflow
+
+priv fn make_context(
+    endpoint: str,
+    service: str,
+    operation: str,
+) -> temporal.PropagatedNexusSerializationContext {
+    temporal.PropagatedNexusSerializationContext {
+        endpoint: endpoint.clone(),
+        service: service.clone(),
+        operation: operation.clone(),
+    }
+}
+
+priv layer RejectUpdateBInbound: temporal.WorkflowInbound needs { temporal.WorkflowInbound } {
+    fn on_execute(
+        move input: temporal.WorkflowExecuteInterceptInput,
+    ) -> temporal.WorkflowExecuteInterceptInput fails { temporal.Failure } {
+        temporal.WorkflowInbound.on_execute(move input)?
+    }
+
+    fn on_signal(
+        move input: temporal.WorkflowSignalInterceptInput,
+    ) -> temporal.WorkflowSignalInterceptInput fails { temporal.Failure } {
+        temporal.WorkflowInbound.on_signal(move input)?
+    }
+
+    fn on_query(
+        move input: temporal.WorkflowQueryInterceptInput,
+    ) -> temporal.WorkflowQueryInterceptInput fails { temporal.Failure } {
+        temporal.WorkflowInbound.on_query(move input)?
+    }
+
+    fn on_update(
+        move input: temporal.WorkflowUpdateInterceptInput,
+    ) -> temporal.WorkflowUpdateInterceptInput fails { temporal.Failure } {
+        if input.update_id == "upd-intercept-reject" {
+            fail temporal.Failure.non_retryable("rejected by interceptor", "InterceptRejected")
+        }
+        temporal.WorkflowInbound.on_update(move input)?
+    }
+}
+
+test "propagated_context isolates W, A, B, and context-free C across acceptance, suspension, reverse completion, and rejection" {
+    let wf_context = make_context("ep-w", "svc-w", "op-w")
+    let ctx_a = make_context("ep-a", "svc-a", "op-a")
+    let ctx_b = make_context("ep-b", "svc-b", "op-b")
+    let ctx_rej = make_context("ep-r", "svc-r", "op-r")
+
+    provide {
+        temporal.DataServices,
+        RejectUpdateBInbound,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let session = match try { take_carrier(handoff)? } {
+            .Ok(s) => move s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let (state, wake_rx, turn_tx, driver) = session.split()
+        defer CarrierDriver.release(move driver)
+        defer Shared.release_mutex(move state)
+        defer std.sync.Channel.release(move wake_rx)
+        defer std.sync.Sink.release(move turn_tx)
+
+        let activation = temporal.activation.WorkflowActivation {
+            run_id: "run-prop-rt",
+            timestamp_ms: 1_700_000_000_000,
+            is_replaying: false,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: "PropWf",
+                    workflow_id: "wf-prop-rt",
+                    arguments: [],
+                    randomness_seed: 7,
+                    headers: Map.new(),
+                    propagated_nexus_serialization_context: .Some(wf_context.clone()),
+                },
+                .DoUpdate {
+                    id: "upd-a",
+                    protocol_instance_id: "proto-a",
+                    name: "handle_a",
+                    input: [],
+                    run_validator: true,
+                    propagated_nexus_serialization_context: .Some(ctx_a.clone()),
+                },
+                .DoUpdate {
+                    id: "upd-b",
+                    protocol_instance_id: "proto-b",
+                    name: "handle_b",
+                    input: [],
+                    run_validator: true,
+                    propagated_nexus_serialization_context: .Some(ctx_b.clone()),
+                },
+                .DoUpdate {
+                    id: "upd-c",
+                    protocol_instance_id: "proto-c",
+                    name: "handle_c",
+                    input: [],
+                    run_validator: true,
+                    propagated_nexus_serialization_context: .None,
+                },
+                .DoUpdate {
+                    id: "upd-intercept-reject",
+                    protocol_instance_id: "proto-intercept",
+                    name: "handle_r",
+                    input: [],
+                    run_validator: true,
+                    propagated_nexus_serialization_context: .Some(ctx_rej.clone()),
+                },
+            ],
+        }
+
+        let _ = try {
+            apply_activation_jobs(state, mut engine.codec_contexts, activation)?
+        } catch {
+            err => {
+                assert false
+                return
+            },
+        }
+
+        // Workflow context W is untouched by all Updates (including context-free C and rejected R).
+        let (stored_wf, stored_a, stored_b, stored_c, stored_rej) = Shared.with_mutex(state) { mut run =>
+            (
+                run.propagated_nexus_serialization_context.clone(),
+                run.handlers.update_contexts.get_cloned("proto-a"),
+                run.handlers.update_contexts.get_cloned("proto-b"),
+                run.handlers.update_contexts.get_cloned("proto-c"),
+                run.handlers.update_contexts.get_cloned("proto-intercept"),
+            )
+        }
+        assert stored_wf == .Some(wf_context.clone())
+        assert stored_a == .Some(ctx_a.clone())
+        assert stored_b == .Some(ctx_b.clone())
+        assert stored_c == .None
+        // Interceptor rejection immediately consumed proto-intercept's context.
+        assert stored_rej == .None
+
+        // Verify interceptor-rejected PendingCommand carried ctx_rej.
+        let saw_intercept_ctx = Shared.with_mutex(state) { mut run =>
+            for staged in run.pending_commands {
+                if staged.command is .UpdateResponse {
+                    protocol_instance_id: "proto-intercept",
+                    outcome: .Rejected { .. },
+                    propagated_nexus_serialization_context: got_ctx,
+                } {
+                    return got_ctx == .Some(ctx_rej.clone())
+                }
+            }
+            false
+        }
+        assert saw_intercept_ctx
+
+        // Pop updates and verify IncomingUpdate preserves each context distinctly.
+        let upd_a = pop_pending_update(state)
+        let upd_b = pop_pending_update(state)
+        let upd_c = pop_pending_update(state)
+        assert upd_a is .Some(IncomingUpdate { propagated_nexus_serialization_context: got_a, .. })
+            && got_a == .Some(ctx_a.clone())
+        assert upd_b is .Some(IncomingUpdate { propagated_nexus_serialization_context: got_b, .. })
+            && got_b == .Some(ctx_b.clone())
+        assert upd_c is .Some(IncomingUpdate { propagated_nexus_serialization_context: .None, .. })
+
+        // Accepting A and B retains their contexts in update_contexts across suspension.
+        accept_update(state, "proto-a")
+        accept_update(state, "proto-b")
+        accept_update(state, "proto-c")
+        let retained = Shared.with_mutex(state) { mut run =>
+            (
+                run.handlers.update_contexts.get_cloned("proto-a"),
+                run.handlers.update_contexts.get_cloned("proto-b"),
+                run.propagated_nexus_serialization_context.clone(),
+            )
+        }
+        assert retained.0 == .Some(ctx_a.clone())
+        assert retained.1 == .Some(ctx_b.clone())
+        assert retained.2 == .Some(wf_context.clone())
+
+        // Complete B before A (reverse completion order), leaving A retained.
+        complete_update(state, "proto-b", temporal.Data.to_payload_value<str>("done-b"))
+        let after_b = Shared.with_mutex(state) { mut run =>
+            let found_b = false
+            for staged in run.pending_commands {
+                if staged.command is .UpdateResponse {
+                    protocol_instance_id: "proto-b",
+                    outcome: .Completed { .. },
+                    propagated_nexus_serialization_context: got_ctx,
+                } {
+                    found_b = got_ctx == .Some(ctx_b.clone())
+                }
+            }
+            (
+                found_b,
+                run.handlers.update_contexts.get_cloned("proto-a"),
+                run.handlers.update_contexts.get_cloned("proto-b"),
+            )
+        }
+        assert after_b.0
+        assert after_b.1 == .Some(ctx_a.clone())
+        assert after_b.2 == .None
+
+        // Complete A and C; verify A gets ctx_a and C gets .None, while W remains intact.
+        complete_update(state, "proto-a", temporal.Data.to_payload_value<str>("done-a"))
+        complete_update(state, "proto-c", temporal.Data.to_payload_value<str>("done-c"))
+        let after_all = Shared.with_mutex(state) { mut run =>
+            let found_a = false
+            let found_c = false
+            for staged in run.pending_commands {
+                match staged.command {
+                    .UpdateResponse {
+                        protocol_instance_id: "proto-a",
+                        outcome: .Completed { .. },
+                        propagated_nexus_serialization_context: got_ctx,
+                    } => found_a = got_ctx == .Some(ctx_a.clone()),
+                    .UpdateResponse {
+                        protocol_instance_id: "proto-c",
+                        outcome: .Completed { .. },
+                        propagated_nexus_serialization_context: got_ctx,
+                    } => found_c = got_ctx == .None,
+                    _ => {},
+                }
+            }
+            (
+                found_a,
+                found_c,
+                run.handlers.update_contexts.is_empty(),
+                run.propagated_nexus_serialization_context.clone(),
+            )
+        }
+        assert after_all.0
+        assert after_all.1
+        assert after_all.2
+        assert after_all.3 == .Some(wf_context.clone())
+    }
+}
+
+test "propagated_context validator rejection consumes context and eviction clears all contexts" {
+    let wf_context = make_context("ep-wf", "svc-wf", "op-wf")
+    let val_rej_context = make_context("ep-val", "svc-val", "op-val")
+    let dangling_context = make_context("ep-evict", "svc-evict", "op-evict")
+
+    provide {
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let session = match try { take_carrier(handoff)? } {
+            .Ok(s) => move s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let (state, wake_rx, turn_tx, driver) = session.split()
+        defer CarrierDriver.release(move driver)
+        defer Shared.release_mutex(move state)
+        defer std.sync.Channel.release(move wake_rx)
+        defer std.sync.Sink.release(move turn_tx)
+
+        let activation = temporal.activation.WorkflowActivation {
+            run_id: "run-prop-evict",
+            timestamp_ms: 1_700_000_000_000,
+            is_replaying: false,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: "EvictWf",
+                    workflow_id: "wf-prop-evict",
+                    arguments: [],
+                    randomness_seed: 1,
+                    headers: Map.new(),
+                    propagated_nexus_serialization_context: .Some(wf_context.clone()),
+                },
+                .DoUpdate {
+                    id: "upd-val",
+                    protocol_instance_id: "proto-val",
+                    name: "reject_me",
+                    input: [],
+                    run_validator: true,
+                    propagated_nexus_serialization_context: .Some(val_rej_context.clone()),
+                },
+                .DoUpdate {
+                    id: "upd-evict",
+                    protocol_instance_id: "proto-evict",
+                    name: "stay_pending",
+                    input: [],
+                    run_validator: true,
+                    propagated_nexus_serialization_context: .Some(dangling_context.clone()),
+                },
+            ],
+        }
+        let _ = try {
+            apply_activation_jobs(state, mut engine.codec_contexts, activation)?
+        } catch {
+            err => {
+                assert false
+                return
+            },
+        }
+
+        // Validator rejection consumes proto-val's context into PendingCommand.UpdateResponse.
+        reject_update(
+            state,
+            "proto-val",
+            temporal.Failure.application("invalid", "ValidationError"),
+        )
+        let rej_ok = Shared.with_mutex(state) { mut run =>
+            let matched = false
+            for staged in run.pending_commands {
+                if staged.command is .UpdateResponse {
+                    protocol_instance_id: "proto-val",
+                    outcome: .Rejected { .. },
+                    propagated_nexus_serialization_context: got_ctx,
+                } {
+                    matched = got_ctx == .Some(val_rej_context.clone())
+                }
+            }
+            matched
+                && run.handlers.update_contexts.get_cloned("proto-val") == .None
+                && run.handlers.update_contexts.get_cloned("proto-evict") == .Some(dangling_context.clone())
+        }
+        assert rej_ok
+
+        // Direct register_update_context / take_update_context helper round-trip.
+        register_update_context(state, "proto-helper", .Some(val_rej_context.clone()))
+        assert take_update_context(state, "proto-helper") == .Some(val_rej_context.clone())
+        assert take_update_context(state, "proto-helper") == .None
+    }
+
+    // Real parked-carrier RemoveFromCache eviction test: clears both workflow and
+    // per-update contexts and emits zero commands.
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let inspect_ch = std.sync.Channel.new<Shared<Mutex<RunState>>>(1)
+        let completion = scope {
+            let carrier = fork {
+                if try { take_carrier(handoff)? } is .Ok(session) {
+                    let (state, wake_rx, turn_tx, driver) = session.split()
+                    defer CarrierDriver.release(move driver)
+                    match inspect_ch.send(state.share()) {
+                        .Ok(()) => {},
+                        .Err(.Closed { item }) | .Err(.Full { item }) => Shared.release_mutex(move item),
+                    }
+                    if driver.await_initialize() {
+                        let view_state = driver.share_state()
+                        let accept_state = driver.share_state()
+                        let outcome = provide {
+                            Workflow.Live(move state, move wake_rx, move turn_tx),
+                            View.Live(move view_state),
+                        } {
+                            if pop_pending_update(accept_state) is .Some(upd) {
+                                accept_update(accept_state, upd.protocol_instance_id)
+                            }
+                            Shared.release_mutex(move accept_state)
+                            match try sleep(std.time.seconds(60)) {
+                                .Ok(()) => Outcome.Completed {
+                                    result: temporal.Data.to_payload_value<str>("unreachable"),
+                                },
+                                .Err(_) => Outcome.Evicted,
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        Shared.release_mutex(move state)
+                        std.sync.Channel.release(move wake_rx)
+                        std.sync.Sink.release(move turn_tx)
+                    }
+                }
+            }
+
+            let init_comp = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-prop-evict-live",
+                timestamp_ms: 1_700_000_000_000,
+                is_replaying: false,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "EvictWf",
+                        workflow_id: "wf-prop-evict-live",
+                        arguments: [],
+                        randomness_seed: 1,
+                        headers: Map.new(),
+                        propagated_nexus_serialization_context: .Some(wf_context.clone()),
+                    },
+                    .DoUpdate {
+                        id: "upd-evict-live",
+                        protocol_instance_id: "proto-evict-live",
+                        name: "stay_pending",
+                        input: [],
+                        run_validator: true,
+                        propagated_nexus_serialization_context: .Some(dangling_context.clone()),
+                    },
+                ],
+            })
+            assert init_comp is .Successful { .. }
+
+            let inspected_state = match try { inspect_ch.recv()? } {
+                .Ok(s) => move s,
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            let before_evict = Shared.with_mutex(inspected_state) { mut run =>
+                run.propagated_nexus_serialization_context == .Some(wf_context.clone())
+                    && run.handlers.update_contexts.get_cloned("proto-evict-live") == .Some(dangling_context.clone())
+            }
+            assert before_evict
+
+            let evict_comp = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "run-prop-evict-live",
+                timestamp_ms: 1_700_000_001_000,
+                is_replaying: false,
+                jobs: [.RemoveFromCache { message: "cache full", reason: .CacheFull }],
+            })
+            let after_evict = Shared.with_mutex(inspected_state) { mut run =>
+                run.propagated_nexus_serialization_context == .None
+                    && run.handlers.update_contexts.is_empty()
+            }
+            Shared.release_mutex(move inspected_state)
+            carrier.join_ok()
+            (move evict_comp, after_evict)
+        }
+        std.sync.Channel.close_drain(move inspect_ch) { move s =>
+            Shared.release_mutex(move s)
+        }
+        assert completion.0 == .Successful { run_id: "run-prop-evict-live", commands: [] }
+        assert completion.1
+    }
+}
+
+test "propagated_context external-storage hydration preserves InitializeWorkflow and DoUpdate contexts" {
+    let store = temporal.MemoryExternalStore.new()
+    defer temporal.MemoryExternalStore.release(move store)
+
+    let converter = temporal.DataConverter.default().with_external_storage(
+        temporal.ExternalStorageConfig.default().with_payload_size_threshold(8),
+    )
+    let wf_context = temporal.SerializationContext.Workflow {
+        namespace_name: "default",
+        workflow_id: "wf-prop-storage",
+        workflow_type: "StorageWf",
+    }
+    let wf_prop = make_context("ep-storage-wf", "svc-storage-wf", "op-storage-wf")
+    let upd_prop = make_context("ep-storage-upd", "svc-storage-upd", "op-storage-upd")
+
+    provide {
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.ExternalStorageDriver.WithMemoryStore(store),
+    } {
+        let offloaded_wf = converter.store_external_payloads(
+            wf_context,
+            [temporal.Payload.from_json("large-workflow-argument-payload")],
+        )?
+        let offloaded_upd = converter.store_external_payloads(
+            wf_context,
+            [temporal.Payload.from_json("large-update-argument-payload")],
+        )?
+
+        let activation = temporal.activation.WorkflowActivation {
+            run_id: "run-prop-storage",
+            timestamp_ms: 1_700_000_000_000,
+            is_replaying: false,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: "StorageWf",
+                    workflow_id: "wf-prop-storage",
+                    arguments: move offloaded_wf,
+                    randomness_seed: 9,
+                    headers: Map.new(),
+                    propagated_nexus_serialization_context: .Some(wf_prop.clone()),
+                },
+                .DoUpdate {
+                    id: "upd-storage",
+                    protocol_instance_id: "proto-storage",
+                    name: "apply",
+                    input: move offloaded_upd,
+                    run_validator: true,
+                    propagated_nexus_serialization_context: .Some(upd_prop.clone()),
+                },
+            ],
+        }
+
+        let hydrated = retrieve_activation_external_payloads(
+            converter,
+            wf_context,
+            move activation,
+        )?
+        assert hydrated.jobs.len() == 2
+        assert hydrated.jobs[0] is .InitializeWorkflow {
+            propagated_nexus_serialization_context: got_wf,
+            ..
+        } && got_wf == .Some(wf_prop)
+        assert hydrated.jobs[1] is .DoUpdate {
+            propagated_nexus_serialization_context: got_upd,
+            ..
+        } && got_upd == .Some(upd_prop)
+    }
+}
