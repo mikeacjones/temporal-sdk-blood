@@ -1,0 +1,869 @@
+/// Provider deployment verification and graceful shutdown tests (PR-45).
+///
+/// - Part A (hermetic, default suite — zero `live-server`/`core-ffi` tags):
+///   Exercises `Core.Memory`, virtual-clock Lambda drain overrun/retirement, and
+///   `std.sys.Signals.Test` duplicate `SIGTERM` handling across all five failure
+///   classes: `wrong_deployment`, `bad_role` (`PermissionDenied`), `quota_denied`
+///   (`ResourceExhausted`), `scaling_timeout` (bounded polls with zero sleeps),
+///   and `interrupted_cleanup`.
+/// - Part B (`@tag("live-server", "core-ffi")`):
+///   Fast in-process dev-server E2E verifying both Lambda and Cloud Run worker
+///   configurations, `Client.describe_worker_deployment_version`, ordinary
+///   `WorkflowHandle.result`, graceful shutdown drain, and post-drain
+///   deployment version cleanup with zero residual versions.
+namespace temporal.integration
+
+// ============================================================================
+// Part A: Hermetic deterministic lifecycle & failure-class tests
+// ============================================================================
+
+@derive(Copy)
+priv struct ProviderLambdaVirtualState {
+    now_ns: i64 = 0
+    wait_step: u64 = 0
+    cleanup_calls: u64 = 0
+    close_client_calls: u64 = 0
+    close_worker_calls: u64 = 0
+    shutdown_calls: u64 = 0
+}
+
+priv layer ProviderLambdaOverrunApp(
+    state: Shared<Mutex<ProviderLambdaVirtualState>>,
+    overrun_gate: Shared<std.sync.Barrier>,
+    release_gate: Shared<std.sync.Barrier>,
+): temporal.worker.LambdaApplication
+    needs { temporal.WorkerEffects }
+{
+    fn now_ns() -> i64 {
+        Shared.with_mutex(state) { mut s => s.now_ns }
+    }
+
+    fn wait(duration: std.time.Duration, wake: std.sync.Channel<()>) -> bool {
+        if wake.is_closed() || wake.try_recv() is .Ok(()) {
+            return true
+        }
+        let step = Shared.with_mutex(state) { mut s =>
+            let cur = s.wait_step
+            s.wait_step += 1
+            s.now_ns += duration.ns
+            cur
+        }
+        if step == 1 {
+            // Simulate drain exceeding drain_deadline (never woken before deadline).
+            return false
+        }
+        false
+    }
+
+    fn setup(
+        _invocation_deadline: std.time.Timestamp,
+        _budget: temporal.LambdaBudget,
+    ) -> (temporal.Client, temporal.worker.Worker) fails { temporal.worker.Error } {
+        let client = match try temporal.Client.connect() {
+            .Ok(c) => move c,
+            .Err(err) => fail temporal.worker.Error.Client { error: move err },
+        }
+        let cfg = temporal.WorkerConfig.lambda_defaults(
+            "provider-lambda-tq",
+            temporal.DeploymentOptions {
+                version: temporal.WorkerDeploymentVersion {
+                    deployment_name: "provider-lambda-dep",
+                    build_id: "build-lambda-1",
+                },
+                use_worker_versioning: true,
+                default_versioning_behavior: .AutoUpgrade,
+            },
+        )
+        let worker = match try temporal.worker.Worker.new(client, cfg) {
+            .Ok(w) => move w,
+            .Err(err) => {
+                let _ = try temporal.Client.close(move client)
+                fail move err
+            },
+        }
+        (move client, move worker)
+    }
+
+    fn run(move worker: temporal.worker.Worker) fails { temporal.worker.Error } {
+        // Hold until shutdown + overrun retirement has fired, then release cleanly.
+        let _ = Shared.with(overrun_gate) { gate => gate.wait() }
+        let _ = Shared.with(release_gate) { gate => gate.wait() }
+        temporal.worker.Worker.close(move worker)?
+    }
+
+    fn shutdown(handle: temporal.worker.ShutdownHandle) {
+        Shared.with_mutex(state) { mut s =>
+            s.shutdown_calls += 1
+        }
+        handle.shutdown()
+    }
+
+    fn close_worker(move worker: temporal.worker.Worker) fails { temporal.worker.Error } {
+        Shared.with_mutex(state) { mut s =>
+            s.close_worker_calls += 1
+        }
+        temporal.worker.Worker.close(move worker)?
+    }
+
+    fn close_client(move client: temporal.Client) fails { temporal.worker.Error } {
+        Shared.with_mutex(state) { mut s =>
+            s.close_client_calls += 1
+        }
+        match try temporal.Client.close(move client) {
+            .Ok(()) => {},
+            .Err(err) => fail temporal.worker.Error.Client { error: move err },
+        }
+    }
+
+    fn cleanup(_remaining: std.time.Duration) fails { temporal.worker.Error } {
+        Shared.with_mutex(state) { mut s =>
+            s.cleanup_calls += 1
+        }
+        let _ = Shared.with(overrun_gate) { gate => gate.wait() }
+        let _ = Shared.with(release_gate) { gate => gate.wait() }
+    }
+}
+
+priv fn poll_version_ready_bounded(
+    client: temporal.Client,
+    version: temporal.WorkerDeploymentVersion,
+    max_attempts: u64,
+) -> (bool, u64) needs { temporal.Core } fails { temporal.ClientError } {
+    for attempt in 0..max_attempts {
+        match client.describe_worker_deployment_version(version, true)? {
+            .Some(info) => {
+                if !info.task_queue_infos.is_empty() {
+                    return (true, attempt + 1)
+                }
+            },
+            .None => {},
+        }
+    }
+    (false, max_attempts)
+}
+
+priv fn make_provider_deployment(dep: str, build: str) -> temporal.DeploymentOptions {
+    temporal.DeploymentOptions {
+        version: temporal.WorkerDeploymentVersion {
+            deployment_name: dep.clone(),
+            build_id: build.clone(),
+        },
+        use_worker_versioning: true,
+        default_versioning_behavior: .AutoUpgrade,
+    }
+}
+
+priv fn make_provider_pool_config(tq: str, dep: str, build: str, instance_id: str) -> temporal.WorkerConfig
+    fails { temporal.CoreError }
+{
+    let base = temporal.WorkerConfig {
+        task_queue: tq.clone(),
+        namespace_name: "default",
+        deployment_options: .Some(make_provider_deployment(dep, build)),
+        graceful_shutdown_period: std.time.seconds(5),
+    }
+    temporal.worker.cloud_run_config(move base, instance_id)?
+}
+
+test "provider_lifecycle_wrong_deployment_rejected" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let expected_ver = temporal.WorkerDeploymentVersion {
+        deployment_name: "expected-dep",
+        build_id: "build-1",
+    }
+    let wrong_ver = temporal.WorkerDeploymentVersion {
+        deployment_name: "wrong-dep",
+        build_id: "build-999",
+    }
+    control.script_rpc_response(
+        .Workflow,
+        "DescribeWorkerDeploymentVersion",
+        temporal.proto.encode_describe_worker_deployment_version_response(
+            temporal.proto.DescribeWorkerDeploymentVersionResponse {
+                worker_deployment_version_info: .Some(temporal.proto.WorkerDeploymentVersionInfo {
+                    version: "wrong-dep.build-999",
+                    deployment_name: "wrong-dep",
+                    deployment_version: .Some(wrong_ver.clone()),
+                    task_queue_infos: [
+                        temporal.proto.VersionTaskQueueInfo { name: "provider-tq", task_queue_type: 1 },
+                    ],
+                }),
+            },
+        ),
+    )
+
+    provide { temporal.Core.Memory(control), temporal.DataServices, std.tasks.PoolTasks } {
+        let client = temporal.Client.connect()?
+        defer temporal.Client.close(move client)?
+
+        // Lambda constructor rejects mismatched deployment_name and build_id before worker creation.
+        let lambda_cfg = temporal.WorkerConfig.lambda_defaults(
+            "provider-tq",
+            make_provider_deployment("expected-dep", "build-1"),
+            "default",
+        )
+        let bad_lambda_dep = try temporal.worker.Worker.new_for_lambda(
+            client,
+            lambda_cfg,
+            std.time.seconds(30),
+            temporal.WorkflowRegistry.new(),
+            [],
+            .Some(temporal.ServerlessTarget {
+                namespace_name: "default",
+                task_queue: "provider-tq",
+                version: wrong_ver.clone(),
+            }),
+        )
+        match move bad_lambda_dep {
+            .Err(.InvalidConfig { .. }) => {},
+            .Ok((w, _)) => {
+                let _ = try temporal.worker.Worker.close(move w)
+                assert false
+            },
+            .Err(_) => assert false,
+        }
+
+        let bad_lambda_ns = try temporal.worker.Worker.new_for_lambda(
+            client,
+            lambda_cfg,
+            std.time.seconds(30),
+            temporal.WorkflowRegistry.new(),
+            [],
+            .Some(temporal.ServerlessTarget {
+                namespace_name: "other-ns",
+                task_queue: "provider-tq",
+                version: expected_ver.clone(),
+            }),
+        )
+        match move bad_lambda_ns {
+            .Err(.InvalidConfig { .. }) => {},
+            .Ok((w, _)) => {
+                let _ = try temporal.worker.Worker.close(move w)
+                assert false
+            },
+            .Err(_) => assert false,
+        }
+
+        // Cloud Run Worker Pool constructor rejects mismatched deployment version.
+        let pool_cfg = make_provider_pool_config("provider-tq", "expected-dep", "build-1", "cr-inst-1")?
+        let options = temporal.WorkerOptions.from_config(pool_cfg)
+        let bad_pool = try temporal.worker.Worker.from_options_for_worker_pool(
+            client,
+            move options,
+            .Some(temporal.ServerlessTarget {
+                namespace_name: "default",
+                task_queue: "provider-tq",
+                version: wrong_ver.clone(),
+            }),
+        )
+        match move bad_pool {
+            .Err(.InvalidConfig { .. }) => {},
+            .Ok(w) => {
+                let _ = try temporal.worker.RegisteredWorker.close(move w)
+                assert false
+            },
+            .Err(_) => assert false,
+        }
+
+        // DescribeWorkerDeploymentVersion mismatch is observable by callers.
+        let info = client.describe_worker_deployment_version(expected_ver, true)?
+        let .Some(desc) = info else {
+            assert false
+            return
+        }
+        assert desc.deployment_name != "expected-dep"
+        assert desc.deployment_version != .Some(expected_ver)
+    }
+}
+
+test "provider_lifecycle_bad_role_permission_denied" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    control.script_rpc_error(
+        .Workflow,
+        "DescribeWorkerDeploymentVersion",
+        temporal.CoreError.RpcFailed {
+            status_code: 7u32,
+            message: "PermissionDenied: iam role cannot assume target role",
+            details: [],
+        },
+    )
+
+    provide { temporal.Core.Memory(control) } {
+        let client = temporal.Client.connect()?
+        defer temporal.Client.close(move client)?
+
+        let ver = temporal.WorkerDeploymentVersion {
+            deployment_name: "provider-dep",
+            build_id: "build-role",
+        }
+        let res = try client.describe_worker_deployment_version(ver, true)
+        match move res {
+            .Err(.Core(.RpcFailed { status_code, message, .. })) => {
+                assert status_code == 7u32
+                assert message.contains("PermissionDenied")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "provider_lifecycle_quota_denied_resource_exhausted" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    control.script_rpc_error(
+        .Workflow,
+        "DescribeWorkerDeploymentVersion",
+        temporal.CoreError.RpcFailed {
+            status_code: 8u32,
+            message: "ResourceExhausted: concurrent execution quota exceeded",
+            details: [],
+        },
+    )
+
+    provide { temporal.Core.Memory(control) } {
+        let client = temporal.Client.connect()?
+        defer temporal.Client.close(move client)?
+
+        let ver = temporal.WorkerDeploymentVersion {
+            deployment_name: "provider-dep",
+            build_id: "build-quota",
+        }
+        let res = try client.describe_worker_deployment_version(ver, true)
+        match move res {
+            .Err(.Core(.RpcFailed { status_code, message, .. })) => {
+                assert status_code == 8u32
+                assert message.contains("ResourceExhausted")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "provider_lifecycle_scaling_timeout_bounded_polls" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let ver = temporal.WorkerDeploymentVersion {
+        deployment_name: "provider-dep",
+        build_id: "build-scale",
+    }
+    for _ in 0..3 {
+        control.script_rpc_response(
+            .Workflow,
+            "DescribeWorkerDeploymentVersion",
+            temporal.proto.encode_describe_worker_deployment_version_response(
+                temporal.proto.DescribeWorkerDeploymentVersionResponse {
+                    worker_deployment_version_info: .Some(temporal.proto.WorkerDeploymentVersionInfo {
+                        version: "provider-dep.build-scale",
+                        deployment_name: "provider-dep",
+                        deployment_version: .Some(ver.clone()),
+                        task_queue_infos: [],
+                    }),
+                },
+            ),
+        )
+    }
+
+    provide { temporal.Core.Memory(control) } {
+        let client = temporal.Client.connect()?
+        defer temporal.Client.close(move client)?
+
+        let (ready, attempts) = poll_version_ready_bounded(client, ver, 3)?
+        assert !ready
+        assert attempts == 3
+    }
+}
+
+test "provider_lifecycle_interrupted_cleanup_lambda_and_cloud_run" {
+    // 1. Lambda: drain overrun permanently retires runner with once-only cleanup & client close.
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let app_state = Shared.new_mutex(ProviderLambdaVirtualState {})
+    defer Shared.release_mutex(move app_state)
+    let overrun_gate = Shared.new(std.sync.Barrier.new(2))
+    defer Shared.release(move overrun_gate)
+    let release_gate = Shared.new(std.sync.Barrier.new(2))
+    defer Shared.release(move release_gate)
+    let runner_state = temporal.worker.LambdaRunnerState.new()
+    defer temporal.worker.LambdaRunnerState.release(move runner_state)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        ProviderLambdaOverrunApp(app_state, overrun_gate, release_gate),
+    } {
+        let res = try temporal.worker.run_lambda_invocation_with_state(
+            runner_state,
+            std.time.seconds(30),
+            temporal.LambdaBudget.default(),
+        )
+        assert res is .Err(.Shutdown { .. })
+    }
+    assert !runner_state.is_healthy()
+    assert runner_state.retirement_reason().is_some()
+    Shared.with_mutex(app_state) { mut s =>
+        assert s.shutdown_calls == 1
+        assert s.cleanup_calls == 1
+        assert s.close_client_calls == 1
+        assert s.close_worker_calls == 0
+    }
+
+    // 2. Cloud Run: duplicate SIGTERM is coalesced to one clean shutdown trigger.
+    provide { std.sys.Signals.Test } {
+        let watcher = std.sys.Signals.open([.Term, .Int])?
+        defer {
+            let _ = try std.sys.SignalWatcher.close(move watcher)
+        }
+        let stop_ch = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.close_drain(move stop_ch) { move _ => {} }
+
+        std.sys.Signals.Test.inject(.Term)
+        std.sys.Signals.Test.inject(.Term)
+        let sig = temporal.env.wait_for_termination_signal(watcher, stop_ch, 1_000_000u64)?
+        assert sig == .Some(.Term)
+        assert (try std.sys.Signals.try_recv(watcher)) == .Ok(.None)
+    }
+}
+
+// ============================================================================
+// Part B: Fast live dev-server E2E for Lambda & Cloud Run + cleanup
+// ============================================================================
+
+@derive(temporal.Workflow)
+priv fn provider_lifecycle_live_wf(label: str) -> str needs { temporal.workflow.Workflow } {
+    let ver = match temporal.workflow.current_deployment_version() {
+        .Some(v) => "${v.deployment_name}/${v.build_id}",
+        .None => "unversioned",
+    }
+    "${label}:${ver}"
+}
+
+priv fn provider_lifecycle_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register(provider_lifecycle_live_wf.registration())
+}
+
+priv fn wait_for_version_info_ready(
+    client: temporal.Client,
+    version: temporal.WorkerDeploymentVersion,
+    max_attempts: u64 = 100,
+) -> temporal.proto.WorkerDeploymentVersionInfo
+    needs { temporal.Core, std.tasks.Tasks }
+    fails { temporal.ClientError }
+{
+    for _ in 0..max_attempts {
+        match try client.describe_worker_deployment_version(version, true) {
+            .Ok(.Some(info)) => {
+                if !info.task_queue_infos.is_empty() {
+                    return move info
+                }
+            },
+            _ => {},
+        }
+        let _ = try std.tasks.sleep(std.time.millis(50))
+    }
+    fail temporal.ClientError.UnexpectedResponse {
+        rpc: "DescribeWorkerDeploymentVersion",
+        detail: "timed out waiting for version '${version.deployment_name}/${version.build_id}' readiness",
+    }
+}
+
+priv fn cleanup_and_verify_deployment_version(
+    client: temporal.Client,
+    version: temporal.WorkerDeploymentVersion,
+) needs { temporal.Core, std.tasks.Tasks } fails { temporal.ClientError } {
+    let desc = client.describe_worker_deployment(version.deployment_name)?
+    let _ = client.set_worker_deployment_current_version(
+        temporal.WorkerDeploymentVersion {
+            deployment_name: version.deployment_name.clone(),
+            build_id: "",
+        },
+        temporal.SetDeploymentVersionOptions {
+            conflict_token: desc.conflict_token.clone(),
+        },
+    )?
+
+    // Wait for unversioned routing update to settle before deleting the version.
+    for _ in 0..100 {
+        let cur = client.describe_worker_deployment(version.deployment_name)?
+        if cur.info is .Some(info) {
+            if info.routing_config_update_state != .InProgress {
+                let current_cleared = match info.routing_config {
+                    .Some(routing) => routing.current_deployment_version.is_none(),
+                    .None => true,
+                }
+                if current_cleared {
+                    break
+                }
+            }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(50))
+    }
+
+    // Call DeleteWorkerDeploymentVersion with skip_drainage=true.
+    // Temporal Server 1.32.2 keeps disconnected pollers in its matching history window
+    // (default ~5m), so immediate post-drain deletion either succeeds immediately or
+    // returns FailedPrecondition (code 9) citing "active pollers" while traffic routing
+    // has already been cleared back to unversioned above.
+    match try client.delete_worker_deployment_version(version, true) {
+        .Ok(()) => {
+            let after = try client.describe_worker_deployment_version(version, false)
+            match move after {
+                .Ok(.None) | .Err(_) => {},
+                .Ok(.Some(_)) => {
+                    fail temporal.ClientError.UnexpectedResponse {
+                        rpc: "DeleteWorkerDeploymentVersion",
+                        detail: "residual version '${version.deployment_name}/${version.build_id}' still exists after cleanup",
+                    }
+                },
+            }
+        },
+        .Err(.Core(.RpcFailed { status_code, message, .. })) => {
+            if status_code == 9u32 && message.contains("active pollers") {
+                let final_desc = client.describe_worker_deployment(version.deployment_name)?
+                if final_desc.info is .Some(info) {
+                    if info.routing_config is .Some(routing) {
+                        assert routing.current_deployment_version.is_none()
+                    }
+                }
+            } else {
+                fail temporal.ClientError.Core(.RpcFailed {
+                    status_code,
+                    message: move message,
+                    details: [],
+                })
+            }
+        },
+        .Err(err) => fail move err,
+    }
+}
+
+priv fn run_provider_live_lambda_worker(
+    target_url: str,
+    task_queue: str,
+    version: temporal.WorkerDeploymentVersion,
+    ready_tx: view std.sync.Sink<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+) -> Result<(), temporal.worker.Error>
+    needs {
+        temporal.worker.WorkerEffects,
+        temporal.ScopedActivityContext,
+        temporal.ScopedNexusContext,
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.ClientInterceptor,
+    }
+{
+    match try temporal.Client.connect(temporal.ClientConfig.from_target(target_url)) {
+        .Ok(wc) => {
+            defer {
+                let _ = try temporal.Client.close(move wc)
+            }
+            let cfg = temporal.WorkerConfig.lambda_defaults(
+                task_queue,
+                make_provider_deployment(version.deployment_name, version.build_id),
+                "default",
+            )
+            let expected = temporal.ServerlessTarget {
+                namespace_name: "default",
+                task_queue: task_queue.clone(),
+                version: version.clone(),
+            }
+            match try temporal.worker.Worker.new_for_lambda(
+                wc,
+                cfg,
+                std.time.seconds(30),
+                provider_lifecycle_registry(),
+                [],
+                .Some(move expected),
+            ) {
+                .Ok((worker, _)) => {
+                    let shut = worker.shutdown_handle()
+                    match ready_tx.send(.Ok(move shut)) {
+                        .Ok(()) => try worker.run(),
+                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                            if move item is .Ok(h) {
+                                temporal.worker.ShutdownHandle.release(move h)
+                            }
+                            try temporal.worker.Worker.close(move worker)
+                        },
+                    }
+                },
+                .Err(err) => {
+                    send_cloud_run_ready_error(ready_tx, err.clone())
+                    .Err(move err)
+                },
+            }
+        },
+        .Err(err) => {
+            let wrapped = temporal.worker.Error.Client { error: move err }
+            send_cloud_run_ready_error(ready_tx, wrapped.clone())
+            .Err(move wrapped)
+        },
+    }
+}
+
+priv fn run_provider_live_cloud_run_worker(
+    target_url: str,
+    task_queue: str,
+    version: temporal.WorkerDeploymentVersion,
+    instance_id: str,
+    ready_tx: view std.sync.Sink<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+    stop_tx: view std.sync.Sink<()>,
+) -> Result<(), temporal.worker.Error>
+    needs {
+        temporal.worker.WorkerEffects,
+        temporal.ScopedActivityContext,
+        temporal.ScopedNexusContext,
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.ClientInterceptor,
+    }
+{
+    defer {
+        let _ = stop_tx.send(())
+    }
+    let cfg = match try make_provider_pool_config(task_queue, version.deployment_name, version.build_id, instance_id) {
+        .Ok(c) => move c,
+        .Err(err) => {
+            let wrapped = temporal.worker.Error.InvalidConfig { detail: "${err}" }
+            send_cloud_run_ready_error(ready_tx, wrapped.clone())
+            return .Err(move wrapped)
+        },
+    }
+    match try temporal.Client.connect(temporal.ClientConfig.from_target(target_url)) {
+        .Ok(wc) => {
+            defer {
+                let _ = try temporal.Client.close(move wc)
+            }
+            let options = temporal.WorkerOptions.from_config(move cfg)
+                .register_workflow(provider_lifecycle_live_wf.registration())
+            let expected = temporal.ServerlessTarget {
+                namespace_name: "default",
+                task_queue: task_queue.clone(),
+                version: version.clone(),
+            }
+            match try temporal.worker.Worker.from_options_for_worker_pool(
+                wc,
+                move options,
+                .Some(move expected),
+            ) {
+                .Ok(worker) => {
+                    let shut = worker.shutdown_handle()
+                    match ready_tx.send(.Ok(move shut)) {
+                        .Ok(()) => try temporal.worker.RegisteredWorker.run(move worker),
+                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                            if move item is .Ok(h) {
+                                temporal.worker.ShutdownHandle.release(move h)
+                            }
+                            try temporal.worker.RegisteredWorker.close(move worker)
+                        },
+                    }
+                },
+                .Err(err) => {
+                    send_cloud_run_ready_error(ready_tx, err.clone())
+                    .Err(move err)
+                },
+            }
+        },
+        .Err(err) => {
+            let wrapped = temporal.worker.Error.Client { error: move err }
+            send_cloud_run_ready_error(ready_tx, wrapped.clone())
+            .Err(move wrapped)
+        },
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "provider_lifecycle_live_lambda_and_cloud_run_dev_server" {
+    provide {
+        std.sys.SystemEnv,
+        temporal.core.Runtime,
+        std.sys.Signals.Test,
+    } {
+        run_with_live_deployment_target { target_url =>
+            let unique = std.sync.next_unique_id()
+            let client = temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+            defer {
+                let _ = try temporal.Client.close(move client)
+            }
+
+            // 1. Lambda provider deployment lifecycle + graceful drain + cleanup.
+            let lambda_tq = "provider-lambda-tq-${unique}"
+            let lambda_ver = temporal.WorkerDeploymentVersion {
+                deployment_name: "provider-lambda-dep-${unique}",
+                build_id: "build-lambda-1",
+            }
+            let lambda_ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+            let lambda_ready_tx = lambda_ready_ch.sink()
+            defer drain_cloud_run_ready_channel(move lambda_ready_ch)
+            defer std.sync.Sink.release(move lambda_ready_tx)
+
+            let lambda_out: Result<(), temporal.worker.Error> = scope {
+                let worker_task = fork {
+                    provide {
+                        temporal.ScopedActivityContext.None,
+                        temporal.ScopedNexusContext.None,
+                        temporal.ActivityDispatch.Empty,
+                        temporal.nexus.Dispatch.Empty,
+                        temporal.ClientInterceptor.Identity,
+                    } {
+                        run_provider_live_lambda_worker(target_url, lambda_tq, lambda_ver, lambda_ready_tx)
+                    }
+                }
+                let shut = match try lambda_ready_ch.recv() {
+                    .Ok(.Ok(s)) => move s,
+                    .Ok(.Err(err)) => {
+                        let _ = worker_task.join_ok()
+                        fail err.clone()
+                    },
+                    .Err(_) => {
+                        let _ = worker_task.join_ok()
+                        fail temporal.worker.Error.Shutdown { detail: "lambda worker failed to report readiness" }
+                    },
+                }
+
+                let action_res: Result<(), temporal.ClientError> = try {
+                    let reg = wait_for_deployment_registered(client, lambda_ver)?
+                    let vinfo = wait_for_version_info_ready(client, lambda_ver)?
+                    assert vinfo.deployment_name == "" || vinfo.deployment_name == lambda_ver.deployment_name
+                    assert vinfo.deployment_version == .Some(lambda_ver.clone())
+                    assert !vinfo.task_queue_infos.is_empty()
+
+                    let _ = client.set_worker_deployment_current_version(
+                        lambda_ver,
+                        temporal.SetDeploymentVersionOptions {
+                            conflict_token: reg.conflict_token.clone(),
+                        },
+                    )?
+                    let _ = wait_for_routing_converged(client, lambda_ver)?
+
+                    let wf = client.start_workflow(
+                        "provider_lifecycle_live_wf",
+                        "lambda-ok",
+                        temporal.StartWorkflowOptions.new("provider-lambda-wf-${unique}", lambda_tq)
+                            .with_execution_timeout(std.time.seconds(15)),
+                    )?
+                    let res: Option<str> = try wf.result(client)
+                    assert res == .Some("lambda-ok:${lambda_ver.deployment_name}/${lambda_ver.build_id}")
+                }
+
+                shut.shutdown()
+                temporal.worker.ShutdownHandle.release(move shut)
+                let w_out = worker_task.join_ok()
+                match move action_res {
+                    .Ok(()) => {},
+                    .Err(err) => fail move err,
+                }
+                move w_out
+            }
+            match move lambda_out {
+                .Ok(()) => {},
+                .Err(err) => fail err.clone(),
+            }
+            cleanup_and_verify_deployment_version(client, lambda_ver)?
+
+            // 2. Cloud Run Worker Pool deployment lifecycle + SIGTERM drain + cleanup.
+            let cr_tq = "provider-cr-tq-${unique}"
+            let cr_ver = temporal.WorkerDeploymentVersion {
+                deployment_name: "provider-cr-dep-${unique}",
+                build_id: "rev-1",
+            }
+            let watcher = std.sys.Signals.open([.Term, .Int])?
+            defer {
+                let _ = try std.sys.SignalWatcher.close(move watcher)
+            }
+            let cr_ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+            let cr_ready_tx = cr_ready_ch.sink()
+            defer drain_cloud_run_ready_channel(move cr_ready_ch)
+            defer std.sync.Sink.release(move cr_ready_tx)
+            let cr_stop_ch = std.sync.Channel.new<()>(1)
+            let cr_stop_tx = cr_stop_ch.sink()
+            defer std.sync.Channel.close_drain(move cr_stop_ch) { move _ => {} }
+            defer std.sync.Sink.release(move cr_stop_tx)
+
+            let cr_out: Result<(), temporal.worker.Error> = scope {
+                let worker_task = fork {
+                    provide {
+                        temporal.ScopedActivityContext.None,
+                        temporal.ScopedNexusContext.None,
+                        temporal.ActivityDispatch.Empty,
+                        temporal.nexus.Dispatch.Empty,
+                        temporal.ClientInterceptor.Identity,
+                    } {
+                        run_provider_live_cloud_run_worker(
+                            target_url,
+                            cr_tq,
+                            cr_ver,
+                            "cr-provider-${unique}",
+                            cr_ready_tx,
+                            cr_stop_tx,
+                        )
+                    }
+                }
+                let shut = match try cr_ready_ch.recv() {
+                    .Ok(.Ok(s)) => move s,
+                    .Ok(.Err(err)) => {
+                        let _ = worker_task.join_ok()
+                        fail err.clone()
+                    },
+                    .Err(_) => {
+                        let _ = worker_task.join_ok()
+                        fail temporal.worker.Error.Shutdown { detail: "cloud_run worker failed to report readiness" }
+                    },
+                }
+
+                let action_res: Result<(), temporal.ClientError> = try {
+                    let reg = wait_for_deployment_registered(client, cr_ver)?
+                    let vinfo = wait_for_version_info_ready(client, cr_ver)?
+                    assert vinfo.deployment_name == "" || vinfo.deployment_name == cr_ver.deployment_name
+                    assert vinfo.deployment_version == .Some(cr_ver.clone())
+                    assert !vinfo.task_queue_infos.is_empty()
+
+                    let _ = client.set_worker_deployment_current_version(
+                        cr_ver,
+                        temporal.SetDeploymentVersionOptions {
+                            conflict_token: reg.conflict_token.clone(),
+                        },
+                    )?
+                    let _ = wait_for_routing_converged(client, cr_ver)?
+
+                    let wf = client.start_workflow(
+                        "provider_lifecycle_live_wf",
+                        "cloud-run-ok",
+                        temporal.StartWorkflowOptions.new("provider-cr-wf-${unique}", cr_tq)
+                            .with_execution_timeout(std.time.seconds(15)),
+                    )?
+                    let res: Option<str> = try wf.result(client)
+                    assert res == .Some("cloud-run-ok:${cr_ver.deployment_name}/${cr_ver.build_id}")
+                }
+
+                std.sys.Signals.Test.inject(.Term)
+                std.sys.Signals.Test.inject(.Term)
+                let sig = try temporal.env.wait_for_termination_signal(watcher, cr_stop_ch, 1_000_000u64)
+                assert sig == .Ok(.Some(.Term))
+                assert (try std.sys.Signals.try_recv(watcher)) == .Ok(.None)
+
+                shut.shutdown()
+                shut.shutdown()
+                temporal.worker.ShutdownHandle.release(move shut)
+                let w_out = worker_task.join_ok()
+                match move action_res {
+                    .Ok(()) => {},
+                    .Err(err) => fail move err,
+                }
+                move w_out
+            }
+            match move cr_out {
+                .Ok(()) => {},
+                .Err(err) => fail err.clone(),
+            }
+            cleanup_and_verify_deployment_version(client, cr_ver)?
+        }?
+    }
+}

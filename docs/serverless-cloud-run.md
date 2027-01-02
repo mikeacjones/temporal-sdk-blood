@@ -63,21 +63,10 @@ Identity precedence:
 
 ## Container Recipe
 
-Build the release binary during image build and keep `cloud-run-entrypoint.sh --run` as the container entrypoint so the Blood worker runs as **PID 1** and receives `SIGTERM` directly:
+Use the checked-in multi-stage container build at `scripts/serverless/Dockerfile.cloud-run` (`debian:bookworm-slim` with `ca-certificates`, Blood `0.0.30`, and the shipped `v0.1.0-core.1` Core archive from `pkg/temporal.core/package.blood`). It builds via `scripts/serverless/cloud-run-entrypoint.sh --build-only /out/cloud-run-worker` and launches `["/usr/local/bin/cloud-run-entrypoint.sh", "--run", "/usr/local/bin/cloud-run-worker"]` as **PID 1** so `SIGTERM` goes directly to the worker:
 
-```dockerfile
-# Stage 1: build release binary using the repo staging script
-FROM <blood-toolchain-image> AS builder
-WORKDIR /src
-COPY . .
-RUN bash scripts/serverless/cloud-run-entrypoint.sh --build-only /out/cloud-run-worker
-
-# Stage 2: minimal runtime image
-FROM debian:bookworm-slim
-COPY --from=builder /out/cloud-run-worker /usr/local/bin/cloud-run-worker
-COPY scripts/serverless/cloud-run-entrypoint.sh /usr/local/bin/cloud-run-entrypoint.sh
-RUN chmod +x /usr/local/bin/cloud-run-entrypoint.sh
-ENTRYPOINT ["/usr/local/bin/cloud-run-entrypoint.sh", "--run", "/usr/local/bin/cloud-run-worker"]
+```sh
+docker build -f scripts/serverless/Dockerfile.cloud-run -t temporal-blood-cloud-run:local .
 ```
 
 ## Graceful Shutdown and Expected Logs
@@ -101,14 +90,24 @@ Expected structured stderr log sequence:
 [info] : cloud_run worker drained identity=cloud-run-<id>
 ```
 
-## Local Verification
+## Local Verification & Verification Status
+
+| Verification Layer | Status | Evidence |
+|---|---|---|
+| Shell fixtures (`verify-provider.sh`, `Dockerfile.cloud-run`, dual-gate, redaction, 5 failure classes, `SIGTERM` trap) | **Locally verified** | `bash scripts/serverless/verify-provider-test.sh` |
+| Pure config & host adapter tests (`cloud_run_config`, `CloudRunMetadata`, `wait_for_termination_signal`) | **Locally verified** | `pkg/temporal.worker/cloud_run_tests.blood`, `pkg/temporal.env/cloud_run_config_tests.blood` |
+| Hermetic provider failure-class lifecycle tests (`Core.Memory`, duplicate `SIGTERM`) | **Locally verified** | `pkg/temporal.integration/provider_lifecycle_tests.blood` |
+| Live Temporal dev-server E2E (`temporal server start-dev`) | **Locally verified** | `pkg/temporal.integration/cloud_run_worker_tests.blood`, `pkg/temporal.integration/provider_lifecycle_tests.blood` (`@tag("live-server", "core-ffi")`) |
+| Live GCP Cloud Run Worker Pool deployment & scale-to-zero | **Cloud verification pending** | Requires separate GCP credentials & authorization (`TEMPORAL_ALLOW_CLOUD_WRITES=1`) |
 
 ```sh
 bash scripts/serverless/cloud-run-entrypoint.sh --check
+bash scripts/serverless/verify-provider.sh --provider cloud-run --mode check
+bash scripts/serverless/verify-provider.sh --provider cloud-run --mode dry-run
 blood test -k cloud_run --fail-fast pkg/temporal.worker pkg/temporal.env
 blood test -k CloudRunMetadata --fail-fast pkg/temporal.env
 blood test -k wait_for_termination_signal --fail-fast pkg/temporal.env
-TEMPORAL_CLI_PATH="$(command -v temporal)" blood test --tag live-server -k cloud_run --fail-fast
+TEMPORAL_CLI_PATH="$(command -v temporal)" bash scripts/serverless/verify-provider.sh --provider cloud-run --mode local
 ```
 
 ## GCP Cloud Run Worker Pool Smoke & Cleanup Runbook
@@ -116,7 +115,17 @@ TEMPORAL_CLI_PATH="$(command -v temporal)" blood test --tag live-server -k cloud
 > [!WARNING]
 > Do not execute the commands below without separate cloud credentials and infrastructure authorization.
 
-1. **Create a versioned Worker Deployment with GCP Cloud Run compute config** (flags verified against `temporal` CLI `1.10.1` / Server `1.32.2`):
+Use the unified safe-by-default CLI (dual-gated: requires **both** `--allow-cloud-writes` and `TEMPORAL_ALLOW_CLOUD_WRITES=1`):
+
+```sh
+TEMPORAL_ALLOW_CLOUD_WRITES=1 bash scripts/serverless/verify-provider.sh \
+  --provider cloud-run --mode cloud --allow-cloud-writes \
+  --evidence-dir ./evidence/cloud-run --timeout 120
+```
+
+`--mode cloud` runs `EXIT`/`INT`/`TERM` traps backed by a journal (`journal.tsv`) for idempotent cleanup and residual-resource verification, redacts secrets, and classifies failures deterministically (`wrong_deployment`, `bad_role`, `quota_denied`, `scaling_timeout`, `interrupted_cleanup`, `preflight_error`).
+
+Manual CLI steps (flags verified against `temporal` CLI `1.10.1` / Server `1.32.2`):
 
    ```sh
    temporal worker deployment create-version \
