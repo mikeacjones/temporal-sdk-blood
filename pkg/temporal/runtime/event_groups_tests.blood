@@ -35,6 +35,32 @@ priv fn make_eg_init_activation(run_id: str, wf_type: str) -> temporal.activatio
     }
 }
 
+priv fn make_eg_signal_job(name: str, originating_event_id: i64) -> temporal.activation.ActivationJob {
+    .SignalWorkflow {
+        signal_name: name.clone(),
+        input: [],
+        headers: Map.new(),
+        identity: "caller",
+        originating_event_id,
+    }
+}
+
+priv fn make_eg_update_job(
+    id: str,
+    protocol_instance_id: str,
+    name: str,
+    run_validator: bool,
+) -> temporal.activation.ActivationJob {
+    .DoUpdate {
+        id: id.clone(),
+        protocol_instance_id: protocol_instance_id.clone(),
+        name: name.clone(),
+        input: [],
+        headers: Map.new(),
+        run_validator,
+    }
+}
+
 priv fn marker_ids(markers: Vec<temporal.activation.EventGroupMarker>) -> Vec<str> {
     let ids: Vec<str> = []
     for m in markers {
@@ -43,6 +69,99 @@ priv fn marker_ids(markers: Vec<temporal.activation.EventGroupMarker>) -> Vec<st
         }
     }
     move ids
+}
+
+priv fn assert_markers_eq(
+    actual: Vec<temporal.activation.EventGroupMarker>,
+    expected: Vec<temporal.activation.EventGroupMarker>,
+) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn expected_label_marker(id: str, label: Option<str>) -> temporal.activation.EventGroupMarker {
+    let encoded: Option<temporal.Payload> = match label {
+        .Some(text) => .Some(temporal.Payload.from_json(text)),
+        .None => .None,
+    }
+    .Label { id: id.clone(), label: move encoded }
+}
+
+priv fn round_trip_markers(
+    markers: Vec<temporal.activation.EventGroupMarker>,
+) -> Vec<temporal.activation.EventGroupMarker> fails { temporal.PayloadError } {
+    let out: Vec<temporal.activation.EventGroupMarker> = []
+    for m in markers {
+        let bytes = temporal.proto.encode_event_group_marker(m)
+        let decoded = temporal.proto.decode_event_group_marker(bytes.view_of())?
+        let .Some(value) = move decoded else {
+            assert false
+            continue
+        }
+        out.push(move value)
+    }
+    move out
+}
+
+test "implicit origin helpers and normalization reject missing IDs and label markers" {
+    assert signal_event_group_origin(0).is_none()
+    assert signal_event_group_origin(42) == .Some(.InboundEvent { inbound_event_id: 42 })
+    assert update_event_group_origin("").is_none()
+    assert update_event_group_origin("upd-99") == .Some(.InboundUpdate { inbound_update_id: "upd-99" })
+
+    assert normalize_implicit_event_group_origin(.None).is_none()
+    assert normalize_implicit_event_group_origin(.Some(.InboundEvent { inbound_event_id: 0 })).is_none()
+    assert normalize_implicit_event_group_origin(.Some(.InboundUpdate { inbound_update_id: "" })).is_none()
+    assert normalize_implicit_event_group_origin(.Some(.Label { id: "fake" })).is_none()
+    assert normalize_implicit_event_group_origin(.Some(.InboundEvent { inbound_event_id: 7 }))
+        == .Some(.InboundEvent { inbound_event_id: 7 })
+    assert normalize_implicit_event_group_origin(.Some(.InboundUpdate { inbound_update_id: "u1" }))
+        == .Some(.InboundUpdate { inbound_update_id: "u1" })
+}
+
+test "out-of-order handler exits preserve active handler origin and restore true outer context" {
+    let run = RunState.new(EngineConfig.default())
+    let main_sid = state_push_event_group(mut run, EventGroup { id: "main", label: .Some("Main") })?
+    assert snapshot_event_groups(run) == EventGroupSnapshot {
+        implicit_origin: .None,
+        labels: [EventGroup { id: "main", label: .Some("Main") }],
+    }
+
+    // Enter handler 1 (signal 11) with an explicit label.
+    state_enter_handler_event_group_isolation(mut run, 1u32, signal_event_group_origin(11))
+    let h1_sid = state_push_event_group(mut run, EventGroup { id: "h1", label: .Some("H1") })?
+    assert snapshot_event_groups(run) == EventGroupSnapshot {
+        implicit_origin: .Some(.InboundEvent { inbound_event_id: 11 }),
+        labels: [EventGroup { id: "h1", label: .Some("H1") }],
+    }
+
+    // Enter nested handler 2 (update "u2").
+    state_enter_handler_event_group_isolation(mut run, 2u32, update_event_group_origin("u2"))
+    let h2_sid = state_push_event_group(mut run, EventGroup { id: "h2", label: .Some("H2") })?
+    assert snapshot_event_groups(run) == EventGroupSnapshot {
+        implicit_origin: .Some(.InboundUpdate { inbound_update_id: "u2" }),
+        labels: [EventGroup { id: "h2", label: .Some("H2") }],
+    }
+
+    // Exit handler 1 BEFORE handler 2: handler 2 must stay completely untouched!
+    state_exit_handler_event_group_isolation(mut run, 1u32)
+    assert snapshot_event_groups(run) == EventGroupSnapshot {
+        implicit_origin: .Some(.InboundUpdate { inbound_update_id: "u2" }),
+        labels: [EventGroup { id: "h2", label: .Some("H2") }],
+    }
+
+    // Exit handler 2: must restore main workflow context (NOT handler 1's!).
+    state_pop_event_group(mut run, h2_sid)
+    let _ = h1_sid
+    state_exit_handler_event_group_isolation(mut run, 2u32)
+    assert snapshot_event_groups(run) == EventGroupSnapshot {
+        implicit_origin: .None,
+        labels: [EventGroup { id: "main", label: .Some("Main") }],
+    }
+    state_pop_event_group(mut run, main_sid)
+    assert event_group_snapshot_is_empty(snapshot_event_groups(run))
 }
 
 test "with_event_group emits ordered nested markers [outer], [outer, inner], [outer], [] and restores on duplicate ID and error" {
@@ -153,6 +272,169 @@ test "with_event_group emits ordered nested markers [outer], [outer, inner], [ou
     }
 }
 
+test "nested handler interleaving: parked main -> signal A -> update B -> resume A -> resume main preserves exact full markers" {
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(sess) {
+                    let (st, wake_rx, turn_tx, driver) = sess.split()
+                    defer CarrierDriver.release(move driver)
+                    if driver.await_initialize() {
+                        let view_st = driver.share_state()
+                        let run_ref = driver.share_state()
+                        defer release_run_state(move run_ref)
+                        let outcome = provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            try {
+                                with_event_group(EventGroup { id: "main-grp", label: .Some("Main") }) { =>
+                                    // Turn 1: main parks on timer 1 with [main-grp].
+                                    let t1 = start_timer(std.time.seconds(10))
+                                    Workflow.wait_for_activation_progress()?
+
+                                    // Turn 2: signal A starts (origin 42), emits timer 2, and yields.
+                                    let h_a = begin_active_handler(
+                                        run_ref,
+                                        "signal",
+                                        "sig_a",
+                                        .WarnAndAbandon,
+                                        signal_event_group_origin(42),
+                                    )
+                                    let s_a = Workflow.push_event_group(EventGroup { id: "sig-lbl", label: .Some("Sig") })?
+                                    let t2 = start_timer(std.time.seconds(2))
+                                    Workflow.wait_for_activation_progress()?
+
+                                    // Turn 3: while signal A is parked, update B starts (origin "u-B"),
+                                    // emits protocol responses (ungrouped) + timer 3 ([u-B, upd-lbl]), and exits.
+                                    let _ = pop_pending_update(run_ref)
+                                    accept_update(run_ref, "proto-B")
+                                    let h_b = begin_active_handler(
+                                        run_ref,
+                                        "update",
+                                        "upd_b",
+                                        .WarnAndAbandon,
+                                        update_event_group_origin("u-B"),
+                                    )
+                                    let s_b = Workflow.push_event_group(EventGroup { id: "upd-lbl", label: .Some("Upd") })?
+                                    let _ = start_timer(std.time.seconds(3))
+                                    Workflow.pop_event_group(s_b)
+                                    end_active_handler(run_ref, h_b)
+                                    complete_update(run_ref, "proto-B", temporal.PayloadValue.null())
+                                    respond_query_ok(run_ref, "q-1", temporal.PayloadValue.null())
+                                    Workflow.wait_for_activation_progress()?
+
+                                    // Turn 4: signal A resumes, emits timer 4 with [InboundEvent(42), sig-lbl], and exits.
+                                    let _ = t2
+                                    let _ = start_timer(std.time.seconds(4))
+                                    Workflow.pop_event_group(s_a)
+                                    end_active_handler(run_ref, h_a)
+                                    Workflow.wait_for_activation_progress()?
+
+                                    // Turn 5: main resumes with only [main-grp].
+                                    let _ = t1
+                                    let _ = start_timer(std.time.seconds(5))
+                                }?
+                                Outcome.completed("ok")
+                            } catch {
+                                err => Outcome.Failed { failure: move err },
+                            }
+                        }
+                        driver.finish(move outcome)
+                    } else {
+                        release_live_parts(move st, move wake_rx, move turn_tx)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let .Successful { command_event_group_markers: m1, .. } =
+                engine.activate(make_eg_init_activation("eg-nest-1", "EgNestWf")) else {
+                assert false
+                return
+            }
+            assert_markers_eq(m1.get_cloned(0u64) ?? [], [expected_label_marker("main-grp", .Some("Main"))])
+
+            let .Successful { command_event_group_markers: m2, .. } =
+                engine.activate(temporal.activation.WorkflowActivation {
+                    run_id: "eg-nest-1",
+                    timestamp_ms: 2_000,
+                    is_replaying: false,
+                    jobs: [make_eg_signal_job("sig_a", 42)],
+                }) else {
+                assert false
+                return
+            }
+            assert_markers_eq(
+                round_trip_markers(m2.get_cloned(0u64) ?? [])?,
+                [
+                    .InboundEvent { inbound_event_id: 42 },
+                    expected_label_marker("sig-lbl", .Some("Sig")),
+                ],
+            )
+
+            let .Successful { commands: c3, command_event_group_markers: m3, .. } =
+                engine.activate(temporal.activation.WorkflowActivation {
+                    run_id: "eg-nest-1",
+                    timestamp_ms: 3_000,
+                    is_replaying: false,
+                    jobs: [make_eg_update_job("u-B", "proto-B", "upd_b", false)],
+                }) else {
+                assert false
+                return
+            }
+            assert c3.len() == 4
+            assert (m3.get_cloned(0u64) ?? []).is_empty() // Accepted
+            assert_markers_eq(
+                round_trip_markers(m3.get_cloned(1u64) ?? [])?,
+                [
+                    .InboundUpdate { inbound_update_id: "u-B" },
+                    expected_label_marker("upd-lbl", .Some("Upd")),
+                ],
+            )
+            assert (m3.get_cloned(2u64) ?? []).is_empty() // Completed
+            assert (m3.get_cloned(3u64) ?? []).is_empty() // RespondToQuery
+
+            let .Successful { command_event_group_markers: m4, .. } =
+                engine.activate(temporal.activation.WorkflowActivation {
+                    run_id: "eg-nest-1",
+                    timestamp_ms: 4_000,
+                    is_replaying: false,
+                    jobs: [.FireTimer { seq: 2 }],
+                }) else {
+                assert false
+                return
+            }
+            assert_markers_eq(
+                round_trip_markers(m4.get_cloned(0u64) ?? [])?,
+                [
+                    .InboundEvent { inbound_event_id: 42 },
+                    expected_label_marker("sig-lbl", .Some("Sig")),
+                ],
+            )
+
+            let .Successful { command_event_group_markers: m5, .. } =
+                engine.activate(temporal.activation.WorkflowActivation {
+                    run_id: "eg-nest-1",
+                    timestamp_ms: 5_000,
+                    is_replaying: false,
+                    jobs: [.FireTimer { seq: 1 }],
+                }) else {
+                assert false
+                return
+            }
+            assert_markers_eq(m5.get_cloned(0u64) ?? [], [expected_label_marker("main-grp", .Some("Main"))])
+        }
+    }
+}
+
 test "with_event_group captures active markers on ContinueAsNewWorkflowExecution before unwinding" {
     provide {
         std.tasks.PoolTasks,
@@ -203,19 +485,20 @@ test "with_event_group captures active markers on ContinueAsNewWorkflowExecution
 }
 
 @tag("property")
-test "property: nested event group stack push/pop and handler isolation always restore exact prior snapshot" (
+test "property: nested event group stack, implicit origins, and out-of-order handler exits restore exact prior snapshot" (
     _seed: u64,
     mut random: std.Tape,
 ) {
     let run = RunState.new(EngineConfig.default())
     let scope_ids: Vec<u32> = []
-    let snapshots_before_push: Vec<Vec<EventGroup>> = []
+    let snapshots_before_push: Vec<EventGroupSnapshot> = []
+    let next_hid: u32 = 1u32
 
-    let steps = random.pick(20) + 1
+    let steps = random.pick(24) + 1
     for _step in 0..steps {
-        let action = random.pick(4)
+        let action = random.pick(5)
         if action <= 1 || scope_ids.is_empty() {
-            snapshots_before_push.push(snapshot_active_event_groups(run.event_groups.stack))
+            snapshots_before_push.push(snapshot_event_groups(run))
             let id = "g-${random.pick(4)}"
             let label: Option<str> = if random.pick(2) == 0 {
                 .None
@@ -225,20 +508,64 @@ test "property: nested event group stack push/pop and handler isolation always r
             let sid = state_push_event_group(mut run, EventGroup { id: move id, label: move label })?
             scope_ids.push(sid)
         } else if action == 2 {
-            // Simulate handler isolation: inside handler, stack is empty; after exit, exact stack restored.
-            let before_handler = snapshot_active_event_groups(run.event_groups.stack)
-            state_enter_handler_event_group_isolation(mut run)
-            assert snapshot_active_event_groups(run.event_groups.stack).is_empty()
+            // Simulate single handler isolation with varied implicit origins (including absent / label).
+            let before_handler = snapshot_event_groups(run)
+            let origin_pick = random.pick(5)
+            let (raw_origin, expected_origin): (
+                Option<temporal.activation.EventGroupMarker>,
+                Option<temporal.activation.EventGroupMarker>,
+            ) = match origin_pick {
+                0 => {
+                    let eid = random.pick(100).to_i64() + 1
+                    (signal_event_group_origin(eid), .Some(.InboundEvent { inbound_event_id: eid }))
+                },
+                1 => {
+                    let uid = "u-${random.pick(50)}"
+                    (update_event_group_origin(uid), .Some(.InboundUpdate { inbound_update_id: uid }))
+                },
+                2 => (signal_event_group_origin(0), .None),
+                3 => (update_event_group_origin(""), .None),
+                _ => (.Some(.Label { id: "not-an-origin" }), .None),
+            }
+            let hid = next_hid
+            next_hid += 1u32
+            state_enter_handler_event_group_isolation(mut run, hid, move raw_origin)
+            assert snapshot_event_groups(run) == EventGroupSnapshot {
+                implicit_origin: expected_origin.clone(),
+                labels: [],
+            }
             let h_sid = state_push_event_group(mut run, EventGroup { id: "handler-only" })?
-            assert snapshot_active_event_groups(run.event_groups.stack).len() == 1
+            let inside_snap = snapshot_event_groups(run)
+            assert inside_snap.implicit_origin == expected_origin
+            assert inside_snap.labels == [EventGroup { id: "handler-only" }]
             state_pop_event_group(mut run, h_sid)
-            state_exit_handler_event_group_isolation(mut run)
-            assert snapshot_active_event_groups(run.event_groups.stack) == before_handler
+            state_exit_handler_event_group_isolation(mut run, hid)
+            assert snapshot_event_groups(run) == before_handler
+        } else if action == 3 {
+            // Simulate nested handlers exiting out of order (outer exits before inner).
+            let before_outer = snapshot_event_groups(run)
+            let h1 = next_hid
+            next_hid += 1u32
+            let h2 = next_hid
+            next_hid += 1u32
+            let sig_eid = random.pick(200).to_i64() + 1
+            let upd_id = "nested-${random.pick(50)}"
+            state_enter_handler_event_group_isolation(mut run, h1, signal_event_group_origin(sig_eid))
+            let _ = state_push_event_group(mut run, EventGroup { id: "h1-label" })?
+            state_enter_handler_event_group_isolation(mut run, h2, update_event_group_origin(upd_id))
+            let h2_sid = state_push_event_group(mut run, EventGroup { id: "h2-label" })?
+            let inner_before = snapshot_event_groups(run)
+            assert inner_before.implicit_origin == .Some(.InboundUpdate { inbound_update_id: upd_id })
+            state_exit_handler_event_group_isolation(mut run, h1)
+            assert snapshot_event_groups(run) == inner_before
+            state_pop_event_group(mut run, h2_sid)
+            state_exit_handler_event_group_isolation(mut run, h2)
+            assert snapshot_event_groups(run) == before_outer
         } else {
             if scope_ids.try_pop() is .Some(sid) {
                 state_pop_event_group(mut run, sid)
                 if snapshots_before_push.try_pop() is .Some(expected) {
-                    assert snapshot_active_event_groups(run.event_groups.stack) == expected
+                    assert snapshot_event_groups(run) == expected
                 }
             }
         }
@@ -247,8 +574,8 @@ test "property: nested event group stack push/pop and handler isolation always r
     while scope_ids.try_pop() is .Some(sid) {
         state_pop_event_group(mut run, sid)
         if snapshots_before_push.try_pop() is .Some(expected) {
-            assert snapshot_active_event_groups(run.event_groups.stack) == expected
+            assert snapshot_event_groups(run) == expected
         }
     }
-    assert snapshot_active_event_groups(run.event_groups.stack).is_empty()
+    assert event_group_snapshot_is_empty(snapshot_event_groups(run))
 }

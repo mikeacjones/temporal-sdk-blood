@@ -10,29 +10,101 @@ priv struct EventGroupFrame {
     pub group: EventGroup
 }
 
+/// Saved outer event-group context pushed when entering a signal or update handler.
+priv struct SavedEventGroupContext {
+    pub handler_id: u32
+    pub implicit_origin: Option<temporal.activation.EventGroupMarker>
+    pub stack: Vec<EventGroupFrame>
+}
+
 /// Per-run event-group stack state held inside [[RunState]].
 ///
-/// `saved_stacks` isolates signal and update handlers from the main workflow's
-/// parked event-group stack and restores the outer stack when each handler finishes.
+/// `implicit_origin` scopes commands emitted inside the currently running signal
+/// handler or accepted update handler. `saved_contexts` isolates handlers from the
+/// main workflow's parked event-group context and restores the outer context when
+/// each handler finishes (including out-of-order exits).
 priv struct EventGroupRuntimeState {
     pub next_scope_id: u32
+    pub implicit_origin: Option<temporal.activation.EventGroupMarker>
     pub stack: Vec<EventGroupFrame>
-    pub saved_stacks: Vec<Vec<EventGroupFrame>>
+    pub saved_contexts: Vec<SavedEventGroupContext>
 }
 
 /// Construct an empty [[EventGroupRuntimeState]].
 priv fn new_event_group_runtime_state() -> EventGroupRuntimeState {
     EventGroupRuntimeState {
         next_scope_id: 1,
+        implicit_origin: .None,
         stack: [],
-        saved_stacks: [],
+        saved_contexts: [],
     }
 }
 
-/// Staged unencoded command paired with its active [[EventGroup]] snapshot at staging time.
+/// Captured implicit origin and deduplicated explicit [[EventGroup]] labels for a
+/// staged command or `ContinueAsNewWorkflowExecution`.
+@derive(Eq, Show)
+priv struct EventGroupSnapshot {
+    pub implicit_origin: Option<temporal.activation.EventGroupMarker> = .None
+    pub labels: Vec<EventGroup> = []
+}
+
+/// Construct an empty [[EventGroupSnapshot]].
+priv fn empty_event_group_snapshot() -> EventGroupSnapshot {
+    EventGroupSnapshot {
+        implicit_origin: .None,
+        labels: [],
+    }
+}
+
+/// Return `true` when `snapshot` carries neither an implicit origin nor explicit labels.
+priv fn event_group_snapshot_is_empty(snapshot: EventGroupSnapshot) -> bool {
+    snapshot.implicit_origin.is_none() && snapshot.labels.is_empty()
+}
+
+/// Build an implicit `EventGroupMarker.InboundEvent` origin for a dispatched signal
+/// handler, returning `.None` when `originating_event_id == 0`.
+pub fn signal_event_group_origin(
+    originating_event_id: i64,
+) -> Option<temporal.activation.EventGroupMarker> {
+    if originating_event_id == 0 {
+        .None
+    } else {
+        .Some(.InboundEvent { inbound_event_id: originating_event_id })
+    }
+}
+
+/// Build an implicit `EventGroupMarker.InboundUpdate` origin for an accepted update
+/// handler, returning `.None` when `update_id` is empty.
+pub fn update_event_group_origin(
+    update_id: str,
+) -> Option<temporal.activation.EventGroupMarker> {
+    if update_id.is_empty() {
+        .None
+    } else {
+        .Some(.InboundUpdate { inbound_update_id: update_id.clone() })
+    }
+}
+
+/// Keep only non-empty `.InboundEvent` / `.InboundUpdate` implicit origins so a
+/// missing ID or manual `.Label` marker can never become a handler origin.
+priv fn normalize_implicit_event_group_origin(
+    move origin: Option<temporal.activation.EventGroupMarker>,
+) -> Option<temporal.activation.EventGroupMarker> {
+    match move origin {
+        .Some(.InboundEvent { inbound_event_id }) if inbound_event_id != 0 => {
+            .Some(.InboundEvent { inbound_event_id })
+        },
+        .Some(.InboundUpdate { inbound_update_id }) if !inbound_update_id.is_empty() => {
+            .Some(.InboundUpdate { inbound_update_id: move inbound_update_id })
+        },
+        _ => .None,
+    }
+}
+
+/// Staged unencoded command paired with its active [[EventGroupSnapshot]] at staging time.
 priv struct StagedPendingCommand {
     pub command: PendingCommand
-    pub event_groups: Vec<EventGroup>
+    pub event_groups: EventGroupSnapshot
 }
 
 /// Compute the ordered deduplicated active event groups from `stack`.
@@ -57,9 +129,17 @@ priv fn snapshot_active_event_groups(stack: Vec<EventGroupFrame>) -> Vec<EventGr
     move result
 }
 
+/// Capture both the current implicit handler origin and deduplicated explicit labels.
+priv fn snapshot_event_groups(state: RunState) -> EventGroupSnapshot {
+    EventGroupSnapshot {
+        implicit_origin: state.event_groups.implicit_origin.clone(),
+        labels: snapshot_active_event_groups(state.event_groups.stack),
+    }
+}
+
 /// Stage a `PendingCommand` together with the current active event-group snapshot.
 priv fn state_push_pending_command(mut state: RunState, move command: PendingCommand) {
-    let groups = snapshot_active_event_groups(state.event_groups.stack)
+    let groups = snapshot_event_groups(state)
     state.pending_commands.push(StagedPendingCommand {
         command: move command,
         event_groups: move groups,
@@ -113,25 +193,78 @@ priv fn state_pop_event_group(mut state: RunState, scope_id: u32) {
     state.event_groups.stack = move remaining
 }
 
-/// Isolate the active event-group stack when entering a signal or update handler.
-priv fn state_enter_handler_event_group_isolation(mut state: RunState) {
-    let saved = std.mem.replace(mut state.event_groups.stack, [])
-    state.event_groups.saved_stacks.push(move saved)
+/// Isolate the event-group context when entering a signal or update handler,
+/// replacing the explicit label stack with an empty stack and binding the
+/// normalized optional implicit origin for `handler_id`.
+priv fn state_enter_handler_event_group_isolation(
+    mut state: RunState,
+    handler_id: u32,
+    move origin: Option<temporal.activation.EventGroupMarker>,
+) {
+    let saved_origin = std.mem.replace(
+        mut state.event_groups.implicit_origin,
+        normalize_implicit_event_group_origin(move origin),
+    )
+    let saved_stack = std.mem.replace(mut state.event_groups.stack, [])
+    state.event_groups.saved_contexts.push(SavedEventGroupContext {
+        handler_id,
+        implicit_origin: move saved_origin,
+        stack: move saved_stack,
+    })
 }
 
-/// Restore the outer event-group stack when exiting a signal or update handler.
-priv fn state_exit_handler_event_group_isolation(mut state: RunState) {
-    let restored = state.event_groups.saved_stacks.try_pop() ?? []
-    state.event_groups.stack = move restored
+/// Restore the outer event-group context when exiting handler `handler_id`.
+///
+/// If an outer handler finishes before a nested handler (out-of-order exit),
+/// the current handler's context is preserved and the exiting frame's saved
+/// outer context is spliced into the next newer frame so the true outer context
+/// is restored when the remaining handlers finish.
+priv fn state_exit_handler_event_group_isolation(mut state: RunState, handler_id: u32) {
+    let found_idx: Option<u64> = .None
+    for i in 0..state.event_groups.saved_contexts.len() {
+        if state.event_groups.saved_contexts[i].handler_id == handler_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(target_idx) = found_idx else {
+        return
+    }
+    let last_idx = state.event_groups.saved_contexts.len() - 1
+    if target_idx == last_idx {
+        if state.event_groups.saved_contexts.try_pop() is .Some(restored) {
+            state.event_groups.implicit_origin = move restored.implicit_origin
+            state.event_groups.stack = move restored.stack
+        }
+        return
+    }
+    let current = std.mem.replace(mut state.event_groups.saved_contexts, [])
+    let updated: Vec<SavedEventGroupContext> = []
+    let carry: Option<SavedEventGroupContext> = .None
+    for frame in move current {
+        if frame.handler_id == handler_id {
+            carry = .Some(move frame)
+        } else if std.mem.replace(mut carry, .None) is .Some(outer) {
+            updated.push(SavedEventGroupContext {
+                handler_id: frame.handler_id,
+                implicit_origin: move outer.implicit_origin,
+                stack: move outer.stack,
+            })
+        } else {
+            updated.push(move frame)
+        }
+    }
+    state.event_groups.saved_contexts = move updated
 }
 
-/// Encode a slice of staged [[EventGroup]] descriptors into wire
-/// `temporal.activation.EventGroupMarker` values using `DataConverter`
-/// (`PayloadConverter` + `PayloadCodec`, outside workflow code).
+/// Encode a staged [[EventGroupSnapshot]] into wire
+/// `temporal.activation.EventGroupMarker` values: implicit origin first (never
+/// sent through `PayloadCodec`), followed by deduplicated explicit label markers
+/// encoded via `DataConverter` (`PayloadConverter` + `PayloadCodec`, outside workflow code).
 priv fn encode_event_group_markers(
     converter: temporal.DataConverter,
     context: temporal.SerializationContext,
-    groups: Vec<EventGroup>,
+    move snapshot: EventGroupSnapshot,
 ) -> Vec<temporal.activation.EventGroupMarker>
     needs {
         temporal.PayloadConverter,
@@ -141,8 +274,14 @@ priv fn encode_event_group_markers(
     }
     fails { temporal.PayloadError }
 {
-    let markers: Vec<temporal.activation.EventGroupMarker> = Vec.with_capacity(groups.len())
-    for group in groups {
+    let EventGroupSnapshot { implicit_origin, labels } = move snapshot
+    let extra = if implicit_origin.is_some() { 1u64 } else { 0u64 }
+    let markers: Vec<temporal.activation.EventGroupMarker> =
+        Vec.with_capacity(labels.len() + extra)
+    if move implicit_origin is .Some(origin) {
+        markers.push(move origin)
+    }
+    for group in labels {
         let encoded_label: Option<temporal.Payload> = match group.label {
             .Some(text) => .Some(converter.to_payload<str>(context, text)?),
             .None => .None,
