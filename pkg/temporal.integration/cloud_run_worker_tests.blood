@@ -1,0 +1,468 @@
+/// Live dev-server E2E tests for Cloud Run Worker Pools:
+/// - Verifies `scripts/serverless/cloud-run-entrypoint.sh --check` (staging + `blood check`
+///   of `scripts/serverless/cloud_run_main.blood` with exact consumer grants, no slow
+///   `blood build` inside the test body so default 30s CI timeouts are never exceeded)
+/// - Verifies invalid `TEMPORAL_VERSIONING_BEHAVIOR` is rejected by
+///   `temporal.env.load_cloud_run_worker_config`
+/// - Runs versioned workers in-process against `run_with_live_deployment_target` via
+///   `temporal.worker.cloud_run_config` + `Worker.from_options_for_worker_pool` +
+///   `RegisteredWorker.run`
+/// - Waits for deployment registration and routing convergence
+/// - Starts `cloud_run_live_workflow`, waits until the activity starts and blocks in
+///   `temporal.activity.wait_for_worker_shutdown()`, injects duplicate `SIGTERM` through
+///   `std.sys.Signals.Test` + `wait_for_termination_signal`, triggers idempotent
+///   `ShutdownHandle.shutdown()`, verifies clean Worker 1 drain
+/// - Starts a replacement worker instance for the same version to complete the follow-up
+///   Workflow Task (`"drained:order-77"`), and verifies
+///   `DescribeWorkflowExecution.versioning_info` and `WorkflowTaskCompleted` history
+///   attributes
+namespace temporal.integration
+
+priv fn verify_cloud_run_entrypoint_check()
+    needs { std.sys.Process }
+    fails { std.sys.IoError, temporal.ClientError }
+{
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "scripts/serverless/cloud-run-entrypoint.sh")
+    std.sys.arg(mut cmd, "--check")
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+        fail temporal.ClientError.UnexpectedResponse {
+            rpc: "cloud-run-entrypoint.sh --check",
+            detail: "entrypoint check failed (exit=${std.text.show(out.status)}): ${out.stderr}",
+        }
+    }
+}
+
+@derive(temporal.Activities)
+priv service CloudRunLiveWork {
+    fn process_item(input: str) -> str
+}
+
+priv layer CloudRunLiveWorkImpl(
+    wait_for_shutdown: bool,
+    started_tx: std.sync.Sink<()>,
+    shutdown_seen_tx: std.sync.Sink<()>,
+): CloudRunLiveWork needs { temporal.activity.Activity } {
+    fn process_item(input: str) -> str {
+        if wait_for_shutdown {
+            let _ = started_tx.send(())
+            temporal.activity.heartbeat("started")
+            temporal.activity.wait_for_worker_shutdown()
+            let _ = shutdown_seen_tx.send(())
+            return "drained:${input}"
+        }
+        "processed:${input}"
+    }
+}
+
+@derive(temporal.Workflow)
+priv fn cloud_run_live_workflow(input: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.execute_activity(
+        CloudRunLiveWorkActivities.process_item,
+        input,
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(30),
+            heartbeat_timeout: std.time.seconds(15),
+        },
+    )?
+}
+
+priv fn drain_cloud_run_ready_channel(
+    move ch: std.sync.Channel<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+) {
+    std.sync.Channel.close_drain(move ch) { move item =>
+        if move item is .Ok(handle) {
+            temporal.worker.ShutdownHandle.release(move handle)
+        }
+    }
+}
+
+priv fn send_cloud_run_ready_error(
+    tx: view std.sync.Sink<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+    move err: temporal.worker.Error,
+) {
+    match tx.send(.Err(move err)) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            if move item is .Ok(handle) {
+                temporal.worker.ShutdownHandle.release(move handle)
+            }
+        },
+    }
+}
+
+priv fn run_cloud_run_live_worker_task(
+    target_url: str,
+    worker_config: temporal.WorkerConfig,
+    target: temporal.ServerlessTarget,
+    ready_tx: view std.sync.Sink<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+    stop_tx: view std.sync.Sink<()>,
+) -> Result<(), temporal.worker.Error>
+    needs {
+        temporal.worker.WorkerEffects,
+        temporal.ScopedActivityContext,
+        temporal.ScopedNexusContext,
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.ClientInterceptor,
+    }
+{
+    defer {
+        let _ = stop_tx.send(())
+    }
+    match try { temporal.Client.connect(temporal.ClientConfig.from_target(target_url))? } {
+        .Ok(worker_client) => {
+            defer {
+                let _ = try { temporal.Client.close(move worker_client)? }
+            }
+            let options = temporal.WorkerOptions.from_config(worker_config.clone())
+                .register_workflow(cloud_run_live_workflow.registration())
+                .register_activities(CloudRunLiveWork.registration())
+            match try {
+                temporal.worker.Worker.from_options_for_worker_pool(
+                    worker_client,
+                    move options,
+                    .Some(target.clone()),
+                )?
+            } {
+                .Ok(worker) => {
+                    let shut = worker.shutdown_handle()
+                    match ready_tx.send(.Ok(move shut)) {
+                        .Ok(()) => try temporal.worker.RegisteredWorker.run(move worker),
+                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                            if move item is .Ok(handle) {
+                                temporal.worker.ShutdownHandle.release(move handle)
+                            }
+                            try temporal.worker.RegisteredWorker.close(move worker)
+                        },
+                    }
+                },
+                .Err(err) => {
+                    send_cloud_run_ready_error(ready_tx, err.clone())
+                    .Err(move err)
+                },
+            }
+        },
+        .Err(err) => {
+            let wrapped = temporal.worker.Error.Client { error: move err }
+            send_cloud_run_ready_error(ready_tx, wrapped.clone())
+            .Err(move wrapped)
+        },
+    }
+}
+
+priv fn load_cloud_run_live_config(
+    task_queue: str,
+    deployment_name: str,
+    build_id: str,
+    instance_id: str,
+    behavior: str,
+) -> (temporal.WorkerConfig, temporal.ServerlessTarget, str)
+    fails { temporal.CoreError, temporal.EnvConfigError }
+{
+    provide { std.sys.Env.Test, temporal.env.CloudRunMetadata.MemoryErr("metadata offline") } {
+        std.sys.Env.Test.set("TEMPORAL_TASK_QUEUE", task_queue)
+        std.sys.Env.Test.set("TEMPORAL_DEPLOYMENT_NAME", deployment_name)
+        std.sys.Env.Test.set("TEMPORAL_BUILD_ID", build_id)
+        std.sys.Env.Test.set("TEMPORAL_VERSIONING_BEHAVIOR", behavior)
+        std.sys.Env.Test.set("CLOUD_RUN_INSTANCE_ID", instance_id)
+        let (raw_cfg, target, resolved_id) =
+            temporal.env.load_cloud_run_worker_config("default", "fallback-unused")?
+        let cfg = temporal.worker.cloud_run_config(move raw_cfg, resolved_id)?
+        (move cfg, move target, move resolved_id)
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "cloud_run_worker_pool_live_sigterm_drain_routing_and_invalid_version" {
+    // 1. Verify standalone staging + blood check of cloud_run_main.blood with exact grants.
+    provide { std.sys.SystemProcess } {
+        verify_cloud_run_entrypoint_check()?
+    }
+
+    let unique = std.sync.next_unique_id()
+
+    // 2. Negative test: invalid TEMPORAL_VERSIONING_BEHAVIOR fails fast.
+    let bad_opt: Option<(temporal.WorkerConfig, temporal.ServerlessTarget, str)> = try load_cloud_run_live_config(
+        "cloud-run-bad-tq-${unique}",
+        "cloud-run-bad-${unique}",
+        "rev-bad",
+        "cr-bad-${unique}",
+        "bogus_behavior",
+    )
+    assert bad_opt.is_none()
+
+    // 3. Load primary & replacement worker configs via Cloud Run env/metadata helpers
+    // BEFORE entering temporal.core.Runtime so EnvSys never crosses into PoolTasks forks.
+    let task_queue = "cloud-run-live-tq-${unique}"
+    let deployment_name = "cloud-run-live-${unique}"
+    let build_id = "rev-1"
+    let instance_id = "cr-live-${unique}"
+    let rep_instance_id = "cr-live-rep-${unique}"
+    let version = temporal.WorkerDeploymentVersion {
+        deployment_name: deployment_name.clone(),
+        build_id: build_id.clone(),
+    }
+    let wf_id = "cloud-run-wf-${unique}"
+
+    let (primary_config, primary_target, primary_id) = load_cloud_run_live_config(
+        task_queue,
+        deployment_name,
+        build_id,
+        instance_id,
+        "auto_upgrade",
+    )?
+    assert primary_id == instance_id
+    assert primary_config.identity_override == "cloud-run-${instance_id}"
+
+    let (rep_config, rep_target, rep_id) = load_cloud_run_live_config(
+        task_queue,
+        deployment_name,
+        build_id,
+        rep_instance_id,
+        "auto_upgrade",
+    )?
+    assert rep_id == rep_instance_id
+    assert rep_config.identity_override == "cloud-run-${rep_instance_id}"
+
+    // 4. Run live dev-server registration, routing convergence, duplicate SIGTERM drain,
+    // replacement worker handoff, and history verification in-process.
+    provide { std.sys.SystemEnv, temporal.core.Runtime, temporal.worker.ActivityContext, std.sys.Signals.Test } {
+        run_with_live_deployment_target { target_url =>
+            let client = temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+            defer {
+                let _ = try { temporal.Client.close(move client)? }
+            }
+
+            let watcher = std.sys.Signals.open([.Term, .Int])?
+            defer {
+                let _ = try std.sys.SignalWatcher.close(move watcher)
+            }
+
+            let started_ch = std.sync.Channel.new<()>(1)
+            let started_tx = started_ch.sink()
+            defer std.sync.Channel.close_drain(move started_ch) { move _ => {} }
+            defer std.sync.Sink.release(move started_tx)
+            let shutdown_seen_ch = std.sync.Channel.new<()>(1)
+            let shutdown_seen_tx = shutdown_seen_ch.sink()
+            defer std.sync.Channel.close_drain(move shutdown_seen_ch) { move _ => {} }
+            defer std.sync.Sink.release(move shutdown_seen_tx)
+
+            let ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+            let ready_tx = ready_ch.sink()
+            defer drain_cloud_run_ready_channel(move ready_ch)
+            defer std.sync.Sink.release(move ready_tx)
+
+            let stop_ch = std.sync.Channel.new<()>(1)
+            let stop_tx = stop_ch.sink()
+            defer std.sync.Channel.close_drain(move stop_ch) { move _ => {} }
+            defer std.sync.Sink.release(move stop_tx)
+
+            let (handle_res, primary_res) = scope {
+                let w1_task = fork {
+                    provide {
+                        CloudRunLiveWorkImpl(true, started_tx, shutdown_seen_tx),
+                        CloudRunLiveWork.Dispatch,
+                    } {
+                        run_cloud_run_live_worker_task(
+                            target_url,
+                            primary_config,
+                            primary_target,
+                            ready_tx,
+                            stop_tx,
+                        )
+                    }
+                }
+
+                let shut = match try { ready_ch.recv()? } {
+                    .Ok(.Ok(s)) => move s,
+                    .Ok(.Err(err)) => {
+                        let _ = w1_task.join_ok()
+                        fail err.clone()
+                    },
+                    .Err(_) => {
+                        let _ = w1_task.join_ok()
+                        fail temporal.worker.Error.Shutdown {
+                            detail: "primary cloud_run worker exited before reporting readiness",
+                        }
+                    },
+                }
+
+                let reg_res = try wait_for_deployment_registered(client, version)
+                let registered = match move reg_res {
+                    .Ok(desc) => move desc,
+                    .Err(err) => {
+                        shut.shutdown()
+                        temporal.worker.ShutdownHandle.release(move shut)
+                        let _ = w1_task.join_ok()
+                        fail err.clone()
+                    },
+                }
+
+                let set_res = try client.set_worker_deployment_current_version(
+                    version,
+                    temporal.SetDeploymentVersionOptions {
+                        conflict_token: registered.conflict_token.clone(),
+                    },
+                )
+                match move set_res {
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        shut.shutdown()
+                        temporal.worker.ShutdownHandle.release(move shut)
+                        let _ = w1_task.join_ok()
+                        fail err.clone()
+                    },
+                }
+
+                let conv_res = try wait_for_routing_converged(client, version)
+                match move conv_res {
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        shut.shutdown()
+                        temporal.worker.ShutdownHandle.release(move shut)
+                        let _ = w1_task.join_ok()
+                        fail err.clone()
+                    },
+                }
+
+                let start_res = try client.start_workflow(
+                    "cloud_run_live_workflow",
+                    "order-77",
+                    temporal.StartWorkflowOptions.new(wf_id, task_queue)
+                        .with_execution_timeout(std.time.seconds(30)),
+                )
+                let wf_handle = match move start_res {
+                    .Ok(h) => move h,
+                    .Err(err) => {
+                        shut.shutdown()
+                        temporal.worker.ShutdownHandle.release(move shut)
+                        let _ = w1_task.join_ok()
+                        fail err.clone()
+                    },
+                }
+
+                // Wait until the activity starts on Worker 1 and blocks in wait_for_worker_shutdown().
+                match try started_ch.recv() {
+                    .Ok(()) => {},
+                    _ => {
+                        shut.shutdown()
+                        temporal.worker.ShutdownHandle.release(move shut)
+                        let _ = w1_task.join_ok()
+                        assert false
+                    },
+                }
+
+                // Deliver duplicate SIGTERM through wait_for_termination_signal (verifying deduplication).
+                std.sys.Signals.Test.inject(.Term)
+                std.sys.Signals.Test.inject(.Term)
+                let sig = try temporal.env.wait_for_termination_signal(watcher, stop_ch, 10_000_000u64)
+                assert sig == .Ok(.Some(.Term))
+                assert (try std.sys.Signals.try_recv(watcher)) == .Ok(.None)
+
+                // Trigger idempotent graceful shutdown and wait for Worker 1 drain.
+                shut.shutdown()
+                shut.shutdown()
+                assert shut.is_shutdown()
+                temporal.worker.ShutdownHandle.release(move shut)
+                let w1_out = w1_task.join_ok()
+                (move wf_handle, move w1_out)
+            }
+
+            match move primary_res {
+                .Ok(()) => {},
+                .Err(err) => fail err.clone(),
+            }
+            assert shutdown_seen_ch.try_recv() == .Ok(())
+
+            // Start replacement worker instance for the same version to complete the follow-up WFT.
+            let rep_started_ch = std.sync.Channel.new<()>(1)
+            let rep_started_tx = rep_started_ch.sink()
+            defer std.sync.Channel.close_drain(move rep_started_ch) { move _ => {} }
+            defer std.sync.Sink.release(move rep_started_tx)
+            let rep_seen_ch = std.sync.Channel.new<()>(1)
+            let rep_seen_tx = rep_seen_ch.sink()
+            defer std.sync.Channel.close_drain(move rep_seen_ch) { move _ => {} }
+            defer std.sync.Sink.release(move rep_seen_tx)
+
+            let rep_ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+            let rep_ready_tx = rep_ready_ch.sink()
+            defer drain_cloud_run_ready_channel(move rep_ready_ch)
+            defer std.sync.Sink.release(move rep_ready_tx)
+
+            let rep_stop_ch = std.sync.Channel.new<()>(1)
+            let rep_stop_tx = rep_stop_ch.sink()
+            defer std.sync.Channel.close_drain(move rep_stop_ch) { move _ => {} }
+            defer std.sync.Sink.release(move rep_stop_tx)
+
+            let (wf_res, rep_res) = scope {
+                let w2_task = fork {
+                    provide {
+                        CloudRunLiveWorkImpl(false, rep_started_tx, rep_seen_tx),
+                        CloudRunLiveWork.Dispatch,
+                    } {
+                        run_cloud_run_live_worker_task(
+                            target_url,
+                            rep_config,
+                            rep_target,
+                            rep_ready_tx,
+                            rep_stop_tx,
+                        )
+                    }
+                }
+
+                let rep_shut = match try { rep_ready_ch.recv()? } {
+                    .Ok(.Ok(s)) => move s,
+                    .Ok(.Err(err)) => {
+                        let _ = w2_task.join_ok()
+                        fail err.clone()
+                    },
+                    .Err(_) => {
+                        let _ = w2_task.join_ok()
+                        fail temporal.worker.Error.Shutdown {
+                            detail: "replacement cloud_run worker exited before reporting readiness",
+                        }
+                    },
+                }
+
+                let res: Option<str> = try handle_res.result(client)
+                rep_shut.shutdown()
+                temporal.worker.ShutdownHandle.release(move rep_shut)
+                let w2_out = w2_task.join_ok()
+                (move res, move w2_out)
+            }
+
+            match move rep_res {
+                .Ok(()) => {},
+                .Err(err) => fail err.clone(),
+            }
+            assert wf_res == .Some("drained:order-77")
+
+            let wf_desc = handle_res.describe(client)?
+            let .Some(wf_info) = wf_desc.info else {
+                assert false
+                return
+            }
+            let .Some(vinfo) = wf_info.versioning_info else {
+                assert false
+                return
+            }
+            assert vinfo.behavior == .AutoUpgrade
+            assert vinfo.deployment_version == .Some(version.clone())
+
+            let events = handle_res.fetch_history(client)?
+            let wft = extract_wft_completed_versioning(events)?
+            assert !wft.is_empty()
+            for entry in wft {
+                assert entry.versioning_behavior == .AutoUpgrade
+                assert entry.deployment_version == .Some(version.clone())
+            }
+        }?
+    }
+}

@@ -1,0 +1,357 @@
+/// Hermetic tests for `pkg/temporal.env/cloud_run_config.blood`:
+/// - loopback `127.0.0.1:0` HTTP metadata tests (200, chunked, missing header,
+///   404/500, malformed, oversized, stalled socket -> clean fallback)
+/// - `std.sys.Env.Test` config & identity precedence tests
+/// - `std.sys.Signals.Test` termination signal deduplication & stop-channel tests
+/// - `@tag("property")` `std.Tape` tests
+namespace temporal.env
+
+priv fn close_metadata_test_fd_channel(move ch: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move fd =>
+        close_metadata_fd(move fd)
+    }
+}
+
+priv fn handle_metadata_stub_conn(
+    move conn: std.os.Fd,
+    mode: str,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    defer close_metadata_fd(move conn)
+    if (try std.sys.Net.set_nonblocking(conn, false)) is .Err(_) {
+        return
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = match try { std.sys.Net.recv_upto(conn, mut buf, 4_096)? } {
+            .Ok(read) => read,
+            .Err(_) => return,
+        }
+        if n == 0 {
+            return
+        }
+        if find_header_end(buf.view_of()).is_some() {
+            break
+        }
+    }
+    let req_text = match try std.text.from_utf8_slice(buf.view_of()) {
+        .Ok(text) => move text,
+        .Err(_) => return,
+    }
+    let has_path = req_text.starts_with("GET /computeMetadata/v1/instance/id HTTP/1.1\r\n")
+    let has_flavor = req_text.contains("Metadata-Flavor: Google\r\n")
+    if !has_path || !has_flavor {
+        let resp = "HTTP/1.1 403 Forbidden\r\nMetadata-Flavor: Google\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden"
+        let _ = try { std.sys.Net.send(conn, resp)? }
+        return
+    }
+    if mode == "stall" {
+        let _ = try { std.tasks.sleep(std.time.millis(350))? }
+        return
+    }
+    let response = if mode == "ok" {
+        "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: 14\r\nConnection: close\r\n\r\n1234567890abcd"
+    } else if mode == "chunked" {
+        "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\nchunked-\r\n4\r\n9988\r\n0\r\n\r\n"
+    } else if mode == "missing_header" {
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
+    } else if mode == "404" {
+        "HTTP/1.1 404 Not Found\r\nMetadata-Flavor: Google\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+    } else if mode == "500" {
+        "HTTP/1.1 500 Internal Server Error\r\nMetadata-Flavor: Google\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror"
+    } else if mode == "malformed" {
+        "NOT-HTTP-AT-ALL"
+    } else if mode == "invalid_chars" {
+        "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: 9\r\nConnection: close\r\n\r\nbad id!\r\n"
+    } else if mode == "oversized" {
+        let big = ""
+        for _ in 0..9_000 {
+            big.push("x")
+        }
+        "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: ${big.len()}\r\nConnection: close\r\n\r\n${big}"
+    } else if mode == "too_long_id" {
+        let big_id = ""
+        for _ in 0..140 {
+            big_id.push("z")
+        }
+        "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: ${big_id.len()}\r\nConnection: close\r\n\r\n${big_id}"
+    } else {
+        "HTTP/1.1 404 Not Found\r\nMetadata-Flavor: Google\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    }
+    let _ = try { std.sys.Net.send(conn, response)? }
+    let _ = try { std.sys.Net.shutdown_write(conn)? }
+}
+
+priv fn query_metadata_stub_server(
+    mode: str,
+    timeout_ns: u64,
+    fallback: str,
+) -> (Result<str, temporal.EnvConfigError>, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Env, std.tasks.Tasks }
+    fails { std.sys.IoError, temporal.EnvConfigError }
+{
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions {},
+    )?
+    let port = match try { std.sys.Net.local_port(listener)? } {
+        .Ok(p) => p,
+        .Err(err) => {
+            close_metadata_fd(move listener)
+            fail move err
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, false)) is .Err(err) {
+        close_metadata_fd(move listener)
+        fail move err
+    }
+    let fd_ch = std.sync.Channel.new<std.os.Fd>(1)
+    defer close_metadata_test_fd_channel(move fd_ch)
+    match fd_ch.send(move listener) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            close_metadata_fd(move item)
+            fail std.sys.io(.Invalid, "metadata stub listener channel")
+        },
+    }
+    let endpoint = "http://127.0.0.1:${port}"
+    let (raw_res, resolved_res) = scope {
+        let srv = fork {
+            if (try fd_ch.recv()) is .Ok(srv_fd) {
+                defer close_metadata_fd(move srv_fd)
+                for _ in 0..2 {
+                    if (try std.sys.Net.accept(srv_fd)) is .Ok(conn) {
+                        handle_metadata_stub_conn(move conn, mode)
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        let outcome = provide { CloudRunMetadata.Http(endpoint, timeout_ns) } {
+            let direct = try CloudRunMetadata.instance_id()
+            let resolved = try resolve_cloud_run_instance_identity(fallback)
+            (move direct, move resolved)
+        }
+        srv.join_ok()
+        move outcome
+    }
+    let resolved_id = match move resolved_res {
+        .Ok(id) => move id,
+        .Err(err) => fail move err,
+    }
+    (move raw_res, move resolved_id)
+}
+
+priv fn assert_valid_bounded_fallback(value: str) {
+    assert !value.is_empty()
+    assert value.len() <= CLOUD_RUN_MAX_INSTANCE_ID_BYTES
+    let bytes: [u8] = value
+    for b in bytes {
+        assert is_valid_instance_id_byte(b)
+    }
+}
+
+test "CloudRunMetadata.Http handles 200, chunked, missing header, 404/500, malformed, oversized, and stalled socket" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Env.Test, std.tasks.PoolTasks } {
+        // 200 OK with Metadata-Flavor: Google in both directions.
+        let (ok_raw, ok_id) = query_metadata_stub_server("ok", 500_000_000u64, "fallback-ok")?
+        assert ok_raw == .Ok("1234567890abcd")
+        assert ok_id == "1234567890abcd"
+
+        // 200 OK chunked.
+        let (chunked_raw, chunked_id) = query_metadata_stub_server("chunked", 500_000_000u64, "fallback-chunked")?
+        assert chunked_raw == .Ok("chunked-9988")
+        assert chunked_id == "chunked-9988"
+
+        // Missing Metadata-Flavor response header -> rejected -> clean fallback.
+        let (missing_raw, missing_id) = query_metadata_stub_server("missing_header", 500_000_000u64, "fallback-missing-hdr")?
+        assert missing_raw is .Err(_)
+        assert missing_id == "fallback-missing-hdr"
+
+        // 404 & 500 -> clean fallback.
+        let (not_found_raw, not_found_id) = query_metadata_stub_server("404", 500_000_000u64, "fallback-404")?
+        assert not_found_raw is .Err(_)
+        assert not_found_id == "fallback-404"
+        let (err500_raw, err500_id) = query_metadata_stub_server("500", 500_000_000u64, "fallback-500")?
+        assert err500_raw is .Err(_)
+        assert err500_id == "fallback-500"
+
+        // Malformed HTTP, invalid chars, oversized response, oversized ID -> clean fallback.
+        let (mal_raw, mal_id) = query_metadata_stub_server("malformed", 500_000_000u64, "fallback-malformed")?
+        assert mal_raw is .Err(_)
+        assert mal_id == "fallback-malformed"
+        let (inv_raw, inv_id) = query_metadata_stub_server("invalid_chars", 500_000_000u64, "fallback-invalid")?
+        assert inv_raw is .Err(_)
+        assert inv_id == "fallback-invalid"
+        let (over_raw, over_id) = query_metadata_stub_server("oversized", 500_000_000u64, "fallback-oversized")?
+        assert over_raw is .Err(_)
+        assert over_id == "fallback-oversized"
+        let (long_raw, long_id) = query_metadata_stub_server("too_long_id", 500_000_000u64, "fallback-too-long")?
+        assert long_raw is .Err(_)
+        assert long_id == "fallback-too-long"
+
+        // Stalled socket times out cleanly and falls back without hanging.
+        let (stall_raw, stall_id) = query_metadata_stub_server("stall", 60_000_000u64, "fallback-stalled")?
+        assert stall_raw is .Err(_)
+        assert stall_id == "fallback-stalled"
+    }
+}
+
+test "load_cloud_run_worker_config validates env vars, precedence, and metadata fallback" {
+    provide { std.sys.Env.Test, CloudRunMetadata.MemoryOk("meta-inst-42") } {
+        std.sys.Env.Test.set("TEMPORAL_TASK_QUEUE", "orders-tq")
+        std.sys.Env.Test.set("TEMPORAL_DEPLOYMENT_NAME", "orders-pool")
+        std.sys.Env.Test.set("TEMPORAL_BUILD_ID", "rev-42")
+        std.sys.Env.Test.set("TEMPORAL_VERSIONING_BEHAVIOR", "pinned")
+
+        let (cfg, target, instance_id) = load_cloud_run_worker_config("prod", "fb-1")?
+        assert instance_id == "meta-inst-42"
+        assert cfg.namespace_name == "prod"
+        assert cfg.task_queue == "orders-tq"
+        assert cfg.identity_override == "cloud-run-meta-inst-42"
+        assert cfg.graceful_shutdown_period == std.time.seconds(5)
+        assert target == temporal.ServerlessTarget {
+            namespace_name: "prod",
+            task_queue: "orders-tq",
+            version: temporal.WorkerDeploymentVersion {
+                deployment_name: "orders-pool",
+                build_id: "rev-42",
+            },
+        }
+        assert cfg.deployment_options == .Some(temporal.DeploymentOptions {
+            version: temporal.WorkerDeploymentVersion {
+                deployment_name: "orders-pool",
+                build_id: "rev-42",
+            },
+            use_worker_versioning: true,
+            default_versioning_behavior: .Pinned,
+        })
+
+        // Explicit CLOUD_RUN_INSTANCE_ID overrides metadata.
+        std.sys.Env.Test.set("CLOUD_RUN_INSTANCE_ID", "override-99")
+        assert resolve_cloud_run_instance_identity("fb-1")? == "override-99"
+
+        // Invalid explicit CLOUD_RUN_INSTANCE_ID fails fast.
+        std.sys.Env.Test.set("CLOUD_RUN_INSTANCE_ID", "bad\nid")
+        let explicit_rejected = (try resolve_cloud_run_instance_identity("fb-1")) is .Err(_)
+        assert explicit_rejected
+        std.sys.Env.Test.unset("CLOUD_RUN_INSTANCE_ID")
+
+        // Missing required TEMPORAL_BUILD_ID fails fast.
+        std.sys.Env.Test.unset("TEMPORAL_BUILD_ID")
+        let missing_build_opt: Option<(temporal.WorkerConfig, temporal.ServerlessTarget, str)> = try load_cloud_run_worker_config("prod", "fb-1")
+        assert missing_build_opt.is_none()
+        std.sys.Env.Test.set("TEMPORAL_BUILD_ID", "rev-42")
+
+        // Invalid TEMPORAL_VERSIONING_BEHAVIOR fails fast.
+        std.sys.Env.Test.set("TEMPORAL_VERSIONING_BEHAVIOR", "invalid")
+        let bad_behavior_opt: Option<(temporal.WorkerConfig, temporal.ServerlessTarget, str)> = try load_cloud_run_worker_config("prod", "fb-1")
+        assert bad_behavior_opt.is_none()
+    }
+
+    // Metadata error falls back to bounded sanitized CLOUD_RUN_FALLBACK_ID.
+    provide { std.sys.Env.Test, CloudRunMetadata.MemoryErr("unreachable") } {
+        std.sys.Env.Test.set("CLOUD_RUN_FALLBACK_ID", "  raw/fallback\r\nid!  ")
+        let id = resolve_cloud_run_instance_identity("unused")?
+        assert id == "raw-fallback--id"
+        assert_valid_bounded_fallback(id)
+    }
+}
+
+test "wait_for_termination_signal deduplicates duplicate signals and exits on stop channel" {
+    provide { std.sys.Signals.Test } {
+        let watcher = std.sys.Signals.open([.Term, .Int])?
+        assert std.sys.Signals.Test.is_watching(.Term)
+        assert std.sys.Signals.Test.is_watching(.Int)
+        assert std.sys.Signals.Test.open_count() == 1
+
+        let stop_ch = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.close_drain(move stop_ch) { move _ => {} }
+        std.sys.Signals.Test.inject(.Term)
+        std.sys.Signals.Test.inject(.Term)
+        std.sys.Signals.Test.inject(.Int)
+        let first_res = try wait_for_termination_signal(watcher, stop_ch, 1_000_000u64)
+        let first = match move first_res {
+            .Ok(sig) => sig,
+            .Err(err) => {
+                let _ = try std.sys.SignalWatcher.close(move watcher)
+                fail move err
+            },
+        }
+        assert first == .Some(.Term)
+        // Burst duplicates must have been drained so a follow-up non-blocking read is empty.
+        let dup_res = try std.sys.Signals.try_recv(watcher)
+        let dup_sig = match move dup_res {
+            .Ok(sig) => sig,
+            .Err(err) => {
+                let _ = try std.sys.SignalWatcher.close(move watcher)
+                fail move err
+            },
+        }
+        assert dup_sig == .None
+
+        // Signalling stop_ch terminates supervision cleanly without deadlock.
+        match stop_ch.send(()) {
+            .Ok(()) => {},
+            .Err(_) => {
+                let _ = try std.sys.SignalWatcher.close(move watcher)
+                assert false
+            },
+        }
+        let stopped_res = try wait_for_termination_signal(watcher, stop_ch, 1_000_000u64)
+        let stopped = match move stopped_res {
+            .Ok(sig) => sig,
+            .Err(err) => {
+                let _ = try std.sys.SignalWatcher.close(move watcher)
+                fail move err
+            },
+        }
+        assert stopped == .None
+        std.sys.SignalWatcher.close(move watcher)?
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+@tag("property")
+test "build_bounded_fallback_instance_id is always bounded, valid ASCII, and idempotent"(seed: u64, mut t: std.Tape) {
+    let raw = t.utf8(256)
+    let first = build_bounded_fallback_instance_id(raw)
+    assert_valid_bounded_fallback(first)
+    let second = build_bounded_fallback_instance_id(first)
+    assert second == first
+}
+
+test "resolve_cloud_run_instance_identity handles missing metadata and duplicate termination signals" {
+    let fallback_cases: [str; 4] = [
+        "",
+        "!!!///\r\n\0   ",
+        "valid-inst_1.2",
+        "overlong-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+    ]
+    let dup_cases: [u64; 3] = [1u64, 3u64, 6u64]
+    let int_cases: [bool; 2] = [false, true]
+
+    provide { std.sys.Env.Test, CloudRunMetadata.MemoryErr("metadata offline"), std.sys.Signals.Test } {
+        for fallback_raw in fallback_cases {
+            let resolved = resolve_cloud_run_instance_identity(fallback_raw)?
+            assert_valid_bounded_fallback(resolved)
+        }
+        for dup_count in dup_cases {
+            for use_int_first in int_cases {
+                let watcher = std.sys.Signals.open([.Term, .Int])?
+                defer {
+                    let _ = try std.sys.SignalWatcher.close(move watcher)
+                }
+                let stop_ch = std.sync.Channel.new<()>(1)
+                defer std.sync.Channel.close_drain(move stop_ch) { move _ => {} }
+                let first_sig = if use_int_first { std.sys.Signal.Int } else { std.sys.Signal.Term }
+                for _ in 0..dup_count {
+                    std.sys.Signals.Test.inject(first_sig)
+                }
+                let received = wait_for_termination_signal(watcher, stop_ch, 1_000_000u64)?
+                assert received == .Some(first_sig)
+                assert std.sys.Signals.try_recv(watcher)? == .None
+            }
+        }
+    }
+}
