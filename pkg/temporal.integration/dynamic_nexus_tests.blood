@@ -1,0 +1,600 @@
+/// Live dev-server end-to-end test for Issue #42 (`PR-31`):
+/// single disposable `temporal server start-dev` with `nexusoperation.enableStandalone=true`,
+/// `activity.enableStandalone=true`, `activity.enableCallbacks=true`, two endpoint/task-queue
+/// pairs and two registered workers sharing the application dispatch stack:
+/// - full worker: `Live42FullSvc` (named exact op + raw `@NexusOperation(dynamic: true)` fallback)
+/// - restricted worker: `Live42RestrictedSvc` only (no dynamic fallback)
+///
+/// Verifies:
+/// 1. Named exact operation
+/// 2. Dynamic raw custom-encoding payload round-trip (counting codec verifies 1 in / 1 out,
+///    zero `PayloadConverter` JSON conversions on handler side)
+/// 3. Dynamic delegated standalone Activity completion
+/// 4. Restricted-worker rejection (`NOT_FOUND`)
+/// 5. Unknown-service rejection (`NOT_FOUND`)
+namespace temporal.integration
+
+@derive(Copy, Eq, Show)
+priv struct Live42Counts {
+    pub conv_to: u64 = 0
+    pub conv_from: u64 = 0
+    pub codec_enc: u64 = 0
+    pub codec_dec: u64 = 0
+    pub dyn_calls: u64 = 0
+    pub exact_calls: u64 = 0
+}
+
+priv fn live42_custom_payload(encoding: str, move data: Vec<u8>) -> temporal.Payload {
+    let meta: Map<str, Vec<u8>> = Map.new()
+    meta.insert("encoding", std.bytes.of_str(encoding))
+    temporal.Payload { metadata: move meta, data: move data }
+}
+
+priv layer Live42CountingConverter(
+    counts: Shared<Mutex<Live42Counts>>,
+): temporal.PayloadConverter needs { temporal.PayloadConverter } {
+    fn to_payload(
+        context: temporal.SerializationContext,
+        move value: temporal.PayloadValue,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.conv_to += 1 }
+        temporal.PayloadConverter.to_payload(context, move value)?
+    }
+
+    fn from_payload(
+        context: temporal.SerializationContext,
+        payload: temporal.Payload,
+    ) -> temporal.PayloadValue fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.conv_from += 1 }
+        temporal.PayloadConverter.from_payload(context, payload)?
+    }
+}
+
+priv layer Live42CountingCodec(
+    counts: Shared<Mutex<Live42Counts>>,
+): temporal.PayloadCodec {
+    fn encode(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.codec_enc += 1 }
+        move payloads
+    }
+
+    fn decode(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.codec_dec += 1 }
+        move payloads
+    }
+}
+
+@derive(temporal.Activity)
+priv fn live42_backing_activity(label: str) -> str {
+    "live42-act:${label}"
+}
+
+@derive(temporal.NexusService)
+priv service Live42FullSvc {
+    fn exact_echo(input: str) -> str
+
+    @temporal.NexusOperation(dynamic: true)
+    fn fallback(
+        input: Option<temporal.Payload>,
+    ) -> temporal.nexus.OperationOutcome<temporal.Payload>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer Live42FullSvcLive(
+    counts: Shared<Mutex<Live42Counts>>,
+    seen_ops: Shared<Mutex<Vec<str>>>,
+    act_unique: str,
+): Live42FullSvc needs { temporal.nexus.Context } {
+    fn exact_echo(input: str) -> str {
+        Shared.with_mutex(counts) { mut c => c.exact_calls += 1 }
+        "exact:${input}"
+    }
+
+    fn fallback(
+        input: Option<temporal.Payload>,
+    ) -> temporal.nexus.OperationOutcome<temporal.Payload>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let ctx = temporal.nexus.Context.current()
+        let op = ctx.operation
+        Shared.with_mutex(counts) { mut c => c.dyn_calls += 1 }
+        Shared.with_mutex(seen_ops) { mut ops => ops.push(op.clone()) }
+        if op == "delegate-act" {
+            let opts = temporal.StartActivityOptions.new(
+                "live42-act-${act_unique}",
+                ctx.task_queue,
+            )
+                .with_start_to_close_timeout(std.time.seconds(15))
+            let act_out = temporal.nexus.start_activity_operation(
+                live42_backing_activity_activity,
+                "ok",
+                opts,
+            )?
+            return match act_out {
+                .Async { operation } => .Async { operation },
+                .WorkflowRun { token, execution } => .WorkflowRun { token, execution },
+                .Sync { .. } => fail temporal.nexus.HandlerError.internal("expected async activity"),
+            }
+        }
+        match input {
+            .None => .Sync {
+                value: live42_custom_payload("application/x-live42-absent", std.bytes.of_str(op)),
+            },
+            .Some(payload) => .Sync { value: payload.clone() },
+        }
+    }
+}
+
+@derive(temporal.NexusService)
+priv service Live42RestrictedSvc {
+    fn ping() -> str
+}
+
+priv layer Live42RestrictedSvcLive: Live42RestrictedSvc {
+    fn ping() -> str { "pong" }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn live42_caller_wf(input: (str, str, str)) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let (ep, service_name, op_name) = input
+    let client = temporal.workflow.create_nexus_client(ep)
+    let opts = temporal.workflow.NexusOperationOptions {
+        schedule_to_close_timeout: std.time.seconds(10),
+    }
+    match op_name {
+        "exact_echo" => client.execute_operation(Live42FullSvcNexus.exact_echo, "hello", opts)?,
+        "raw_custom" => {
+            let out = client.execute_operation<temporal.Payload, temporal.Payload, (str, str)>(
+                (service_name.clone(), "dyn-custom"),
+                live42_custom_payload("application/x-live42", [0xCAu8, 0xFEu8, 0xBAu8]),
+                opts,
+            )?
+            let enc = match out.metadata.get_view("encoding") {
+                .Some(b) => std.bytes.to_str(b.view_of()) ?? "",
+                .None => "",
+            }
+            "${enc}:${out.data.len()}"
+        },
+        "delegate_act" => {
+            client.execute_operation<temporal.Payload, str, (str, str)>(
+                (service_name.clone(), "delegate-act"),
+                live42_custom_payload("application/x-live42-act", [1u8]),
+                opts,
+            )?
+        },
+        "unknown_svc" => {
+            let _ = client.execute_operation<temporal.Payload, temporal.Payload, (str, str)>(
+                ("UnknownLive42Svc", "any"),
+                live42_custom_payload("application/x-live42", [9u8]),
+                opts,
+            )?
+            "unexpected"
+        },
+        other => fail temporal.Failure.non_retryable("bad mode ${other}", "BadMode"),
+    }
+}
+
+priv fn live42_wf_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register_runner(live42_caller_wf_workflow, live42_caller_wf.serve)
+}
+
+@tag("live-server", "core-ffi")
+test "dynamic_nexus live dev server exact, raw custom codec counts, delegated activity, restricted and unknown" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        temporal.core.Runtime,
+    } {
+        let config = live_dev_server_config()
+        config.extra_args = [
+            "--dynamic-config-value",
+            "activity.enableStandalone=true",
+            "--dynamic-config-value",
+            "activity.enableCallbacks=true",
+            "--dynamic-config-value",
+            "nexusoperation.enableStandalone=true",
+        ]
+        let env = temporal.testing.ServerEnvironment.start_local(config)?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+
+        let target_url = env.target_url()
+        let unique = std.sync.next_unique_id()
+        let unique_str = std.text.show(unique)
+        let caller_tq = "live42-caller-${unique}"
+        let full_tq = "live42-full-${unique}"
+        let restricted_tq = "live42-restricted-${unique}"
+        let full_ep_name = "live42-full-ep-${unique}"
+        let restricted_ep_name = "live42-restricted-ep-${unique}"
+
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+        defer { let _ = try { temporal.Client.close(move client)? } }
+
+        let full_ep = client.create_nexus_endpoint(
+            temporal.NexusEndpointSpec.worker(full_ep_name, "default", full_tq),
+        )?
+        let full_ep_id = full_ep.id.clone()
+        let full_ep_ver = full_ep.version
+        defer { let _ = try { client.delete_nexus_endpoint(full_ep_id, full_ep_ver)? } }
+
+        let restricted_ep = client.create_nexus_endpoint(
+            temporal.NexusEndpointSpec.worker(restricted_ep_name, "default", restricted_tq),
+        )?
+        let restricted_ep_id = restricted_ep.id.clone()
+        let restricted_ep_ver = restricted_ep.version
+        defer {
+            let _ = try { client.delete_nexus_endpoint(restricted_ep_id, restricted_ep_ver)? }
+        }
+
+        let handler_counts = Shared.new_mutex(Live42Counts {})
+        defer Shared.release_mutex(move handler_counts)
+        let seen_ops = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move seen_ops)
+
+        let ready_c = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_c_tx = ready_c.sink()
+        defer drain_shutdown_channel(move ready_c)
+        defer std.sync.Sink.release(move ready_c_tx)
+
+        let ready_f = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_f_tx = ready_f.sink()
+        defer drain_shutdown_channel(move ready_f)
+        defer std.sync.Sink.release(move ready_f_tx)
+
+        let ready_r = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_r_tx = ready_r.sink()
+        defer drain_shutdown_channel(move ready_r)
+        defer std.sync.Sink.release(move ready_r_tx)
+
+        scope {
+            let c_target = target_url.clone()
+            let c_tq = caller_tq.clone()
+            let f_target = target_url.clone()
+            let f_tq = full_tq.clone()
+            let r_target = target_url.clone()
+            let r_tq = restricted_tq.clone()
+            let f_unique = unique_str.clone()
+            let r_unique = unique_str.clone()
+
+            // Caller worker
+            let c_task = fork {
+                match try { temporal.Client.connect(temporal.ClientConfig.from_target(c_target))? } {
+                    .Ok(wc) => {
+                        defer { let _ = try { temporal.Client.close(move wc)? } }
+                        let reg = live42_wf_registry()
+                        provide {
+                            temporal.DataServices,
+                            temporal.ActivityDispatch.Empty,
+                            temporal.worker.ActivityContext,
+                            temporal.worker.NexusContext,
+                            temporal.worker.WorkflowHandler.Empty,
+                            temporal.worker.ActivityHandler.FromDispatch,
+                            temporal.nexus.Dispatch.Empty,
+                        } {
+                            match try {
+                                temporal.worker.Worker.new(
+                                    wc,
+                                    temporal.WorkerConfig {
+                                        task_queue: c_tq.clone(),
+                                        enable_nexus: false,
+                                    },
+                                    reg,
+                                )?
+                            } {
+                                .Ok(w) => {
+                                    let sh = w.shutdown_handle()
+                                    match ready_c_tx.send(.Ok(move sh)) {
+                                        .Ok(()) => { let _ = try temporal.worker.Worker.run(move w) },
+                                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                            if move item is .Ok(hd) {
+                                                temporal.worker.ShutdownHandle.release(move hd)
+                                            }
+                                            let _ = try temporal.worker.Worker.close(move w)
+                                        },
+                                    }
+                                },
+                                .Err(err) => send_ready_error(ready_c_tx, move err),
+                            }
+                        }
+                    },
+                    .Err(err) => send_ready_error(ready_c_tx, temporal.worker.Error.Client { error: move err }),
+                }
+            }
+
+            // Worker 1: full service (exact + dynamic raw fallback + counting codec/converter)
+            let f_task = fork {
+                let f_counts = handler_counts.share()
+                let f_ops = seen_ops.share()
+                defer Shared.release_mutex(move f_counts)
+                defer Shared.release_mutex(move f_ops)
+                match try { temporal.Client.connect(temporal.ClientConfig.from_target(f_target))? } {
+                    .Ok(wh) => {
+                        defer { let _ = try { temporal.Client.close(move wh)? } }
+                        let reg = temporal.WorkflowRegistry.new()
+                        let nexus_reg = temporal.NexusRegistry.new()
+                            .register(Live42FullSvc.registration())
+                        match try { nexus_reg.validate()? } {
+                            .Ok(()) => {
+                                provide {
+                                    temporal.PayloadConverter.Default,
+                                    Live42CountingConverter(f_counts),
+                                    Live42CountingCodec(f_counts),
+                                    temporal.FailureConverter.Default,
+                                    temporal.ExternalStorageDriver.None,
+                                    temporal.ClientInterceptor.Identity,
+                                    std.Log.Null,
+                                    live42_backing_activity.Dispatch,
+                                    temporal.worker.ActivityContext,
+                                    temporal.worker.NexusContext,
+                                    temporal.worker.WorkflowHandler.Empty,
+                                    temporal.worker.ActivityHandler.FromDispatch,
+                                    temporal.nexus.Dispatch.Empty,
+                                    Live42FullSvcLive(f_counts, f_ops, f_unique),
+                                    Live42FullSvc.NexusDispatch,
+                                    Live42RestrictedSvcLive,
+                                    Live42RestrictedSvc.NexusDispatch,
+                                    temporal.NexusRegistry.Dispatch(move nexus_reg),
+                                } {
+                                    match try {
+                                        temporal.worker.Worker.new(
+                                            wh,
+                                            temporal.WorkerConfig {
+                                                task_queue: f_tq.clone(),
+                                                enable_nexus: true,
+                                            },
+                                            reg,
+                                        )?
+                                    } {
+                                        .Ok(w) => {
+                                            let sh = w.shutdown_handle()
+                                            match ready_f_tx.send(.Ok(move sh)) {
+                                                .Ok(()) => { let _ = try temporal.worker.Worker.run(move w) },
+                                                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                                    if move item is .Ok(hd) {
+                                                        temporal.worker.ShutdownHandle.release(move hd)
+                                                    }
+                                                    let _ = try temporal.worker.Worker.close(move w)
+                                                },
+                                            }
+                                        },
+                                        .Err(err) => send_ready_error(ready_f_tx, move err),
+                                    }
+                                }
+                            },
+                            .Err(err) => send_ready_error(ready_f_tx, temporal.worker.Error.Client {
+                                error: temporal.ClientError.Core(move err),
+                            }),
+                        }
+                    },
+                    .Err(err) => send_ready_error(ready_f_tx, temporal.worker.Error.Client { error: move err }),
+                }
+            }
+
+            // Worker 2: restricted worker sharing the same dispatch stack, WITHOUT dynamic fallback!
+            let r_task = fork {
+                let r_counts = handler_counts.share()
+                let r_ops = seen_ops.share()
+                defer Shared.release_mutex(move r_counts)
+                defer Shared.release_mutex(move r_ops)
+                match try { temporal.Client.connect(temporal.ClientConfig.from_target(r_target))? } {
+                    .Ok(wh) => {
+                        defer { let _ = try { temporal.Client.close(move wh)? } }
+                        let reg = temporal.WorkflowRegistry.new()
+                        let nexus_reg = temporal.NexusRegistry.new()
+                            .register(Live42RestrictedSvc.registration())
+                        match try { nexus_reg.validate()? } {
+                            .Ok(()) => {
+                                provide {
+                                    temporal.PayloadConverter.Default,
+                                    Live42CountingConverter(r_counts),
+                                    Live42CountingCodec(r_counts),
+                                    temporal.FailureConverter.Default,
+                                    temporal.ExternalStorageDriver.None,
+                                    temporal.ClientInterceptor.Identity,
+                                    std.Log.Null,
+                                    temporal.ActivityDispatch.Empty,
+                                    temporal.worker.ActivityContext,
+                                    temporal.worker.NexusContext,
+                                    temporal.worker.WorkflowHandler.Empty,
+                                    temporal.worker.ActivityHandler.FromDispatch,
+                                    temporal.nexus.Dispatch.Empty,
+                                    Live42FullSvcLive(r_counts, r_ops, r_unique),
+                                    Live42FullSvc.NexusDispatch,
+                                    Live42RestrictedSvcLive,
+                                    Live42RestrictedSvc.NexusDispatch,
+                                    temporal.NexusRegistry.Dispatch(move nexus_reg),
+                                } {
+                                    match try {
+                                        temporal.worker.Worker.new(
+                                            wh,
+                                            temporal.WorkerConfig {
+                                                task_queue: r_tq.clone(),
+                                                enable_nexus: true,
+                                            },
+                                            reg,
+                                        )?
+                                    } {
+                                        .Ok(w) => {
+                                            let sh = w.shutdown_handle()
+                                            match ready_r_tx.send(.Ok(move sh)) {
+                                                .Ok(()) => { let _ = try temporal.worker.Worker.run(move w) },
+                                                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                                    if move item is .Ok(hd) {
+                                                        temporal.worker.ShutdownHandle.release(move hd)
+                                                    }
+                                                    let _ = try temporal.worker.Worker.close(move w)
+                                                },
+                                            }
+                                        },
+                                        .Err(err) => send_ready_error(ready_r_tx, move err),
+                                    }
+                                }
+                            },
+                            .Err(err) => send_ready_error(ready_r_tx, temporal.worker.Error.Client {
+                                error: temporal.ClientError.Core(move err),
+                            }),
+                        }
+                    },
+                    .Err(err) => send_ready_error(ready_r_tx, temporal.worker.Error.Client { error: move err }),
+                }
+            }
+
+            let sc = match try { ready_c.recv()? } {
+                .Ok(.Ok(s)) => move s,
+                .Ok(.Err(err)) => { let _ = c_task.join_ok(); let _ = f_task.join_ok(); let _ = r_task.join_ok(); fail move err },
+                .Err(_) => { let _ = c_task.join_ok(); let _ = f_task.join_ok(); let _ = r_task.join_ok(); fail temporal.worker.Error.Shutdown { detail: "caller start failed" } },
+            }
+            let sf = match try { ready_f.recv()? } {
+                .Ok(.Ok(s)) => move s,
+                .Ok(.Err(err)) => {
+                    sc.shutdown()
+                    temporal.worker.ShutdownHandle.release(move sc)
+                    let _ = c_task.join_ok()
+                    let _ = f_task.join_ok()
+                    let _ = r_task.join_ok()
+                    fail move err
+                },
+                .Err(_) => {
+                    sc.shutdown()
+                    temporal.worker.ShutdownHandle.release(move sc)
+                    let _ = c_task.join_ok()
+                    let _ = f_task.join_ok()
+                    let _ = r_task.join_ok()
+                    fail temporal.worker.Error.Shutdown { detail: "full worker start failed" }
+                },
+            }
+            let sr = match try { ready_r.recv()? } {
+                .Ok(.Ok(s)) => move s,
+                .Ok(.Err(err)) => {
+                    sc.shutdown()
+                    sf.shutdown()
+                    temporal.worker.ShutdownHandle.release(move sc)
+                    temporal.worker.ShutdownHandle.release(move sf)
+                    let _ = c_task.join_ok()
+                    let _ = f_task.join_ok()
+                    let _ = r_task.join_ok()
+                    fail move err
+                },
+                .Err(_) => {
+                    sc.shutdown()
+                    sf.shutdown()
+                    temporal.worker.ShutdownHandle.release(move sc)
+                    temporal.worker.ShutdownHandle.release(move sf)
+                    let _ = c_task.join_ok()
+                    let _ = f_task.join_ok()
+                    let _ = r_task.join_ok()
+                    fail temporal.worker.Error.Shutdown { detail: "restricted worker start failed" }
+                },
+            }
+            defer {
+                sc.shutdown()
+                sf.shutdown()
+                sr.shutdown()
+                temporal.worker.ShutdownHandle.release(move sc)
+                temporal.worker.ShutdownHandle.release(move sf)
+                temporal.worker.ShutdownHandle.release(move sr)
+                let _ = c_task.join_ok()
+                let _ = f_task.join_ok()
+                let _ = r_task.join_ok()
+            }
+
+            // 1. Named exact op on full worker.
+            let exact_h = client.start_typed_workflow(
+                live42_caller_wf_workflow,
+                (full_ep_name.clone(), "Live42FullSvc", "exact_echo"),
+                temporal.StartWorkflowOptions.new("live42-exact-${unique}", caller_tq)
+                    .with_execution_timeout(std.time.seconds(12)),
+            )?
+            assert exact_h.result(client)? == "exact:hello"
+
+            // 2. Dynamic raw custom-encoding round-trip: verify 1 codec decode, 1 codec encode, 0 converter calls!
+            Shared.with_mutex(handler_counts) { mut c => c = Live42Counts {} }
+            let raw_h = client.start_typed_workflow(
+                live42_caller_wf_workflow,
+                (full_ep_name.clone(), "Live42FullSvc", "raw_custom"),
+                temporal.StartWorkflowOptions.new("live42-raw-${unique}", caller_tq)
+                    .with_execution_timeout(std.time.seconds(12)),
+            )?
+            assert raw_h.result(client)? == "application/x-live42:3"
+            let raw_c = Shared.with_mutex(handler_counts) { mut c => c }
+            assert raw_c.dyn_calls == 1 && raw_c.exact_calls == 0
+            assert raw_c.codec_dec == 1 && raw_c.codec_enc == 1
+            assert raw_c.conv_from == 0 && raw_c.conv_to == 0
+
+            // 3. Dynamic delegated standalone Activity completion.
+            let act_h = client.start_typed_workflow(
+                live42_caller_wf_workflow,
+                (full_ep_name.clone(), "Live42FullSvc", "delegate_act"),
+                temporal.StartWorkflowOptions.new("live42-act-c-${unique}", caller_tq)
+                    .with_execution_timeout(std.time.seconds(12)),
+            )?
+            assert act_h.result(client)? == "live42-act:ok"
+
+            // 4. Restricted worker rejects Live42FullSvc dynamic op on shared dispatch stack!
+            Shared.with_mutex(handler_counts) { mut c => c = Live42Counts {} }
+            let restricted_err = try {
+                let rh = client.start_typed_workflow(
+                    live42_caller_wf_workflow,
+                    (restricted_ep_name.clone(), "Live42FullSvc", "raw_custom"),
+                    temporal.StartWorkflowOptions.new("live42-restr-${unique}", caller_tq)
+                        .with_execution_timeout(std.time.seconds(12)),
+                )?
+                rh.result(client)?
+            } catch {
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                    std.text.show(temporal.Failure {
+                        message: move message,
+                        source: move source,
+                        stack_trace: move stack_trace,
+                        encoded_attributes: move encoded_attributes,
+                        cause: move cause,
+                        info: move info,
+                    })
+                },
+                temporal.ClientError.Payload(err) => std.text.show(err),
+                temporal.ClientError.InvalidConfig { detail } => detail,
+                _ => ?,
+            }
+            assert restricted_err.contains("NOT_FOUND") || restricted_err.contains("unknown Nexus operation")
+            let rest_c = Shared.with_mutex(handler_counts) { mut c => c }
+            assert rest_c.dyn_calls == 0 && rest_c.codec_dec == 0 && rest_c.conv_from == 0
+
+            // 5. Unknown service fails with NOT_FOUND and zero handler/codec calls.
+            let unk_err = try {
+                let uh = client.start_typed_workflow(
+                    live42_caller_wf_workflow,
+                    (full_ep_name.clone(), "UnknownLive42Svc", "unknown_svc"),
+                    temporal.StartWorkflowOptions.new("live42-unk-${unique}", caller_tq)
+                        .with_execution_timeout(std.time.seconds(12)),
+                )?
+                uh.result(client)?
+            } catch {
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                    std.text.show(temporal.Failure {
+                        message: move message,
+                        source: move source,
+                        stack_trace: move stack_trace,
+                        encoded_attributes: move encoded_attributes,
+                        cause: move cause,
+                        info: move info,
+                    })
+                },
+                temporal.ClientError.Payload(err) => std.text.show(err),
+                temporal.ClientError.InvalidConfig { detail } => detail,
+                _ => ?,
+            }
+            assert unk_err.contains("NOT_FOUND") || unk_err.contains("unknown Nexus operation")
+            let unk_c = Shared.with_mutex(handler_counts) { mut c => c }
+            assert unk_c.dyn_calls == 0 && unk_c.codec_dec == 0 && unk_c.conv_from == 0
+        }
+    }
+}
