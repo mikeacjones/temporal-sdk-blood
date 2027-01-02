@@ -265,6 +265,12 @@ pub fn exit_read_only_callback(state: Shared<Mutex<RunState>>) -> Option<str> {
     }
 }
 
+priv fn latch_task_failure_locked(mut run: RunState, move failure: TaskFailure) {
+    if run.pending_task_failure.is_none() {
+        run.pending_task_failure = .Some(move failure)
+    }
+}
+
 /// Latch a fatal workflow `TaskFailure` on `RunState` so that even if user workflow
 /// `run` code catches/swallows `temporal.Failure` around a suspension point,
 /// `Engine.activate` still fails the Workflow Task deterministically (ADR-0005).
@@ -274,8 +280,8 @@ pub fn latch_task_failure(
 ) {
     let pending: Option<TaskFailure> = .Some(move failure)
     Shared.with_mutex(state) { mut run =>
-        if run.pending_task_failure.is_none() {
-            run.pending_task_failure = std.mem.replace(mut pending, .None)
+        if std.mem.replace(mut pending, .None) is .Some(tf) {
+            latch_task_failure_locked(mut run, move tf)
         }
     }
 }
@@ -298,6 +304,26 @@ priv fn take_pending_task_failure(
     }
 }
 
+priv fn begin_active_handler_locked(
+    mut run: RunState,
+    kind: str,
+    name: str,
+    unfinished_policy: HandlerUnfinishedPolicy,
+    move origin: Option<temporal.activation.EventGroupMarker>,
+) -> u32 {
+    let id = run.handlers.next_handler_id
+    run.handlers.next_handler_id += 1
+    run.handlers.active_handlers.push(ActiveHandlerEntry {
+        id,
+        kind: kind.clone(),
+        name: name.clone(),
+        unfinished_policy,
+    })
+    run.active_handler_count = run.handlers.active_handlers.len().to_u32()
+    state_enter_handler_event_group_isolation(mut run, id, move origin)
+    id
+}
+
 /// Record the start of a signal or update handler execution, incrementing
 /// `active_handler_count` and returning its tracking ID.
 pub fn begin_active_handler(
@@ -309,34 +335,28 @@ pub fn begin_active_handler(
 ) -> u32 {
     let pending_origin = move origin
     Shared.with_mutex(state) { mut run =>
-        let id = run.handlers.next_handler_id
-        run.handlers.next_handler_id += 1
-        run.handlers.active_handlers.push(ActiveHandlerEntry {
-            id,
-            kind: kind.clone(),
-            name: name.clone(),
-            unfinished_policy,
-        })
-        run.active_handler_count = run.handlers.active_handlers.len().to_u32()
         let handler_origin = std.mem.replace(mut pending_origin, .None)
-        state_enter_handler_event_group_isolation(mut run, id, move handler_origin)
-        id
+        begin_active_handler_locked(mut run, kind, name, unfinished_policy, move handler_origin)
     }
+}
+
+priv fn end_active_handler_locked(mut run: RunState, handler_id: u32) {
+    let remaining: Vec<ActiveHandlerEntry> = []
+    let current = std.mem.replace(mut run.handlers.active_handlers, [])
+    for entry in move current {
+        if entry.id != handler_id {
+            remaining.push(move entry)
+        }
+    }
+    run.handlers.active_handlers = move remaining
+    run.active_handler_count = run.handlers.active_handlers.len().to_u32()
+    state_exit_handler_event_group_isolation(mut run, handler_id)
 }
 
 /// Record completion of active handler `handler_id`, decrementing `active_handler_count`.
 pub fn end_active_handler(state: Shared<Mutex<RunState>>, handler_id: u32) {
     Shared.with_mutex(state) { mut run =>
-        let remaining: Vec<ActiveHandlerEntry> = []
-        let current = std.mem.replace(mut run.handlers.active_handlers, [])
-        for entry in move current {
-            if entry.id != handler_id {
-                remaining.push(move entry)
-            }
-        }
-        run.handlers.active_handlers = move remaining
-        run.active_handler_count = run.handlers.active_handlers.len().to_u32()
-        state_exit_handler_event_group_isolation(mut run, handler_id)
+        end_active_handler_locked(mut run, handler_id)
     }
 }
 
@@ -365,10 +385,34 @@ pub fn warn_unfinished_handlers(state: Shared<Mutex<RunState>>) {
 pub fn pop_pending_signal(state: Shared<Mutex<RunState>>) -> Option<IncomingSignal> {
     Shared.with_mutex(state) { mut run =>
         if run.handlers.pending_signals.is_empty() {
-            .None
-        } else {
-            try { .Some(run.handlers.pending_signals.remove(0)?) } catch { std.NotFound => .None }
+            return .None
         }
+        let current = std.mem.replace(mut run.handlers.pending_signals, [])
+        let picked: Option<IncomingSignal> = .None
+        let remaining: Vec<IncomingSignal> = []
+        let stop_intercept = false
+        for next in move current {
+            if picked.is_some() || stop_intercept {
+                remaining.push(move next)
+                continue
+            }
+            if is_stream_signal(next.name) {
+                if run.stream.attached {
+                    handle_stream_publish_signal_locked(mut run, move next)
+                    if run.pending_task_failure.is_some() {
+                        stop_intercept = true
+                    }
+                    continue
+                }
+                if run.stream.turn1_buffering {
+                    run.stream.buffered_signals.push(move next)
+                    continue
+                }
+            }
+            picked = .Some(move next)
+        }
+        run.handlers.pending_signals = move remaining
+        move picked
     }
 }
 
@@ -431,8 +475,21 @@ pub fn register_workflow_handler_metadata(
 /// `@temporal.Query(dynamic: true)` handlers can never shadow them.
 pub fn pop_pending_query(state: Shared<Mutex<RunState>>) -> Option<IncomingQuery> {
     while true {
-        let next = Shared.with_mutex(state) { mut run =>
-            run.handlers.pending_queries.pop_front()
+        let next: Option<IncomingQuery> = Shared.with_mutex(state) { mut run =>
+            while true {
+                let .Some(query) = run.handlers.pending_queries.pop_front() else {
+                    return Option.None
+                }
+                if try_respond_stream_query_locked(mut run, query) {
+                    continue
+                }
+                if run.stream.turn1_buffering && is_stream_query(query.query_type) {
+                    run.stream.buffered_queries.push_back(move query)
+                    continue
+                }
+                return .Some(move query)
+            }
+            Option.None
         }
         let .Some(query) = move next else {
             return .None
@@ -445,6 +502,30 @@ pub fn pop_pending_query(state: Shared<Mutex<RunState>>) -> Option<IncomingQuery
     .None
 }
 
+priv fn respond_query_ok_locked(
+    mut run: RunState,
+    query_id: str,
+    move result: temporal.PayloadValue,
+) {
+    if run.evicted {
+        return
+    }
+    state_record_ledger(
+        mut run,
+        temporal.activation.WorkflowCommand.RespondToQuery {
+            query_id: query_id.clone(),
+            result: .Succeeded { response: temporal.Payload.null() },
+        },
+    )
+    run.pending_commands.push(StagedPendingCommand {
+        command: PendingCommand.RespondToQuery {
+            query_id: query_id.clone(),
+            outcome: .Ok(move result),
+        },
+        event_groups: empty_event_group_snapshot(),
+    })
+}
+
 /// Stage a successful `RespondToQuery` command for `query_id`.
 pub fn respond_query_ok(
     state: Shared<Mutex<RunState>>,
@@ -453,26 +534,34 @@ pub fn respond_query_ok(
 ) {
     let pending: Option<temporal.PayloadValue> = .Some(move result)
     Shared.with_mutex(state) { mut run =>
-        if run.evicted {
-            return
-        }
         if std.mem.replace(mut pending, .None) is .Some(value) {
-            state_record_ledger(
-                mut run,
-                temporal.activation.WorkflowCommand.RespondToQuery {
-                    query_id: query_id.clone(),
-                    result: .Succeeded { response: temporal.Payload.null() },
-                },
-            )
-            run.pending_commands.push(StagedPendingCommand {
-                command: PendingCommand.RespondToQuery {
-                    query_id: query_id.clone(),
-                    outcome: .Ok(move value),
-                },
-                event_groups: empty_event_group_snapshot(),
-            })
+            respond_query_ok_locked(mut run, query_id, move value)
         }
     }
+}
+
+priv fn respond_query_err_locked(
+    mut run: RunState,
+    query_id: str,
+    move failure: temporal.Failure,
+) {
+    if run.evicted {
+        return
+    }
+    state_record_ledger(
+        mut run,
+        temporal.activation.WorkflowCommand.RespondToQuery {
+            query_id: query_id.clone(),
+            result: .Failed { failure: failure.clone() },
+        },
+    )
+    run.pending_commands.push(StagedPendingCommand {
+        command: PendingCommand.RespondToQuery {
+            query_id: query_id.clone(),
+            outcome: .Err(move failure),
+        },
+        event_groups: empty_event_group_snapshot(),
+    })
 }
 
 /// Stage a failed `RespondToQuery` command for `query_id`.
@@ -483,24 +572,8 @@ pub fn respond_query_err(
 ) {
     let pending: Option<temporal.Failure> = .Some(move failure)
     Shared.with_mutex(state) { mut run =>
-        if run.evicted {
-            return
-        }
         if std.mem.replace(mut pending, .None) is .Some(err) {
-            state_record_ledger(
-                mut run,
-                temporal.activation.WorkflowCommand.RespondToQuery {
-                    query_id: query_id.clone(),
-                    result: .Failed { failure: err.clone() },
-                },
-            )
-            run.pending_commands.push(StagedPendingCommand {
-                command: PendingCommand.RespondToQuery {
-                    query_id: query_id.clone(),
-                    outcome: .Err(move err),
-                },
-                event_groups: empty_event_group_snapshot(),
-            })
+            respond_query_err_locked(mut run, query_id, move err)
         }
     }
 }
@@ -568,7 +641,26 @@ pub fn try_respond_builtin_query(
 /// Pop the next queued incoming update for validator + handler dispatch.
 pub fn pop_pending_update(state: Shared<Mutex<RunState>>) -> Option<IncomingUpdate> {
     Shared.with_mutex(state) { mut run =>
-        run.handlers.pending_updates.pop_front()
+        while true {
+            let .Some(next) = run.handlers.pending_updates.pop_front() else {
+                return .None
+            }
+            if is_stream_update(next.name) {
+                if run.stream.attached {
+                    handle_stream_poll_update_locked(mut run, move next)
+                    if run.pending_task_failure.is_some() {
+                        return .None
+                    }
+                    continue
+                }
+                if run.stream.turn1_buffering {
+                    run.stream.buffered_updates.push_back(move next)
+                    continue
+                }
+            }
+            return .Some(move next)
+        }
+        .None
     }
 }
 
@@ -617,28 +709,61 @@ pub fn take_update_context(
     }
 }
 
+priv fn accept_update_locked(mut run: RunState, protocol_instance_id: str) {
+    if run.evicted {
+        return
+    }
+    state_record_ledger(
+        mut run,
+        temporal.activation.WorkflowCommand.UpdateResponse {
+            protocol_instance_id: protocol_instance_id.clone(),
+            response: .Accepted,
+        },
+    )
+    run.pending_commands.push(StagedPendingCommand {
+        command: PendingCommand.UpdateResponse {
+            protocol_instance_id: protocol_instance_id.clone(),
+            outcome: .Accepted,
+        },
+        event_groups: empty_event_group_snapshot(),
+    })
+}
+
 /// Stage `UpdateResponse.Accepted` for `protocol_instance_id`, retaining any
 /// registered per-update propagated serialization context until completion or rejection.
 pub fn accept_update(state: Shared<Mutex<RunState>>, protocol_instance_id: str) {
     Shared.with_mutex(state) { mut run =>
-        if run.evicted {
-            return
-        }
-        state_record_ledger(
-            mut run,
-            temporal.activation.WorkflowCommand.UpdateResponse {
-                protocol_instance_id: protocol_instance_id.clone(),
-                response: .Accepted,
-            },
-        )
-        run.pending_commands.push(StagedPendingCommand {
-            command: PendingCommand.UpdateResponse {
-                protocol_instance_id: protocol_instance_id.clone(),
-                outcome: .Accepted,
-            },
-            event_groups: empty_event_group_snapshot(),
-        })
+        accept_update_locked(mut run, protocol_instance_id)
     }
+}
+
+priv fn reject_update_locked(
+    mut run: RunState,
+    protocol_instance_id: str,
+    move failure: temporal.Failure,
+) {
+    if run.evicted {
+        return
+    }
+    let propagated_nexus_serialization_context = take_update_context_locked(
+        mut run,
+        protocol_instance_id,
+    )
+    state_record_ledger(
+        mut run,
+        temporal.activation.WorkflowCommand.UpdateResponse {
+            protocol_instance_id: protocol_instance_id.clone(),
+            response: .Rejected { failure: failure.clone() },
+        },
+    )
+    run.pending_commands.push(StagedPendingCommand {
+        command: PendingCommand.UpdateResponse {
+            protocol_instance_id: protocol_instance_id.clone(),
+            outcome: .Rejected { failure: move failure },
+            propagated_nexus_serialization_context: move propagated_nexus_serialization_context,
+        },
+        event_groups: empty_event_group_snapshot(),
+    })
 }
 
 /// Stage `UpdateResponse.Rejected` for `protocol_instance_id`, consuming any
@@ -650,31 +775,39 @@ pub fn reject_update(
 ) {
     let pending: Option<temporal.Failure> = .Some(move failure)
     Shared.with_mutex(state) { mut run =>
-        if run.evicted {
-            return
-        }
         if std.mem.replace(mut pending, .None) is .Some(err) {
-            let propagated_nexus_serialization_context = take_update_context_locked(
-                mut run,
-                protocol_instance_id,
-            )
-            state_record_ledger(
-                mut run,
-                temporal.activation.WorkflowCommand.UpdateResponse {
-                    protocol_instance_id: protocol_instance_id.clone(),
-                    response: .Rejected { failure: err.clone() },
-                },
-            )
-            run.pending_commands.push(StagedPendingCommand {
-                command: PendingCommand.UpdateResponse {
-                    protocol_instance_id: protocol_instance_id.clone(),
-                    outcome: .Rejected { failure: move err },
-                    propagated_nexus_serialization_context: move propagated_nexus_serialization_context,
-                },
-                event_groups: empty_event_group_snapshot(),
-            })
+            reject_update_locked(mut run, protocol_instance_id, move err)
         }
     }
+}
+
+priv fn complete_update_locked(
+    mut run: RunState,
+    protocol_instance_id: str,
+    move result: temporal.PayloadValue,
+) {
+    if run.evicted {
+        return
+    }
+    let propagated_nexus_serialization_context = take_update_context_locked(
+        mut run,
+        protocol_instance_id,
+    )
+    state_record_ledger(
+        mut run,
+        temporal.activation.WorkflowCommand.UpdateResponse {
+            protocol_instance_id: protocol_instance_id.clone(),
+            response: .Completed { result: temporal.Payload.null() },
+        },
+    )
+    run.pending_commands.push(StagedPendingCommand {
+        command: PendingCommand.UpdateResponse {
+            protocol_instance_id: protocol_instance_id.clone(),
+            outcome: .Completed { result: move result },
+            propagated_nexus_serialization_context: move propagated_nexus_serialization_context,
+        },
+        event_groups: empty_event_group_snapshot(),
+    })
 }
 
 /// Stage `UpdateResponse.Completed` for `protocol_instance_id`, consuming any
@@ -686,36 +819,15 @@ pub fn complete_update(
 ) {
     let pending: Option<temporal.PayloadValue> = .Some(move result)
     Shared.with_mutex(state) { mut run =>
-        if run.evicted {
-            return
-        }
         if std.mem.replace(mut pending, .None) is .Some(value) {
-            let propagated_nexus_serialization_context = take_update_context_locked(
-                mut run,
-                protocol_instance_id,
-            )
-            state_record_ledger(
-                mut run,
-                temporal.activation.WorkflowCommand.UpdateResponse {
-                    protocol_instance_id: protocol_instance_id.clone(),
-                    response: .Completed { result: temporal.Payload.null() },
-                },
-            )
-            run.pending_commands.push(StagedPendingCommand {
-                command: PendingCommand.UpdateResponse {
-                    protocol_instance_id: protocol_instance_id.clone(),
-                    outcome: .Completed { result: move value },
-                    propagated_nexus_serialization_context: move propagated_nexus_serialization_context,
-                },
-                event_groups: empty_event_group_snapshot(),
-            })
+            complete_update_locked(mut run, protocol_instance_id, move value)
         }
     }
 }
 
 /// Drain any remaining unhandled `QueryWorkflow` jobs on the Engine thread (e.g.
-/// built-in `"__stack_trace"`, `"__enhanced_stack_trace"`, and
-/// `"__temporal_workflow_metadata"` on stateless/finished workflows or unknown query errors).
+/// reserved stream queries on finished workflows, built-in `"__stack_trace"`,
+/// `"__enhanced_stack_trace"`, and `"__temporal_workflow_metadata"`, or unknown query errors).
 priv fn drain_unhandled_queries_on_engine(state: view Shared<Mutex<RunState>>) {
     while true {
         let next_query = Shared.with_mutex(state) { mut run =>
@@ -723,6 +835,9 @@ priv fn drain_unhandled_queries_on_engine(state: view Shared<Mutex<RunState>>) {
         }
         let .Some(query) = move next_query else {
             return
+        }
+        if try_respond_stream_query(state, query) {
+            continue
         }
         if !try_respond_builtin_query(state, query.query_id, query.query_type) {
             respond_query_err(

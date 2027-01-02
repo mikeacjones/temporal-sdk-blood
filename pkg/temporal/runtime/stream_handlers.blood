@@ -1,0 +1,654 @@
+/// Carrier-side Workflow Streams runtime: Turn-1 buffering, publish signal and
+/// poll update handling, filtered FIFO pending-poll wakeups, retention truncation
+/// rejection, read-only query responses, cancellation rejection, and handler accounting.
+///
+/// Pure Blood (`caps: []`, zero FFI). Item payloads are encoded strictly through
+/// `temporal.PayloadConverter.Default` — never through host `PayloadCodec` or
+/// `ExternalStorageDriver`.
+namespace temporal.workflow
+
+/// Accepted `__temporal_workflow_stream_poll` update parked awaiting matching items.
+priv struct PendingStreamPoll {
+    pub update_id: str
+    pub protocol_instance_id: str
+    pub topics: Vec<str>
+    pub from_offset: i64
+    pub handler_id: u32
+}
+
+/// Per-run Workflow Streams runtime state held inside [[RunState]].
+priv struct StreamRuntimeState {
+    pub attached: bool
+    pub stream_id: u32
+    pub log: temporal.WorkflowStreamState
+    pub pending_polls: Vec<PendingStreamPoll>
+    pub accepted_poll_ids: Set<str>
+    pub buffered_signals: Vec<IncomingSignal>
+    pub buffered_updates: std.VecDeque<IncomingUpdate>
+    pub buffered_queries: std.VecDeque<IncomingQuery>
+    pub turn1_buffering: bool
+}
+
+/// Construct an empty, unattached [[StreamRuntimeState]].
+priv fn new_stream_runtime_state() -> StreamRuntimeState {
+    StreamRuntimeState {
+        attached: false,
+        stream_id: 0u32,
+        log: temporal.stream_state_empty(),
+        pending_polls: [],
+        accepted_poll_ids: Set.new(),
+        buffered_signals: [],
+        buffered_updates: std.VecDeque.new(),
+        buffered_queries: std.VecDeque.new(),
+        turn1_buffering: false,
+    }
+}
+
+/// Return whether `name` is the reserved Workflow Streams publish Signal.
+priv fn is_stream_signal(name: str) -> bool {
+    name == temporal.STREAM_PUBLISH_SIGNAL
+}
+
+/// Return whether `name` is the reserved Workflow Streams poll Update.
+priv fn is_stream_update(name: str) -> bool {
+    name == temporal.STREAM_POLL_UPDATE
+}
+
+/// Return whether `query_type` is a reserved Workflow Streams read-only Query.
+priv fn is_stream_query(query_type: str) -> bool {
+    query_type == temporal.STREAM_OFFSET_QUERY || query_type == temporal.STREAM_POLL_UPDATE
+}
+
+priv fn stream_truncated_offset_failure(from_offset: i64, base_offset: i64) -> temporal.Failure {
+    temporal.Failure.non_retryable(
+        "stream offset ${from_offset} has been truncated before base offset ${base_offset}",
+        temporal.STREAM_ERROR_TRUNCATED_OFFSET,
+    )
+}
+
+priv fn stream_invalid_poll_offset_failure(from_offset: i64) -> temporal.Failure {
+    temporal.Failure.non_retryable(
+        "stream poll from_offset must be non-negative, got ${from_offset}",
+        "InvalidPollOffset",
+    )
+}
+
+/// Emit `UpdateResponse.Accepted` at most once per `protocol_instance_id`.
+priv fn stream_accept_poll_once(mut run: RunState, protocol_instance_id: str) {
+    if run.stream.accepted_poll_ids.contains(protocol_instance_id) {
+        return
+    }
+    run.stream.accepted_poll_ids.insert(protocol_instance_id.clone())
+    accept_update_locked(mut run, protocol_instance_id)
+}
+
+/// Complete every pending poll whose cursor now matches retained entries, preserving
+/// FIFO order and leaving non-matching waiters pending.
+priv fn state_resolve_pending_stream_polls(mut run: RunState) {
+    if run.evicted || !run.stream.attached || run.stream.pending_polls.is_empty() {
+        return
+    }
+    let current = std.mem.replace(mut run.stream.pending_polls, [])
+    let still_pending: Vec<PendingStreamPoll> = []
+    for poll in move current {
+        if temporal.stream_state_has_ready(
+            run.stream.log,
+            poll.topics,
+            poll.from_offset,
+        ) {
+            match try {
+                temporal.stream_state_page_value(
+                    run.stream.log,
+                    poll.topics,
+                    poll.from_offset,
+                    run.data_converter.limits,
+                )?
+            } {
+                .Ok(page_value) => {
+                    complete_update_locked(mut run, poll.protocol_instance_id, move page_value)
+                },
+                .Err(err) => {
+                    reject_update_locked(mut run, poll.protocol_instance_id, move err)
+                },
+            }
+            end_active_handler_locked(mut run, poll.handler_id)
+        } else {
+            still_pending.push(move poll)
+        }
+    }
+    run.stream.pending_polls = move still_pending
+}
+
+/// Reject all remaining pending polls when the workflow execution is canceled.
+priv fn state_cancel_pending_stream_polls(mut run: RunState) {
+    if run.evicted || !run.workflow_canceled || run.stream.pending_polls.is_empty() {
+        return
+    }
+    let current = std.mem.replace(mut run.stream.pending_polls, [])
+    for poll in move current {
+        let cancel_err = state_cancel_failure(run, "stream poll canceled")
+        reject_update_locked(mut run, poll.protocol_instance_id, move cancel_err)
+        end_active_handler_locked(mut run, poll.handler_id)
+    }
+}
+
+/// Handle a decoded `__temporal_workflow_stream_publish` signal on an attached stream.
+///
+/// Malformed payloads or overflow latch a fatal Workflow Task failure (ADR-0005).
+priv fn handle_stream_publish_signal_locked(mut run: RunState, move signal: IncomingSignal) {
+    if run.evicted || !run.stream.attached {
+        return
+    }
+    match try {
+        temporal.stream_state_append_signal_args(mut run.stream.log, signal.args, run.now)?
+    } {
+        .Ok(()) => state_resolve_pending_stream_polls(mut run),
+        .Err(err) => {
+            latch_task_failure_locked(mut run, TaskFailure.codec_error(std.text.show(err)))
+        },
+    }
+}
+
+/// Handle a decoded `__temporal_workflow_stream_poll` update on an attached stream.
+///
+/// Invalid or truncated offsets reject directly when `run_validator == true`, or accept
+/// once and then reject when `run_validator == false`. Valid polls always emit
+/// `UpdateResponse.Accepted` exactly once before completing immediately, rejecting on
+/// workflow cancellation, or parking in `pending_polls`.
+priv fn handle_stream_poll_update_locked(mut run: RunState, move update: IncomingUpdate) {
+    if run.evicted || !run.stream.attached {
+        return
+    }
+    let (topics, from_offset) = match try {
+        temporal.stream_state_decode_poll_args(update.args)?
+    } {
+        .Ok(parsed) => move parsed,
+        .Err(err) => {
+            latch_task_failure_locked(mut run, TaskFailure.codec_error(std.text.show(err)))
+            return
+        },
+    }
+    if from_offset < 0 {
+        if !update.run_validator {
+            stream_accept_poll_once(mut run, update.protocol_instance_id)
+        }
+        reject_update_locked(
+            mut run,
+            update.protocol_instance_id,
+            stream_invalid_poll_offset_failure(from_offset),
+        )
+        return
+    }
+    let base_offset = temporal.stream_state_base_offset(run.stream.log)
+    if from_offset > 0 && from_offset < base_offset {
+        if !update.run_validator {
+            stream_accept_poll_once(mut run, update.protocol_instance_id)
+        }
+        reject_update_locked(
+            mut run,
+            update.protocol_instance_id,
+            stream_truncated_offset_failure(from_offset, base_offset),
+        )
+        return
+    }
+
+    stream_accept_poll_once(mut run, update.protocol_instance_id)
+
+    if temporal.stream_state_has_ready(run.stream.log, topics.clone(), from_offset) {
+        match try {
+            temporal.stream_state_page_value(
+                run.stream.log,
+                topics,
+                from_offset,
+                run.data_converter.limits,
+            )?
+        } {
+            .Ok(page_value) => {
+                complete_update_locked(mut run, update.protocol_instance_id, move page_value)
+            },
+            .Err(err) => {
+                reject_update_locked(mut run, update.protocol_instance_id, move err)
+            },
+        }
+        return
+    }
+
+    if run.workflow_canceled {
+        let cancel_err = state_cancel_failure(run, "stream poll canceled")
+        reject_update_locked(mut run, update.protocol_instance_id, move cancel_err)
+        return
+    }
+
+    // Track pending polls for `all_handlers_finished()` without leaving handler
+    // event-group isolation active across carrier turns.
+    let handler_id = begin_active_handler_locked(
+        mut run,
+        "update",
+        temporal.STREAM_POLL_UPDATE,
+        .Abandon,
+        .None,
+    )
+    state_exit_handler_event_group_isolation(mut run, handler_id)
+    run.stream.pending_polls.push(PendingStreamPoll {
+        update_id: move update.id,
+        protocol_instance_id: move update.protocol_instance_id,
+        topics: move topics,
+        from_offset,
+        handler_id,
+    })
+}
+
+/// Answer a reserved Workflow Streams read-only Query if the stream is attached,
+/// emitting only `RespondToQuery` and zero mutating commands.
+priv fn try_respond_stream_query_locked(mut run: RunState, query: IncomingQuery) -> bool {
+    if !run.stream.attached || !is_stream_query(query.query_type) {
+        return false
+    }
+    if query.query_type == temporal.STREAM_OFFSET_QUERY {
+        let end = temporal.stream_state_end_offset(run.stream.log)
+        respond_query_ok_locked(
+            mut run,
+            query.query_id,
+            temporal.Data.to_payload_value<i64>(end),
+        )
+        return true
+    }
+    let (topics, from_offset) = match try {
+        temporal.stream_state_decode_poll_args(query.args)?
+    } {
+        .Ok(parsed) => move parsed,
+        .Err(err) => {
+            respond_query_err_locked(
+                mut run,
+                query.query_id,
+                TaskFailure.codec_error(std.text.show(err)).to_failure(),
+            )
+            return true
+        },
+    }
+    if from_offset < 0 {
+        respond_query_err_locked(
+            mut run,
+            query.query_id,
+            stream_invalid_poll_offset_failure(from_offset),
+        )
+        return true
+    }
+    match try {
+        temporal.stream_state_page_value(
+            run.stream.log,
+            topics,
+            from_offset,
+            run.data_converter.limits,
+        )?
+    } {
+        .Ok(page_value) => {
+            respond_query_ok_locked(mut run, query.query_id, move page_value)
+        },
+        .Err(err) => {
+            respond_query_err_locked(mut run, query.query_id, move err)
+        },
+    }
+    true
+}
+
+/// Extract and process all reserved stream signals and updates from `pending_*`,
+/// preserving the relative FIFO order of all non-stream messages.
+priv fn state_drain_stream_messages(mut run: RunState) {
+    if run.evicted || !run.stream.attached || run.pending_task_failure.is_some() {
+        return
+    }
+    let current_signals = std.mem.replace(mut run.handlers.pending_signals, [])
+    let remaining_signals: Vec<IncomingSignal> = []
+    let extracted_signals: Vec<IncomingSignal> = []
+    for sig in move current_signals {
+        if is_stream_signal(sig.name) {
+            extracted_signals.push(move sig)
+        } else {
+            remaining_signals.push(move sig)
+        }
+    }
+    run.handlers.pending_signals = move remaining_signals
+    for sig in move extracted_signals {
+        if run.pending_task_failure.is_some() {
+            break
+        }
+        handle_stream_publish_signal_locked(mut run, move sig)
+    }
+
+    if run.pending_task_failure.is_some() {
+        return
+    }
+
+    let current_updates = std.mem.replace(mut run.handlers.pending_updates, std.VecDeque.new())
+    let remaining_updates: std.VecDeque<IncomingUpdate> = std.VecDeque.new()
+    let extracted_updates: Vec<IncomingUpdate> = []
+    while current_updates.pop_front() is .Some(upd) {
+        if is_stream_update(upd.name) {
+            extracted_updates.push(move upd)
+        } else {
+            remaining_updates.push_back(move upd)
+        }
+    }
+    run.handlers.pending_updates = move remaining_updates
+    for upd in move extracted_updates {
+        if run.pending_task_failure.is_some() {
+            break
+        }
+        handle_stream_poll_update_locked(mut run, move upd)
+    }
+}
+
+/// Extract and answer all reserved stream queries from `pending_queries`, preserving
+/// the relative FIFO order of all non-stream queries.
+priv fn state_drain_stream_queries(mut run: RunState) {
+    if run.evicted || !run.stream.attached {
+        return
+    }
+    let current_queries = std.mem.replace(mut run.handlers.pending_queries, std.VecDeque.new())
+    let remaining_queries: std.VecDeque<IncomingQuery> = std.VecDeque.new()
+    while current_queries.pop_front() is .Some(q) {
+        if !try_respond_stream_query_locked(mut run, q) {
+            remaining_queries.push_back(move q)
+        }
+    }
+    run.handlers.pending_queries = move remaining_queries
+}
+
+/// Restore any Turn-1 buffered reserved messages back to the front of `pending_*`
+/// when a workflow does not open a stream before parking or completing.
+priv fn state_flush_turn1_stream_buffer_if_unattached(mut run: RunState) -> bool {
+    if !run.stream.turn1_buffering || run.stream.attached {
+        return false
+    }
+    run.stream.turn1_buffering = false
+    let had_buffered = !run.stream.buffered_signals.is_empty()
+        || !run.stream.buffered_updates.is_empty()
+        || !run.stream.buffered_queries.is_empty()
+    if !had_buffered {
+        return false
+    }
+
+    if !run.stream.buffered_signals.is_empty() {
+        let restored = std.mem.replace(mut run.stream.buffered_signals, [])
+        let existing = std.mem.replace(mut run.handlers.pending_signals, [])
+        restored.append_move(move existing)
+        run.handlers.pending_signals = move restored
+    }
+
+    if !run.stream.buffered_updates.is_empty() {
+        let restored = std.mem.replace(mut run.stream.buffered_updates, std.VecDeque.new())
+        let existing = std.mem.replace(mut run.handlers.pending_updates, std.VecDeque.new())
+        while existing.pop_front() is .Some(upd) {
+            restored.push_back(move upd)
+        }
+        run.handlers.pending_updates = move restored
+    }
+
+    if !run.stream.buffered_queries.is_empty() {
+        let restored = std.mem.replace(mut run.stream.buffered_queries, std.VecDeque.new())
+        let existing = std.mem.replace(mut run.handlers.pending_queries, std.VecDeque.new())
+        while existing.pop_front() is .Some(q) {
+            restored.push_back(move q)
+        }
+        run.handlers.pending_queries = move restored
+    }
+
+    true
+}
+
+/// Attach a workflow-hosted stream on `run`, optionally restoring `prior`, and
+/// immediately drain Turn-1 buffered and queued reserved stream messages.
+priv fn state_open_stream(
+    mut run: RunState,
+    move prior: Option<temporal.WorkflowStreamState>,
+) -> u32 fails { temporal.Failure, temporal.PayloadError } {
+    if run.evicted || run.task_aborted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if run.pending_task_failure is .Some(tf) {
+        fail tf.to_failure()
+    }
+    if state_check_read_only(mut run, "open_stream") {
+        fail TaskFailure.read_only_violation(
+            "cannot call 'open_stream' inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    if run.stream.attached {
+        fail temporal.Failure.non_retryable(
+            "workflow stream is already open on this execution",
+            "StreamAlreadyOpen",
+        )
+    }
+
+    let log = match move prior {
+        .Some(prior_state) => temporal.stream_state_from_prior(move prior_state)?,
+        .None => temporal.stream_state_empty(),
+    }
+    run.stream.log = move log
+    run.stream.attached = true
+    run.stream.turn1_buffering = false
+    run.stream.stream_id = 1u32
+
+    let buffered_signals = std.mem.replace(mut run.stream.buffered_signals, [])
+    for sig in move buffered_signals {
+        if run.pending_task_failure.is_some() {
+            break
+        }
+        handle_stream_publish_signal_locked(mut run, move sig)
+    }
+    if run.pending_task_failure is .Some(tf) {
+        fail tf.to_failure()
+    }
+
+    let queued_signals = std.mem.replace(mut run.handlers.pending_signals, [])
+    let remaining_signals: Vec<IncomingSignal> = []
+    let extracted_signals: Vec<IncomingSignal> = []
+    for sig in move queued_signals {
+        if is_stream_signal(sig.name) {
+            extracted_signals.push(move sig)
+        } else {
+            remaining_signals.push(move sig)
+        }
+    }
+    run.handlers.pending_signals = move remaining_signals
+    for sig in move extracted_signals {
+        if run.pending_task_failure.is_some() {
+            break
+        }
+        handle_stream_publish_signal_locked(mut run, move sig)
+    }
+    if run.pending_task_failure is .Some(tf) {
+        fail tf.to_failure()
+    }
+
+    let buffered_updates = std.mem.replace(mut run.stream.buffered_updates, std.VecDeque.new())
+    while buffered_updates.pop_front() is .Some(upd) {
+        if run.pending_task_failure.is_some() {
+            break
+        }
+        handle_stream_poll_update_locked(mut run, move upd)
+    }
+    if run.pending_task_failure is .Some(tf) {
+        fail tf.to_failure()
+    }
+
+    let queued_updates = std.mem.replace(mut run.handlers.pending_updates, std.VecDeque.new())
+    let remaining_updates: std.VecDeque<IncomingUpdate> = std.VecDeque.new()
+    let extracted_updates: Vec<IncomingUpdate> = []
+    while queued_updates.pop_front() is .Some(upd) {
+        if is_stream_update(upd.name) {
+            extracted_updates.push(move upd)
+        } else {
+            remaining_updates.push_back(move upd)
+        }
+    }
+    run.handlers.pending_updates = move remaining_updates
+    for upd in move extracted_updates {
+        if run.pending_task_failure.is_some() {
+            break
+        }
+        handle_stream_poll_update_locked(mut run, move upd)
+    }
+    if run.pending_task_failure is .Some(tf) {
+        fail tf.to_failure()
+    }
+
+    let buffered_queries = std.mem.replace(mut run.stream.buffered_queries, std.VecDeque.new())
+    while buffered_queries.pop_front() is .Some(q) {
+        let _ = try_respond_stream_query_locked(mut run, q)
+    }
+    state_drain_stream_queries(mut run)
+
+    run.stream.stream_id
+}
+
+/// Publish `value` onto `topic` in stream `stream_id` using synchronous
+/// `PayloadConverter.Default` only (never host `PayloadCodec` or
+/// `ExternalStorageDriver`) and wake matching pending polls.
+priv fn state_stream_publish(
+    mut run: RunState,
+    stream_id: u32,
+    topic: str,
+    move value: temporal.PayloadValue,
+) fails { temporal.Failure, temporal.PayloadError } {
+    if run.evicted || run.task_aborted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if run.pending_task_failure is .Some(tf) {
+        fail tf.to_failure()
+    }
+    if state_check_read_only(mut run, "stream.publish") {
+        fail TaskFailure.read_only_violation(
+            "cannot publish to workflow stream inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    if !run.stream.attached || stream_id == 0 || stream_id != run.stream.stream_id {
+        fail temporal.Failure.non_retryable(
+            "workflow stream is not open on this execution",
+            "StreamNotOpen",
+        )
+    }
+    if topic.is_empty() {
+        fail temporal.Failure.non_retryable(
+            "workflow stream topic must not be empty",
+            "InvalidStreamTopic",
+        )
+    }
+    let workflow_context = state_workflow_context(run)
+    temporal.stream_state_publish_value(
+        mut run.stream.log,
+        workflow_context,
+        topic,
+        move value,
+        run.now,
+    )?
+    state_resolve_pending_stream_polls(mut run)
+}
+
+/// Truncate retained entries before `up_to_offset` and reject pending polls whose
+/// nonzero `from_offset` falls strictly before the new `base_offset`.
+priv fn state_stream_truncate(mut run: RunState, up_to_offset: i64) fails { temporal.Failure } {
+    if run.evicted || run.task_aborted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if !run.stream.attached {
+        fail temporal.Failure.non_retryable(
+            "workflow stream is not open on this execution",
+            "StreamNotOpen",
+        )
+    }
+    temporal.stream_state_truncate(mut run.stream.log, up_to_offset)?
+    let base_offset = temporal.stream_state_base_offset(run.stream.log)
+    let current = std.mem.replace(mut run.stream.pending_polls, [])
+    let remaining: Vec<PendingStreamPoll> = []
+    for poll in move current {
+        if poll.from_offset > 0 && poll.from_offset < base_offset {
+            reject_update_locked(
+                mut run,
+                poll.protocol_instance_id,
+                stream_truncated_offset_failure(poll.from_offset, base_offset),
+            )
+            end_active_handler_locked(mut run, poll.handler_id)
+        } else {
+            remaining.push(move poll)
+        }
+    }
+    run.stream.pending_polls = move remaining
+}
+
+// ============================================================================
+// Shared<Mutex<RunState>> wrappers
+// ============================================================================
+
+priv fn handle_stream_publish_signal(
+    state: view Shared<Mutex<RunState>>,
+    move signal: IncomingSignal,
+) {
+    let pending: Option<IncomingSignal> = .Some(move signal)
+    Shared.with_mutex(state) { mut run =>
+        if std.mem.replace(mut pending, .None) is .Some(sig) {
+            handle_stream_publish_signal_locked(mut run, move sig)
+        }
+    }
+}
+
+priv fn handle_stream_poll_update(
+    state: view Shared<Mutex<RunState>>,
+    move update: IncomingUpdate,
+) {
+    let pending: Option<IncomingUpdate> = .Some(move update)
+    Shared.with_mutex(state) { mut run =>
+        if std.mem.replace(mut pending, .None) is .Some(upd) {
+            handle_stream_poll_update_locked(mut run, move upd)
+        }
+    }
+}
+
+priv fn resolve_pending_stream_polls(state: view Shared<Mutex<RunState>>) {
+    Shared.with_mutex(state) { mut run =>
+        state_resolve_pending_stream_polls(mut run)
+    }
+}
+
+priv fn cancel_pending_stream_polls_if_canceled(state: view Shared<Mutex<RunState>>) {
+    Shared.with_mutex(state) { mut run =>
+        state_cancel_pending_stream_polls(mut run)
+    }
+}
+
+priv fn try_respond_stream_query(
+    state: view Shared<Mutex<RunState>>,
+    query: IncomingQuery,
+) -> bool {
+    Shared.with_mutex(state) { mut run =>
+        try_respond_stream_query_locked(mut run, query)
+    }
+}
+
+priv fn drain_stream_messages(state: view Shared<Mutex<RunState>>) {
+    Shared.with_mutex(state) { mut run =>
+        state_drain_stream_messages(mut run)
+    }
+}
+
+priv fn drain_stream_queries(state: view Shared<Mutex<RunState>>) {
+    Shared.with_mutex(state) { mut run =>
+        state_drain_stream_queries(mut run)
+    }
+}
+
+priv fn flush_turn1_stream_buffer_if_unattached(state: view Shared<Mutex<RunState>>) -> bool {
+    Shared.with_mutex(state) { mut run =>
+        state_flush_turn1_stream_buffer_if_unattached(mut run)
+    }
+}
+
+priv fn stream_truncate(
+    state: view Shared<Mutex<RunState>>,
+    up_to_offset: i64,
+) fails { temporal.Failure } {
+    Shared.with_mutex(state) { mut run =>
+        state_stream_truncate(mut run, up_to_offset)?
+    }
+}
