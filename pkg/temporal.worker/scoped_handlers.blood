@@ -286,11 +286,17 @@ pub bundle ActivityContext = {
 
 priv linear struct ScopedNexusEntry {
     pub job_id: u64
+    pub registration_seq: u64
     pub client: temporal.Client
     pub default_task_queue: str
     pub context: temporal.nexus.OperationContext
     pub canceled: Shared<std.sync.Atomic<bool>>
     pub invocation: temporal.OperationInvocationState
+}
+
+priv linear struct ScopedNexusState {
+    pub next_seq: u64 = 0
+    pub entries: Vec<ScopedNexusEntry>
 }
 
 priv fn release_nexus_entry(move entry: ScopedNexusEntry) needs { temporal.Core } {
@@ -300,62 +306,68 @@ priv fn release_nexus_entry(move entry: ScopedNexusEntry) needs { temporal.Core 
     temporal.OperationInvocationState.release(move invocation)
 }
 
-priv fn release_nexus_entries(
-    move entries: Shared<Mutex<Vec<ScopedNexusEntry>>>,
+priv fn release_nexus_state(
+    move state: Shared<Mutex<ScopedNexusState>>,
 ) needs { temporal.Core } {
-    Shared.release_mutex_with(move entries) { move list =>
-        for entry in move list {
+    Shared.release_mutex_with(move state) { move st =>
+        let ScopedNexusState { entries, .. } = move st
+        for entry in move entries {
             release_nexus_entry(move entry)
         }
     }
 }
 
-priv fn take_nexus_entry(
-    entries: view Shared<Mutex<Vec<ScopedNexusEntry>>>,
+priv fn take_latest_nexus_entry(
+    state: view Shared<Mutex<ScopedNexusState>>,
     job_id: u64,
 ) -> Option<ScopedNexusEntry> {
-    Shared.with_mutex(entries) { mut list =>
+    Shared.with_mutex(state) { mut st =>
+        let best_idx: Option<u64> = .None
+        let best_seq: u64 = 0
         let idx: u64 = 0
-        while idx < list.len() {
-            if list[idx].job_id == job_id {
-                return match try { list.swap_remove(idx)? } {
-                    .Ok(found) => .Some(move found),
-                    .Err(_) => .None,
+        while idx < st.entries.len() {
+            if st.entries[idx].job_id == job_id {
+                let seq = st.entries[idx].registration_seq
+                if best_idx.is_none() || seq > best_seq {
+                    best_idx = .Some(idx)
+                    best_seq = seq
                 }
             }
             idx += 1
         }
-        .None
-    }
-}
-
-priv fn put_nexus_entry(
-    entries: view Shared<Mutex<Vec<ScopedNexusEntry>>>,
-    move entry: ScopedNexusEntry,
-) needs { temporal.Core } {
-    let replaced: Option<ScopedNexusEntry> = Shared.with_mutex(entries) { mut list =>
-        let idx: u64 = 0
-        while idx < list.len() {
-            if list[idx].job_id == entry.job_id {
-                let removed: Option<ScopedNexusEntry> = match try { list.swap_remove(idx)? } {
-                    .Ok(old) => .Some(move old),
-                    .Err(_) => .None,
-                }
-                list.push(move entry)
-                return move removed
-            }
-            idx += 1
+        let .Some(remove_idx) = best_idx else { return .None }
+        match try { st.entries.swap_remove(remove_idx)? } {
+            .Ok(found) => .Some(move found),
+            .Err(_) => .None,
         }
-        list.push(move entry)
-        .None
-    }
-    if move replaced is .Some(old) {
-        release_nexus_entry(move old)
     }
 }
 
-/// Scoped [[temporal.ScopedNexusContext]] holding active per-job Nexus operation contexts and
-/// releasing any remaining handles on `provide` exit.
+priv fn push_nexus_entry(
+    state: view Shared<Mutex<ScopedNexusState>>,
+    job_id: u64,
+    move client: temporal.Client,
+    default_task_queue: str,
+    context: temporal.nexus.OperationContext,
+    move canceled: Shared<std.sync.Atomic<bool>>,
+) {
+    Shared.with_mutex(state) { mut st =>
+        st.next_seq += 1
+        let registration_seq = st.next_seq
+        st.entries.push(ScopedNexusEntry {
+            job_id,
+            registration_seq,
+            client: move client,
+            default_task_queue: default_task_queue.clone(),
+            context: context.clone(),
+            canceled: move canceled,
+            invocation: temporal.OperationInvocationState.new(),
+        })
+    }
+}
+
+/// Scoped [[temporal.ScopedNexusContext]] holding active per-job Nexus operation contexts
+/// as a per-`job_id` LIFO stack and releasing any remaining handles on `provide` exit.
 pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
     needs {
         temporal.ScopedNexusContext,
@@ -366,8 +378,8 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
         std.Log,
     }
 {
-    let entries: Shared<Mutex<Vec<ScopedNexusEntry>>> = Shared.new_mutex([])
-    defer release_nexus_entries(move entries)
+    let state: Shared<Mutex<ScopedNexusState>> = Shared.new_mutex(ScopedNexusState { entries: [] })
+    defer release_nexus_state(move state)
 
     fn is_live() -> bool { true }
 
@@ -378,54 +390,60 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
         context: temporal.nexus.OperationContext,
         move canceled: Shared<std.sync.Atomic<bool>>,
     ) -> Option<temporal.Client> {
-        put_nexus_entry(
-            entries,
-            ScopedNexusEntry {
-                job_id,
-                client: move client,
-                default_task_queue: default_task_queue.clone(),
-                context: context.clone(),
-                canceled: move canceled,
-                invocation: temporal.OperationInvocationState.new(),
-            },
-        )
+        push_nexus_entry(state, job_id, move client, default_task_queue, context, move canceled)
         .None
     }
 
     fn unregister_operation(job_id: u64) {
-        if take_nexus_entry(entries, job_id) is .Some(entry) {
+        if take_latest_nexus_entry(state, job_id) is .Some(entry) {
             release_nexus_entry(move entry)
         }
     }
 
     fn current(job_id: u64) -> temporal.nexus.OperationContext {
-        Shared.with_mutex(entries) { mut list =>
+        Shared.with_mutex(state) { mut st =>
+            let best_idx: Option<u64> = .None
+            let best_seq: u64 = 0
             let idx: u64 = 0
-            while idx < list.len() {
-                if list[idx].job_id == job_id {
-                    let resolved = list[idx].context.clone()
-                    resolved.namespace_name = list[idx].client.namespace_name()
-                    if resolved.task_queue.is_empty() {
-                        resolved.task_queue = list[idx].default_task_queue.clone()
+            while idx < st.entries.len() {
+                if st.entries[idx].job_id == job_id {
+                    let seq = st.entries[idx].registration_seq
+                    if best_idx.is_none() || seq > best_seq {
+                        best_idx = .Some(idx)
+                        best_seq = seq
                     }
-                    return move resolved
                 }
                 idx += 1
             }
-            temporal.nexus.OperationContext.empty()
+            let .Some(found_idx) = best_idx else {
+                return temporal.nexus.OperationContext.empty()
+            }
+            let resolved = st.entries[found_idx].context.clone()
+            resolved.namespace_name = st.entries[found_idx].client.namespace_name()
+            if resolved.task_queue.is_empty() {
+                resolved.task_queue = st.entries[found_idx].default_task_queue.clone()
+            }
+            move resolved
         }
     }
 
     fn is_canceled(job_id: u64) -> bool {
-        Shared.with_mutex(entries) { mut list =>
+        Shared.with_mutex(state) { mut st =>
+            let best_idx: Option<u64> = .None
+            let best_seq: u64 = 0
             let idx: u64 = 0
-            while idx < list.len() {
-                if list[idx].job_id == job_id {
-                    return Shared.with(list[idx].canceled) { fl => fl.load(.SeqCst) }
+            while idx < st.entries.len() {
+                if st.entries[idx].job_id == job_id {
+                    let seq = st.entries[idx].registration_seq
+                    if best_idx.is_none() || seq > best_seq {
+                        best_idx = .Some(idx)
+                        best_seq = seq
+                    }
                 }
                 idx += 1
             }
-            false
+            let .Some(found_idx) = best_idx else { return false }
+            Shared.with(st.entries[found_idx].canceled) { fl => fl.load(.SeqCst) }
         }
     }
 
@@ -439,19 +457,26 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
         links: Vec<temporal.nexus.Link>,
     ) -> temporal.WorkflowExecution fails { temporal.nexus.HandlerError, temporal.Failure } {
         let looked_up: Option<(temporal.Client, str, temporal.OperationInvocationState)> =
-            Shared.with_mutex(entries) { mut list =>
+            Shared.with_mutex(state) { mut st =>
+                let best_idx: Option<u64> = .None
+                let best_seq: u64 = 0
                 let idx: u64 = 0
-                while idx < list.len() {
-                    if list[idx].job_id == job_id {
-                        return .Some((
-                            list[idx].client.share(),
-                            list[idx].default_task_queue.clone(),
-                            list[idx].invocation.share(),
-                        ))
+                while idx < st.entries.len() {
+                    if st.entries[idx].job_id == job_id {
+                        let seq = st.entries[idx].registration_seq
+                        if best_idx.is_none() || seq > best_seq {
+                            best_idx = .Some(idx)
+                            best_seq = seq
+                        }
                     }
                     idx += 1
                 }
-                .None
+                let .Some(found_idx) = best_idx else { return .None }
+                .Some((
+                    st.entries[found_idx].client.share(),
+                    st.entries[found_idx].default_task_queue.clone(),
+                    st.entries[found_idx].invocation.share(),
+                ))
             }
         let .Some((client, default_tq, invocation)) = move looked_up else {
             fail temporal.nexus.HandlerError.not_implemented(
@@ -483,20 +508,69 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
         )?
     }
 
+    fn invoke(
+        job_id: u64,
+        request: temporal.nexus.OperationRequest,
+    ) -> temporal.nexus.OperationReply fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let looked_up: Option<(
+            temporal.Client,
+            str,
+            Shared<std.sync.Atomic<bool>>,
+            temporal.OperationInvocationState,
+        )> = Shared.with_mutex(state) { mut st =>
+            let best_idx: Option<u64> = .None
+            let best_seq: u64 = 0
+            let idx: u64 = 0
+            while idx < st.entries.len() {
+                if st.entries[idx].job_id == job_id {
+                    let seq = st.entries[idx].registration_seq
+                    if best_idx.is_none() || seq > best_seq {
+                        best_idx = .Some(idx)
+                        best_seq = seq
+                    }
+                }
+                idx += 1
+            }
+            let .Some(found_idx) = best_idx else { return .None }
+            .Some((
+                st.entries[found_idx].client.share(),
+                st.entries[found_idx].default_task_queue.clone(),
+                st.entries[found_idx].canceled.share(),
+                st.entries[found_idx].invocation.share(),
+            ))
+        }
+        let .Some((client, default_tq, canceled, invocation)) = move looked_up else {
+            fail temporal.nexus.HandlerError.not_implemented(
+                "no active Nexus operation registered for current worker task",
+            )
+        }
+        defer close_client_best_effort(move client)
+        defer Shared.release_atomic(move canceled)
+        defer temporal.OperationInvocationState.release(move invocation)
+        invoke_live_nexus_request(client, default_tq, canceled, invocation, request)?
+    }
+
     fn validate_outcome(
         job_id: u64,
         outcome: temporal.nexus.DispatchOutcome,
     ) fails { temporal.nexus.HandlerError } {
         let invocation_opt: Option<temporal.OperationInvocationState> =
-            Shared.with_mutex(entries) { mut list =>
+            Shared.with_mutex(state) { mut st =>
+                let best_idx: Option<u64> = .None
+                let best_seq: u64 = 0
                 let idx: u64 = 0
-                while idx < list.len() {
-                    if list[idx].job_id == job_id {
-                        return .Some(list[idx].invocation.share())
+                while idx < st.entries.len() {
+                    if st.entries[idx].job_id == job_id {
+                        let seq = st.entries[idx].registration_seq
+                        if best_idx.is_none() || seq > best_seq {
+                            best_idx = .Some(idx)
+                            best_seq = seq
+                        }
                     }
                     idx += 1
                 }
-                .None
+                let .Some(found_idx) = best_idx else { return .None }
+                .Some(st.entries[found_idx].invocation.share())
             }
         let .Some(invocation) = move invocation_opt else {
             return
@@ -534,6 +608,12 @@ pub layer ScopedNexusContextContext: temporal.nexus.Context needs { temporal.Sco
             callback_headers,
             links,
         )?
+    }
+
+    fn invoke(
+        request: temporal.nexus.OperationRequest,
+    ) -> temporal.nexus.OperationReply fails { temporal.nexus.HandlerError, temporal.Failure } {
+        temporal.ScopedNexusContext.invoke(std.tasks.job_id(), request)?
     }
 }
 
