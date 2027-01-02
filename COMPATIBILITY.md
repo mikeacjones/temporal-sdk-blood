@@ -22,7 +22,7 @@ This document is the authoritative version compatibility map for **`temporal-sdk
 - **Temporal Server / CLI:** Live integration tests (`pkg/temporal.integration/live_server_tests.blood`, `@tag("live-server", "core-ffi")`), standalone contract samples (`scripts/run-samples.sh --live`), and cross-SDK comparisons (`scripts/compare-sample-histories.sh`) are verified against Temporal CLI `1.10.0` (CI Linux amd64 SHA-256 pinned in `.github/workflows/{core-ffi-live,cross-replay}.yml`) and `1.10.1` (Server `1.32.2`) locally, or `Core.start_dev_server` with `download_version: "default"`.
 - **Cross-SDK Reference Toolchains (`tests/cross_replay/`):**
   - **Rust reference SDK:** Pinned `third_party/sdk-rust` commit `604a6201278458fe01a76e86ec8efcaa353ba2f4` (`temporalio-sdk 1.4.0`, `temporalio-sdk-core 0.13.0`, `temporalio-protos 0.13.0`, locked in `tests/cross_replay/rust_harness/Cargo.lock`).
-  - **Go reference SDK:** Pinned `go.temporal.io/sdk v1.34.0` (`go 1.25.0` minimum in `tests/cross_replay/go_harness/go.mod`, checksums locked in `tests/cross_replay/go_harness/go.sum`).
+  - **Go reference SDK:** Pinned `go.temporal.io/sdk v1.53.0` (`go 1.26.0` minimum in `tests/cross_replay/go_harness/go.mod`, checksums locked in `tests/cross_replay/go_harness/go.sum`).
 
 ### Support Status Definitions
 
