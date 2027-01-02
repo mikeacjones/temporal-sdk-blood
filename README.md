@@ -256,8 +256,49 @@ Data conversion runs through a 3-layer pipeline:
 
 `temporal.worker.Worker` is a `linear` handle that runs workflow, activity, and Nexus pollers with parked sticky workflow carriers, deadlock detection, and graceful shutdown.
 
-- Register workflows with `temporal.WorkflowRegistry.of([...])` or `.register(wf.registration())` (and `.register_runner(ref, runner)` for low-level runners).
-- Stack activity services cleanly via their derived `{Service}.Dispatch` layers (`provide { Billing.Dispatch, Shipping.Dispatch }`).
+On this branch, build a separate `temporal.WorkerOptions` for each task queue. The following example runs the workflow from the quick start and reads an activity flag at the application boundary. The pinned alpha release in the installation example uses the earlier `Worker.new` API.
+
+```blood
+provide { std.sys.SystemEnv, temporal.core.Runtime } {
+    let client = temporal.Client.connect()?
+    defer temporal.Client.close(move client)?
+
+    let run_greetings = (std.sys.Env.var("RUN_GREETINGS") ?? "true") == "true"
+    let options = temporal.WorkerOptions.new("hello-activity")
+        .register_workflow(say_hello.registration())
+        .register_activity(greet.registration(), run_greetings)
+    let worker = temporal.worker.Worker.from_options(client, move options)?
+    worker.run()?
+}
+```
+
+When the flag is false, another worker must handle the greeting activity on that queue. An activity-only worker can register just `greet.registration()`. A workflow and an activity must both be registered to enable local activities. Construction fails before Core allocation if no task type remains enabled. Use `WorkerOptions.from_config(config)` to preserve explicit configuration restrictions, including `enable_nexus`, and `.with_plugin(plugin)` for worker plugins.
+
+Standalone functions that use only `temporal.activity.Activity` or have no effects run directly. For activities with additional effects, supply the function's `.Dispatch` layer and its dependencies. For services, provide the implementation and generated layer at the application boundary. Each worker selects which operations from that stack it accepts, including Nexus cancellation requests.
+
+```blood
+provide {
+    temporal.core.Runtime,
+    temporal.worker.ActivityContext,
+    temporal.worker.NexusContext,
+    BillingLive,
+    Billing.Dispatch,
+    PaymentsLive,
+    Payments.NexusDispatch,
+} {
+    let client = temporal.Client.connect()?
+    defer temporal.Client.close(move client)?
+    let options = temporal.WorkerOptions.new("payments")
+        .register_activities(Billing.registration())
+        .register_nexus_service(Payments.registration())
+    let worker = temporal.worker.Worker.from_options(client, move options)?
+    worker.run()?
+}
+```
+
+Both service registration methods also accept an optional boolean. Omit the activity group for a Nexus-only worker. Duplicate enabled Nexus service names fail construction. See [the two-queue integration test](pkg/temporal.integration/worker_options_tests.blood) for concurrent workers sharing one client.
+
+`Worker.from_options` returns a linear `RegisteredWorker<H>` with an inferred handler type. Use `worker.shutdown_handle()` before `worker.run()`, or `worker.close()` to release an unstarted worker. Existing `Worker.new`, `WorkflowRegistry`, and dispatch stacks remain available for applications that wire handlers at run time.
 
 #### Worker Deployments & Versioning
 

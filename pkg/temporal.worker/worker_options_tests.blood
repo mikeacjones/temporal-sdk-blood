@@ -1,0 +1,314 @@
+namespace temporal.worker
+
+@derive(temporal.NexusService)
+priv service OptionPayments {
+    fn status() -> str
+}
+
+priv layer OptionPaymentsLive: OptionPayments needs { temporal.nexus.Context } {
+    fn status() -> str {
+        temporal.nexus.Context.current().task_queue
+    }
+}
+
+@derive(temporal.Activities)
+priv service OptionBilling {
+    fn echo(input: str) -> str
+}
+
+priv layer OptionBillingLive: OptionBilling needs { temporal.activity.Activity } {
+    fn echo(input: str) -> str {
+        "${temporal.activity.info().activity_id}:${input}"
+    }
+}
+
+@derive(temporal.Workflow)
+priv fn registered_workflow(input: str) -> str needs { temporal.workflow.Workflow } {
+    "${temporal.workflow.info().workflow_id}:${input}"
+}
+
+@derive(temporal.Activity)
+priv fn registered_echo(input: str) -> str needs { temporal.activity.Activity } {
+    "${temporal.activity.info().activity_id}:${input}"
+}
+
+test "WorkerOptions isolates queues on one client and resolves pollers after plugins" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    provide { temporal.Core.MemoryShared(control.share_state()), temporal.DataServices, std.tasks.PoolTasks } {
+        let client = temporal.Client.connect(temporal.ClientConfig.default().with_namespace("team"))?
+        defer close_client_quiet(move client)
+        let workflow = Worker.from_options(client, temporal.WorkerOptions.new("orders")
+            .register_workflow(registered_workflow.registration())
+            .register_activity(registered_echo.registration(), false)
+            .register_nexus_service(OptionPayments.registration(), false))?
+        defer workflow.close()?
+        let nexus = Worker.from_options(client, temporal.WorkerOptions.new("payments")
+            .register_activities(OptionBilling.registration(), false)
+            .register_nexus_service(OptionPayments.registration()))?
+        defer nexus.close()?
+        let combined = Worker.from_options(client, temporal.WorkerOptions.new("combined")
+            .with_plugin(temporal.WorkerPlugin.metadata_only(temporal.PluginInfo.new("audit", "1")))
+            .register_workflow(registered_workflow.registration())
+            .register_activities(OptionBilling.registration()))?
+        defer combined.close()?
+        let orders = workflow.config()
+        assert orders.namespace_name == "team"
+        assert orders.task_queue == "orders"
+        assert orders.enable_workflows && !orders.enable_remote_activities
+        assert !orders.enable_local_activities && !orders.enable_nexus
+        let payments = nexus.config()
+        assert payments.task_queue == "payments"
+        assert payments.enable_nexus && !payments.enable_workflows
+        assert !payments.enable_local_activities && !payments.enable_remote_activities
+        let both = combined.config()
+        assert both.enable_workflows && both.enable_local_activities && both.enable_remote_activities
+        assert both.plugins.len() == 1
+        assert control.worker_config(nexus.core_worker_id()) == .Some(payments)
+        assert control.allocated_worker_count() == 3
+    }
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+}
+
+test "WorkerOptions rejects empty, disabled and duplicate registrations before Core allocation" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    provide { temporal.Core.MemoryShared(control.share_state()), temporal.DataServices, std.tasks.PoolTasks } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+        match try Worker.from_options(client, temporal.WorkerOptions.new("empty")) {
+            .Ok(worker) => {
+                worker.close()?
+                assert false
+            },
+            .Err(.InvalidConfig { detail }) => assert detail.contains("requires"),
+            .Err(err) => fail move err,
+        }
+        for duplicate in [false, true] {
+            let options = temporal.WorkerOptions.new("empty")
+                .register_activity(registered_echo.registration(), false)
+                .register_nexus_service(OptionPayments.registration(), duplicate)
+                .register_nexus_service(OptionPayments.registration(), duplicate)
+            match try Worker.from_options(client, move options) {
+                .Ok(worker) => {
+                    worker.close()?
+                    assert false
+                },
+                .Err(.InvalidConfig { detail }) => assert detail.contains(if duplicate { "duplicate" } else { "requires" }),
+                .Err(err) => fail move err,
+            }
+        }
+        assert control.allocated_worker_count() == 0
+    }
+}
+
+priv fn run_to_completions<H: temporal.ActivityChain + std.Shareable>(
+    move worker: RegisteredWorker<H>,
+    control: temporal.MemoryCoreControl,
+    expected: u64,
+) -> Vec<Vec<u8>>
+    needs {
+        WorkerEffects,
+        temporal.ScopedActivityContext,
+        temporal.ScopedNexusContext,
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.ClientInterceptor,
+    }
+    fails { Error }
+{
+    let id = worker.core_worker_id()
+    let config = worker.config()
+    let shutdown = std.sync.Mutex.new(worker.shutdown_handle())
+    defer ShutdownHandle.release(std.sync.Mutex.into_inner(move shutdown))
+    let state = control.share_state()
+    defer temporal.release_memory_core_state(move state)
+    scope {
+        let driver = fork {
+            let observer = temporal.MemoryCoreControl.from_state(state.share())
+            defer temporal.MemoryCoreControl.release(move observer)
+            defer shutdown.with { mut signal => signal.shutdown() }
+            if config.enable_workflows {
+                wait_until_completions(observer, id, expected, true)
+                observer.workflow_completions(id)
+            } else if config.enable_nexus {
+                let _ = wait_until_nexus_completions(observer, id, expected)
+                observer.nexus_completions(id)
+            } else {
+                wait_until_completions(observer, id, expected, false)
+                observer.activity_completions(id)
+            }
+        }
+        let run = try worker.run()
+        let results = driver.join_ok()
+        run?
+        move results
+    }
+}
+
+test "WorkerOptions activity-only poller dispatches standalone and grouped activities with attempt context" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        ActivityContext,
+        OptionBillingLive,
+        OptionBilling.Dispatch,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+        let options = temporal.WorkerOptions.new("billing")
+            .register_activity(registered_echo.registration())
+            .register_activities(OptionBilling.registration())
+        let worker = Worker.from_options(client, move options)?
+        let id = worker.core_worker_id()
+        let config = worker.config()
+        assert config.enable_remote_activities && !config.enable_local_activities
+        assert !config.enable_workflows && !config.enable_nexus
+        let converter = temporal.DataConverter.default()
+        let queued = try {
+            let names = ["registered_echo", "OptionBilling.echo"]
+            for i in 0..names.len() {
+                control.enqueue_activity_task(id, temporal.proto.encode_activity_task(.Start {
+                    task_token: [i.to_u8()],
+                    activity_id: "act-${i}",
+                    activity_type: names[i].clone(),
+                    input: [temporal.Payload.from_json("hello")],
+                    attempt: 1,
+                }))?
+            }
+        }
+        if queued is .Err(err) {
+            worker.close()?
+            fail move err
+        }
+        let results = run_to_completions(move worker, control, 2)?
+        assert results.len() == 2
+        for bytes in results {
+            let completion = temporal.proto.decode_activity_task_completion(bytes.view_of())?
+            match completion.result {
+                .Completed { result } => {
+                    let output = converter.from_payload<str>(.Unspecified, result)?
+                    assert output == "act-${completion.task_token[0]}:hello"
+                },
+                _ => assert false,
+            }
+        }
+    }
+    assert control.allocated_worker_count() == 0
+}
+
+test "WorkerOptions Nexus-only poller dispatches with the worker queue in NexusContext" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        NexusContext,
+        OptionPaymentsLive,
+        OptionPayments.NexusDispatch,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+        let worker = Worker.from_options(client, temporal.WorkerOptions.new("nexus-only")
+            .register_nexus_service(OptionPayments.registration()))?
+        let task = temporal.proto.encode_nexus_task(temporal.proto.NexusTask {
+            endpoint: "payments",
+            variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                task_token: [1u8],
+                request: .Some(temporal.proto.NexusRequest {
+                    header: Map.new(),
+                    endpoint: "payments",
+                    variant: .Some(.StartOperation(temporal.proto.NexusStartOperationRequest {
+                        service: "OptionPayments",
+                        operation: "status",
+                        request_id: "request",
+                        payload: .None,
+                        callback_header: Map.new(),
+                    })),
+                }),
+            })),
+        })
+        match try control.enqueue_nexus_task(worker.core_worker_id(), move task) {
+            .Ok(()) => {},
+            .Err(err) => {
+                worker.close()?
+                fail move err
+            },
+        }
+        let results = run_to_completions(move worker, control, 1)?
+        assert results.len() == 1
+        let completion = temporal.proto.decode_nexus_task_completion(results[0].view_of())?
+        match completion.status {
+            .Some(.Completed(.StartOperation(.SyncSuccess { payload: .Some(payload), .. }))) => {
+                let converter = temporal.DataConverter.default()
+                assert converter.from_payload<str>(.Unspecified, payload)? == "nexus-only"
+            },
+            _ => assert false,
+        }
+    }
+    assert control.allocated_worker_count() == 0
+}
+
+test "WorkerOptions workflow-only poller runs the registered carrier" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+        let options = temporal.WorkerOptions.new("orders")
+            .register_workflow(registered_workflow.registration())
+        let worker = Worker.from_options(client, move options)?
+        let init = temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+            run_id: "registered-run",
+            timestamp_ms: 1_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [.InitializeWorkflow {
+                workflow_type: "registered_workflow",
+                workflow_id: "order",
+                arguments: [temporal.Payload.from_json("42")],
+                randomness_seed: 1,
+                headers: Map.new(),
+            }],
+        })
+        match try control.enqueue_workflow_activation(worker.core_worker_id(), move init) {
+            .Ok(()) => {},
+            .Err(err) => {
+                worker.close()?
+                fail move err
+            },
+        }
+        let results = run_to_completions(move worker, control, 1)?
+        assert results.len() == 1
+        let completion = temporal.proto.decode_workflow_activation_completion(results[0].view_of())?
+        match completion {
+            .Successful { commands, .. } => {
+                assert commands.len() == 1
+                assert commands[0] is .CompleteWorkflowExecution { result }
+                    && result == temporal.Payload.from_json("order:42")
+            },
+            _ => assert false,
+        }
+    }
+}
