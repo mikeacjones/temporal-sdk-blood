@@ -3,9 +3,14 @@
 /// `Arc<ClientWorkerSet>` without any Blood-side dispatch duplication.
 namespace temporal.core
 
-priv fn eager_dev_server_config() -> temporal.DevServerConfig needs { std.sys.Env } {
+priv fn eager_dev_server_config_with_flag(enabled: bool) -> temporal.DevServerConfig needs { std.sys.Env } {
     let existing_path = std.sys.Env.var("TEMPORAL_CLI_PATH") ?? ""
     let download_dir = std.sys.Env.var("TEMPORAL_CLI_DOWNLOAD_DIR") ?? ""
+    let flag_value = if enabled {
+        "system.enableEagerWorkflowStart=true"
+    } else {
+        "system.enableEagerWorkflowStart=false"
+    }
     temporal.DevServerConfig {
         existing_path: move existing_path,
         download_dir: move download_dir,
@@ -15,34 +20,93 @@ priv fn eager_dev_server_config() -> temporal.DevServerConfig needs { std.sys.En
         ui: false,
         log_format: "pretty",
         log_level: "warn",
-        extra_args: ["--dynamic-config-value", "system.enableEagerWorkflowStart=true"],
+        extra_args: ["--dynamic-config-value", move flag_value],
     }
 }
 
-priv fn has_eager_task(bytes: [u8]) -> bool fails { temporal.PayloadError } {
+priv fn eager_dev_server_config() -> temporal.DevServerConfig needs { std.sys.Env } {
+    eager_dev_server_config_with_flag(true)
+}
+
+priv struct EagerTaskInfo {
+    pub task_token: Vec<u8>
+    pub execution: Option<temporal.WorkflowExecution>
+    pub attempt: i32
+}
+
+priv fn decode_eager_task_info(bytes: [u8]) -> Option<EagerTaskInfo> fails { temporal.PayloadError } {
     let reader = temporal.proto.ProtoReader.new(bytes)
     while !reader.is_eof() {
         let (field_number, wire_type) = reader.read_tag()?
         if field_number == 2 && wire_type == .LengthDelimited {
             let task = reader.read_bytes_view()?
-            return task.len() > 0
+            if task.is_empty() {
+                return .None
+            }
+            let inner = temporal.proto.ProtoReader.new(task)
+            let task_token: Vec<u8> = []
+            let execution: Option<temporal.WorkflowExecution> = .None
+            let attempt: i32 = 0
+            while !inner.is_eof() {
+                let (inner_field, inner_wire) = inner.read_tag()?
+                match inner_field {
+                    1 if inner_wire == .LengthDelimited => {
+                        task_token = inner.read_bytes()?
+                    },
+                    2 if inner_wire == .LengthDelimited => {
+                        let exec_bytes = inner.read_bytes_view()?
+                        execution = .Some(temporal.proto.decode_workflow_execution(exec_bytes)?)
+                    },
+                    6 if inner_wire == .Varint => {
+                        attempt = inner.read_i32()?
+                    },
+                    _ => inner.skip_field(inner_wire)?,
+                }
+            }
+            return .Some(EagerTaskInfo {
+                task_token: move task_token,
+                execution: move execution,
+                attempt,
+            })
         }
         reader.skip_field(wire_type)?
     }
-    false
+    .None
 }
 
-priv fn probe_eager_start(
+priv fn assert_eager_task_matches(
+    task_opt: Option<EagerTaskInfo>,
+    expected_workflow_id: str,
+    expected_run_id: str,
+) {
+    match task_opt {
+        .Some(task) => {
+            assert !task.task_token.is_empty()
+            assert task.attempt == 1
+            match task.execution {
+                .Some(exec) => {
+                    assert exec.workflow_id == expected_workflow_id
+                    assert exec.run_id == expected_run_id
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}
+
+priv fn probe_eager_start_in_namespace(
     client: temporal.Client,
+    namespace_name: str,
     workflow_id: str,
     task_queue: str,
     eager: bool,
-) -> (temporal.proto.StartWorkflowExecutionResponse, bool)
+) -> (temporal.proto.StartWorkflowExecutionResponse, Option<EagerTaskInfo>)
     needs { temporal.Core }
     fails { temporal.ClientError, temporal.PayloadError }
 {
     let request = temporal.proto.StartWorkflowExecutionRequest {
-        namespace_name: "default",
+        namespace_name: namespace_name.clone(),
         workflow_id: workflow_id.clone(),
         workflow_type: "EagerConnectionWf",
         task_queue: .Some(temporal.TaskQueue { name: task_queue.clone(), kind: .Normal }),
@@ -57,19 +121,32 @@ priv fn probe_eager_start(
     }
     let request_bytes = temporal.proto.encode_start_workflow_execution_request(request)
     let response_bytes = client.call_workflow_service("StartWorkflowExecution", move request_bytes)?
-    let saw_eager_task = has_eager_task(response_bytes.view_of())?
+    let eager_task = decode_eager_task_info(response_bytes.view_of())?
     let decoded = temporal.proto.decode_start_workflow_execution_response(response_bytes.view_of())?
-    (move decoded, saw_eager_task)
+    (move decoded, move eager_task)
 }
 
-priv fn terminate_execution_best_effort(
+priv fn probe_eager_start(
     client: temporal.Client,
+    workflow_id: str,
+    task_queue: str,
+    eager: bool,
+) -> (temporal.proto.StartWorkflowExecutionResponse, Option<EagerTaskInfo>)
+    needs { temporal.Core }
+    fails { temporal.ClientError, temporal.PayloadError }
+{
+    probe_eager_start_in_namespace(client, "default", workflow_id, task_queue, eager)?
+}
+
+priv fn terminate_execution_in_namespace_best_effort(
+    client: temporal.Client,
+    namespace_name: str,
     workflow_id: str,
     run_id: str,
     reason: str,
 ) needs { temporal.Core } {
     let request = temporal.proto.TerminateWorkflowExecutionRequest {
-        namespace_name: "default",
+        namespace_name: namespace_name.clone(),
         workflow_execution: .Some(temporal.WorkflowExecution {
             workflow_id: workflow_id.clone(),
             run_id: run_id.clone(),
@@ -81,6 +158,15 @@ priv fn terminate_execution_best_effort(
     }
     let request_bytes = temporal.proto.encode_terminate_workflow_execution_request(request)
     let _ = try client.call_workflow_service("TerminateWorkflowExecution", move request_bytes)
+}
+
+priv fn terminate_execution_best_effort(
+    client: temporal.Client,
+    workflow_id: str,
+    run_id: str,
+    reason: str,
+) needs { temporal.Core } {
+    terminate_execution_in_namespace_best_effort(client, "default", workflow_id, run_id, reason)
 }
 
 priv fn complete_eager_activation(
@@ -321,7 +407,7 @@ test "live eager workflow start matrix across shared, distinct, replaced, and sh
                 task_queue,
                 false,
             )?
-            assert !eager_no_eager
+            assert eager_no_eager.is_none()
             assert !resp_no_eager.run_id.is_empty()
             drainable_run_ids.push(resp_no_eager.run_id.clone())
             terminate_execution_best_effort(client_a, "wf-eager-m1-off", resp_no_eager.run_id, "negative control")
@@ -333,8 +419,8 @@ test "live eager workflow start matrix across shared, distinct, replaced, and sh
                 task_queue,
                 true,
             )?
-            assert eager_a_shared
             assert !resp_a_shared.run_id.is_empty()
+            assert_eager_task_matches(eager_a_shared, "wf-eager-m2-shared-a", resp_a_shared.run_id)
             complete_eager_activation(
                 worker,
                 resp_a_shared.run_id,
@@ -353,7 +439,7 @@ test "live eager workflow start matrix across shared, distinct, replaced, and sh
                 task_queue,
                 true,
             )?
-            assert !eager_distinct
+            assert eager_distinct.is_none()
             assert !resp_distinct.run_id.is_empty()
             drainable_run_ids.push(resp_distinct.run_id.clone())
             terminate_execution_best_effort(client_b, "wf-eager-m3-distinct-b", resp_distinct.run_id, "negative control")
@@ -365,7 +451,7 @@ test "live eager workflow start matrix across shared, distinct, replaced, and sh
                 wrong_queue,
                 true,
             )?
-            assert !eager_wrong_q
+            assert eager_wrong_q.is_none()
             assert !resp_wrong_q.run_id.is_empty()
             terminate_execution_best_effort(client_a, "wf-eager-m4-wrong-queue", resp_wrong_q.run_id, "negative control")
 
@@ -378,7 +464,7 @@ test "live eager workflow start matrix across shared, distinct, replaced, and sh
                 task_queue,
                 true,
             )?
-            assert !eager_after_a
+            assert eager_after_a.is_none()
             assert !resp_after_a.run_id.is_empty()
             drainable_run_ids.push(resp_after_a.run_id.clone())
             terminate_execution_best_effort(client_a, "wf-eager-m5-replaced-a", resp_after_a.run_id, "negative control")
@@ -389,8 +475,8 @@ test "live eager workflow start matrix across shared, distinct, replaced, and sh
                 task_queue,
                 true,
             )?
-            assert eager_after_b
             assert !resp_after_b.run_id.is_empty()
+            assert_eager_task_matches(eager_after_b, "wf-eager-m6-replaced-b", resp_after_b.run_id)
             complete_eager_activation(
                 worker,
                 resp_after_b.run_id,
@@ -408,7 +494,7 @@ test "live eager workflow start matrix across shared, distinct, replaced, and sh
                 task_queue,
                 true,
             )?
-            assert !eager_shutting
+            assert eager_shutting.is_none()
             assert !resp_shutting.run_id.is_empty()
             terminate_execution_best_effort(client_b, "wf-eager-m7-shutdown-init", resp_shutting.run_id, "negative control")
 
@@ -423,8 +509,338 @@ test "live eager workflow start matrix across shared, distinct, replaced, and sh
             task_queue,
             true,
         )?
-        assert !eager_finalized
+        assert eager_finalized.is_none()
         assert !resp_finalized.run_id.is_empty()
         terminate_execution_best_effort(client_b, "wf-eager-m8-shutdown-final", resp_finalized.run_id, "negative control")
+    }
+}
+
+@tag("live-server", "core-ffi", "core-tokio")
+test "live eager workflow start handles no worker, wrong namespace, activity-only worker, and saturated slot recovery" {
+    let tq_no_worker = "blood-eager-no-worker-tq"
+    let tq_act_only = "blood-eager-activity-only-tq"
+    let tq_sat = "blood-eager-saturated-tq"
+    let other_ns = "blood-eager-other-ns"
+
+    provide { std.sys.SystemEnv, Runtime } {
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+            heartbeat_interval_ms: 0,
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        let (server, info) = temporal.Core.start_dev_server(runtime, eager_dev_server_config())?
+        defer temporal.Core.shutdown_ephemeral_server(move server)?
+
+        let client = temporal.Client.connect_with_runtime(
+            runtime,
+            temporal.ClientConfig.from_target(info.target),
+        )?
+        defer temporal.Client.close(move client)?
+
+        let sys_info = client.get_system_info()?
+        if sys_info.capabilities is .Some(caps) {
+            assert caps.eager_workflow_start
+        } else {
+            assert false
+        }
+
+        // 1. No worker on queue -> field 2 absent.
+        let (resp_none, eager_none) = probe_eager_start(
+            client,
+            "wf-eager-no-worker",
+            tq_no_worker,
+            true,
+        )?
+        assert eager_none.is_none()
+        assert !resp_none.run_id.is_empty()
+        terminate_execution_best_effort(client, "wf-eager-no-worker", resp_none.run_id, "negative control")
+
+            // 2. Disabled workflow polling (activity-only worker) -> field 2 absent.
+            let share_act = client.share_core_handle()?
+            defer temporal.Core.close_client(move share_act)?
+            {
+                let act_worker = temporal.Core.create_worker(share_act, temporal.WorkerConfig {
+                    namespace_name: "default",
+                    task_queue: tq_act_only.clone(),
+                    enable_workflows: false,
+                    enable_local_activities: false,
+                    enable_remote_activities: true,
+                    enable_nexus: false,
+                })?
+                defer temporal.Core.finalize_worker_shutdown(move act_worker)?
+                temporal.Core.validate_worker(act_worker)?
+
+                let (resp_act, eager_act) = probe_eager_start(
+                    client,
+                    "wf-eager-activity-only",
+                    tq_act_only,
+                    true,
+                )?
+                assert eager_act.is_none()
+                assert !resp_act.run_id.is_empty()
+                terminate_execution_best_effort(client, "wf-eager-activity-only", resp_act.run_id, "negative control")
+
+                temporal.Core.initiate_worker_shutdown(act_worker)?
+                loop {
+                    match try temporal.Core.poll_activity_task(act_worker) {
+                        .Err(temporal.CoreError.PollShutdown) => break,
+                        .Err(err) => fail move err,
+                        .Ok(_) => {},
+                    }
+                }
+            }
+
+        // 3. Register a real second namespace to verify namespace isolation.
+        client.register_namespace(temporal.RegisterNamespaceOptions {
+            namespace_name: other_ns.clone(),
+            description: "eager start isolation test namespace",
+            workflow_execution_retention_period: .Some(std.time.seconds(86_400)),
+        })?
+
+        // 4. Saturated worker + wrong namespace + recovery on the same worker.
+        // With `max_cached_workflows: 10`, sdk-core requires `SimpleMaximum >= 2`
+        // (1 sticky + 1 non-sticky poller). Using 4 WFT permits leaves ample
+        // spare capacity after draining the held eager runs for recovery on the
+        // exact same worker.
+        let share_sat = client.share_core_handle()?
+        defer temporal.Core.close_client(move share_sat)?
+        {
+            let sat_worker = temporal.Core.create_worker(share_sat, temporal.WorkerConfig {
+                namespace_name: "default",
+                task_queue: tq_sat.clone(),
+                enable_workflows: true,
+                enable_local_activities: false,
+                enable_remote_activities: false,
+                enable_nexus: false,
+                max_cached_workflows: 10,
+                max_outstanding_workflow_tasks: 4,
+                workflow_task_poller_behavior: .SimpleMaximum { maximum: 2 },
+            })?
+            defer temporal.Core.finalize_worker_shutdown(move sat_worker)?
+            temporal.Core.validate_worker(sat_worker)?
+
+            // Wrong namespace while worker is alive on default -> field 2 absent.
+            let (resp_ns, eager_ns) = probe_eager_start_in_namespace(
+                client,
+                other_ns,
+                "wf-eager-wrong-ns",
+                tq_sat,
+                true,
+            )?
+            assert eager_ns.is_none()
+            assert !resp_ns.run_id.is_empty()
+            terminate_execution_in_namespace_best_effort(
+                client,
+                other_ns,
+                "wf-eager-wrong-ns",
+                resp_ns.run_id,
+                "negative control",
+            )
+
+            // First four starts consume all 4 WFT slot permits; hold them uncompleted.
+            let (resp_sat1, eager_sat1) = probe_eager_start(client, "wf-eager-sat-1", tq_sat, true)?
+            assert !resp_sat1.run_id.is_empty()
+            assert_eager_task_matches(eager_sat1, "wf-eager-sat-1", resp_sat1.run_id)
+
+            let (resp_sat2, eager_sat2) = probe_eager_start(client, "wf-eager-sat-2", tq_sat, true)?
+            assert !resp_sat2.run_id.is_empty()
+            assert_eager_task_matches(eager_sat2, "wf-eager-sat-2", resp_sat2.run_id)
+
+            let (resp_sat3, eager_sat3) = probe_eager_start(client, "wf-eager-sat-3", tq_sat, true)?
+            assert !resp_sat3.run_id.is_empty()
+            assert_eager_task_matches(eager_sat3, "wf-eager-sat-3", resp_sat3.run_id)
+
+            let (resp_sat4, eager_sat4) = probe_eager_start(client, "wf-eager-sat-4", tq_sat, true)?
+            assert !resp_sat4.run_id.is_empty()
+            assert_eager_task_matches(eager_sat4, "wf-eager-sat-4", resp_sat4.run_id)
+
+            // Fifth start arrives while all 4 permits are held -> slot saturated, field 2 absent.
+            let (resp_sat_miss, eager_sat_miss) = probe_eager_start(
+                client,
+                "wf-eager-sat-miss",
+                tq_sat,
+                true,
+            )?
+            assert eager_sat_miss.is_none()
+            assert !resp_sat_miss.run_id.is_empty()
+            terminate_execution_best_effort(client, "wf-eager-sat-miss", resp_sat_miss.run_id, "saturated miss")
+
+            // Complete all 4 eager activations so their permits are released.
+            let drainable_sat: Vec<str> = [
+                resp_sat_miss.run_id.clone(),
+                resp_sat2.run_id.clone(),
+                resp_sat3.run_id.clone(),
+                resp_sat4.run_id.clone(),
+            ]
+            complete_eager_activation(sat_worker, resp_sat1.run_id, "wf-eager-sat-1", drainable_sat.view_of())?
+            assert client.get_workflow_handle("wf-eager-sat-1", resp_sat1.run_id)?.result<str>(client)? == "Hello World"
+            drainable_sat.push(resp_sat1.run_id.clone())
+
+            complete_eager_activation(sat_worker, resp_sat2.run_id, "wf-eager-sat-2", drainable_sat.view_of())?
+            assert client.get_workflow_handle("wf-eager-sat-2", resp_sat2.run_id)?.result<str>(client)? == "Hello World"
+            drainable_sat.push(resp_sat2.run_id.clone())
+
+            complete_eager_activation(sat_worker, resp_sat3.run_id, "wf-eager-sat-3", drainable_sat.view_of())?
+            assert client.get_workflow_handle("wf-eager-sat-3", resp_sat3.run_id)?.result<str>(client)? == "Hello World"
+            drainable_sat.push(resp_sat3.run_id.clone())
+
+            complete_eager_activation(sat_worker, resp_sat4.run_id, "wf-eager-sat-4", drainable_sat.view_of())?
+            assert client.get_workflow_handle("wf-eager-sat-4", resp_sat4.run_id)?.result<str>(client)? == "Hello World"
+            drainable_sat.push(resp_sat4.run_id.clone())
+
+            // Recovery: drive the worker poller concurrently so sdk-core flushes
+            // the completed WFTs and releases their permits, then prove a new
+            // eager start reserves a permit on the exact same worker.
+            let sat_poller_handle = temporal.Core.share_worker(sat_worker)?
+            let sat_poller_mutex = std.sync.Mutex.new(move sat_poller_handle)
+            defer temporal.Core.finalize_worker_shutdown(std.sync.Mutex.into_inner(move sat_poller_mutex))?
+
+            let sat_recovered = scope {
+                let poller = fork {
+                    let pw = sat_poller_mutex.with { mut w => temporal.Core.share_worker(w)? }
+                    defer temporal.Core.finalize_worker_shutdown(move pw)?
+                    loop {
+                        let poll_res = try temporal.Core.poll_workflow_activation(pw)
+                        match move poll_res {
+                            .Err(temporal.CoreError.PollShutdown) => break,
+                            .Err(err) => fail move err,
+                            .Ok(act_bytes) => {
+                                let act = temporal.proto.decode_workflow_activation(act_bytes.view_of()) catch {
+                                    err => fail temporal.CoreError.Internal { detail: std.text.show(err) },
+                                }
+                                let is_init = false
+                                for job in act.jobs {
+                                    if job is .InitializeWorkflow { .. } {
+                                        is_init = true
+                                    }
+                                }
+                                let cmds: Vec<temporal.activation.WorkflowCommand> = if is_init {
+                                    [.CompleteWorkflowExecution { result: temporal.Payload.from_json("Hello World") }]
+                                } else {
+                                    []
+                                }
+                                let comp = temporal.proto.encode_workflow_activation_completion(
+                                    temporal.activation.WorkflowActivationCompletion.Successful {
+                                        run_id: act.run_id.clone(),
+                                        commands: move cmds,
+                                    },
+                                )
+                                temporal.Core.complete_workflow_activation(pw, comp)?
+                            },
+                        }
+                    }
+                }
+                let recovered_run = ""
+                let recovered_wf_id = ""
+                let probe_err: Option<str> = .None
+                for attempt_idx in 0..20 {
+                    let wf_id_rec = "wf-eager-sat-rec-${attempt_idx}"
+                    let probe_out: Option<(temporal.proto.StartWorkflowExecutionResponse, Option<EagerTaskInfo>)> =
+                        try probe_eager_start(client, wf_id_rec, tq_sat, true)
+                    match move probe_out {
+                        .Some((resp_rec, eager_rec)) => {
+                            assert !resp_rec.run_id.is_empty()
+                            if eager_rec.is_some() {
+                                assert_eager_task_matches(eager_rec, wf_id_rec, resp_rec.run_id)
+                                recovered_run = resp_rec.run_id.clone()
+                                recovered_wf_id = wf_id_rec.clone()
+                                break
+                            }
+                            terminate_execution_best_effort(client, wf_id_rec, resp_rec.run_id, "awaiting slot release")
+                        },
+                        .None => {
+                            probe_err = .Some("probe_failed")
+                            break
+                        },
+                    }
+                }
+                if !recovered_run.is_empty() {
+                    let rec_handle = try client.get_workflow_handle(recovered_wf_id, recovered_run)
+                    match move rec_handle {
+                        .Ok(h) => {
+                            let res: Option<str> = try h.result<str>(client)
+                            assert res == .Some("Hello World")
+                        },
+                        .Err(_) => assert false,
+                    }
+                }
+                let _ = try temporal.Core.initiate_worker_shutdown(sat_worker)
+                let poller_res = poller.join()
+                poller_res?
+                assert probe_err.is_none()
+                !recovered_run.is_empty()
+            }
+            assert sat_recovered
+        }
+    }
+}
+
+@tag("live-server", "core-ffi", "core-tokio")
+test "live eager workflow start falls back to ordinary polling when server disables eager start" {
+    let task_queue = "blood-eager-server-disabled-tq"
+
+    provide { std.sys.SystemEnv, Runtime } {
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+            heartbeat_interval_ms: 0,
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        let (server, info) = temporal.Core.start_dev_server(
+            runtime,
+            eager_dev_server_config_with_flag(false),
+        )?
+        defer temporal.Core.shutdown_ephemeral_server(move server)?
+
+        let client = temporal.Client.connect_with_runtime(
+            runtime,
+            temporal.ClientConfig.from_target(info.target),
+        )?
+        defer temporal.Client.close(move client)?
+
+        let sys_info = client.get_system_info()?
+        // Server 1.32.2 may report capability support even when the dynamic config
+        // flag `system.enableEagerWorkflowStart=false` disables eager task responses.
+        assert sys_info.capabilities.is_some()
+
+        let share = client.share_core_handle()?
+        defer temporal.Core.close_client(move share)?
+        {
+            let worker = temporal.Core.create_worker(share, temporal.WorkerConfig {
+                namespace_name: "default",
+                task_queue: task_queue.clone(),
+                enable_workflows: true,
+                enable_local_activities: false,
+                enable_remote_activities: false,
+                enable_nexus: false,
+                max_outstanding_workflow_tasks: 10,
+            })?
+            defer temporal.Core.finalize_worker_shutdown(move worker)?
+            temporal.Core.validate_worker(worker)?
+
+            // Client requests eager=true, server declines (field 2 absent).
+            let (resp, eager_task) = probe_eager_start(
+                client,
+                "wf-eager-server-disabled",
+                task_queue,
+                true,
+            )?
+            assert eager_task.is_none()
+            assert !resp.run_id.is_empty()
+
+            // Ordinary polling completes the same run once.
+            complete_eager_activation(
+                worker,
+                resp.run_id,
+                "wf-eager-server-disabled",
+                [],
+            )?
+            let handle = client.get_workflow_handle("wf-eager-server-disabled", resp.run_id)?
+            assert handle.result<str>(client)? == "Hello World"
+
+            temporal.Core.initiate_worker_shutdown(worker)?
+            drain_worker_activations(worker)?
+        }
     }
 }
