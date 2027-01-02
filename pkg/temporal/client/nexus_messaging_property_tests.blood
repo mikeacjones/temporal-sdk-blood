@@ -1,0 +1,217 @@
+/// Property-based `std.Tape` fuzz tests for synchronous Nexus workflow messaging
+/// link propagation, retries, and signal-once guards (#39).
+namespace temporal
+
+@tag("property")
+test "nexus39_property_messaging_links_retries_and_guards" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233").with_namespace("ns-msg"),
+        )?
+        defer Client.close(move client)?
+
+        let include_unsupported = random.bool()
+        let caller_links: Vec<temporal.nexus.Link> = []
+        let expected_caller_count: u64 = 0
+        if include_unsupported {
+            caller_links.push(temporal.nexus.Link {
+                link_type: "example.com/ignored",
+                url: "https://example.com/ignored",
+            })
+        }
+        if random.bool() {
+            caller_links.push(sample_msg_event_link("ns-msg", "c-wf", "c-run", 1i64))
+            expected_caller_count += 1
+        }
+        if random.bool() {
+            caller_links.push(sample_msg_nexus_op_link("ns-msg", "c-wf", "c-run"))
+            expected_caller_count += 1
+        }
+
+        let req_id = "prop-req-${random.uint_span(0, 9999)}"
+        let ctx = sample_msg_context(req_id, "prop-tq", caller_links)
+        let state = NexusMessagingState.new()
+        defer NexusMessagingState.release(move state)
+
+        let expected_links: Vec<temporal.nexus.Link> = []
+        let status_query = QueryRef.new<str, str>("status")
+        let approve_signal = SignalRef.new<str>("approve")
+
+        // Optional transient failure followed by retry on signal.
+        let fail_first = random.bool()
+        if fail_first {
+            control.script_rpc_error(
+                .Workflow,
+                "SignalWorkflowExecution",
+                make_rpc_status_error(14u32, "transient", "", []),
+            )
+            let retried = try {
+                provide { ClientNexusMessagingTestContext(client, ctx, state, .BestEffort) } {
+                    temporal.nexus.signal("wf-prop", approve_signal, "v")?
+                    false
+                }
+            } catch {
+                temporal.nexus.HandlerError { error_type, message, retry_behavior, stack_trace } =>
+                    temporal.nexus.HandlerError {
+                        error_type,
+                        message: move message,
+                        retry_behavior,
+                        stack_trace: move stack_trace,
+                    }.is_retryable(),
+                _ => ?,
+            }
+            assert retried
+            assert !state.has_signaled()
+        }
+
+        // Multiple queries before signal.
+        let pre_queries = random.pick(3)
+        for i in 0..pre_queries {
+            let with_link = random.bool()
+            let link_opt: Option<temporal.proto.CommonLink> = if with_link {
+                let link = sample_msg_common_link("ns-msg", "wf-prop", "r-pre-${i}", 10i64)?
+                expected_links.push(link.to_nexus_link())
+                .Some(move link)
+            } else {
+                .None
+            }
+            control.script_rpc_response(
+                .Workflow,
+                "QueryWorkflow",
+                temporal.proto.encode_query_workflow_response(
+                    temporal.proto.QueryWorkflowResponse {
+                        query_result: [Payload.from_json("pre-${i}")],
+                        link: move link_opt,
+                    },
+                ),
+            )
+            let val = provide { ClientNexusMessagingTestContext(client, ctx, state, .BestEffort) } {
+                temporal.nexus.query("wf-prop", status_query, "q")?
+            }
+            assert val == "pre-${i}"
+        }
+
+        // One successful signal (or signal_with_start).
+        let use_sws = random.bool()
+        let sig_with_link = random.bool()
+        let sig_link_opt: Option<temporal.proto.CommonLink> = if sig_with_link {
+            let link = sample_msg_common_link("ns-msg", "wf-prop", "r-sig", 50i64)?
+            expected_links.push(link.to_nexus_link())
+            .Some(move link)
+        } else {
+            .None
+        }
+        if use_sws {
+            let wf_ref = WorkflowRef.new<str, str>("OrderWf")
+            let wf_start = temporal.nexus.WorkflowStart.new(
+                wf_ref,
+                "in",
+                StartWorkflowOptions.new("wf-prop", ""),
+            )?
+            control.script_rpc_response(
+                .Workflow,
+                "SignalWithStartWorkflowExecution",
+                temporal.proto.encode_signal_with_start_workflow_execution_response(
+                    temporal.proto.SignalWithStartWorkflowExecutionResponse {
+                        run_id: "r-sws",
+                        started: true,
+                        signal_link: move sig_link_opt,
+                    },
+                ),
+            )
+            let _ = provide { ClientNexusMessagingTestContext(client, ctx, state, .BestEffort) } {
+                temporal.nexus.signal_with_start(wf_start, approve_signal, "v")?
+            }
+        } else {
+            control.script_rpc_response(
+                .Workflow,
+                "SignalWorkflowExecution",
+                temporal.proto.encode_signal_workflow_execution_response(
+                    temporal.proto.SignalWorkflowExecutionResponse {
+                        link: move sig_link_opt,
+                    },
+                ),
+            )
+            provide { ClientNexusMessagingTestContext(client, ctx, state, .BestEffort) } {
+                temporal.nexus.signal("wf-prop", approve_signal, "v")?
+            }
+        }
+        assert state.has_signaled()
+
+        // Verify caller link filtering on the recorded signal / signal-with-start RPC.
+        let recorded = control.recorded_rpc_calls()
+        let last_call = recorded[recorded.len() - 1]
+        if use_sws {
+            let decoded = temporal.proto.decode_signal_with_start_workflow_execution_request(
+                last_call.request_bytes.view_of(),
+            )?
+            assert decoded.request_id == req_id
+            assert decoded.links.len() == expected_caller_count
+        } else {
+            let decoded = temporal.proto.decode_signal_workflow_execution_request(
+                last_call.request_bytes.view_of(),
+            )?
+            assert decoded.request_id == req_id
+            assert decoded.links.len() == expected_caller_count
+        }
+
+        // Duplicate signal always fails non-retryably without adding an RPC.
+        let count_before_dup = recorded.len()
+        let dup_failed = try {
+            provide { ClientNexusMessagingTestContext(client, ctx, state, .BestEffort) } {
+                temporal.nexus.signal("wf-prop", approve_signal, "dup")?
+                false
+            }
+        } catch {
+            temporal.nexus.HandlerError { error_type: .BadRequest, .. } => true,
+            _ => ?,
+        }
+        assert dup_failed
+        assert control.recorded_rpc_calls().len() == count_before_dup
+
+        // Queries remain repeatable after signal.
+        let post_with_link = random.bool()
+        let post_link_opt: Option<temporal.proto.CommonLink> = if post_with_link {
+            let link = sample_msg_common_link("ns-msg", "wf-prop", "r-post", 99i64)?
+            expected_links.push(link.to_nexus_link())
+            .Some(move link)
+        } else {
+            .None
+        }
+        control.script_rpc_response(
+            .Workflow,
+            "QueryWorkflow",
+            temporal.proto.encode_query_workflow_response(
+                temporal.proto.QueryWorkflowResponse {
+                    query_result: [Payload.from_json("post")],
+                    link: move post_link_opt,
+                },
+            ),
+        )
+        let post_val = provide { ClientNexusMessagingTestContext(client, ctx, state, .BestEffort) } {
+            temporal.nexus.query("wf-prop", status_query, "q")?
+        }
+        assert post_val == "post"
+        assert state.links() == expected_links
+        let expected_support: QueryLinkSupport = if post_with_link {
+            .Supported
+        } else {
+            .Unsupported
+        }
+        assert state.query_link_support() == expected_support
+    }
+}
