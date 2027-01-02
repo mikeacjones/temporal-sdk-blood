@@ -1,0 +1,985 @@
+/// Live local-server E2E verification for per-execution Time Skipping V2
+/// (`ServerEnvironment.start_time_skipping_v2`, `StartWorkflowOptions.with_time_skipping`,
+/// `temporal.testing.{fast_forward, enable_time_skipping, disable_time_skipping,
+/// next_fast_forward_id}`, and captured-history `Replayer` replay).
+///
+/// Tagged `@tag("preview-server", "core-ffi")` so standard `live-server` CI on
+/// Temporal CLI 1.10.0 stays isolated while `scripts/run-preview-server.sh` runs
+/// the enabled suite on `baseline-v2` / `v2` and the negative control on
+/// `baseline-v2-disabled`.
+namespace temporal.integration
+
+priv const TS_V2_HOUR_MS: i64 = 3_600_000
+
+priv fn ts_v2_hours(count: i64) -> std.time.Duration {
+    std.time.seconds(count * 3_600)
+}
+
+priv fn ts_v2_dev_server_config() -> temporal.DevServerConfig needs { std.sys.Env } {
+    let existing_path = std.sys.Env.var("TEMPORAL_CLI_PATH") ?? ""
+    let download_dir = std.sys.Env.var("TEMPORAL_CLI_DOWNLOAD_DIR") ?? ""
+    temporal.DevServerConfig {
+        existing_path: move existing_path,
+        download_dir: move download_dir,
+        ip: "127.0.0.1",
+        port: 0,
+        namespace_name: "default",
+        ui: false,
+        log_format: "pretty",
+        log_level: "warn",
+    }
+}
+
+priv fn ts_v2_server_addr(target: str) -> str {
+    if target.starts_with("http://") {
+        target[7..target.len()].clone()
+    } else {
+        target.clone()
+    }
+}
+
+priv fn ts_v2_export_history_json(
+    address: str,
+    workflow_id: str,
+    run_id: str,
+) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let temporal_bin = std.sys.Env.var("TEMPORAL_CLI_PATH") ?? "temporal"
+    let cmd = std.sys.command(temporal_bin)
+    std.sys.arg(mut cmd, "workflow")
+    std.sys.arg(mut cmd, "show")
+    std.sys.arg(mut cmd, "--address")
+    std.sys.arg(mut cmd, address)
+    std.sys.arg(mut cmd, "--namespace")
+    std.sys.arg(mut cmd, "default")
+    std.sys.arg(mut cmd, "--workflow-id")
+    std.sys.arg(mut cmd, workflow_id)
+    std.sys.arg(mut cmd, "--run-id")
+    std.sys.arg(mut cmd, run_id)
+    std.sys.arg(mut cmd, "--output")
+    std.sys.arg(mut cmd, "json")
+    std.sys.timeout(mut cmd, 20_000 * 1_000_000)
+    let out = std.sys.Process.run_status(cmd)?
+    assert !out.timed_out
+    assert out.status is .Code { code: 0 }
+    assert !out.stdout.trim().is_empty()
+    move out.stdout
+}
+
+priv fn ts_v2_describe_info(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+) -> Option<temporal.TimeSkippingInfo> needs { temporal.ClientEffects } fails { temporal.worker.Error } {
+    let desc = v2_client_err(move (try handle.describe(client)))?
+    desc.extended_info.and_then { move ext => move ext.time_skipping_info }
+}
+
+priv fn ts_v2_describe_virtual_now_ms(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+) -> Option<i64> needs { temporal.ClientEffects } fails { temporal.worker.Error } {
+    ts_v2_describe_info(client, handle)?
+        .and_then { move info => info.current_time }
+        .map { move ts => temporal.timestamp_to_ms(ts) }
+}
+
+priv fn ts_v2_effective_enabled(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+) -> Option<bool> needs { temporal.ClientEffects } fails { temporal.worker.Error } {
+    ts_v2_describe_info(client, handle)?
+        .and_then { move info => move info.effective_config }
+        .map { move cfg => cfg.enabled }
+}
+
+priv fn v2_client_err<T>(move result: Result<T, temporal.ClientError>) -> T fails { temporal.worker.Error } {
+    match move result {
+        .Ok(val) => move val,
+        .Err(err) => fail temporal.worker.Error.Client { error: move err },
+    }
+}
+
+priv fn ts_v2_terminate_best_effort(client: temporal.Client, handle: temporal.WorkflowHandle, reason: str) needs { temporal.ClientEffects } {
+    let _ = try { handle.terminate(client, reason)? }
+}
+
+priv fn ts_v2_cancel_best_effort(client: temporal.Client, handle: temporal.WorkflowHandle, reason: str) needs { temporal.Core, temporal.ClientInterceptor } {
+    let _ = try { handle.cancel(client, reason)? }
+}
+
+// ============================================================================
+// Workflow & Activity Definitions
+// ============================================================================
+
+@derive(Copy, temporal.Data, Eq, Show)
+priv struct V2TimerSnapshot {
+    pub started_ms: i64 = 0
+    pub now_ms: i64 = 0
+    pub timer_fired: bool = false
+}
+
+@derive(temporal.Workflow)
+priv service V2TimerProbe {
+    @temporal.Init
+    fn init(delay_hours: i64) -> V2TimerSnapshot
+
+    fn run(
+        state: temporal.workflow.State<V2TimerSnapshot>,
+        delay_hours: i64,
+    ) -> V2TimerSnapshot
+        fails { temporal.Failure }
+
+    @temporal.Query
+    fn snapshot(state: V2TimerSnapshot) -> V2TimerSnapshot
+}
+
+priv layer V2TimerProbeLive: V2TimerProbe
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(_delay_hours: i64) -> V2TimerSnapshot {
+        let now_ms = temporal.timestamp_to_ms(temporal.workflow.View.now())
+        V2TimerSnapshot {
+            started_ms: now_ms,
+            now_ms,
+            timer_fired: false,
+        }
+    }
+
+    fn run(
+        state: temporal.workflow.State<V2TimerSnapshot>,
+        delay_hours: i64,
+    ) -> V2TimerSnapshot fails { temporal.Failure } {
+        temporal.workflow.sleep(ts_v2_hours(delay_hours))?
+        let finished_ms = temporal.timestamp_to_ms(temporal.workflow.now())
+        let started_ms = state.read { s => s.started_ms }
+        let snap = V2TimerSnapshot {
+            started_ms,
+            now_ms: finished_ms,
+            timer_fired: true,
+        }
+        state.write { mut s =>
+            s.now_ms = finished_ms
+            s.timer_fired = true
+        }
+        move snap
+    }
+
+    fn snapshot(state: V2TimerSnapshot) -> V2TimerSnapshot {
+        let now_ms = temporal.timestamp_to_ms(temporal.workflow.View.now())
+        V2TimerSnapshot {
+            started_ms: state.started_ms,
+            now_ms,
+            timer_fired: state.timer_fired,
+        }
+    }
+}
+
+priv fn serve_v2_timer_probe(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide { temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx), temporal.workflow.View.Live(move view_st) } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { V2TimerProbeLive } { V2TimerProbe.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { V2TimerProbeLive, V2TimerProbe.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), V2TimerProbeLive } { V2TimerProbe.finish(move ctx) }
+                }
+            },
+        )
+    }
+}
+
+// Divergent workflow sharing the same type name for negative Replayer control.
+@derive(temporal.Workflow)
+priv service V2TimerProbeDivergent {
+    @temporal.Init
+    fn init(delay_hours: i64) -> V2TimerSnapshot
+
+    fn run(
+        state: temporal.workflow.State<V2TimerSnapshot>,
+        delay_hours: i64,
+    ) -> V2TimerSnapshot
+        fails { temporal.Failure }
+}
+
+priv layer V2TimerProbeDivergentLive: V2TimerProbeDivergent
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(_delay_hours: i64) -> V2TimerSnapshot {
+        let now_ms = temporal.timestamp_to_ms(temporal.workflow.View.now())
+        V2TimerSnapshot { started_ms: now_ms, now_ms, timer_fired: false }
+    }
+
+    fn run(
+        _state: temporal.workflow.State<V2TimerSnapshot>,
+        _delay_hours: i64,
+    ) -> V2TimerSnapshot fails { temporal.Failure } {
+        // Deliberately diverge from V2TimerProbe by scheduling a different timer
+        // and immediately returning without matching history events.
+        temporal.workflow.sleep(std.time.seconds(17))?
+        temporal.workflow.sleep(std.time.seconds(19))?
+        V2TimerSnapshot { started_ms: 0, now_ms: 0, timer_fired: true }
+    }
+}
+
+priv fn serve_v2_timer_probe_divergent(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide { temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx), temporal.workflow.View.Live(move view_st) } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { V2TimerProbeDivergentLive } { V2TimerProbeDivergent.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { V2TimerProbeDivergentLive, V2TimerProbeDivergent.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), V2TimerProbeDivergentLive } { V2TimerProbeDivergent.finish(move ctx) }
+                }
+            },
+        )
+    }
+}
+
+// Channel-gated activity for proving skipping holds while an activity is in flight.
+@derive(temporal.Activities)
+priv service V2ActivityGate {
+    fn hold(label: str) -> str
+    fn notify_child(run_id: str) -> bool
+}
+
+priv layer V2ActivityGateLive(
+    started_tx: std.sync.Sink<()>,
+    release_gate: Shared<std.sync.Mutex<Option<std.sync.Channel<()>>>>,
+    child_tx: std.sync.Sink<str>,
+): V2ActivityGate {
+    fn hold(label: str) -> str {
+        let _ = started_tx.send(())
+        let ch_opt = Shared.with_mutex(release_gate) { mut slot =>
+            std.mem.replace(mut slot, .None)
+        }
+        if move ch_opt is .Some(ch) {
+            let _ = try ch.recv()
+            drain_v2_unit_channel(move ch)
+        }
+        "released:${label}"
+    }
+
+    fn notify_child(run_id: str) -> bool {
+        let _ = child_tx.send(run_id.clone())
+        true
+    }
+}
+
+@derive(Copy, temporal.Data, Eq, Show)
+priv struct V2HeldState {
+    pub started_ms: i64 = 0
+    pub activity_done: bool = false
+    pub timer_fired: bool = false
+}
+
+@derive(temporal.Workflow)
+priv service V2HeldActivityProbe {
+    @temporal.Init
+    fn init(label: str) -> V2HeldState
+
+    fn run(
+        state: temporal.workflow.State<V2HeldState>,
+        label: str,
+    ) -> str
+        fails { temporal.Failure }
+
+    @temporal.Query
+    fn status(state: V2HeldState) -> V2TimerSnapshot
+}
+
+priv layer V2HeldActivityProbeLive: V2HeldActivityProbe
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(_label: str) -> V2HeldState {
+        V2HeldState {
+            started_ms: temporal.timestamp_to_ms(temporal.workflow.View.now()),
+            activity_done: false,
+            timer_fired: false,
+        }
+    }
+
+    fn run(
+        state: temporal.workflow.State<V2HeldState>,
+        label: str,
+    ) -> str fails { temporal.Failure } {
+        let out = temporal.workflow.execute_activity(
+            V2ActivityGateActivities.hold,
+            label,
+            temporal.workflow.ActivityOptions {
+                start_to_close_timeout: std.time.seconds(60),
+            },
+        )?
+        state.write { mut s => s.activity_done = true }
+        temporal.workflow.sleep(ts_v2_hours(2))?
+        state.write { mut s => s.timer_fired = true }
+        move out
+    }
+
+    fn status(state: V2HeldState) -> V2TimerSnapshot {
+        V2TimerSnapshot {
+            started_ms: state.started_ms,
+            now_ms: temporal.timestamp_to_ms(temporal.workflow.View.now()),
+            timer_fired: state.timer_fired,
+        }
+    }
+}
+
+priv fn serve_v2_held_activity_probe(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide { temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx), temporal.workflow.View.Live(move view_st) } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { V2HeldActivityProbeLive } { V2HeldActivityProbe.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { V2HeldActivityProbeLive, V2HeldActivityProbe.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), V2HeldActivityProbeLive } { V2HeldActivityProbe.finish(move ctx) }
+                }
+            },
+        )
+    }
+}
+
+// Continue-as-new chain workflow.
+@derive(Copy, temporal.Data, Eq, Show)
+priv struct V2CanInput {
+    pub step: u32 = 0
+    pub first_started_ms: i64 = 0
+}
+
+@derive(Copy, temporal.Data, Eq, Show)
+priv struct V2CanState {
+    pub step: u32 = 0
+    pub first_started_ms: i64 = 0
+    pub run_started_ms: i64 = 0
+}
+
+@derive(Copy, temporal.Data, Eq, Show)
+priv struct V2CanSnapshot {
+    pub step: u32 = 0
+    pub first_started_ms: i64 = 0
+    pub run_started_ms: i64 = 0
+    pub now_ms: i64 = 0
+}
+
+@derive(temporal.Workflow)
+priv service V2CanProbe {
+    @temporal.Init
+    fn init(input: V2CanInput) -> V2CanState
+
+    fn run(
+        state: temporal.workflow.State<V2CanState>,
+        input: V2CanInput,
+    ) -> V2CanSnapshot
+        fails { temporal.Failure }
+
+    @temporal.Query
+    fn status(state: V2CanState) -> V2CanSnapshot
+}
+
+priv layer V2CanProbeLive: V2CanProbe
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(input: V2CanInput) -> V2CanState {
+        let now_ms = temporal.timestamp_to_ms(temporal.workflow.View.now())
+        let first_started_ms = if input.first_started_ms > 0 {
+            input.first_started_ms
+        } else {
+            now_ms
+        }
+        V2CanState {
+            step: input.step,
+            first_started_ms,
+            run_started_ms: now_ms,
+        }
+    }
+
+    fn run(
+        state: temporal.workflow.State<V2CanState>,
+        input: V2CanInput,
+    ) -> V2CanSnapshot fails { temporal.Failure } {
+        let first_started_ms = state.read { s => s.first_started_ms }
+        if input.step == 0 {
+            temporal.workflow.sleep(ts_v2_hours(1))?
+            temporal.workflow.continue_as_new<V2CanInput, V2CanSnapshot>(V2CanInput {
+                step: 1,
+                first_started_ms,
+            })?
+        }
+        temporal.workflow.sleep(ts_v2_hours(2))?
+        V2CanSnapshot {
+            step: input.step,
+            first_started_ms,
+            run_started_ms: state.read { s => s.run_started_ms },
+            now_ms: temporal.timestamp_to_ms(temporal.workflow.now()),
+        }
+    }
+
+    fn status(state: V2CanState) -> V2CanSnapshot {
+        V2CanSnapshot {
+            step: state.step,
+            first_started_ms: state.first_started_ms,
+            run_started_ms: state.run_started_ms,
+            now_ms: temporal.timestamp_to_ms(temporal.workflow.View.now()),
+        }
+    }
+}
+
+priv fn serve_v2_can_probe(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide { temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx), temporal.workflow.View.Live(move view_st) } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { V2CanProbeLive } { V2CanProbe.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { V2CanProbeLive, V2CanProbe.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), V2CanProbeLive } { V2CanProbe.finish(move ctx) }
+                }
+            },
+        )
+    }
+}
+
+// Parent workflow with disable_propagation: true starting a child after virtual time advances.
+@derive(temporal.Data, Eq, Show)
+priv struct V2ParentInput {
+    pub child_workflow_id: str
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct V2ParentState {
+    pub parent_started_ms: i64 = 0
+    pub child_run_id: str = ""
+    pub child_started_seen: bool = false
+}
+
+@derive(temporal.Workflow)
+priv service V2ParentProbe {
+    @temporal.Init
+    fn init(input: V2ParentInput) -> V2ParentState
+
+    fn run(
+        state: temporal.workflow.State<V2ParentState>,
+        input: V2ParentInput,
+    ) -> str
+        fails { temporal.Failure }
+
+    @temporal.Query
+    fn status(state: V2ParentState) -> V2ParentState
+}
+
+priv layer V2ParentProbeLive: V2ParentProbe
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(_input: V2ParentInput) -> V2ParentState {
+        V2ParentState {
+            parent_started_ms: temporal.timestamp_to_ms(temporal.workflow.View.now()),
+            child_run_id: "",
+            child_started_seen: false,
+        }
+    }
+
+    fn run(
+        state: temporal.workflow.State<V2ParentState>,
+        input: V2ParentInput,
+    ) -> str fails { temporal.Failure } {
+        temporal.workflow.sleep(ts_v2_hours(1))?
+        let child = temporal.workflow.start_child_workflow(
+            "V2TimerProbe",
+            2i64,
+            temporal.workflow.ChildWorkflowOptions {
+                workflow_id: input.child_workflow_id.clone(),
+                parent_close_policy: .Terminate,
+            },
+        )?
+        let child_run_id = child.execution().run_id
+        let _ = temporal.workflow.execute_activity(
+            V2ActivityGateActivities.notify_child,
+            child_run_id.clone(),
+            temporal.workflow.ActivityOptions { start_to_close_timeout: std.time.seconds(30) },
+        )?
+        state.write { mut s =>
+            s.child_run_id = child_run_id.clone()
+            s.child_started_seen = true
+        }
+        let child_res = child.result<V2TimerSnapshot>()?
+        "child-completed:${child_res.now_ms}"
+    }
+
+    fn status(state: V2ParentState) -> V2ParentState {
+        state.clone()
+    }
+}
+
+priv fn serve_v2_parent_probe(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide { temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx), temporal.workflow.View.Live(move view_st) } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { V2ParentProbeLive } { V2ParentProbe.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { V2ParentProbeLive, V2ParentProbe.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), V2ParentProbeLive } { V2ParentProbe.finish(move ctx) }
+                }
+            },
+        )
+    }
+}
+
+priv fn v2_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register(V2TimerProbe.registration(serve_v2_timer_probe))
+        .register(V2HeldActivityProbe.registration(serve_v2_held_activity_probe))
+        .register(V2CanProbe.registration(serve_v2_can_probe))
+        .register(V2ParentProbe.registration(serve_v2_parent_probe))
+}
+
+priv fn v2_divergent_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register_dynamic(serve_v2_timer_probe_divergent)
+}
+
+priv fn assert_poll_ff_info(
+    result: temporal.FastForwardResult,
+    expected_id: str,
+    min_duration_ms: u64,
+) {
+    assert result.result == .Completed
+    let .Some(info) = result.fast_forward_info else {
+        assert false
+        return
+    }
+    assert info.id == expected_id
+    assert info.has_completed
+    if info.duration is .Some(dur) {
+        assert temporal.duration_to_ms(dur) >= min_duration_ms
+    }
+}
+
+priv fn drain_v2_unit_channel(move ch: std.sync.Channel<()>) {
+    std.sync.Channel.close_drain(move ch) { move _ => {} }
+}
+
+priv fn drain_v2_str_channel(move ch: std.sync.Channel<str>) {
+    std.sync.Channel.close_drain(move ch) { move _ => {} }
+}
+
+priv fn drain_v2_ff_channel(
+    move ch: std.sync.Channel<Result<temporal.FastForwardResult, temporal.ClientError>>,
+) {
+    std.sync.Channel.close_drain(move ch) { move _ => {} }
+}
+
+// ============================================================================
+// Live V2 Server Tests
+// ============================================================================
+
+@tag("preview-server", "core-ffi")
+test "time_skipping_v2 isolation, bounded stop, activity hold, continue-as-new, propagation, cancel, unbounded, and replay" {
+    let unique = std.sync.next_unique_id()
+    let task_queue = "blood-ts-v2-tq-${unique}"
+
+    let started_ch = std.sync.Channel.new<()>(1)
+    let started_tx = started_ch.sink()
+    defer drain_v2_unit_channel(move started_ch)
+    defer std.sync.Sink.release(move started_tx)
+
+    let child_ch = std.sync.Channel.new<str>(1)
+    let child_tx = child_ch.sink()
+    defer drain_v2_str_channel(move child_ch)
+    defer std.sync.Sink.release(move child_tx)
+
+    let release_raw = std.sync.Channel.new<()>(1)
+    let release_tx = release_raw.sink()
+    let release_gate = Shared.new_mutex<Option<std.sync.Channel<()>>>(.Some(move release_raw))
+    defer std.sync.Sink.release(move release_tx)
+    defer {
+        Shared.release_mutex_with(move release_gate) { move slot =>
+            if move slot is .Some(ch) {
+                drain_v2_unit_channel(move ch)
+            }
+        }
+    }
+
+    provide {
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        temporal.core.Runtime,
+        V2ActivityGateLive(started_tx, release_gate, child_tx),
+        V2ActivityGate.Dispatch,
+    } {
+        let server = temporal.testing.ServerEnvironment.start_time_skipping_v2(
+            ts_v2_dev_server_config(),
+        )?
+        defer temporal.testing.ServerEnvironment.close(move server)?
+        assert !server.supports_time_skipping()
+
+        let server_addr = ts_v2_server_addr(server.target_url())
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.from_target(server.target_url()),
+        )?
+        defer temporal.Client.close(move client)?
+        let shared_client = std.sync.Mutex.new(client.share())
+        defer temporal.Client.close(std.sync.Mutex.into_inner(move shared_client))?
+
+        let worker_options = temporal.WorkerOptions.new(task_queue)
+            .register_workflow(V2TimerProbe.registration(serve_v2_timer_probe))
+            .register_workflow(V2HeldActivityProbe.registration(serve_v2_held_activity_probe))
+            .register_workflow(V2CanProbe.registration(serve_v2_can_probe))
+            .register_workflow(V2ParentProbe.registration(serve_v2_parent_probe))
+            .register_activities(V2ActivityGate.registration())
+        let worker = temporal.worker.Worker.from_options(
+            client,
+            move worker_options,
+        )?
+        let stop = std.sync.Mutex.new(worker.shutdown_handle())
+        defer temporal.worker.ShutdownHandle.release(std.sync.Mutex.into_inner(move stop))
+
+        let (unbounded_wf_id, unbounded_run_id) = scope {
+            let driver = fork {
+                defer stop.with { mut h => h.shutdown() }
+                let driver_client = shared_client.with { mut c => c.share() }
+                defer temporal.Client.close(move driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let exec_opts_timeout = ts_v2_hours(72)
+
+                // ----------------------------------------------------------------
+                // 1. Concurrent isolation (A advances 1h, B stays near wall time)
+                // ----------------------------------------------------------------
+                let wf_a_id = "ts-v2-iso-a-${unique}"
+                let wf_b_id = "ts-v2-iso-b-${unique}"
+                let handle_a = (driver_client.start_workflow(
+                    V2TimerProbe.target(),
+                    2i64,
+                    temporal.StartWorkflowOptions.new(wf_a_id, task_queue)
+                        .with_execution_timeout(exec_opts_timeout),
+                ) catch { err => fail temporal.worker.Error.Client { error: move err } }).into_untyped()
+                defer ts_v2_terminate_best_effort(driver_client, handle_a, "cleanup iso-a")
+
+                let handle_b = (driver_client.start_workflow(
+                    V2TimerProbe.target(),
+                    2i64,
+                    temporal.StartWorkflowOptions.new(wf_b_id, task_queue)
+                        .with_execution_timeout(exec_opts_timeout),
+                ) catch { err => fail temporal.worker.Error.Client { error: move err } }).into_untyped()
+                defer ts_v2_terminate_best_effort(driver_client, handle_b, "cleanup iso-b")
+
+                let snap_a0 = v2_client_err(move (try handle_a.query<(), V2TimerSnapshot, str>(driver_client, "snapshot", ())))?
+                let snap_b0 = v2_client_err(move (try handle_b.query<(), V2TimerSnapshot, str>(driver_client, "snapshot", ())))?
+
+                let ff_iso_id = temporal.testing.next_fast_forward_id("iso")
+                let ff_iso = v2_client_err(move (try temporal.testing.fast_forward(
+                    driver_client,
+                    handle_a,
+                    temporal.FastForwardConfig { id: ff_iso_id.clone(), duration: ts_v2_hours(1) },
+                )))?
+                assert_poll_ff_info(ff_iso, ff_iso_id, 3_600_000)
+
+                let snap_a1 = v2_client_err(move (try handle_a.query<(), V2TimerSnapshot, str>(driver_client, "snapshot", ())))?
+                let snap_b1 = v2_client_err(move (try handle_b.query<(), V2TimerSnapshot, str>(driver_client, "snapshot", ())))?
+                let virt_a1 = ts_v2_describe_virtual_now_ms(driver_client, handle_a)?
+                let virt_b1 = ts_v2_describe_virtual_now_ms(driver_client, handle_b)?
+                assert !snap_a1.timer_fired
+                assert !snap_b1.timer_fired
+                match virt_a1 {
+                    .Some(ms) => assert ms - snap_a0.started_ms >= TS_V2_HOUR_MS,
+                    .None => assert snap_a1.now_ms - snap_a0.started_ms >= TS_V2_HOUR_MS,
+                }
+                if virt_b1 is .Some(ms) {
+                    assert ms - snap_b0.started_ms < 5 * 60_000
+                }
+                assert snap_b1.now_ms - snap_b0.started_ms < 5 * 60_000
+
+                // ----------------------------------------------------------------
+                // 2. Bounded stop & held activity
+                // ----------------------------------------------------------------
+                let wf_held_id = "ts-v2-held-${unique}"
+                let held_handle = (driver_client.start_workflow(
+                    V2HeldActivityProbe.target(),
+                    "gate-1",
+                    temporal.StartWorkflowOptions.new(wf_held_id, task_queue)
+                        .with_execution_timeout(exec_opts_timeout),
+                ) catch { err => fail temporal.worker.Error.Client { error: move err } }).into_untyped()
+                defer {
+                    let _ = release_tx.send(())
+                    ts_v2_terminate_best_effort(driver_client, held_handle, "cleanup held")
+                }
+
+                // Wait until the activity is actively executing (no fixed sleep).
+                let _ = started_ch.recv() catch {
+                    _ => fail temporal.worker.Error.Protocol { detail: "activity gate closed" },
+                }
+
+                let ff_held_id = temporal.testing.next_fast_forward_id("held")
+                let ff_held_ch = std.sync.Channel.new<Result<temporal.FastForwardResult, temporal.ClientError>>(1)
+                let ff_held_tx = ff_held_ch.sink()
+                defer drain_v2_ff_channel(move ff_held_ch)
+                defer std.sync.Sink.release(move ff_held_tx)
+
+                let ff_held_handle = held_handle.clone()
+                let ff_held_id_bg = ff_held_id.clone()
+                let ff_held_res = scope {
+                    let ff_task = fork {
+                        let bg_client = shared_client.with { mut c => c.share() }
+                        defer temporal.Client.close(move bg_client) catch {
+                            err => fail temporal.worker.Error.Client { error: move err },
+                        }
+                        let res = try {
+                            temporal.testing.fast_forward(
+                                bg_client,
+                                ff_held_handle,
+                                temporal.FastForwardConfig {
+                                    id: ff_held_id_bg.clone(),
+                                    duration: ts_v2_hours(1),
+                                },
+                            )?
+                        }
+                        let _ = ff_held_tx.send(move res)
+                    }
+                    defer { let _ = release_tx.send(()) }
+
+                    // While the activity is held, polling with a short RPC timeout must
+                    // not report completion (proving in-flight activity blocks skipping).
+                    let desc_res = try held_handle.describe(driver_client)
+                    let held_poll = try {
+                        temporal.testing.poll_fast_forward(
+                            driver_client,
+                            held_handle,
+                            ff_held_id.clone(),
+                            temporal.RpcOptions.default().with_timeout(std.time.millis(250)),
+                        )?
+                    }
+
+                    // Release activity gate -> fast-forward finishes boundedly at 1h.
+                    let _ = release_tx.send(())
+                    let recv_res = try ff_held_ch.recv()
+                    ff_task.join()
+
+                    let still_running = v2_client_err(move desc_res)?
+                    if still_running.info is .Some(info) {
+                        assert info.status == .Running
+                    }
+                    if move held_poll is .Ok(done) {
+                        assert done.result != .Completed
+                    }
+                    match move recv_res {
+                        .Ok(.Ok(r)) => move r,
+                        .Ok(.Err(err)) => fail temporal.worker.Error.Client { error: move err },
+                        .Err(_) => fail temporal.worker.Error.Protocol { detail: "ff_held channel closed" },
+                    }
+                }
+                assert_poll_ff_info(ff_held_res, ff_held_id, 3_600_000)
+
+                let held_snap = v2_client_err(move (try held_handle.query<(), V2TimerSnapshot, str>(driver_client, "status", ())))?
+                assert !held_snap.timer_fired
+                match ts_v2_describe_virtual_now_ms(driver_client, held_handle)? {
+                    .Some(ms) => assert ms - held_snap.started_ms >= TS_V2_HOUR_MS,
+                    .None => assert held_snap.now_ms - held_snap.started_ms >= TS_V2_HOUR_MS,
+                }
+
+                // ----------------------------------------------------------------
+                // 3. Continue-as-new chain continuation (pinned run-1 handle)
+                // ----------------------------------------------------------------
+                let wf_can_id = "ts-v2-can-${unique}"
+                let can_run1 = (driver_client.start_workflow(
+                    V2CanProbe.target(),
+                    V2CanInput { step: 0, first_started_ms: 0 },
+                    temporal.StartWorkflowOptions.new(wf_can_id, task_queue)
+                        .with_execution_timeout(exec_opts_timeout),
+                ) catch { err => fail temporal.worker.Error.Client { error: move err } }).into_untyped()
+                defer ts_v2_terminate_best_effort(driver_client, can_run1, "cleanup can")
+
+                let ff_can_id = temporal.testing.next_fast_forward_id("can")
+                let ff_can = temporal.testing.fast_forward(
+                    driver_client,
+                    can_run1,
+                    temporal.FastForwardConfig {
+                        id: ff_can_id.clone(),
+                        duration: std.time.seconds(5_400),
+                    },
+                ) catch { err => fail temporal.worker.Error.Client { error: move err } }
+                assert_poll_ff_info(ff_can, ff_can_id, 5_400_000)
+
+                // Query latest run (via empty run_id handle) -> must be step 1 with
+                // inherited virtual start time >= first_started_ms + 1h.
+                let can_latest = v2_client_err(move (try driver_client.get_workflow_handle(wf_can_id, "")))?
+                let can_snap = v2_client_err(move (try can_latest.query<(), V2CanSnapshot, str>(driver_client, "status", ())))?
+                assert can_snap.step == 1
+                assert can_snap.run_started_ms - can_snap.first_started_ms >= TS_V2_HOUR_MS
+
+                // Re-target from the pinned run-1 handle to prove verified chain traversal.
+                temporal.testing.disable_time_skipping(driver_client, can_run1) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+
+                // ----------------------------------------------------------------
+                // 4. disable_propagation: true
+                // ----------------------------------------------------------------
+                let wf_parent_id = "ts-v2-parent-${unique}"
+                let wf_child_id = "ts-v2-child-${unique}"
+                let parent_handle = (driver_client.start_workflow(
+                    V2ParentProbe.target(),
+                    V2ParentInput { child_workflow_id: wf_child_id.clone() },
+                    temporal.StartWorkflowOptions.new(wf_parent_id, task_queue)
+                        .with_execution_timeout(exec_opts_timeout)
+                        .with_time_skipping(temporal.TimeSkippingConfig {
+                            enabled: true,
+                            fast_forward_config: .Some(temporal.FastForwardConfig {
+                                id: temporal.testing.next_fast_forward_id("prop"),
+                                duration: ts_v2_hours(1),
+                            }),
+                            disable_propagation: true,
+                        }),
+                ) catch { err => fail temporal.worker.Error.Client { error: move err } }).into_untyped()
+                defer ts_v2_terminate_best_effort(driver_client, parent_handle, "cleanup parent")
+
+                let child_run_id = child_ch.recv() catch {
+                    _ => fail temporal.worker.Error.Protocol { detail: "child_ch closed" },
+                }
+                assert !child_run_id.is_empty()
+                let parent_state = v2_client_err(move (try parent_handle.query<(), V2ParentState, str>(driver_client, "status", ())))?
+                let child_handle = v2_client_err(move (try driver_client.get_workflow_handle(wf_child_id, child_run_id)))?
+                defer ts_v2_terminate_best_effort(driver_client, child_handle, "cleanup child")
+
+                let child_snap = v2_client_err(move (try child_handle.query<(), V2TimerSnapshot, str>(driver_client, "snapshot", ())))?
+                // Child inherited parent's virtual start time (~parent_started_ms + 1h)
+                // without inheriting automatic skipping.
+                assert child_snap.started_ms - parent_state.parent_started_ms >= 55 * 60_000
+                assert !child_snap.timer_fired
+                if ts_v2_effective_enabled(driver_client, child_handle)? is .Some(enabled) {
+                    assert !enabled
+                }
+
+                // ----------------------------------------------------------------
+                // 5. Cancellation (clean Failure.Canceled, sibling unaffected)
+                // ----------------------------------------------------------------
+                ts_v2_cancel_best_effort(driver_client, handle_a, "cancel target A")
+                let cancel_ok = try {
+                    let _ = handle_a.result<V2TimerSnapshot>(driver_client)?
+                    false
+                } catch {
+                    temporal.Failure { info: .Canceled { .. }, .. } => true,
+                    temporal.Failure { message, .. } =>
+                        fail temporal.worker.Error.Protocol { detail: "expected cancel, got: $message" },
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                assert cancel_ok
+
+                let snap_b2 = v2_client_err(move (try handle_b.query<(), V2TimerSnapshot, str>(driver_client, "snapshot", ())))?
+                assert !snap_b2.timer_fired
+                assert snap_b2.now_ms - snap_b0.started_ms < 5 * 60_000
+
+                // ----------------------------------------------------------------
+                // 6. Unbounded completion (48h timer completes in seconds)
+                // ----------------------------------------------------------------
+                let wall_timer = std.time.Timer.start()
+                let wf_unbounded_id = "ts-v2-unbounded-${unique}"
+                let unbounded_handle = (driver_client.start_workflow(
+                    V2TimerProbe.target(),
+                    48i64,
+                    temporal.StartWorkflowOptions.new(wf_unbounded_id, task_queue)
+                        .with_execution_timeout(exec_opts_timeout),
+                ) catch { err => fail temporal.worker.Error.Client { error: move err } }).into_untyped()
+                defer ts_v2_terminate_best_effort(driver_client, unbounded_handle, "cleanup unbounded")
+
+                temporal.testing.enable_time_skipping(driver_client, unbounded_handle) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let unbounded_res = unbounded_handle.result<V2TimerSnapshot>(driver_client) catch {
+                    temporal.Failure { message, .. } =>
+                        fail temporal.worker.Error.Protocol { detail: move message },
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                assert unbounded_res.timer_fired
+                assert unbounded_res.now_ms - unbounded_res.started_ms >= 48 * TS_V2_HOUR_MS
+                assert wall_timer.elapsed_ms() < 60_000u64
+
+                (wf_unbounded_id, unbounded_handle.run_id())
+            }
+            let run = try worker.run()
+            let outcome = driver.join()
+            run?
+            outcome?
+        }
+
+        // --------------------------------------------------------------------
+        // 7. Actual captured-history replay + negative divergent control
+        // --------------------------------------------------------------------
+        let history_json = ts_v2_export_history_json(
+            server_addr,
+            unbounded_wf_id,
+            unbounded_run_id,
+        )?
+        let report = temporal.testing.Replayer.new(v2_registry())
+            .replay_history_json(history_json)?
+        assert report.turns_replayed > 0
+        assert report.commands_matched > 0
+
+        let divergent_failed = try {
+            let _ = temporal.testing.Replayer.new(v2_divergent_registry())
+                .replay_history_json(history_json)?
+            false
+        } catch {
+            temporal.testing.ReplayError.NonDeterminism { .. } => true,
+            err => fail move err,
+        }
+        assert divergent_failed
+    }
+}
+
+@tag("preview-server", "core-ffi")
+test "time_skipping_v2 disabled server rejects fast_forward with UNIMPLEMENTED" {
+    let unique = std.sync.next_unique_id()
+    let task_queue = "blood-ts-v2-disabled-tq-${unique}"
+    let workflow_id = "blood-ts-v2-disabled-wf-${unique}"
+
+    provide {
+        std.sys.SystemEnv,
+        temporal.core.Runtime,
+    } {
+        let server = temporal.testing.ServerEnvironment.start_local(
+            ts_v2_dev_server_config(),
+        )?
+        defer temporal.testing.ServerEnvironment.close(move server)?
+        assert !server.supports_time_skipping()
+
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.from_target(server.target_url()),
+        )?
+        defer temporal.Client.close(move client)?
+
+        let handle = client.start_workflow(
+            V2TimerProbe.target(),
+            2i64,
+            temporal.StartWorkflowOptions.new(workflow_id, task_queue)
+                .with_execution_timeout(ts_v2_hours(24)),
+        )?.into_untyped()
+        defer ts_v2_terminate_best_effort(client, handle, "cleanup disabled control")
+
+        let rejected = try {
+            let _ = temporal.testing.fast_forward(
+                client,
+                handle,
+                temporal.FastForwardConfig {
+                    id: temporal.testing.next_fast_forward_id("disabled"),
+                    duration: ts_v2_hours(1),
+                },
+            )?
+            false
+        } catch {
+            temporal.ClientError.Core(temporal.CoreError.RpcFailed { status_code, .. }) => {
+                assert status_code == 12u32
+                true
+            },
+            err => fail move err,
+        }
+        assert rejected
+    }
+}

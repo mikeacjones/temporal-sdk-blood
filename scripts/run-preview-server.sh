@@ -498,6 +498,30 @@ else
   sanitize_output_stream < "${BLOOD_LOG}"
   [ "${BLOOD_RC}" -eq 0 ] || die "preview server test failed with exit code ${BLOOD_RC}"
   verify_nonzero_tests "${BLOOD_LOG}" "${CASE}"
+
+  if [ "${CASE}" = "baseline-v2" ] || [ "${CASE}" = "v2" ]; then
+    set +e
+    "${BLOOD_EXE}" test pkg/temporal.integration \
+      --tag preview-server \
+      -k "time_skipping_v2 isolation" \
+      --fail-fast > "${CAP_LOG}" 2>&1
+    TS_RC=$?
+    set -e
+    sanitize_output_stream < "${CAP_LOG}"
+    [ "${TS_RC}" -eq 0 ] || die "time_skipping_v2 enabled suite failed with exit code ${TS_RC}"
+    verify_nonzero_tests "${CAP_LOG}" "${CASE}-time-skipping-v2"
+  elif [ "${CASE}" = "baseline-v2-disabled" ]; then
+    set +e
+    "${BLOOD_EXE}" test pkg/temporal.integration \
+      --tag preview-server \
+      -k "time_skipping_v2 disabled" \
+      --fail-fast > "${CAP_LOG}" 2>&1
+    TS_RC=$?
+    set -e
+    sanitize_output_stream < "${CAP_LOG}"
+    [ "${TS_RC}" -eq 0 ] || die "time_skipping_v2 disabled control failed with exit code ${TS_RC}"
+    verify_nonzero_tests "${CAP_LOG}" "${CASE}-time-skipping-v2-disabled"
+  fi
 fi
 
 END_EPOCH="$(date +%s)"
