@@ -1,0 +1,775 @@
+/// Typed global-cursor subscriber for Workflow Streams (`__temporal_workflow_stream_poll`
+/// and `__temporal_workflow_stream_offset`).
+///
+/// Tracks `delivered_offset` and `server_cursor` separately so partial consumption and
+/// decode failures never skip or duplicate items. Follows verified continuation links across
+/// runs and pins terminal poll queries strictly to the confirmed final run.
+namespace temporal
+
+priv const MAX_STREAM_CONTINUATION_HOPS: u64 = 64
+priv const MAX_STREAM_EMPTY_CLOSE_POLLS: u64 = 64
+priv const STREAM_ERR_DRAINING: str = "StreamDraining"
+priv const STREAM_ERR_TRUNCATED_OFFSET: str = "TruncatedOffset"
+priv const GRPC_STATUS_CANCELLED: u32 = 1u32
+priv const GRPC_STATUS_DEADLINE_EXCEEDED: u32 = 4u32
+priv const GRPC_STATUS_FAILED_PRECONDITION: u32 = 9u32
+
+@derive(Eq, Show)
+priv enum SubscriptionMode {
+    Active,
+    Terminal { final_run_id: str, drained: bool },
+    Exhausted,
+}
+
+priv enum RunTransition {
+    Continued { new_run_id: str },
+    Terminal { final_run_id: str },
+}
+
+priv enum LivePollOutcome {
+    Page { result: PollResult },
+    Draining,
+    RunClosedOrMismatch,
+}
+
+priv enum TerminalPollOutcome {
+    Page { result: PollResult },
+    Exhausted,
+}
+
+/// Droppable cursor-based subscriber for a workflow-hosted stream topic.
+///
+/// Holds workflow identifiers, topic metadata, delivery/server cursors, and any unread
+/// buffered items from the most recent poll page. Never retains a linear `Client`.
+pub struct StreamSubscription<T> {
+    priv handle: WorkflowHandle
+    priv topic: StreamTopic<T>
+    priv delivered_offset: i64
+    priv server_cursor: i64
+    priv buffered_items: Vec<WireItem>
+    priv buffered_index: u64
+    priv mode: SubscriptionMode
+    priv visited_runs: Vec<str>
+}
+
+/// Construct a new [[StreamSubscription]] targeting `topic` starting at `from_offset`.
+///
+/// Validation of `topic.name` and `from_offset >= 0` is performed on [[StreamSubscription.next]].
+pub fn StreamSubscription.new<T>(
+    handle: WorkflowHandle,
+    topic: StreamTopic<T>,
+    from_offset: i64,
+) -> StreamSubscription<T> {
+    let visited: Vec<str> = []
+    if !handle.run_id.is_empty() {
+        visited.push(handle.run_id.clone())
+    }
+    StreamSubscription {
+        handle: handle.clone(),
+        topic: StreamTopic { name: topic.name.clone() },
+        delivered_offset: from_offset,
+        server_cursor: from_offset,
+        buffered_items: [],
+        buffered_index: 0,
+        mode: .Active,
+        visited_runs: move visited,
+    }
+}
+
+/// Return the next unread global stream offset for this subscription.
+///
+/// Advances only after an item is successfully decoded and delivered, or across
+/// server-filtered empty gaps whose `next_offset` advances.
+pub fn StreamSubscription.offset<T>(subscription: StreamSubscription<T>) -> i64 {
+    subscription.delivered_offset
+}
+
+/// Return the latest server page `next_offset` cursor observed by this subscription.
+pub fn StreamSubscription.server_cursor<T>(subscription: StreamSubscription<T>) -> i64 {
+    subscription.server_cursor
+}
+
+/// Return the currently pinned workflow `run_id`, or `""` if not yet pinned.
+pub fn StreamSubscription.run_id<T>(subscription: StreamSubscription<T>) -> str {
+    subscription.handle.run_id.clone()
+}
+
+/// Query the workflow stream's current next offset (`__temporal_workflow_stream_offset`).
+pub fn WorkflowHandle.stream_offset(
+    handle: WorkflowHandle,
+    client: Client,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) -> i64 needs { ClientEffects } fails { ClientError } {
+    validate_rpc_options(rpc_options)?
+    handle.query<(), i64, str>(
+        client,
+        STREAM_OFFSET_QUERY,
+        (),
+        QueryWorkflowOptions.default().with_rpc_options(rpc_options.clone()),
+    )?
+}
+
+priv fn stream_handle_with_first_run(
+    handle: WorkflowHandle,
+    move run_id: str,
+    move first_execution_run_id: str,
+) -> WorkflowHandle {
+    WorkflowHandle {
+        namespace_name: handle.namespace_name.clone(),
+        workflow_id: handle.workflow_id.clone(),
+        run_id: move run_id,
+        first_execution_run_id: move first_execution_run_id,
+        workflow_type: handle.workflow_type.clone(),
+    }
+}
+
+priv fn visited_runs_contains(visited: [str], run_id: str) -> bool {
+    for seen in visited {
+        if seen == run_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_visited_run(mut visited: Vec<str>, run_id: str) {
+    if !run_id.is_empty() && !visited_runs_contains(visited.view_of(), run_id) {
+        visited.push(run_id.clone())
+    }
+}
+
+priv fn is_stream_cancel_or_timeout(error: ClientError) -> bool {
+    match error {
+        .Core(CoreError.Cancelled) => true,
+        .Core(CoreError.RpcFailed { status_code, .. }) => {
+            status_code == GRPC_STATUS_CANCELLED || status_code == GRPC_STATUS_DEADLINE_EXCEEDED
+        }
+        _ => false,
+    }
+}
+
+priv fn is_run_closed_or_mismatch(error: ClientError) -> bool {
+    match error {
+        .WorkflowNotFound { .. } => true,
+        .Core(CoreError.RpcFailed { status_code, .. }) => {
+            status_code == GRPC_STATUS_FAILED_PRECONDITION
+        }
+        _ => false,
+    }
+}
+
+priv fn classify_stream_update_failure(
+    handle: WorkflowHandle,
+    requested_offset: i64,
+    move failure: Failure,
+) -> LivePollOutcome fails { ClientError } {
+    let err_type = failure.error_type()
+    if err_type == STREAM_ERR_DRAINING {
+        return .Draining
+    }
+    if err_type == STREAM_ERR_TRUNCATED_OFFSET {
+        fail ClientError.StreamTruncated {
+            workflow_id: handle.workflow_id.clone(),
+            run_id: handle.run_id.clone(),
+            requested_offset,
+            message: move failure.message,
+        }
+    }
+    fail ClientError.StreamFailure { failure: move failure }
+}
+
+priv fn filter_poll_items(
+    topic_name: str,
+    request_offset: i64,
+    move items: Vec<WireItem>,
+    next_offset: i64,
+) -> Vec<WireItem> fails { ClientError } {
+    if next_offset < 0 {
+        fail ClientError.UnexpectedResponse {
+            rpc: STREAM_POLL_UPDATE,
+            detail: "stream poll returned negative next_offset ${next_offset}",
+        }
+    }
+    if next_offset < request_offset {
+        fail ClientError.UnexpectedResponse {
+            rpc: STREAM_POLL_UPDATE,
+            detail: "stream poll regressed next_offset from ${request_offset} to ${next_offset}",
+        }
+    }
+    let filtered: Vec<WireItem> = []
+    let has_last = false
+    let last_offset: i64 = 0
+    for item in move items {
+        if item.topic != topic_name {
+            continue
+        }
+        if item.offset < request_offset {
+            continue
+        }
+        if has_last && item.offset <= last_offset {
+            continue
+        }
+        last_offset = item.offset
+        has_last = true
+        filtered.push(move item)
+    }
+    if has_last && last_offset < std.i64.MAX && next_offset <= last_offset {
+        fail ClientError.UnexpectedResponse {
+            rpc: STREAM_POLL_UPDATE,
+            detail: "stream poll next_offset ${next_offset} did not advance past item offset ${last_offset}",
+        }
+    }
+    move filtered
+}
+
+priv fn deliver_next_buffered<T: Data>(
+    mut subscription: StreamSubscription<T>,
+) -> StreamItem<T> needs { PayloadConverter } fails { ClientError } {
+    let context = workflow_serialization_context(
+        subscription.handle.namespace_name,
+        subscription.handle.workflow_id,
+        subscription.handle.workflow_type,
+    )
+    let (item_topic, item_offset, data) = {
+        let item = subscription.buffered_items[subscription.buffered_index]
+        let decoded = try {
+            decode_stream_data<T>(context, item.data)?
+        } catch {
+            err => fail map_payload_error(move err),
+        }
+        (item.topic.clone(), item.offset, move decoded)
+    }
+    // Commit index and cursor strictly after synchronous PayloadConverter decoding succeeds.
+    let next_item_offset = if item_offset < std.i64.MAX {
+        item_offset + 1
+    } else {
+        subscription.server_cursor
+    }
+    let next_index = subscription.buffered_index + 1
+    if next_index >= subscription.buffered_items.len() {
+        subscription.buffered_items = []
+        subscription.buffered_index = 0
+        subscription.delivered_offset = if subscription.server_cursor > next_item_offset {
+            subscription.server_cursor
+        } else {
+            next_item_offset
+        }
+        if subscription.mode is .Terminal { drained: true, .. } {
+            subscription.mode = .Exhausted
+        }
+    } else {
+        subscription.buffered_index = next_index
+        subscription.delivered_offset = next_item_offset
+    }
+    StreamItem {
+        topic: move item_topic,
+        data: move data,
+        offset: item_offset,
+    }
+}
+
+priv fn live_poll_stream<T>(
+    mut subscription: StreamSubscription<T>,
+    client: Client,
+    options: RpcOptions,
+    request_offset: i64,
+) -> LivePollOutcome needs { ClientEffects } fails { ClientError } {
+    let input = PollInput {
+        topics: [subscription.topic.name.clone()],
+        from_offset: request_offset,
+    }
+    let update_options = UpdateWorkflowOptions.default()
+        .with_wait_for_stage(.Completed)
+        .with_rpc_options(options.clone())
+    let update_handle = try {
+        subscription.handle.start_update<PollInput, UpdateHandle, str>(
+            client,
+            STREAM_POLL_UPDATE,
+            input,
+            update_options,
+        )?
+    } catch {
+        Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            return classify_stream_update_failure(
+                subscription.handle,
+                request_offset,
+                Failure {
+                    message: move message,
+                    source: move source,
+                    stack_trace: move stack_trace,
+                    encoded_attributes: move encoded_attributes,
+                    cause: move cause,
+                    info: move info,
+                },
+            )?
+        }
+        err => {
+            if is_run_closed_or_mismatch(err) {
+                return .RunClosedOrMismatch
+            }
+            fail move err
+        }
+    }
+    let resolved_run_id = update_handle.run_id()
+    if !resolved_run_id.is_empty() && subscription.handle.run_id.is_empty() {
+        subscription.handle = workflow_handle_with_ids(
+            subscription.handle,
+            subscription.handle.workflow_id.clone(),
+            resolved_run_id.clone(),
+        )
+        record_visited_run(mut subscription.visited_runs, resolved_run_id)
+    }
+    let result = try {
+        update_handle.result<PollResult>(client, options.clone())?
+    } catch {
+        Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            return classify_stream_update_failure(
+                subscription.handle,
+                request_offset,
+                Failure {
+                    message: move message,
+                    source: move source,
+                    stack_trace: move stack_trace,
+                    encoded_attributes: move encoded_attributes,
+                    cause: move cause,
+                    info: move info,
+                },
+            )?
+        }
+        err => {
+            if is_run_closed_or_mismatch(err) {
+                return .RunClosedOrMismatch
+            }
+            fail move err
+        }
+    }
+    .Page { result: move result }
+}
+
+priv fn terminal_poll_stream<T>(
+    subscription: StreamSubscription<T>,
+    final_run_id: str,
+    client: Client,
+    options: RpcOptions,
+    request_offset: i64,
+) -> TerminalPollOutcome needs { ClientEffects } fails { ClientError } {
+    let final_handle = workflow_handle_with_ids(
+        subscription.handle,
+        subscription.handle.workflow_id.clone(),
+        final_run_id.clone(),
+    )
+    let input = PollInput {
+        topics: [subscription.topic.name.clone()],
+        from_offset: request_offset,
+    }
+    let query_options = QueryWorkflowOptions.default().with_rpc_options(options.clone())
+    match try final_handle.query<PollInput, PollResult, str>(
+        client,
+        STREAM_POLL_UPDATE,
+        input,
+        query_options,
+    ) {
+        .Ok(result) => .Page { result: move result },
+        .Err(err) => {
+            match move err {
+                ClientError.QueryFailed { message, failure } => {
+                    if failure is .Some(inner) {
+                        if inner.error_type() == STREAM_ERR_TRUNCATED_OFFSET {
+                            let detail = if inner.message.is_empty() {
+                                message.clone()
+                            } else {
+                                inner.message.clone()
+                            }
+                            fail ClientError.StreamTruncated {
+                                workflow_id: final_handle.workflow_id.clone(),
+                                run_id: final_run_id.clone(),
+                                requested_offset: request_offset,
+                                message: move detail,
+                            }
+                        }
+                    }
+                    let original_err = ClientError.QueryFailed {
+                        message: move message,
+                        failure: move failure,
+                    }
+                    match try final_handle.stream_offset(client, options) {
+                        .Ok(final_offset) => {
+                            if final_offset <= subscription.server_cursor {
+                                return .Exhausted
+                            }
+                            fail move original_err
+                        }
+                        .Err(offset_err) => {
+                            if is_stream_cancel_or_timeout(offset_err) {
+                                fail move offset_err
+                            }
+                            fail move original_err
+                        }
+                    }
+                }
+                other => fail move other,
+            }
+        }
+    }
+}
+
+priv fn pin_initial_run_for_transition<T>(
+    mut subscription: StreamSubscription<T>,
+    client: Client,
+    options: RpcOptions,
+) -> str needs { Core } fails { ClientError } {
+    if !subscription.handle.run_id.is_empty() {
+        record_visited_run(mut subscription.visited_runs, subscription.handle.run_id)
+        return subscription.handle.run_id.clone()
+    }
+    if !subscription.handle.first_execution_run_id.is_empty() {
+        record_visited_run(
+            mut subscription.visited_runs,
+            subscription.handle.first_execution_run_id,
+        )
+        return subscription.handle.first_execution_run_id.clone()
+    }
+    let description = subscription.handle.describe(client, options)?
+    let .Some(info) = move description.info else {
+        fail ClientError.UnexpectedResponse {
+            rpc: "DescribeWorkflowExecution",
+            detail: "missing execution info while resolving stream continuation",
+        }
+    }
+    let .Some(exec) = move info.execution else {
+        fail ClientError.UnexpectedResponse {
+            rpc: "DescribeWorkflowExecution",
+            detail: "missing execution while resolving stream continuation",
+        }
+    }
+    if exec.run_id.is_empty() {
+        fail ClientError.UnexpectedResponse {
+            rpc: "DescribeWorkflowExecution",
+            detail: "execution run_id was empty while resolving stream continuation",
+        }
+    }
+    let first_run = if !info.first_run_id.is_empty() {
+        move info.first_run_id
+    } else {
+        subscription.handle.first_execution_run_id.clone()
+    }
+    let pinned_run = exec.run_id.clone()
+    subscription.handle = stream_handle_with_first_run(
+        subscription.handle,
+        move exec.run_id,
+        move first_run,
+    )
+    record_visited_run(mut subscription.visited_runs, pinned_run)
+    move pinned_run
+}
+
+priv fn extract_close_transition(
+    move events: Vec<BinaryHistoryEvent>,
+    current_run_id: str,
+) -> Option<RunTransition> fails { ClientError } {
+    for event in move events {
+        match move event.attributes {
+            .WorkflowExecutionContinuedAsNew { new_execution_run_id, .. } => {
+                if new_execution_run_id.is_empty() {
+                    fail ClientError.UnexpectedResponse {
+                        rpc: "GetWorkflowExecutionHistory",
+                        detail: "continue-as-new event missing new_execution_run_id",
+                    }
+                }
+                return .Some(.Continued { new_run_id: move new_execution_run_id })
+            }
+            .WorkflowExecutionCompleted { new_execution_run_id, .. } => {
+                if !new_execution_run_id.is_empty() {
+                    return .Some(.Continued { new_run_id: move new_execution_run_id })
+                }
+                return .Some(.Terminal { final_run_id: current_run_id.clone() })
+            }
+            .WorkflowExecutionFailed { new_execution_run_id, .. } => {
+                if !new_execution_run_id.is_empty() {
+                    return .Some(.Continued { new_run_id: move new_execution_run_id })
+                }
+                return .Some(.Terminal { final_run_id: current_run_id.clone() })
+            }
+            .WorkflowExecutionTimedOut { new_execution_run_id, .. } => {
+                if !new_execution_run_id.is_empty() {
+                    return .Some(.Continued { new_run_id: move new_execution_run_id })
+                }
+                return .Some(.Terminal { final_run_id: current_run_id.clone() })
+            }
+            .WorkflowExecutionCanceled { .. } => {
+                return .Some(.Terminal { final_run_id: current_run_id.clone() })
+            }
+            .WorkflowExecutionTerminated { .. } => {
+                return .Some(.Terminal { final_run_id: current_run_id.clone() })
+            }
+            .Other => {}
+        }
+    }
+    .None
+}
+
+priv fn resolve_run_transition<T>(
+    mut subscription: StreamSubscription<T>,
+    client: Client,
+    options: RpcOptions,
+    wait_for_close: bool,
+    hops: u64,
+) -> (RunTransition, u64) needs { Core } fails { ClientError } {
+    let current_hops = hops
+    let start_run_id = pin_initial_run_for_transition(mut subscription, client, options.clone())?
+    let current_run_id = start_run_id.clone()
+    let followed_any = false
+    let next_page_token: Vec<u8> = []
+    let empty_polls: u64 = 0
+
+    loop {
+        let run_handle = workflow_handle_with_ids(
+            subscription.handle,
+            subscription.handle.workflow_id.clone(),
+            current_run_id.clone(),
+        )
+        let page = run_handle.fetch_history_page(
+            client,
+            FetchHistoryOptions {
+                maximum_page_size: 0,
+                next_page_token: move next_page_token,
+                wait_new_event: wait_for_close,
+                filter_type: .CloseEvent,
+                skip_archival: false,
+                rpc_options: options.clone(),
+            },
+        )?
+        let page_was_empty = page.events.is_empty()
+        match extract_close_transition(move page.events, current_run_id)? {
+            .Some(.Terminal { final_run_id }) => {
+                return (.Terminal { final_run_id: move final_run_id }, current_hops)
+            }
+            .Some(.Continued { new_run_id }) => {
+                if visited_runs_contains(subscription.visited_runs.view_of(), new_run_id) {
+                    fail ClientError.UnexpectedResponse {
+                        rpc: "GetWorkflowExecutionHistory",
+                        detail: "detected cyclic workflow continuation to run_id ${new_run_id}",
+                    }
+                }
+                if current_hops >= MAX_STREAM_CONTINUATION_HOPS {
+                    fail ClientError.UnexpectedResponse {
+                        rpc: "GetWorkflowExecutionHistory",
+                        detail: "exceeded maximum stream continuation hops (${MAX_STREAM_CONTINUATION_HOPS})",
+                    }
+                }
+                record_visited_run(mut subscription.visited_runs, new_run_id)
+                current_hops += 1
+                followed_any = true
+                if wait_for_close {
+                    return (.Continued { new_run_id: move new_run_id }, current_hops)
+                }
+                current_run_id = move new_run_id
+                next_page_token = []
+                empty_polls = 0
+                continue
+            }
+            .None => {}
+        }
+        if !page.next_page_token.is_empty() {
+            next_page_token = move page.next_page_token
+            continue
+        }
+        if !wait_for_close {
+            if followed_any {
+                return (.Continued { new_run_id: move current_run_id }, current_hops)
+            }
+            fail ClientError.UnexpectedResponse {
+                rpc: "GetWorkflowExecutionHistory",
+                detail: "workflow run ${current_run_id} has no close event after stream rejection",
+            }
+        }
+        if page_was_empty && empty_polls < MAX_STREAM_EMPTY_CLOSE_POLLS {
+            empty_polls += 1
+            next_page_token = []
+            continue
+        }
+        fail ClientError.UnexpectedResponse {
+            rpc: "GetWorkflowExecutionHistory",
+            detail: "history ended without a workflow close event for run ${current_run_id}",
+        }
+    }
+}
+
+priv fn apply_run_transition<T>(
+    mut subscription: StreamSubscription<T>,
+    move transition: RunTransition,
+) {
+    match move transition {
+        .Continued { new_run_id } => {
+            subscription.handle = workflow_handle_with_ids(
+                subscription.handle,
+                subscription.handle.workflow_id.clone(),
+                move new_run_id,
+            )
+            subscription.mode = .Active
+        }
+        .Terminal { final_run_id } => {
+            subscription.handle = workflow_handle_with_ids(
+                subscription.handle,
+                subscription.handle.workflow_id.clone(),
+                final_run_id.clone(),
+            )
+            subscription.mode = .Terminal {
+                final_run_id: move final_run_id,
+                drained: false,
+            }
+        }
+    }
+}
+
+/// Receive and decode the next item on the subscribed stream topic.
+///
+/// Returns `.None` only after verified exhaustion on a confirmed final run; timeouts,
+/// cancellations, truncation, replaced executions, and unavailable terminal reads fail
+/// with typed [[ClientError]] variants.
+pub fn StreamSubscription.next<T: Data>(
+    mut subscription: StreamSubscription<T>,
+    client: Client,
+    options: RpcOptions = RpcOptions.default(),
+) -> Option<StreamItem<T>> needs { ClientEffects } fails { ClientError } {
+    if subscription.topic.name.is_empty() {
+        fail ClientError.InvalidConfig { detail: "stream topic name must not be empty" }
+    }
+    if subscription.delivered_offset < 0 {
+        fail ClientError.InvalidConfig { detail: "stream from_offset must be >= 0" }
+    }
+    validate_rpc_options(options)?
+
+    if subscription.buffered_index < subscription.buffered_items.len() {
+        return .Some(deliver_next_buffered<T>(mut subscription)?)
+    }
+    if subscription.mode is .Exhausted {
+        return .None
+    }
+
+    let hops: u64 = 0
+    loop {
+        let request_offset = subscription.delivered_offset
+        let mode_copy = subscription.mode.clone()
+        match move mode_copy {
+            .Exhausted => return .None,
+            .Active => {
+                match live_poll_stream<T>(
+                    mut subscription,
+                    client,
+                    options,
+                    request_offset,
+                )? {
+                    .Page { result } => {
+                        let filtered = filter_poll_items(
+                            subscription.topic.name,
+                            request_offset,
+                            move result.items,
+                            result.next_offset,
+                        )?
+                        if filtered.is_empty() {
+                            if result.next_offset == request_offset {
+                                fail ClientError.UnexpectedResponse {
+                                    rpc: STREAM_POLL_UPDATE,
+                                    detail: "stream poll returned no progress at offset ${request_offset}",
+                                }
+                            }
+                            subscription.delivered_offset = result.next_offset
+                            subscription.server_cursor = result.next_offset
+                            continue
+                        }
+                        subscription.buffered_items = move filtered
+                        subscription.buffered_index = 0
+                        subscription.server_cursor = result.next_offset
+                        return .Some(deliver_next_buffered<T>(mut subscription)?)
+                    }
+                    .Draining => {
+                        if hops >= MAX_STREAM_CONTINUATION_HOPS {
+                            fail ClientError.UnexpectedResponse {
+                                rpc: STREAM_POLL_UPDATE,
+                                detail: "exceeded maximum stream continuation hops (${MAX_STREAM_CONTINUATION_HOPS})",
+                            }
+                        }
+                        let (transition, next_hops) = resolve_run_transition<T>(
+                            mut subscription,
+                            client,
+                            options,
+                            true,
+                            hops,
+                        )?
+                        hops = next_hops
+                        apply_run_transition<T>(mut subscription, move transition)
+                        continue
+                    }
+                    .RunClosedOrMismatch => {
+                        if hops >= MAX_STREAM_CONTINUATION_HOPS {
+                            fail ClientError.UnexpectedResponse {
+                                rpc: STREAM_POLL_UPDATE,
+                                detail: "exceeded maximum stream continuation hops (${MAX_STREAM_CONTINUATION_HOPS})",
+                            }
+                        }
+                        let (transition, next_hops) = resolve_run_transition<T>(
+                            mut subscription,
+                            client,
+                            options,
+                            false,
+                            hops,
+                        )?
+                        hops = next_hops
+                        apply_run_transition<T>(mut subscription, move transition)
+                        continue
+                    }
+                }
+            }
+            .Terminal { final_run_id, .. } => {
+                match terminal_poll_stream<T>(
+                    subscription,
+                    final_run_id,
+                    client,
+                    options,
+                    request_offset,
+                )? {
+                    .Exhausted => {
+                        subscription.mode = .Exhausted
+                        return .None
+                    }
+                    .Page { result } => {
+                        let filtered = filter_poll_items(
+                            subscription.topic.name,
+                            request_offset,
+                            move result.items,
+                            result.next_offset,
+                        )?
+                        if filtered.is_empty() {
+                            if !result.more_ready {
+                                subscription.delivered_offset = result.next_offset
+                                subscription.server_cursor = result.next_offset
+                                subscription.mode = .Exhausted
+                                return .None
+                            }
+                            if result.next_offset == request_offset {
+                                fail ClientError.UnexpectedResponse {
+                                    rpc: STREAM_POLL_UPDATE,
+                                    detail: "terminal stream poll returned no progress with more_ready=true",
+                                }
+                            }
+                            subscription.delivered_offset = result.next_offset
+                            subscription.server_cursor = result.next_offset
+                            continue
+                        }
+                        subscription.buffered_items = move filtered
+                        subscription.buffered_index = 0
+                        subscription.server_cursor = result.next_offset
+                        if !result.more_ready {
+                            subscription.mode = .Terminal {
+                                final_run_id: move final_run_id,
+                                drained: true,
+                            }
+                        }
+                        return .Some(deliver_next_buffered<T>(mut subscription)?)
+                    }
+                }
+            }
+        }
+    }
+}
