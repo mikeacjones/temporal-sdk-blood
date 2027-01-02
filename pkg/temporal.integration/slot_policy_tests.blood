@@ -1,0 +1,424 @@
+/// Live dev-server integration tests for handler-bound custom slot suppliers
+/// across all four slot kinds (`Workflow`, `Activity`, `LocalActivity`, `Nexus`),
+/// shutdown during pending `Reserve`, capacity-only `.run()` compatibility, and
+/// default-path guard rejection on live Core.
+namespace temporal.integration
+
+@derive(temporal.Activities)
+priv service LiveSlotAct {
+    fn echo(value: str) -> str fails { temporal.Failure }
+}
+
+priv layer LiveSlotActLive: LiveSlotAct {
+    fn echo(value: str) -> str fails { temporal.Failure } {
+        "act:${value}"
+    }
+}
+
+@derive(temporal.NexusService)
+priv service LiveSlotPing {
+    fn ping(value: str) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer LiveSlotPingLive: LiveSlotPing {
+    fn ping(value: str) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        .Sync("nx:${value}")
+    }
+}
+
+@derive(temporal.Workflow)
+priv fn live_slot_all_kinds_wf(endpoint: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let local_res = temporal.workflow.execute_local_activity(
+        LiveSlotActActivities.echo,
+        "local",
+        temporal.workflow.LocalActivityOptions {
+            start_to_close_timeout: std.time.seconds(10),
+        },
+    )?
+    let remote_res = temporal.workflow.execute_activity(
+        LiveSlotActActivities.echo,
+        "remote",
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(10),
+        },
+    )?
+    let client = temporal.workflow.create_nexus_client(endpoint)
+    let handle = client.start_operation(
+        LiveSlotPingNexus.ping,
+        "hello",
+        temporal.workflow.NexusOperationOptions {
+            schedule_to_close_timeout: std.time.seconds(10),
+        },
+    )?
+    let nx_res = handle.result()?
+    "${local_res}|${remote_res}|${nx_res}"
+}
+
+@derive(temporal.Workflow)
+priv fn live_slot_pending_act_wf(value: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.execute_activity(
+        LiveSlotActActivities.echo,
+        value,
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(10),
+        },
+    )?
+}
+
+priv struct GatedSlotState {
+    capacities: Map<temporal.SlotKind, u64>
+    active: Map<temporal.SlotKind, Set<u64>>
+    next_permit: u64
+    wf_waiter_seen: bool
+    act_waiter_seen: bool
+    marked_kinds: Vec<temporal.SlotKind>
+    released_kinds: Vec<temporal.SlotKind>
+}
+
+priv fn new_gated_slot_state(
+    wf_cap: u64,
+    act_cap: u64,
+    la_cap: u64,
+    nx_cap: u64,
+) -> Shared<std.sync.Mutex<GatedSlotState>> {
+    let caps: Map<temporal.SlotKind, u64> = Map.new()
+    caps.insert(.Workflow, wf_cap)
+    caps.insert(.Activity, act_cap)
+    caps.insert(.LocalActivity, la_cap)
+    caps.insert(.Nexus, nx_cap)
+
+    let active: Map<temporal.SlotKind, Set<u64>> = Map.new()
+    active.insert(.Workflow, Set.new())
+    active.insert(.Activity, Set.new())
+    active.insert(.LocalActivity, Set.new())
+    active.insert(.Nexus, Set.new())
+
+    Shared.new_mutex(GatedSlotState {
+        capacities: move caps,
+        active: move active,
+        next_permit: 100,
+        wf_waiter_seen: false,
+        act_waiter_seen: false,
+        marked_kinds: [],
+        released_kinds: [],
+    })
+}
+
+priv fn total_live_permits(state: view Shared<std.sync.Mutex<GatedSlotState>>) -> u64 {
+    Shared.with_mutex(state) { st =>
+        let total: u64 = 0
+        for set in st.active.values_view() {
+            total += set.len()
+        }
+        total
+    }
+}
+
+priv fn set_all_slot_capacities(
+    state: view Shared<std.sync.Mutex<GatedSlotState>>,
+    capacity: u64,
+) {
+    Shared.with_mutex(state) { mut st =>
+        st.capacities.insert(.Workflow, capacity)
+        st.capacities.insert(.Activity, capacity)
+        st.capacities.insert(.LocalActivity, capacity)
+        st.capacities.insert(.Nexus, capacity)
+    }
+}
+
+priv fn release_gated_live_slot_supplier(
+    move state: Shared<std.sync.Mutex<GatedSlotState>>,
+    move wf_waiter_tx: std.sync.Sink<()>,
+    move act_waiter_tx: std.sync.Sink<()>,
+) {
+    std.sync.Sink.release(move act_waiter_tx)
+    std.sync.Sink.release(move wf_waiter_tx)
+    Shared.release_mutex(move state)
+}
+
+priv layer GatedLiveSlotSupplier(
+    move state: Shared<std.sync.Mutex<GatedSlotState>>,
+    move wf_waiter_tx: std.sync.Sink<()>,
+    move act_waiter_tx: std.sync.Sink<()>,
+): temporal.SlotSupplierHandler {
+    defer release_gated_live_slot_supplier(move state, move wf_waiter_tx, move act_waiter_tx)
+    fn try_reserve(context: temporal.SlotReserveContext) -> Option<u64> {
+        let kind = context.slot_kind
+        let notify_wf = false
+        let notify_act = false
+        let granted: Option<u64> = .None
+        Shared.with_mutex(state) { mut st =>
+            let cap = st.capacities.get_cloned(kind) ?? 0
+            let cur_len = match st.active.get_view(kind) {
+                .Some(set) => set.len(),
+                .None => 0,
+            }
+            if cur_len < cap {
+                let permit = st.next_permit
+                st.next_permit += 1
+                if st.active.index_of_opt(kind) is .Some(idx) {
+                    st.active.with_value_mut(idx) { mut set =>
+                        let _ = set.insert(permit)
+                    }
+                }
+                granted = .Some(permit)
+            } else if kind == .Workflow && !st.wf_waiter_seen {
+                st.wf_waiter_seen = true
+                notify_wf = true
+            } else if kind == .Activity && !st.act_waiter_seen {
+                st.act_waiter_seen = true
+                notify_act = true
+            }
+        }
+        if notify_wf {
+            let _ = wf_waiter_tx.try_send(())
+        }
+        if notify_act {
+            let _ = act_waiter_tx.try_send(())
+        }
+        granted
+    }
+
+    fn mark_used(context: temporal.SlotMarkUsedContext) {
+        let kind = context.effective_slot_kind()
+        Shared.with_mutex(state) { mut st =>
+            st.marked_kinds.push(kind)
+        }
+    }
+
+    fn release(context: temporal.SlotReleaseContext) {
+        if context.effective_slot_kind() is .Some(kind) {
+            Shared.with_mutex(state) { mut st =>
+                let removed = false
+                if st.active.index_of_opt(kind) is .Some(idx) {
+                    st.active.with_value_mut(idx) { mut set =>
+                        removed = set.remove(context.slot_permit)
+                    }
+                }
+                if removed {
+                    st.released_kinds.push(kind)
+                }
+            }
+        }
+    }
+
+    fn available_slots() -> Option<u64> { .None }
+}
+
+priv fn slot_service_fast_options() -> temporal.worker.SlotServiceOptions {
+    temporal.worker.SlotServiceOptions {
+        prefetch_limit: 0,
+        backoff: temporal.SlotReserveBackoff {
+            initial: std.time.millis(10),
+            maximum: std.time.millis(50),
+        },
+    }
+}
+
+priv fn make_all_bound_tuner() -> temporal.WorkerTuner {
+    temporal.WorkerTuner.composite(
+        temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new("slot-wf", 0).with_handler()),
+        temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new("slot-act", 0).with_handler()),
+        temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new("slot-la", 0).with_handler()),
+        temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new("slot-nx", 0).with_handler()),
+    )
+}
+
+@tag("live-server", "core-ffi")
+test "live custom slot policies throttle and refill all 4 slot kinds, guard defaults, and drain pending reserve" {
+    provide {
+        std.sys.SystemEnv,
+        std.tasks.PoolTasks,
+        temporal.core.Live,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        temporal.nexus.Context.Empty,
+        LiveSlotActLive,
+        LiveSlotAct.Dispatch,
+        LiveSlotPingLive,
+        LiveSlotPing.NexusDispatch,
+    } {
+        let env = temporal.testing.ServerEnvironment.start_local(live_dev_server_config())?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+        let target = env.target_url()
+
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target(target))?
+        defer {
+            let _ = try { temporal.Client.close(move client)? }
+        }
+
+        // 1. Default-path guard rejects handler-bound CustomSlotSupplier on live Core.
+        let guard_worker = temporal.worker.Worker.from_options(
+            client,
+            temporal.WorkerOptions.new("slot-live-guard-tq")
+                .with_tuner(make_all_bound_tuner())
+                .register_workflow(live_slot_pending_act_wf.registration()),
+        )?
+        let guard_rejected = try {
+            guard_worker.run()?
+            false
+        } catch {
+            temporal.worker.Error.InvalidConfig { detail } => detail.contains("run_with_slot_supplier"),
+            _ => ?,
+        }
+        assert guard_rejected
+
+        // 2. Capacity-only CustomSlotSupplier (use_handler == false) keeps working on .run().
+        let cap_tuner = temporal.WorkerTuner.composite(
+            temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new("cap-wf", 4)),
+            temporal.SlotSupplier.fixed_size(2),
+            temporal.SlotSupplier.fixed_size(2),
+        )
+        let cap_worker = temporal.worker.Worker.from_options(
+            client,
+            temporal.WorkerOptions.new("slot-live-cap-tq")
+                .with_tuner(move cap_tuner)
+                .register_workflow(live_slot_pending_act_wf.registration()),
+        )?
+        let cap_stop = cap_worker.shutdown_handle()
+        cap_stop.shutdown()
+        temporal.worker.ShutdownHandle.release(move cap_stop)
+        cap_worker.run()?
+
+        // 3. Gated throttle/refill across Workflow, Activity, LocalActivity, and Nexus.
+        let all_tq = "slot-live-all-4-tq"
+        let endpoint_name = "slot-live-nx-ep"
+        let endpoint = client.create_nexus_endpoint(
+            temporal.NexusEndpointSpec.worker(endpoint_name, "default", all_tq),
+        )?
+        let endpoint_id = endpoint.id.clone()
+        let endpoint_version = endpoint.version
+        defer {
+            let _ = try { client.delete_nexus_endpoint(endpoint_id, endpoint_version)? }
+        }
+
+        let gate_all = new_gated_slot_state(0, 0, 0, 0)
+        defer Shared.release_mutex(move gate_all)
+        let wf_wait_ch = std.sync.Channel.new<()>(1)
+        let act_unused_ch = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move wf_wait_ch)
+        defer std.sync.Channel.release(move act_unused_ch)
+
+        let worker_all = temporal.worker.Worker.from_options(
+            client,
+            temporal.WorkerOptions.new(all_tq)
+                .with_tuner(make_all_bound_tuner())
+                .register_workflow(live_slot_all_kinds_wf.registration())
+                .register_activities(LiveSlotAct.registration())
+                .register_nexus_service(LiveSlotPing.registration()),
+        )?
+        let stop_all = std.sync.Mutex.new(worker_all.shutdown_handle())
+        defer temporal.worker.ShutdownHandle.release(std.sync.Mutex.into_inner(move stop_all))
+
+        let wf_wait_tx = wf_wait_ch.sink()
+        let act_unused_tx = act_unused_ch.sink()
+        let all_result = provide { GatedLiveSlotSupplier(gate_all.share(), move wf_wait_tx, move act_unused_tx) } {
+            scope {
+                let driver = fork {
+                    defer stop_all.with { mut handle => handle.shutdown() }
+                    let dc = temporal.Client.connect(temporal.ClientConfig.from_target(target)) catch {
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    defer {
+                        let _ = try { temporal.Client.close(move dc)? }
+                    }
+                    let wf_handle = dc.start_workflow(
+                        live_slot_all_kinds_wf.target(),
+                        endpoint_name,
+                        temporal.StartWorkflowOptions.new("slot-live-all-4-wf", all_tq)
+                            .with_execution_timeout(std.time.seconds(15)),
+                    ) catch {
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    // Wait until Workflow slot supplier actually throttles a live Reserve.
+                    let _ = try wf_wait_ch.recv()
+                    set_all_slot_capacities(gate_all, 2)
+                    wf_handle.result<str>(dc) catch {
+                        temporal.Failure { message, .. } => fail temporal.worker.Error.Protocol {
+                            detail: move message,
+                        },
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                }
+                let run_res = try worker_all.run_with_slot_supplier(slot_service_fast_options())
+                let drv_res = driver.join()
+                run_res?
+                drv_res?
+            }
+        }
+        assert all_result == "act:local|act:remote|nx:hello"
+        assert total_live_permits(gate_all) == 0
+        Shared.with_mutex(gate_all) { st =>
+            for expected_kind in [
+                temporal.SlotKind.Workflow,
+                temporal.SlotKind.Activity,
+                temporal.SlotKind.LocalActivity,
+                temporal.SlotKind.Nexus,
+            ] {
+                assert st.marked_kinds.contains(expected_kind)
+                assert st.released_kinds.contains(expected_kind)
+            }
+        }
+
+        // 4. Shutdown during pending Activity Reserve leaves zero outstanding permits.
+        let pending_tq = "slot-live-pending-act-tq"
+        let gate_pending = new_gated_slot_state(2, 0, 2, 2)
+        defer Shared.release_mutex(move gate_pending)
+        let p_wf_ch = std.sync.Channel.new<()>(1)
+        let p_act_ch = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move p_wf_ch)
+        defer std.sync.Channel.release(move p_act_ch)
+
+        let worker_pending = temporal.worker.Worker.from_options(
+            client,
+            temporal.WorkerOptions.new(pending_tq)
+                .with_tuner(make_all_bound_tuner())
+                .register_workflow(live_slot_pending_act_wf.registration())
+                .register_activities(LiveSlotAct.registration()),
+        )?
+        let stop_pending = std.sync.Mutex.new(worker_pending.shutdown_handle())
+        defer temporal.worker.ShutdownHandle.release(std.sync.Mutex.into_inner(move stop_pending))
+
+        let p_wf_tx = p_wf_ch.sink()
+        let p_act_tx = p_act_ch.sink()
+        provide { GatedLiveSlotSupplier(gate_pending.share(), move p_wf_tx, move p_act_tx) } {
+            scope {
+                let driver = fork {
+                    defer stop_pending.with { mut handle => handle.shutdown() }
+                    let dc = temporal.Client.connect(temporal.ClientConfig.from_target(target)) catch {
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    defer {
+                        let _ = try { temporal.Client.close(move dc)? }
+                    }
+                    let _ = dc.start_workflow(
+                        live_slot_pending_act_wf.target(),
+                        "blocked",
+                        temporal.StartWorkflowOptions.new("slot-live-pending-act-wf", pending_tq)
+                            .with_execution_timeout(std.time.seconds(15)),
+                    ) catch {
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    // Wait until Activity Reserve is actively parked with capacity == 0, then exit to trigger shutdown.
+                    let _ = try p_act_ch.recv()
+                }
+                let run_res = try worker_pending.run_with_slot_supplier(slot_service_fast_options())
+                let drv_res = driver.join()
+                run_res?
+                drv_res?
+            }
+        }
+        assert total_live_permits(gate_pending) == 0
+    }
+}

@@ -233,6 +233,17 @@ priv fn run_worker_core(move worker: Worker)
     run_registered_worker<temporal.NoActivities>(move worker, .None)?
 }
 
+priv fn has_handler_bound_slot_suppliers(config: temporal.WorkerConfig) -> bool {
+    temporal.WorkerConfig.effective_tuner(config).has_handler_bound_suppliers()
+}
+
+priv layer UnusedSlotSupplierHandler: temporal.SlotSupplierHandler {
+    fn try_reserve(_context: temporal.SlotReserveContext) -> Option<u64> { .None }
+    fn mark_used(_context: temporal.SlotMarkUsedContext) {}
+    fn release(_context: temporal.SlotReleaseContext) {}
+    fn available_slots() -> Option<u64> { .None }
+}
+
 priv fn run_registered_worker<H: temporal.ActivityChain + std.Shareable>(
     move worker: Worker,
     move activities: Option<temporal.ActivityRegistry<H>>,
@@ -240,6 +251,41 @@ priv fn run_registered_worker<H: temporal.ActivityChain + std.Shareable>(
     needs { WorkerEffects, WorkflowHandler, ActivityHandler, NexusHandler }
     fails { Error }
 {
+    if has_handler_bound_slot_suppliers(worker.config) {
+        match try worker.close() {
+            .Ok(()) | .Err(_) => {},
+        }
+        fail Error.InvalidConfig {
+            detail: "Worker configured with handler-bound CustomSlotSupplier (use_handler == true) must be run via run_with_slot_supplier(), not run()",
+        }
+    }
+    provide { UnusedSlotSupplierHandler } {
+        run_registered_worker_inner(move worker, move activities, false, SlotServiceOptions {})?
+    }
+}
+
+priv fn run_registered_worker_inner<H: temporal.ActivityChain + std.Shareable>(
+    move worker: Worker,
+    move activities: Option<temporal.ActivityRegistry<H>>,
+    use_slot_supplier: bool,
+    slot_service_options: SlotServiceOptions,
+)
+    needs { WorkerEffects, WorkflowHandler, ActivityHandler, NexusHandler, temporal.SlotSupplierHandler }
+    fails { Error }
+{
+    let run_slots = use_slot_supplier && has_handler_bound_slot_suppliers(worker.config)
+    if run_slots {
+        match try slot_service_options.backoff.validate() {
+            .Ok(()) => {},
+            .Err(err) => {
+                match try worker.close() {
+                    .Ok(()) | .Err(_) => {},
+                }
+                fail map_core_error(move err)
+            },
+        }
+    }
+
     let Worker {
         core_worker,
         client_slot,
@@ -293,6 +339,19 @@ priv fn run_registered_worker<H: temporal.ActivityChain + std.Shareable>(
     }
     if run_nexus {
         match nexus_shut_handle_ch.send(shutdown_handle.share()) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+        }
+    }
+
+    let slot_shut_handle_ch = std.sync.Channel.new<ShutdownHandle>(1)
+    defer {
+        std.sync.Channel.close_drain(move slot_shut_handle_ch) { move sh =>
+            ShutdownHandle.release(move sh)
+        }
+    }
+    if run_slots {
+        match slot_shut_handle_ch.send(shutdown_handle.share()) {
             .Ok(()) => {},
             .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
         }
@@ -408,126 +467,236 @@ priv fn run_registered_worker<H: temporal.ActivityChain + std.Shareable>(
         }
     }
 
+    let slot_worker_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+    defer {
+        std.sync.Channel.close_drain(move slot_worker_ch) { move w =>
+            temporal.Core.release_worker_slot_handle(move w)
+        }
+    }
+    if run_slots {
+        match try { temporal.Core.share_worker_slot_handle(core_worker)? } {
+            .Ok(sw) => {
+                match slot_worker_ch.send(move sw) {
+                    .Ok(()) => {},
+                    .Err(.Closed { item }) | .Err(.Full { item }) => {
+                        temporal.Core.release_worker_slot_handle(move item)
+                    },
+                }
+            },
+            .Err(err) => {
+                release_shared_worker(move core_worker)
+                fail map_core_error(move err)
+            },
+        }
+    }
+
+    let slot_ready_ch = std.sync.Channel.new<()>(1)
+    let slot_ready_tx = slot_ready_ch.sink()
+    defer std.sync.Channel.release(move slot_ready_ch)
+    defer std.sync.Sink.release(move slot_ready_tx)
+
+    let core_worker_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+    defer {
+        std.sync.Channel.close_drain(move core_worker_ch) { move w =>
+            release_shared_worker(move w)
+        }
+    }
+    match core_worker_ch.send(move core_worker) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            release_shared_worker(move item)
+            fail Error.InvalidConfig { detail: "failed to enqueue core worker handle" }
+        },
+    }
+
+    let slot_res: Result<(), Error> = .Ok(())
     let wf_res: Result<(), Error> = .Ok(())
     let act_res: Result<(), Error> = .Ok(())
     let nexus_res: Result<(), Error> = .Ok(())
+    let finalize_res: Result<(), temporal.CoreError> = .Ok(())
 
+    // Outer scope keeps slot_task alive across pollers AND finalize_worker_shutdown
+    // so remaining RELEASE/CANCEL/MARK_USED events drain cleanly before teardown.
     scope {
-        let watcher = fork {
-            if try { shut_sig_ch.recv()? } is .Ok(sig) {
-                wait_shutdown_signal(sig)
-                release_shutdown_signal(move sig)
-            }
-            // 1. Notify all in-flight activities of worker shutdown immediately.
-            std.sync.Sink.close(act_shut_tx)
-            // 2. Initiate sdk-core worker shutdown so pollers drain and return PollShutdown.
-            if try { ww_ch.recv()? } is .Ok(ww) {
-                initiate_shutdown_best_effort(ww)
-                release_shared_worker(move ww)
-            }
-        }
-
-        let activity_task = fork {
-            let res: Result<(), Error> = if run_activities {
-                match try { act_worker_ch.recv()? } {
-                    .Ok(aw) => match try { act_shut_handle_ch.recv()? } {
-                        .Ok(ash) => {
-                            run_activity_poller(
-                                activities,
-                                move aw,
-                                config,
-                                data_converter,
-                                act_shut_ch,
-                                fatal_errors,
-                                move ash,
-                            )
-                        },
-                        .Err(_) => {
-                            release_shared_worker(move aw)
-                            .Ok(())
-                        },
-                    },
-                    .Err(_) => .Ok(()),
-                }
-            } else {
-                .Ok(())
-            }
-            move res
-        }
-
-        let nexus_task = fork {
-            let res: Result<(), Error> = if run_nexus {
-                match try { nexus_worker_ch.recv()? } {
-                    .Ok(nw) => match try { nexus_client_ch.recv()? } {
-                        .Ok(nc) => match try { nexus_shut_handle_ch.recv()? } {
-                            .Ok(nsh) => {
-                                run_nexus_poller(
-                                    move nw,
-                                    move nc,
-                                    config,
-                                    data_converter,
-                                    fatal_errors,
-                                    move nsh,
-                                )
+        let slot_task = fork {
+            let res: Result<(), Error> = if run_slots {
+                match try { slot_worker_ch.recv()? } {
+                    .Ok(sw) => {
+                        defer temporal.Core.release_worker_slot_handle(move sw)
+                        match try { slot_shut_handle_ch.recv()? } {
+                            .Ok(ssh) => {
+                                defer ShutdownHandle.release(move ssh)
+                                match try {
+                                    run_slot_service(
+                                        sw,
+                                        slot_service_options,
+                                        slot_ready_tx,
+                                        fatal_errors,
+                                        ssh,
+                                    )?
+                                } {
+                                    .Ok(()) => .Ok(()),
+                                    .Err(err) => .Err(map_core_error(move err)),
+                                }
                             },
                             .Err(_) => {
-                                close_client_best_effort(move nc)
-                                release_shared_worker(move nw)
+                                std.sync.Sink.close(slot_ready_tx)
                                 .Ok(())
                             },
-                        },
-                        .Err(_) => {
-                            release_shared_worker(move nw)
-                            .Ok(())
-                        },
+                        }
                     },
-                    .Err(_) => .Ok(()),
+                    .Err(_) => {
+                        std.sync.Sink.close(slot_ready_tx)
+                        .Ok(())
+                    },
                 }
             } else {
+                std.sync.Sink.close(slot_ready_tx)
                 .Ok(())
             }
             move res
         }
 
-        if try { local_shut_ch.recv()? } is .Ok(local_shut) {
-            defer ShutdownHandle.release(move local_shut)
-            if run_workflows {
-                if try { wf_worker_ch.recv()? } is .Ok(wfw) {
-                    defer release_shared_worker(move wfw)
-                    wf_res = if use_workflow_handler {
-                        run_workflow_loop_with_workflow_handler(wfw, config, data_converter)
-                    } else {
-                        run_workflow_loop_with_storage(wfw, config, data_converter, workflows)
+        // 1. Wait until the slot service reader is active BEFORE starting pollers.
+        let slot_ready = if run_slots {
+            (try { slot_ready_ch.recv()? }).is_ok()
+        } else {
+            true
+        }
+
+        if slot_ready {
+            // 2. Inner scope runs shutdown watcher and all task pollers.
+            scope {
+                let watcher = fork {
+                    if try { shut_sig_ch.recv()? } is .Ok(sig) {
+                        wait_shutdown_signal(sig)
+                        release_shutdown_signal(move sig)
                     }
-                    if wf_res is .Err(err) {
-                        report_fatal_poller_error(
-                            fatal_errors,
-                            local_shut,
-                            err.clone(),
-                        )
+                    // Notify all in-flight activities of worker shutdown immediately.
+                    std.sync.Sink.close(act_shut_tx)
+                    // Initiate sdk-core worker shutdown so pollers drain and return PollShutdown.
+                    if try { ww_ch.recv()? } is .Ok(ww) {
+                        initiate_shutdown_best_effort(ww)
+                        release_shared_worker(move ww)
                     }
                 }
+
+                let activity_task = fork {
+                    let res: Result<(), Error> = if run_activities {
+                        match try { act_worker_ch.recv()? } {
+                            .Ok(aw) => match try { act_shut_handle_ch.recv()? } {
+                                .Ok(ash) => {
+                                    run_activity_poller(
+                                        activities,
+                                        move aw,
+                                        config,
+                                        data_converter,
+                                        act_shut_ch,
+                                        fatal_errors,
+                                        move ash,
+                                    )
+                                },
+                                .Err(_) => {
+                                    release_shared_worker(move aw)
+                                    .Ok(())
+                                },
+                            },
+                            .Err(_) => .Ok(()),
+                        }
+                    } else {
+                        .Ok(())
+                    }
+                    move res
+                }
+
+                let nexus_task = fork {
+                    let res: Result<(), Error> = if run_nexus {
+                        match try { nexus_worker_ch.recv()? } {
+                            .Ok(nw) => match try { nexus_client_ch.recv()? } {
+                                .Ok(nc) => match try { nexus_shut_handle_ch.recv()? } {
+                                    .Ok(nsh) => {
+                                        run_nexus_poller(
+                                            move nw,
+                                            move nc,
+                                            config,
+                                            data_converter,
+                                            fatal_errors,
+                                            move nsh,
+                                        )
+                                    },
+                                    .Err(_) => {
+                                        close_client_best_effort(move nc)
+                                        release_shared_worker(move nw)
+                                        .Ok(())
+                                    },
+                                },
+                                .Err(_) => {
+                                    release_shared_worker(move nw)
+                                    .Ok(())
+                                },
+                            },
+                            .Err(_) => .Ok(()),
+                        }
+                    } else {
+                        .Ok(())
+                    }
+                    move res
+                }
+
+                if try { local_shut_ch.recv()? } is .Ok(local_shut) {
+                    defer ShutdownHandle.release(move local_shut)
+                    if run_workflows {
+                        if try { wf_worker_ch.recv()? } is .Ok(wfw) {
+                            defer release_shared_worker(move wfw)
+                            wf_res = if use_workflow_handler {
+                                run_workflow_loop_with_workflow_handler(wfw, config, data_converter)
+                            } else {
+                                run_workflow_loop_with_storage(wfw, config, data_converter, workflows)
+                            }
+                            if wf_res is .Err(err) {
+                                report_fatal_poller_error(
+                                    fatal_errors,
+                                    local_shut,
+                                    err.clone(),
+                                )
+                            }
+                        }
+                    }
+
+                    act_res = activity_task.join_ok()
+                    nexus_res = nexus_task.join_ok()
+
+                    // Ensure shutdown watcher exits even if pollers ended externally (e.g. Core.Memory shutdown).
+                    local_shut.shutdown()
+                } else {
+                    act_res = activity_task.join_ok()
+                    nexus_res = nexus_task.join_ok()
+                }
+                watcher.join_ok()
             }
-
-            act_res = activity_task.join_ok()
-            nexus_res = nexus_task.join_ok()
-
-            // Ensure shutdown watcher exits even if pollers ended externally (e.g. Core.Memory shutdown).
-            local_shut.shutdown()
-        } else {
-            act_res = activity_task.join_ok()
-            nexus_res = nexus_task.join_ok()
         }
-        watcher.join_ok()
-    }
 
-    // 3. Finalize sdk-core worker shutdown once all pollers and tasks have drained.
-    let finalize_res = try { temporal.Core.finalize_worker_shutdown(move core_worker)? }
+        // 3. Finalize sdk-core worker shutdown AFTER inner scope exits while slot_task
+        //    is still alive holding share_worker_slot_handle.
+        if try { core_worker_ch.recv()? } is .Ok(cw) {
+            if !slot_ready {
+                initiate_shutdown_best_effort(cw)
+            }
+            finalize_res = try { temporal.Core.finalize_worker_shutdown(move cw)? }
+        }
+
+        // 4. Join slot_task once finalize shuts down the slot queue and remaining releases drain.
+        slot_res = slot_task.join_ok()
+    }
 
     if fatal_errors.try_recv() is .Ok(err) {
         fail move err
     }
 
+    match move slot_res {
+        .Err(err) => fail move err,
+        .Ok(()) => {},
+    }
     match move wf_res {
         .Err(err) => fail move err,
         .Ok(()) => {},
@@ -586,6 +755,48 @@ pub fn Worker.run(move worker: Worker)
         ScopedNexusHandler,
     } {
         run_worker_core(move worker)?
+    }
+}
+
+/// Run this registry-based worker with the caller's custom [[temporal.SlotSupplierHandler]]
+/// service active before polling starts and kept alive through Core shutdown finalization.
+///
+/// Capacity-only `CustomSlotSupplier` (`use_handler == false`) and `FixedSize`/`ResourceBased`
+/// tuners continue to work on both [[Worker.run]] and [[Worker.run_with_slot_supplier]].
+pub fn Worker.run_with_slot_supplier(
+    move worker: Worker,
+    slot_service_options: SlotServiceOptions = SlotServiceOptions {},
+)
+    needs {
+        WorkerEffects,
+        temporal.ScopedActivityContext,
+        temporal.ScopedNexusContext,
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.ClientInterceptor,
+        temporal.SlotSupplierHandler,
+    }
+    fails { Error }
+{
+    if worker.use_workflow_handler {
+        match try worker.close() {
+            .Ok(()) | .Err(_) => {},
+        }
+        fail Error.InvalidConfig {
+            detail: "Worker constructed with Worker.new_with_workflow_handler() must be run via worker.run_with_handlers(), not worker.run_with_slot_supplier()",
+        }
+    }
+    provide {
+        WorkflowHandler.Empty,
+        ScopedActivityHandler,
+        ScopedNexusHandler,
+    } {
+        run_registered_worker_inner<temporal.NoActivities>(
+            move worker,
+            .None,
+            true,
+            slot_service_options,
+        )?
     }
 }
 

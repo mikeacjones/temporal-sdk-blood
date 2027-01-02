@@ -1141,10 +1141,28 @@ void temporal_blood_slot_events_next(
     bool send_shutdown = false;
     bool send_competing_err = false;
     SlotEventNode *to_deliver = NULL;
+    SlotEventNode *discard_head = NULL;
+    SlotEventNode *discard_tail = NULL;
 
     pthread_mutex_lock(&queue->mu);
     if (queue->shutdown) {
-        send_shutdown = true;
+        /* Drain remaining RELEASE/CANCEL/MARK_USED nodes; discard queued RESERVE nodes. */
+        while (queue->event_head != NULL) {
+            SlotEventNode *candidate = pop_event_head_locked(queue);
+            if (candidate->event_kind != TEMPORAL_BLOOD_SLOT_EVENT_RESERVE) {
+                to_deliver = candidate;
+                break;
+            }
+            if (discard_head == NULL) {
+                discard_head = candidate;
+            } else {
+                discard_tail->next = candidate;
+            }
+            discard_tail = candidate;
+        }
+        if (to_deliver == NULL) {
+            send_shutdown = true;
+        }
     } else if (queue->event_head != NULL) {
         to_deliver = pop_event_head_locked(queue);
     } else if (queue->has_waiter) {
@@ -1154,6 +1172,12 @@ void temporal_blood_slot_events_next(
         queue->waiter_box_id = box_id;
     }
     pthread_mutex_unlock(&queue->mu);
+
+    while (discard_head != NULL) {
+        SlotEventNode *next = discard_head->next;
+        slot_dealloc(queue, discard_head);
+        discard_head = next;
+    }
 
     if (send_shutdown) {
         (void)queue->ops.deliver_poll(box_id, 2u, NULL, 0u);

@@ -1,0 +1,772 @@
+/// Live slot-service loop, default-path guard, multi-worker isolation, fatal
+/// poller cleanup, and external-refill property tests for `temporal.worker`.
+namespace temporal.worker
+
+// ---------------------------------------------------------------------------
+// 5. Blocking Core test layer + external-refill SlotSupplierHandler
+// ---------------------------------------------------------------------------
+
+priv struct BlockingSlotQueueState {
+    events: std.VecDeque<temporal.SlotRequest>
+    shutting_down: bool
+    worker_ext: u64
+    worker_slot_handles: u64
+    allocated_workers: u64
+    next_id: u64
+    replies: Vec<temporal.SlotReply>
+    scripted_reply_error: Option<temporal.CoreError>
+}
+
+priv struct BlockingSlotControl {
+    state: Shared<Mutex<BlockingSlotQueueState>>
+    notify: std.sync.Channel<()>
+    notify_tx: std.sync.Sink<()>
+    reply_notify: std.sync.Channel<()>
+    reply_notify_tx: std.sync.Sink<()>
+}
+
+priv fn new_blocking_slot_control() -> BlockingSlotControl {
+    let ch = std.sync.Channel.unbounded<()>()
+    let tx = ch.sink()
+    let rch = std.sync.Channel.unbounded<()>()
+    let rtx = rch.sink()
+    BlockingSlotControl {
+        state: Shared.new_mutex(BlockingSlotQueueState {
+            events: std.VecDeque.new(),
+            shutting_down: false,
+            worker_ext: 0,
+            worker_slot_handles: 0,
+            allocated_workers: 0,
+            next_id: 1,
+            replies: [],
+            scripted_reply_error: .None,
+        }),
+        notify: move ch,
+        notify_tx: move tx,
+        reply_notify: move rch,
+        reply_notify_tx: move rtx,
+    }
+}
+
+priv fn push_blocking_slot_event(
+    state: view Shared<Mutex<BlockingSlotQueueState>>,
+    tx: view std.sync.Sink<()>,
+    move request: temporal.SlotRequest,
+) {
+    let pending: Option<temporal.SlotRequest> = .Some(move request)
+    Shared.with_mutex(state) { mut st =>
+        if std.mem.replace(mut pending, .None) is .Some(ev) {
+            st.events.push_back(move ev)
+        }
+    }
+    let _ = tx.try_send(())
+}
+
+priv fn shutdown_blocking_slot_queue(
+    state: view Shared<Mutex<BlockingSlotQueueState>>,
+    tx: view std.sync.Sink<()>,
+) {
+    Shared.with_mutex(state) { mut st =>
+        st.shutting_down = true
+    }
+    let _ = tx.try_send(())
+}
+
+priv fn alloc_blocking_id(state: view Shared<Mutex<BlockingSlotQueueState>>) -> u64 {
+    Shared.with_mutex(state) { mut st =>
+        let id = st.next_id
+        st.next_id += 1
+        id
+    }
+}
+
+priv fn release_blocking_slot_layer(
+    move slot_state: Shared<Mutex<BlockingSlotQueueState>>,
+    move slot_notify: std.sync.Channel<()>,
+    move slot_notify_tx: std.sync.Sink<()>,
+    move slot_reply_tx: std.sync.Sink<()>,
+) {
+    std.sync.Sink.release(move slot_reply_tx)
+    std.sync.Sink.release(move slot_notify_tx)
+    std.sync.Channel.release(move slot_notify)
+    Shared.release_mutex(move slot_state)
+}
+
+priv layer BlockingSlotCore(
+    move slot_state: Shared<Mutex<BlockingSlotQueueState>>,
+    move slot_notify: std.sync.Channel<()>,
+    move slot_notify_tx: std.sync.Sink<()>,
+    move slot_reply_tx: std.sync.Sink<()>,
+): temporal.Core {
+    defer release_blocking_slot_layer(move slot_state, move slot_notify, move slot_notify_tx, move slot_reply_tx)
+
+    fn create_runtime(_config: temporal.RuntimeConfig) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.RuntimeHandle.from_raw(alloc_blocking_id(slot_state))
+    }
+    fn share_runtime(runtime: temporal.RuntimeHandle) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.RuntimeHandle.from_raw(runtime.id())
+    }
+    fn shutdown_runtime(move runtime: temporal.RuntimeHandle) fails { temporal.CoreError } {
+        let _ = runtime.into_raw()
+    }
+    fn connect_client(_runtime: temporal.RuntimeHandle, _config: temporal.ClientConfig) -> temporal.ClientHandle fails { temporal.CoreError } {
+        temporal.ClientHandle.from_raw(alloc_blocking_id(slot_state))
+    }
+    fn share_client(client: temporal.ClientHandle) -> temporal.ClientHandle fails { temporal.CoreError } {
+        temporal.ClientHandle.from_raw(client.id())
+    }
+    fn rpc_call(_client: temporal.ClientHandle, _options: temporal.RpcCallOptions) -> Vec<u8> fails { temporal.CoreError } {
+        []
+    }
+    fn update_headers(_client: temporal.ClientHandle, _headers: Map<str, str>) fails { temporal.CoreError } {}
+    fn update_binary_headers(_client: temporal.ClientHandle, _headers: Map<str, Vec<u8>>) fails { temporal.CoreError } {}
+    fn update_api_key(_client: temporal.ClientHandle, _api_key: str) fails { temporal.CoreError } {}
+    fn close_client(move client: temporal.ClientHandle) fails { temporal.CoreError } {
+        let _ = client.into_raw()
+    }
+    fn create_worker(_client: temporal.ClientHandle, _config: temporal.WorkerConfig) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        let id = Shared.with_mutex(slot_state) { mut st =>
+            let wid = st.next_id
+            st.next_id += 1
+            st.worker_ext = 1
+            st.allocated_workers += 1
+            wid
+        }
+        temporal.WorkerHandle.from_raw(id)
+    }
+    fn share_worker(worker: temporal.WorkerHandle) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        Shared.with_mutex(slot_state) { mut st =>
+            if st.worker_ext == 0 {
+                fail temporal.CoreError.InvalidHandle { resource: "worker", id: worker.id() }
+            }
+            st.worker_ext += 1
+        }
+        temporal.WorkerHandle.from_raw(worker.id())
+    }
+    fn share_worker_slot_handle(worker: temporal.WorkerHandle) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        Shared.with_mutex(slot_state) { mut st =>
+            if st.worker_ext == 0 && st.worker_slot_handles == 0 {
+                fail temporal.CoreError.InvalidHandle { resource: "worker", id: worker.id() }
+            }
+            st.worker_slot_handles += 1
+        }
+        temporal.WorkerHandle.from_raw(worker.id())
+    }
+    fn release_worker_slot_handle(move worker: temporal.WorkerHandle) {
+        let _ = worker.into_raw()
+        Shared.with_mutex(slot_state) { mut st =>
+            if st.worker_slot_handles > 0 {
+                st.worker_slot_handles -= 1
+            }
+            if st.worker_ext == 0 && st.worker_slot_handles == 0 && st.allocated_workers > 0 {
+                st.allocated_workers -= 1
+            }
+        }
+    }
+    fn validate_worker(_worker: temporal.WorkerHandle) fails { temporal.CoreError } {}
+    fn poll_workflow_activation(_worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        fail temporal.CoreError.PollShutdown
+    }
+    fn complete_workflow_activation(_worker: temporal.WorkerHandle, _completion_bytes: Vec<u8>) fails { temporal.CoreError } {}
+    fn poll_activity_task(_worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        fail temporal.CoreError.PollShutdown
+    }
+    fn complete_activity_task(_worker: temporal.WorkerHandle, _completion_bytes: Vec<u8>) fails { temporal.CoreError } {}
+    fn record_activity_heartbeat(_worker: temporal.WorkerHandle, _heartbeat_bytes: Vec<u8>) fails { temporal.CoreError } {}
+    fn initiate_worker_shutdown(_worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        Shared.with_mutex(slot_state) { mut st => st.shutting_down = true }
+        let _ = slot_notify_tx.try_send(())
+    }
+    fn finalize_worker_shutdown(move worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        let _ = worker.into_raw()
+        Shared.with_mutex(slot_state) { mut st =>
+            if st.worker_ext > 0 {
+                st.worker_ext -= 1
+            }
+            if st.worker_ext == 0 {
+                st.shutting_down = true
+                if st.worker_slot_handles == 0 && st.allocated_workers > 0 {
+                    st.allocated_workers -= 1
+                }
+            }
+        }
+        let _ = slot_notify_tx.try_send(())
+    }
+    fn replace_client(_worker: temporal.WorkerHandle, _client: temporal.ClientHandle) fails { temporal.CoreError } {}
+    fn next_slot_request(_worker: temporal.WorkerHandle) -> Option<temporal.SlotRequest> fails { temporal.CoreError } {
+        loop {
+            let (popped, shutting_down) = Shared.with_mutex(slot_state) { mut st =>
+                let ev = st.events.pop_front()
+                (move ev, st.shutting_down)
+            }
+            if move popped is .Some(request) {
+                if shutting_down && request is .Reserve { .. } {
+                    continue
+                }
+                return .Some(move request)
+            }
+            if shutting_down {
+                return .None
+            }
+            if (try { slot_notify.recv()? }).is_err() {
+                return .None
+            }
+        }
+    }
+    fn reply_slot_request(_worker: temporal.WorkerHandle, reply: temporal.SlotReply) fails { temporal.CoreError } {
+        Shared.with_mutex(slot_state) { mut st =>
+            if std.mem.replace(mut st.scripted_reply_error, .None) is .Some(err) {
+                fail move err
+            }
+            if st.shutting_down {
+                fail temporal.CoreError.PollShutdown
+            }
+            st.replies.push(reply)
+        }
+        let _ = slot_reply_tx.try_send(())
+    }
+    fn start_dev_server(_runtime: temporal.RuntimeHandle, _config: temporal.DevServerConfig) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) fails { temporal.CoreError } {
+        fail temporal.CoreError.EphemeralServerFailed { detail: "unsupported in BlockingSlotCore" }
+    }
+    fn shutdown_ephemeral_server(move server: temporal.EphemeralServerHandle) fails { temporal.CoreError } {
+        let _ = server.into_raw()
+    }
+}
+
+priv struct GateSupplierState {
+    capacity: u64
+    active: Set<u64>
+    next_permit: u64
+    released: u64
+    marked: u64
+}
+
+priv fn release_gate_supplier_layer(
+    move state: Shared<Mutex<GateSupplierState>>,
+    move waiter_entered_tx: std.sync.Sink<()>,
+    move reply_seen_tx: std.sync.Sink<()>,
+) {
+    std.sync.Sink.release(move reply_seen_tx)
+    std.sync.Sink.release(move waiter_entered_tx)
+    Shared.release_mutex(move state)
+}
+
+priv layer GateSlotSupplier(
+    move state: Shared<Mutex<GateSupplierState>>,
+    move waiter_entered_tx: std.sync.Sink<()>,
+    move reply_seen_tx: std.sync.Sink<()>,
+): temporal.SlotSupplierHandler {
+    defer release_gate_supplier_layer(move state, move waiter_entered_tx, move reply_seen_tx)
+
+    fn try_reserve(_context: temporal.SlotReserveContext) -> Option<u64> {
+        let granted: Option<u64> = .None
+        Shared.with_mutex(state) { mut st =>
+            if st.active.len() < st.capacity {
+                let p = st.next_permit
+                st.next_permit += 1
+                let _ = st.active.insert(p)
+                granted = .Some(p)
+            }
+        }
+        if granted.is_none() {
+            let _ = waiter_entered_tx.try_send(())
+        }
+        let _ = reply_seen_tx
+        granted
+    }
+    fn mark_used(_context: temporal.SlotMarkUsedContext) {
+        Shared.with_mutex(state) { mut st => st.marked += 1 }
+    }
+    fn release(context: temporal.SlotReleaseContext) {
+        Shared.with_mutex(state) { mut st =>
+            if st.active.remove(context.slot_permit) {
+                st.released += 1
+            }
+        }
+    }
+    fn available_slots() -> Option<u64> {
+        Shared.with_mutex(state) { st =>
+            .Some(std.u64.saturating_sub(st.capacity, st.active.len()))
+        }
+    }
+}
+
+priv struct SharedTestSupplierState {
+    next_permit: u64
+    active: Set<u64>
+    released: Vec<temporal.SlotReleaseContext>
+}
+
+priv fn release_shared_test_supplier_state(
+    move state: Shared<Mutex<SharedTestSupplierState>>,
+) {
+    Shared.release_mutex(move state)
+}
+
+priv layer SharedTestSlotSupplier(
+    move state: Shared<Mutex<SharedTestSupplierState>>,
+): temporal.SlotSupplierHandler {
+    defer release_shared_test_supplier_state(move state)
+
+    fn try_reserve(_context: temporal.SlotReserveContext) -> Option<u64> {
+        Shared.with_mutex(state) { mut st =>
+            let p = st.next_permit
+            st.next_permit += 1
+            let _ = st.active.insert(p)
+            .Some(p)
+        }
+    }
+    fn mark_used(_context: temporal.SlotMarkUsedContext) {}
+    fn release(context: temporal.SlotReleaseContext) {
+        Shared.with_mutex(state) { mut st =>
+            if st.active.remove(context.slot_permit) {
+                st.released.push(context.clone())
+            }
+        }
+    }
+    fn available_slots() -> Option<u64> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Default-path guard, capacity-only compat, external refill, isolation,
+//    shutdown during reserve, fatal slot error, and WorkerOptions.with_tuner
+// ---------------------------------------------------------------------------
+
+@derive(temporal.Workflow)
+priv fn slot_guard_dummy_wf() -> str {
+    "ok"
+}
+
+test "Worker.run and RegisteredWorker.run reject handler-bound suppliers but allow capacity-only" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let bound_tuner = temporal.WorkerTuner.composite(
+        temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new("wf-bound", 0).with_handler()),
+        temporal.SlotSupplier.fixed_size(2),
+        temporal.SlotSupplier.fixed_size(2),
+    )
+    let cap_only_tuner = temporal.WorkerTuner.composite(
+        temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new("wf-cap", 4)),
+        temporal.SlotSupplier.fixed_size(2),
+        temporal.SlotSupplier.fixed_size(2),
+    )
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+
+        // Worker.run rejects handler-bound supplier and leaks zero handles.
+        let w_bound = Worker.new(
+            client,
+            temporal.WorkerConfig { task_queue: "guard-tq", enable_nexus: false }.with_tuner(bound_tuner.clone()),
+        )?
+        let rejected_w = try {
+            w_bound.run()?
+            false
+        } catch {
+            Error.InvalidConfig { detail } => detail.contains("run_with_slot_supplier"),
+            _ => ?,
+        }
+        assert rejected_w
+        assert control.allocated_worker_count() == 0
+
+        // RegisteredWorker.run rejects handler-bound supplier via WorkerOptions.with_tuner.
+        let reg_opts = temporal.WorkerOptions.new("guard-reg-tq")
+            .with_tuner(bound_tuner.clone())
+            .register_workflow(slot_guard_dummy_wf.registration())
+        assert reg_opts.config.tuner == .Some(bound_tuner)
+        let reg_bound = Worker.from_options(client, move reg_opts)?
+        let rejected_reg = try {
+            reg_bound.run()?
+            false
+        } catch {
+            Error.InvalidConfig { detail } => detail.contains("run_with_slot_supplier"),
+            _ => ?,
+        }
+        assert rejected_reg
+        assert control.allocated_worker_count() == 0
+
+        // Capacity-only CustomSlotSupplier (use_handler == false) keeps working on default Worker.run.
+        let w_cap = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "cap-only-tq",
+                enable_workflows: false,
+                enable_nexus: false,
+            }.with_tuner(cap_only_tuner),
+        )?
+        let cap_tmp = temporal.WorkerHandle.from_raw(w_cap.core_worker_id())
+        let cap_init = try temporal.Core.initiate_worker_shutdown(cap_tmp)
+        let _ = temporal.WorkerHandle.into_raw(move cap_tmp)
+        if move cap_init is .Err(err) {
+            let _ = try w_cap.close()
+            fail move err
+        }
+        let cap_stop = w_cap.shutdown_handle()
+        cap_stop.shutdown()
+        ShutdownHandle.release(move cap_stop)
+        w_cap.run()?
+        assert control.allocated_worker_count() == 0
+    }
+    assert control.allocated_client_count() == 0
+}
+
+test "run_slot_service wakes zero-capacity waiters on external refill and drains shutdown cleanly" {
+    let slots = new_blocking_slot_control()
+    let BlockingSlotControl {
+        state: slots_state,
+        notify: slots_notify,
+        notify_tx: slots_notify_tx,
+        reply_notify: slots_reply_notify,
+        reply_notify_tx: slots_reply_tx,
+    } = move slots
+    let layer_notify_tx = slots_notify.sink()
+    defer std.sync.Channel.release(move slots_reply_notify)
+    defer {
+        std.sync.Sink.close(slots_notify_tx)
+        std.sync.Sink.release(move slots_notify_tx)
+    }
+    defer Shared.release_mutex(move slots_state)
+
+    let gate = Shared.new_mutex(GateSupplierState {
+        capacity: 0,
+        active: Set.new(),
+        next_permit: 100,
+        released: 0,
+        marked: 0,
+    })
+    defer Shared.release_mutex(move gate)
+
+    let ready_ch = std.sync.Channel.new<()>(1)
+    let ready_tx = ready_ch.sink()
+    defer std.sync.Channel.release(move ready_ch)
+    defer std.sync.Sink.release(move ready_tx)
+
+    let waiter_ch = std.sync.Channel.new<()>(4)
+    let waiter_tx = waiter_ch.sink()
+    defer std.sync.Channel.release(move waiter_ch)
+
+    let unused_ch = std.sync.Channel.new<()>(4)
+    let unused_tx = unused_ch.sink()
+    defer std.sync.Channel.release(move unused_ch)
+
+    let fatal_ch = std.sync.Channel.new<Error>(1)
+    defer std.sync.Channel.release(move fatal_ch)
+    let (shut_handle, shut_sig) = new_shutdown_pair()
+    defer release_shutdown_signal(move shut_sig)
+    let shut_ch = std.sync.Channel.new<ShutdownHandle>(1)
+    defer std.sync.Channel.close_drain(move shut_ch) { move s => ShutdownHandle.release(move s) }
+    match shut_ch.send(move shut_handle) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+    }
+
+    provide {
+        std.tasks.PoolTasks,
+        BlockingSlotCore(slots_state.share(), move slots_notify, move layer_notify_tx, move slots_reply_tx),
+        GateSlotSupplier(gate.share(), move waiter_tx, move unused_tx),
+    } {
+        let rt = temporal.Core.create_runtime(temporal.RuntimeConfig {})?
+        defer { let _ = try temporal.Core.shutdown_runtime(move rt) }
+        let client = temporal.Core.connect_client(rt, temporal.ClientConfig.default())?
+        defer { let _ = try temporal.Core.close_client(move client) }
+        let worker = temporal.Core.create_worker(client, temporal.WorkerConfig { namespace_name: "default", task_queue: "slot-tq" })?
+        defer { let _ = try temporal.Core.finalize_worker_shutdown(move worker) }
+
+        // Enqueue a Reserve while capacity == 0.
+        push_blocking_slot_event(slots_state, slots_notify_tx, .Reserve {
+            request_id: 1,
+            context: make_test_reserve_ctx("shared", .Activity),
+        })
+
+        let w_copy = temporal.Core.share_worker_slot_handle(worker)?
+        let w_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+        defer std.sync.Channel.close_drain(move w_ch) { move w => temporal.Core.release_worker_slot_handle(move w) }
+        match w_ch.send(move w_copy) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => temporal.Core.release_worker_slot_handle(move item),
+        }
+
+        scope {
+            let svc = fork {
+                if try { w_ch.recv()? } is .Ok(sw) {
+                    defer temporal.Core.release_worker_slot_handle(move sw)
+                    if try { shut_ch.recv()? } is .Ok(sh) {
+                        defer ShutdownHandle.release(move sh)
+                        run_slot_service(
+                            sw,
+                            SlotServiceOptions {
+                                backoff: temporal.SlotReserveBackoff {
+                                    initial: std.time.millis(5),
+                                    maximum: std.time.millis(20),
+                                },
+                            },
+                            ready_tx,
+                            fatal_ch,
+                            sh,
+                        )?
+                    }
+                }
+            }
+
+            let _ = try ready_ch.recv()
+            // Wait until the policy has observed capacity == 0 and parked req 1.
+            let _ = try waiter_ch.recv()
+            assert Shared.with_mutex(slots_state) { st => st.replies.is_empty() }
+
+            // Refill externally to 1 without emitting any Release event!
+            Shared.with_mutex(gate) { mut st => st.capacity = 1 }
+            let _ = try slots_reply_notify.recv()
+
+            // Drop capacity back to 0 so req 2 remains deterministically parked even if
+            // Release(100) is processed before PollShutdown arrives, then shut down.
+            Shared.with_mutex(gate) { mut st => st.capacity = 0 }
+            push_blocking_slot_event(slots_state, slots_notify_tx, .Reserve {
+                request_id: 2,
+                context: make_test_reserve_ctx("shared", .Activity),
+            })
+            push_blocking_slot_event(slots_state, slots_notify_tx, .Release {
+                context: temporal.SlotReleaseContext {
+                    slot_info: .None,
+                    slot_permit: 100,
+                    supplier_name: "shared",
+                    slot_kind: .Some(.Activity),
+                },
+            })
+            shutdown_blocking_slot_queue(slots_state, slots_notify_tx)
+            svc.join()?
+        }
+
+        // Req 1 was replied with permit 100 and released cleanly; req 2 was dropped on shutdown.
+        Shared.with_mutex(slots_state) { st =>
+            assert st.replies.len() == 1
+            assert st.replies[0] == temporal.SlotReply { request_id: 1, permit_id: 100 }
+        }
+        Shared.with_mutex(gate) { st =>
+            assert st.active.is_empty()
+            assert st.released == 1
+        }
+    }
+    assert Shared.with_mutex(slots_state) { st => st.allocated_workers == 0 }
+}
+
+test "two concurrent workers sharing supplier_name isolate permits and replies" {
+    let mem = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move mem)
+    let supplier = Shared.new_mutex(SharedTestSupplierState {
+        next_permit: 10,
+        active: Set.new(),
+        released: [],
+    })
+    defer Shared.release_mutex(move supplier)
+
+    provide {
+        std.tasks.PoolTasks,
+        temporal.Core.MemoryShared(mem.share_state()),
+        SharedTestSlotSupplier(supplier.share()),
+    } {
+        let rt = temporal.Core.create_runtime(temporal.RuntimeConfig {})?
+        defer { let _ = try temporal.Core.shutdown_runtime(move rt) }
+        let client = temporal.Core.connect_client(rt, temporal.ClientConfig.default())?
+        defer { let _ = try temporal.Core.close_client(move client) }
+        let w1 = temporal.Core.create_worker(client, temporal.WorkerConfig { namespace_name: "default", task_queue: "q1" })?
+        defer { let _ = try temporal.Core.finalize_worker_shutdown(move w1) }
+        let w2 = temporal.Core.create_worker(client, temporal.WorkerConfig { namespace_name: "default", task_queue: "q2" })?
+        defer { let _ = try temporal.Core.finalize_worker_shutdown(move w2) }
+        let w1_id = w1.id()
+        let w2_id = w2.id()
+
+        mem.enqueue_slot_request(w1_id, .Reserve { request_id: 11, context: make_test_reserve_ctx("same-name", .Activity) })?
+        mem.enqueue_slot_request(w2_id, .Reserve { request_id: 22, context: make_test_reserve_ctx("same-name", .Activity) })?
+
+        let w1_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+        let w2_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+        defer std.sync.Channel.close_drain(move w1_ch) { move w => temporal.Core.release_worker_slot_handle(move w) }
+        defer std.sync.Channel.close_drain(move w2_ch) { move w => temporal.Core.release_worker_slot_handle(move w) }
+        match w1_ch.send(temporal.Core.share_worker_slot_handle(w1)?) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => temporal.Core.release_worker_slot_handle(move item),
+        }
+        match w2_ch.send(temporal.Core.share_worker_slot_handle(w2)?) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => temporal.Core.release_worker_slot_handle(move item),
+        }
+
+        scope {
+            let t1 = fork {
+                if try { w1_ch.recv()? } is .Ok(sw) {
+                    defer temporal.Core.release_worker_slot_handle(move sw)
+                    serve_slot_requests(sw)?
+                }
+            }
+            let t2 = fork {
+                if try { w2_ch.recv()? } is .Ok(sw) {
+                    defer temporal.Core.release_worker_slot_handle(move sw)
+                    serve_slot_requests(sw)?
+                }
+            }
+            let r1 = t1.join()
+            let r2 = t2.join()
+            r1?
+            r2?
+        }
+
+        let r1 = mem.recorded_slot_replies(w1_id)
+        let r2 = mem.recorded_slot_replies(w2_id)
+        assert r1.len() == 1 && r1[0].request_id == 11
+        assert r2.len() == 1 && r2[0].request_id == 22
+        assert r1[0].permit_id != r2[0].permit_id
+    }
+}
+
+test "run_with_slot_supplier surfaces fatal slot reply error and closes worker cleanly" {
+    let slots = new_blocking_slot_control()
+    let BlockingSlotControl {
+        state: slots_state,
+        notify: slots_notify,
+        notify_tx: slots_notify_tx,
+        reply_notify: slots_reply_notify,
+        reply_notify_tx: slots_reply_tx,
+    } = move slots
+    let layer_notify_tx = slots_notify.sink()
+    defer std.sync.Channel.release(move slots_reply_notify)
+    defer {
+        std.sync.Sink.close(slots_notify_tx)
+        std.sync.Sink.release(move slots_notify_tx)
+    }
+    defer Shared.release_mutex(move slots_state)
+    let supplier = Shared.new_mutex(SharedTestSupplierState {
+        next_permit: 50,
+        active: Set.new(),
+        released: [],
+    })
+    defer Shared.release_mutex(move supplier)
+
+    Shared.with_mutex(slots_state) { mut st =>
+        st.scripted_reply_error = .Some(.Internal { detail: "slot reply exploded" })
+        st.events.push_back(.Reserve {
+            request_id: 7,
+            context: make_test_reserve_ctx("fatal-act", .Activity),
+        })
+    }
+
+    provide {
+        std.tasks.PoolTasks,
+        BlockingSlotCore(slots_state.share(), move slots_notify, move layer_notify_tx, move slots_reply_tx),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        SharedTestSlotSupplier(supplier.share()),
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+        let tuner = temporal.WorkerTuner.composite(
+            temporal.SlotSupplier.fixed_size(2),
+            temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new("fatal-act", 0).with_handler()),
+            temporal.SlotSupplier.fixed_size(2),
+        )
+        let worker = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "fatal-slot-tq",
+                enable_workflows: false,
+                enable_nexus: false,
+            }.with_tuner(move tuner),
+        )?
+        let saw_fatal = try {
+            worker.run_with_slot_supplier()?
+            false
+        } catch {
+            Error.Core { error: temporal.CoreError.Internal { detail } } => detail.contains("slot reply exploded"),
+            _ => ?,
+        }
+        assert saw_fatal
+        assert Shared.with_mutex(slots_state) { st => st.allocated_workers == 0 }
+        // Permit 50 was refunded with slot_info: .None before exiting.
+        Shared.with_mutex(supplier) { st =>
+            assert st.active.is_empty()
+            assert st.released.len() == 1 && st.released[0].slot_info == .None
+        }
+    }
+}
+
+@tag("property")
+test "retry_all_pending conserves permits and preserves per-route FIFO under std.Tape fuzz" (
+    _seed: u64,
+    mut tape: std.Tape,
+) {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let script = Shared.new_mutex<std.VecDeque<Option<u64>>>(std.VecDeque.new())
+    defer Shared.release_mutex(move script)
+    let state = new_slot_service_state(SlotServiceOptions {
+        backoff: temporal.SlotReserveBackoff {
+            initial: std.time.millis(1),
+            maximum: std.time.millis(8),
+        },
+    })
+
+    provide { temporal.Core.Memory(control), BadPermitSupplier(script) } {
+        let (rt, client, worker) = setup_slot_test_worker(control)?
+        defer teardown_slot_test_worker(move rt, move client, move worker)?
+        let wid = worker.id()
+        let next_permit: u64 = 1
+        let routes = [
+            temporal.SlotPolicyKey.new("r", .Workflow),
+            temporal.SlotPolicyKey.new("r", .Activity),
+        ]
+
+        // Enqueue interleaved waiting reserves across 2 routes.
+        let count = tape.pick(8) + 2
+        for i in 0..count {
+            let key = routes[tape.pick(routes.len())].clone()
+            Shared.with_mutex(script) { mut q => q.push_back(.None) }
+            handle_slot_request(mut state, worker, .Reserve {
+                request_id: i + 1,
+                context: make_test_reserve_ctx(key.supplier_name, key.slot_kind),
+            })?
+        }
+
+        // Drive retry rounds with random Some/None grants.
+        let rounds = tape.pick(8) + 2
+        for _ in 0..rounds {
+            let pending_n = state.pending_order.len()
+            for _ in 0..pending_n {
+                if tape.pick(2) == 0 {
+                    let p = next_permit
+                    next_permit += 1
+                    Shared.with_mutex(script) { mut q => q.push_back(.Some(p)) }
+                } else {
+                    Shared.with_mutex(script) { mut q => q.push_back(.None) }
+                }
+            }
+            let _ = retry_all_pending(mut state, worker)?
+            let replies = control.recorded_slot_replies(wid)
+            // Every replied permit is strictly nonzero and unique so far.
+            let seen: Set<u64> = Set.new()
+            for r in replies {
+                assert r.request_id != 0 && r.permit_id != 0
+                assert seen.insert(r.permit_id)
+            }
+            let snap = state.model.snapshot()
+            assert snap.reserved_total == replies.len()
+            assert snap.live_reserved + snap.live_used + snap.released_total == snap.reserved_total
+        }
+
+        drain_slot_service(mut state)
+        assert state.pending_order.is_empty()
+        assert state.pending_delays_ns.is_empty()
+        assert state.model.pending_count() == 0
+    }
+}
