@@ -1,0 +1,999 @@
+/// Host environment configuration, deadline conversion, secret redaction, and
+/// AWS Lambda Runtime API HTTP/1.1 transport (`caps: [.Env, .Fs, .Net, .Process]`, zero FFI).
+///
+/// Follows `temporalio/sdk-rust`'s `contrib/aws-lambda-worker`:
+/// - Config file precedence: `TEMPORAL_CONFIG_FILE` > `$LAMBDA_TASK_ROOT/temporal.toml`
+///   > `./temporal.toml` > disabled when none exist.
+/// - Task queue from `TEMPORAL_TASK_QUEUE`, deployment versioning from adapter keys
+///   `TEMPORAL_DEPLOYMENT_NAME`, `TEMPORAL_BUILD_ID`, and optional `TEMPORAL_VERSIONING_BEHAVIOR`.
+/// - Parses `Lambda-Runtime-*` headers case-insensitively and ignores the invocation body
+///   (Temporal tasks are polled from Temporal Server, never pushed in the Lambda event).
+/// - Sanitizes all error strings before logging or POSTing to `/error` or `/init/error`.
+namespace temporal.env
+
+/// AWS Lambda Runtime API version path prefix.
+pub const LAMBDA_RUNTIME_API_PREFIX: str = "/2018-06-01/runtime"
+
+/// Maximum byte length retained for sanitized error messages.
+pub const MAX_LAMBDA_ERROR_MESSAGE_LEN: u64 = 256
+
+/// Fully resolved host configuration for an AWS Lambda Temporal worker.
+@derive(Eq, Show)
+pub struct LambdaHostConfig {
+    pub client_config: temporal.ClientConfig
+    pub target: temporal.ServerlessTarget
+    pub deployment: temporal.DeploymentOptions
+    pub budget: temporal.LambdaBudget
+}
+
+/// Metadata extracted from `GET /2018-06-01/runtime/invocation/next`.
+///
+/// The raw event body is intentionally discarded and never stored here.
+@derive(Eq, Show)
+pub struct LambdaNextInvocation {
+    pub request_id: str
+    pub deadline_ms: str
+    pub invoked_function_arn: Option<str> = .None
+    pub trace_id: Option<str> = .None
+}
+
+/// Outcome returned by the caller's single-invocation callback in [[run_lambda_runtime_loop]].
+@derive(Eq, Show)
+pub enum LambdaInvocationOutcome {
+    Ok,
+    /// Setup failure or concurrent rejection: POST `/error`, stay healthy, continue polling.
+    RetryableError { error_type: str, message: str },
+    /// Worker failure or drain overrun: POST `/error` FIRST, then permanently retire loop.
+    FatalError { error_type: str, message: str },
+}
+
+/// Summary returned when [[run_lambda_runtime_loop]] exits.
+@derive(Eq, Show)
+pub struct LambdaLoopOutcome {
+    pub completed_count: u64
+    pub error_count: u64
+    pub retired: bool
+    pub last_error: Option<str> = .None
+}
+
+/// Service abstracting AWS Lambda Runtime API calls for live HTTP and fake unit tests.
+pub service LambdaRuntimeTransport {
+    /// Long-poll `GET /2018-06-01/runtime/invocation/next`, discarding the body.
+    fn next_invocation() -> LambdaNextInvocation fails { temporal.EnvConfigError }
+
+    /// Acknowledge completion with `POST /2018-06-01/runtime/invocation/{id}/response`.
+    fn post_response(request_id: str) fails { temporal.EnvConfigError }
+
+    /// Report invocation failure with `POST /2018-06-01/runtime/invocation/{id}/error`.
+    fn post_error(
+        request_id: str,
+        error_type: str,
+        error_message: str,
+    ) fails { temporal.EnvConfigError }
+
+    /// Report initialization failure with `POST /2018-06-01/runtime/init/error`.
+    fn post_init_error(
+        error_type: str,
+        error_message: str,
+    ) fails { temporal.EnvConfigError }
+}
+
+priv fn is_blank_env_value(value: str) -> bool {
+    value.trim_view().is_empty()
+}
+
+priv fn join_task_root_config(root: str) -> str {
+    let trimmed = root.trim_view()
+    if trimmed.ends_with("/") {
+        "${trimmed}temporal.toml"
+    } else {
+        "${trimmed}/temporal.toml"
+    }
+}
+
+priv fn resolve_lambda_config_source()
+    -> (Option<temporal.ConfigDataSource>, bool)
+    needs { temporal.EnvConfigHost }
+    fails { temporal.EnvConfigError }
+{
+    if temporal.EnvConfigHost.var("TEMPORAL_CONFIG_FILE") is .Some(explicit) {
+        if !is_blank_env_value(explicit) {
+            return (.Some(.Path(explicit.trim())), false)
+        }
+    }
+
+    if temporal.EnvConfigHost.var("LAMBDA_TASK_ROOT") is .Some(root) {
+        if !is_blank_env_value(root) {
+            let candidate = join_task_root_config(root)
+            if temporal.EnvConfigHost.read_optional_file(candidate)? is .Some(bytes) {
+                return (.Some(.Data(move bytes)), false)
+            }
+        }
+    }
+
+    if temporal.EnvConfigHost.read_optional_file("temporal.toml")? is .Some(bytes) {
+        return (.Some(.Data(move bytes)), false)
+    }
+
+    (.None, true)
+}
+
+priv fn require_env_var(name: str) -> str
+    needs { temporal.EnvConfigHost }
+    fails { temporal.EnvConfigError }
+{
+    match temporal.EnvConfigHost.var(name) {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                fail temporal.EnvConfigError.InvalidConfig {
+                    detail: "${name} must not be blank",
+                }
+            }
+            move trimmed
+        },
+        .None => fail temporal.EnvConfigError.InvalidConfig {
+            detail: "missing required environment variable ${name}",
+        },
+    }
+}
+
+priv fn load_versioning_behavior() -> temporal.VersioningBehavior
+    needs { temporal.EnvConfigHost }
+    fails { temporal.EnvConfigError }
+{
+    match temporal.EnvConfigHost.var("TEMPORAL_VERSIONING_BEHAVIOR") {
+        .None => .AutoUpgrade,
+        .Some(raw) => {
+            let normalized = std.text.ascii_lower_str(raw.trim())
+            if normalized.is_empty() || normalized == "auto_upgrade" || normalized == "autoupgrade" {
+                .AutoUpgrade
+            } else if normalized == "pinned" {
+                .Pinned
+            } else {
+                fail temporal.EnvConfigError.InvalidConfig {
+                    detail: "invalid TEMPORAL_VERSIONING_BEHAVIOR '${raw}'; expected 'pinned' or 'auto_upgrade'",
+                }
+            }
+        },
+    }
+}
+
+/// Load the expected [[temporal.ServerlessTarget]] from host environment variables
+/// (`TEMPORAL_TASK_QUEUE`, `TEMPORAL_DEPLOYMENT_NAME`, `TEMPORAL_BUILD_ID`, and optional
+/// `TEMPORAL_NAMESPACE` defaulting to `"default"`).
+pub fn load_lambda_target()
+    -> temporal.ServerlessTarget
+    needs { temporal.EnvConfigHost }
+    fails { temporal.EnvConfigError }
+{
+    let namespace_name = match temporal.EnvConfigHost.var("TEMPORAL_NAMESPACE") {
+        .Some(raw) if !is_blank_env_value(raw) => raw.trim(),
+        _ => "default",
+    }
+    let task_queue = require_env_var("TEMPORAL_TASK_QUEUE")?
+    let deployment_name = require_env_var("TEMPORAL_DEPLOYMENT_NAME")?
+    let build_id = require_env_var("TEMPORAL_BUILD_ID")?
+    temporal.ServerlessTarget {
+        namespace_name: move namespace_name,
+        task_queue: move task_queue,
+        version: temporal.WorkerDeploymentVersion {
+            deployment_name: move deployment_name,
+            build_id: move build_id,
+        },
+    }
+}
+
+/// Load full AWS Lambda Temporal client and serverless deployment configuration.
+///
+/// Config file precedence:
+/// 1. `TEMPORAL_CONFIG_FILE` (explicit path, must exist)
+/// 2. `$LAMBDA_TASK_ROOT/temporal.toml` (optional)
+/// 3. `./temporal.toml` (optional)
+/// 4. Environment variables only when no file exists.
+pub fn load_lambda_config()
+    -> LambdaHostConfig
+    needs { temporal.EnvConfigHost, temporal.SecretResolver }
+    fails { temporal.EnvConfigError, temporal.CoreError }
+{
+    let (config_source, disable_file) = resolve_lambda_config_source()?
+    let profile = temporal.load_client_config_profile(temporal.LoadClientConfigProfileOptions {
+        config_source: move config_source,
+        disable_file,
+    })?
+    let client_config = temporal.EnvClientConfigProfile.to_client_config(profile)?
+    let task_queue = require_env_var("TEMPORAL_TASK_QUEUE")?
+    let deployment_name = require_env_var("TEMPORAL_DEPLOYMENT_NAME")?
+    let build_id = require_env_var("TEMPORAL_BUILD_ID")?
+    let behavior = load_versioning_behavior()?
+
+    let version = temporal.WorkerDeploymentVersion {
+        deployment_name: move deployment_name,
+        build_id: move build_id,
+    }
+    let deployment = temporal.DeploymentOptions {
+        version: version.clone(),
+        use_worker_versioning: true,
+        default_versioning_behavior: behavior,
+    }
+    let target = temporal.ServerlessTarget {
+        namespace_name: client_config.namespace_name.clone(),
+        task_queue: move task_queue,
+        version: move version,
+    }
+    LambdaHostConfig {
+        client_config: move client_config,
+        target: move target,
+        deployment: move deployment,
+        budget: temporal.LambdaBudget.default(),
+    }
+}
+
+/// Convert `Lambda-Runtime-Deadline-Ms` and current wall clock into positive remaining
+/// [[std.time.Duration]] using checked nanosecond arithmetic.
+pub fn compute_remaining_from_deadline_ms(
+    deadline_ms: str,
+    wall: std.time.Timestamp,
+) -> std.time.Duration fails { temporal.EnvConfigError } {
+    let trimmed = deadline_ms.trim()
+    if trimmed.is_empty() {
+        fail temporal.EnvConfigError.InvalidConfig {
+            detail: "Lambda-Runtime-Deadline-Ms header is empty",
+        }
+    }
+    let ms = try { std.text.parse_i64(trimmed)? } catch {
+        std.Malformed { .. } | std.Overflow => fail temporal.EnvConfigError.InvalidConfig {
+            detail: "invalid Lambda-Runtime-Deadline-Ms value",
+        },
+    }
+    if ms <= 0 {
+        fail temporal.EnvConfigError.InvalidConfig {
+            detail: "Lambda-Runtime-Deadline-Ms must be positive",
+        }
+    }
+    let deadline_ns = try { std.i64.checked_mul(ms, 1_000_000)? } catch {
+        std.Overflow => fail temporal.EnvConfigError.InvalidConfig {
+            detail: "Lambda-Runtime-Deadline-Ms overflows i64 nanoseconds",
+        },
+    }
+    let remaining_ns = try { std.i64.checked_sub(deadline_ns, wall.ns)? } catch {
+        std.Overflow => fail temporal.EnvConfigError.InvalidConfig {
+            detail: "Lambda remaining time overflows i64 nanoseconds",
+        },
+    }
+    if remaining_ns <= 0 {
+        fail temporal.EnvConfigError.InvalidConfig {
+            detail: "Lambda invocation deadline has already expired",
+        }
+    }
+    std.time.Duration { ns: remaining_ns }
+}
+
+priv fn sanitize_id_component(value: Option<str>, fallback: str) -> str {
+    match value {
+        .None => fallback.clone(),
+        .Some(raw) => {
+            let trimmed = raw.trim_view()
+            if trimmed.is_empty() {
+                return fallback.clone()
+            }
+            let out = ""
+            let bytes: [u8] = trimmed
+            for b in bytes {
+                if b == 13u8 || b == 10u8 || b == 9u8 || b < 32u8 || b >= 127u8 {
+                    continue
+                }
+                if b == ':' {
+                    out.push_byte('_')
+                } else {
+                    out.push_byte(b)
+                }
+            }
+            if out.is_empty() {
+                fallback.clone()
+            } else {
+                move out
+            }
+        },
+    }
+}
+
+/// Format a deterministic, control-character-free Temporal worker identity for AWS Lambda.
+pub fn lambda_worker_identity(
+    function_name: Option<str>,
+    function_version: Option<str>,
+    log_stream_name: Option<str>,
+    request_id: str,
+) -> str {
+    let fn_part = sanitize_id_component(function_name, "unknown")
+    let ver_part = sanitize_id_component(function_version, "$$LATEST")
+    let stream_part = sanitize_id_component(log_stream_name, "local")
+    let req_part = sanitize_id_component(.Some(request_id.clone()), "unknown")
+    "aws-lambda:${fn_part}:${ver_part}:${stream_part}:${req_part}"
+}
+
+priv fn contains_secret_marker(lower_text: str) -> bool {
+    lower_text.contains("api_key")
+        || lower_text.contains("api-key")
+        || lower_text.contains("apikey")
+        || lower_text.contains("authorization")
+        || lower_text.contains("bearer ")
+        || lower_text.contains("secret")
+        || lower_text.contains("token")
+        || lower_text.contains("password")
+        || lower_text.contains("private_key")
+        || lower_text.contains("-----begin")
+        || lower_text.contains("aws_access_key")
+        || lower_text.contains("x-api-key")
+}
+
+/// Redact secret-bearing messages, strip control characters, and bound length before
+/// logging or returning errors to the AWS Lambda Runtime API.
+pub fn sanitize_lambda_error_message(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw)
+    if contains_secret_marker(lower) {
+        return "[redacted: error message omitted because it may contain sensitive data]"
+    }
+    let out = ""
+    let bytes: [u8] = raw
+    let count: u64 = 0
+    let last_space = false
+    for b in bytes {
+        if count >= MAX_LAMBDA_ERROR_MESSAGE_LEN {
+            break
+        }
+        if b == 13u8 || b == 10u8 || b == 9u8 {
+            if !last_space {
+                out.push_byte(' ')
+                count += 1
+                last_space = true
+            }
+        } else if b >= 32u8 && b < 127u8 {
+            out.push_byte(b)
+            count += 1
+            last_space = b == ' '
+        }
+    }
+    let trimmed = out.trim()
+    if trimmed.is_empty() {
+        "lambda worker invocation failed"
+    } else {
+        move trimmed
+    }
+}
+
+priv fn validate_lambda_request_id(request_id: str) fails { temporal.EnvConfigError } {
+    if request_id.is_empty() {
+        fail temporal.EnvConfigError.InvalidConfig {
+            detail: "Lambda-Runtime-Aws-Request-Id header is empty",
+        }
+    }
+    if request_id.contains("..") {
+        fail temporal.EnvConfigError.InvalidConfig {
+            detail: "Lambda-Runtime-Aws-Request-Id must not contain '..'",
+        }
+    }
+    let bytes: [u8] = request_id
+    for b in bytes {
+        let is_safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+        if !is_safe {
+            fail temporal.EnvConfigError.InvalidConfig {
+                detail: "Lambda-Runtime-Aws-Request-Id contains unsafe character",
+            }
+        }
+    }
+}
+
+priv fn push_json_escaped(mut out: str, text: str) {
+    let bytes: [u8] = text
+    for b in bytes {
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b >= 32u8 && b < 127u8 {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn encode_lambda_error_json(error_type: str, error_message: str) -> str {
+    let safe_type = sanitize_lambda_error_message(error_type)
+    let safe_msg = sanitize_lambda_error_message(error_message)
+    let out = "{\"errorMessage\":\""
+    push_json_escaped(mut out, safe_msg)
+    out.push("\",\"errorType\":\"")
+    push_json_escaped(mut out, safe_type)
+    out.push("\"}")
+    move out
+}
+
+priv struct ParsedLambdaEndpoint {
+    ip: std.sys.Ipv4Addr
+    port: u16
+    host_header: str
+}
+
+priv fn parse_lambda_runtime_endpoint(endpoint: str)
+    -> ParsedLambdaEndpoint fails { temporal.EnvConfigError }
+{
+    let raw = endpoint.trim()
+    if raw.is_empty() {
+        fail temporal.EnvConfigError.InvalidConfig {
+            detail: "AWS_LAMBDA_RUNTIME_API endpoint must not be empty",
+        }
+    }
+    if raw.contains("\r") || raw.contains("\n") {
+        fail temporal.EnvConfigError.InvalidConfig {
+            detail: "AWS_LAMBDA_RUNTIME_API endpoint must not contain CR or LF",
+        }
+    }
+    if raw.starts_with("https://") {
+        fail temporal.EnvConfigError.InvalidConfig {
+            detail: "LambdaRuntimeTransport.Http supports plain http:// Runtime API endpoints only",
+        }
+    }
+    let authority = if raw.starts_with("http://") {
+        raw[7..raw.len()].clone()
+    } else {
+        move raw
+    }
+    if (try authority.find("/")) is .Ok(slash) {
+        authority = authority[0..slash].clone()
+    }
+    if authority.is_empty() {
+        fail temporal.EnvConfigError.InvalidConfig {
+            detail: "AWS_LAMBDA_RUNTIME_API host must not be empty",
+        }
+    }
+    let host_part = authority.clone()
+    let port: u16 = 80u16
+    if (try authority.find(":")) is .Ok(colon) {
+        host_part = authority[0..colon].clone()
+        let port_str = authority[colon + 1..authority.len()].clone()
+        let parsed = try { std.num.parse_u64(port_str)? } catch {
+            _ => fail temporal.EnvConfigError.InvalidConfig {
+                detail: "invalid port in AWS_LAMBDA_RUNTIME_API endpoint",
+            },
+        }
+        if parsed == 0 || parsed > 65_535 {
+            fail temporal.EnvConfigError.InvalidConfig {
+                detail: "port out of range in AWS_LAMBDA_RUNTIME_API endpoint",
+            }
+        }
+        port = parsed.to_u16()
+    }
+    let ip = if host_part == "localhost" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        try { std.sys.Ipv4Addr.parse(host_part)? } catch {
+            std.Malformed { .. } => fail temporal.EnvConfigError.InvalidConfig {
+                detail: "AWS_LAMBDA_RUNTIME_API requires an IPv4 address or 'localhost'",
+            },
+        }
+    }
+    ParsedLambdaEndpoint {
+        ip,
+        port,
+        host_header: move authority,
+    }
+}
+
+priv struct ParsedHttpResponse {
+    status: u16
+    headers: Map<str, str>
+    body: Vec<u8>
+}
+
+priv fn parse_http_headers_and_status(
+    head: str,
+    context_label: str,
+) -> (u16, Map<str, str>, bool, Option<u64>) fails { temporal.EnvConfigError } {
+    let lines = head.split("\r\n")
+    if lines.is_empty() {
+        fail temporal.EnvConfigError.IoError {
+            path: context_label.clone(),
+            detail: "empty HTTP response status line from Lambda Runtime API",
+        }
+    }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 || !parts[0].starts_with("HTTP/1.") {
+        fail temporal.EnvConfigError.IoError {
+            path: context_label.clone(),
+            detail: "malformed HTTP status line from Lambda Runtime API",
+        }
+    }
+    let status = try { std.num.parse_u64(parts[1])? } catch {
+        _ => fail temporal.EnvConfigError.IoError {
+            path: context_label.clone(),
+            detail: "invalid HTTP status code from Lambda Runtime API",
+        },
+    }
+    if status < 100 || status > 999 {
+        fail temporal.EnvConfigError.IoError {
+            path: context_label.clone(),
+            detail: "HTTP status code out of range from Lambda Runtime API",
+        }
+    }
+
+    let headers: Map<str, str> = Map.new()
+    let is_chunked = false
+    let content_length: Option<u64> = .None
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let (colon_ok, colon_idx) = match try line.find(":") {
+            .Ok(idx) => (true, idx),
+            .Err(_) => (false, 0u64),
+        }
+        if !colon_ok {
+            fail temporal.EnvConfigError.IoError {
+                path: context_label.clone(),
+                detail: "malformed HTTP header line from Lambda Runtime API",
+            }
+        }
+        let h_name = std.text.ascii_lower_str(line[0..colon_idx].trim())
+        let h_val = line[colon_idx + 1..line.len()].trim()
+        if h_name.is_empty() {
+            fail temporal.EnvConfigError.IoError {
+                path: context_label.clone(),
+                detail: "empty HTTP header name from Lambda Runtime API",
+            }
+        }
+        if h_name == "transfer-encoding" && std.text.ascii_lower_str(h_val).contains("chunked") {
+            is_chunked = true
+        } else if h_name == "content-length" {
+            let n = try { std.num.parse_u64(h_val)? } catch {
+                _ => fail temporal.EnvConfigError.IoError {
+                    path: context_label.clone(),
+                    detail: "invalid Content-Length header from Lambda Runtime API",
+                },
+            }
+            if content_length is .Some(prev) {
+                if prev != n {
+                    fail temporal.EnvConfigError.IoError {
+                        path: context_label.clone(),
+                        detail: "conflicting Content-Length headers from Lambda Runtime API",
+                    }
+                }
+            }
+            content_length = .Some(n)
+        }
+        if h_name == "lambda-runtime-aws-request-id" || h_name == "lambda-runtime-deadline-ms" {
+            if headers.get_view(h_name) is .Some(prev_val) {
+                if prev_val != h_val {
+                    fail temporal.EnvConfigError.IoError {
+                        path: context_label.clone(),
+                        detail: "conflicting ${h_name} headers from Lambda Runtime API",
+                    }
+                }
+            }
+        }
+        headers.insert(move h_name, move h_val)
+    }
+    (status.to_u16(), move headers, is_chunked, content_length)
+}
+
+priv fn read_full_http_response(
+    fd: std.os.Fd,
+    context_label: str,
+    discard_body: bool,
+) -> ParsedHttpResponse needs { std.sys.Net } fails { temporal.EnvConfigError } {
+    let raw = std.bytes.Bytes.new()
+    let header_end: Option<u64> = .None
+    loop {
+        if header_end.is_none() {
+            header_end = find_crlf_crlf(raw.view_of())
+            if header_end.is_some() {
+                break
+            }
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut raw, 16_384)? } catch {
+            err => fail temporal.EnvConfigError.IoError {
+                path: context_label.clone(),
+                detail: "failed reading Lambda Runtime API headers: ${err.kind.message()}",
+            },
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let .Some(split_idx) = header_end else {
+        fail temporal.EnvConfigError.IoError {
+            path: context_label.clone(),
+            detail: "incomplete HTTP response headers from Lambda Runtime API",
+        }
+    }
+    let head = try { std.text.from_utf8_slice(raw.view_of()[0..split_idx])? } catch {
+        std.Malformed { .. } => fail temporal.EnvConfigError.IoError {
+            path: context_label.clone(),
+            detail: "Lambda Runtime API response headers are not valid UTF-8",
+        },
+    }
+    let (status, headers, is_chunked, content_length) =
+        parse_http_headers_and_status(head, context_label)?
+
+    let body_offset = split_idx + 4
+    let body_have = raw.view_of().len() - body_offset
+    if is_chunked {
+        loop {
+            if find_crlf_crlf(raw.view_of()[body_offset..raw.view_of().len()]).is_some() {
+                let tail_check = try decode_chunked_body(
+                    raw.view_of()[body_offset..raw.view_of().len()],
+                    context_label,
+                )
+                if tail_check is .Ok(decoded) {
+                    let out_body: Vec<u8> = if discard_body { [] } else { move decoded }
+                    return ParsedHttpResponse {
+                        status,
+                        headers: move headers,
+                        body: move out_body,
+                    }
+                }
+            }
+            let n = try { std.sys.Net.recv_upto(fd, mut raw, 16_384)? } catch {
+                err => fail temporal.EnvConfigError.IoError {
+                    path: context_label.clone(),
+                    detail: "failed reading chunked Lambda Runtime API body: ${err.kind.message()}",
+                },
+            }
+            if n == 0 {
+                break
+            }
+        }
+        let decoded = decode_chunked_body(
+            raw.view_of()[body_offset..raw.view_of().len()],
+            context_label,
+        )?
+        let out_body: Vec<u8> = if discard_body { [] } else { move decoded }
+        return ParsedHttpResponse {
+            status,
+            headers: move headers,
+            body: move out_body,
+        }
+    }
+
+    if content_length is .Some(expected_len) {
+        let have = body_have
+        while have < expected_len {
+            let need = expected_len - have
+            let chunk_max = if need < 65_536 { need } else { 65_536 }
+            let n = try { std.sys.Net.recv_upto(fd, mut raw, chunk_max)? } catch {
+                err => fail temporal.EnvConfigError.IoError {
+                    path: context_label.clone(),
+                    detail: "failed reading Lambda Runtime API body: ${err.kind.message()}",
+                },
+            }
+            if n == 0 {
+                fail temporal.EnvConfigError.IoError {
+                    path: context_label.clone(),
+                    detail: "truncated Lambda Runtime API response body",
+                }
+            }
+            have += n
+        }
+        let out_body: Vec<u8> = []
+        if !discard_body {
+            let slice = raw.view_of()
+            for i in body_offset..(body_offset + expected_len) {
+                out_body.push(slice[i])
+            }
+        }
+        return ParsedHttpResponse {
+            status,
+            headers: move headers,
+            body: move out_body,
+        }
+    }
+
+    loop {
+        let n = try { std.sys.Net.recv_upto(fd, mut raw, 65_536)? } catch {
+            err => fail temporal.EnvConfigError.IoError {
+                path: context_label.clone(),
+                detail: "failed draining Lambda Runtime API response body: ${err.kind.message()}",
+            },
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let out_body: Vec<u8> = []
+    if !discard_body {
+        let slice = raw.view_of()
+        for i in body_offset..slice.len() {
+            out_body.push(slice[i])
+        }
+    }
+    ParsedHttpResponse {
+        status,
+        headers: move headers,
+        body: move out_body,
+    }
+}
+
+priv struct LambdaHttpRequest {
+    endpoint: str
+    method: str
+    path: str
+    body: str
+    content_type: Option<str>
+    discard_body: bool
+}
+
+priv fn send_lambda_http_request(
+    request: LambdaHttpRequest,
+) -> ParsedHttpResponse needs { std.sys.Net } fails { temporal.EnvConfigError } {
+    let parsed = parse_lambda_runtime_endpoint(request.endpoint)?
+    let addr = std.sys.SocketAddr.V4 { ip: parsed.ip, port: parsed.port }
+    let fd = try { std.sys.Net.connect(addr, .None)? } catch {
+        err => fail temporal.EnvConfigError.IoError {
+            path: request.path.clone(),
+            detail: "failed to connect to Lambda Runtime API: ${err.kind.message()}",
+        },
+    }
+    defer close_fd_quiet(move fd)
+
+    let req = std.bytes.Bytes.new()
+    req.push_str("${request.method} ${request.path} HTTP/1.1\r\n")
+    req.push_str("Host: ${parsed.host_header}\r\n")
+    if request.content_type is .Some(ct) {
+        req.push_str("Content-Type: ${ct}\r\n")
+    }
+    if !request.body.is_empty() {
+        req.push_str("Content-Length: ${request.body.len()}\r\n")
+    }
+    req.push_str("Connection: close\r\n\r\n")
+    if !request.body.is_empty() {
+        req.push_str(request.body)
+    }
+
+    try { std.sys.Net.send(fd, req.view_of())? } catch {
+        err => fail temporal.EnvConfigError.IoError {
+            path: request.path.clone(),
+            detail: "failed sending request to Lambda Runtime API: ${err.kind.message()}",
+        },
+    }
+    read_full_http_response(fd, request.path, request.discard_body)?
+}
+
+/// Production HTTP/1.1 [[LambdaRuntimeTransport]] backed by `std.sys.Net`.
+///
+/// Connects to the plain-HTTP `AWS_LAMBDA_RUNTIME_API` endpoint, reads headers
+/// case-insensitively, handles fragmented reads and chunked/content-length bodies,
+/// discards invocation payloads, and closes every socket cleanly.
+pub layer LambdaRuntimeTransport.Http(endpoint: str): LambdaRuntimeTransport
+    needs { std.sys.Net }
+{
+    fn next_invocation() -> LambdaNextInvocation fails { temporal.EnvConfigError } {
+        let resp = send_lambda_http_request(LambdaHttpRequest {
+            endpoint: endpoint.clone(),
+            method: "GET",
+            path: "${LAMBDA_RUNTIME_API_PREFIX}/invocation/next",
+            body: "",
+            content_type: .None,
+            discard_body: true,
+        })?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail temporal.EnvConfigError.IoError {
+                path: "${LAMBDA_RUNTIME_API_PREFIX}/invocation/next",
+                detail: "Lambda Runtime API /next returned HTTP ${resp.status}",
+            }
+        }
+        let request_id = match resp.headers.get_cloned("lambda-runtime-aws-request-id") {
+            .Some(v) => v.trim(),
+            .None => fail temporal.EnvConfigError.InvalidConfig {
+                detail: "missing Lambda-Runtime-Aws-Request-Id header from /next",
+            },
+        }
+        validate_lambda_request_id(request_id)?
+        let deadline_ms = match resp.headers.get_cloned("lambda-runtime-deadline-ms") {
+            .Some(v) => v.trim(),
+            .None => fail temporal.EnvConfigError.InvalidConfig {
+                detail: "missing Lambda-Runtime-Deadline-Ms header from /next",
+            },
+        }
+        if deadline_ms.is_empty() {
+            fail temporal.EnvConfigError.InvalidConfig {
+                detail: "empty Lambda-Runtime-Deadline-Ms header from /next",
+            }
+        }
+        LambdaNextInvocation {
+            request_id: move request_id,
+            deadline_ms: move deadline_ms,
+            invoked_function_arn: resp.headers.get_cloned("lambda-runtime-invoked-function-arn"),
+            trace_id: resp.headers.get_cloned("lambda-runtime-trace-id"),
+        }
+    }
+
+    fn post_response(request_id: str) fails { temporal.EnvConfigError } {
+        validate_lambda_request_id(request_id)?
+        let path = "${LAMBDA_RUNTIME_API_PREFIX}/invocation/${request_id}/response"
+        let resp = send_lambda_http_request(LambdaHttpRequest {
+            endpoint: endpoint.clone(),
+            method: "POST",
+            path: path.clone(),
+            body: "{}",
+            content_type: .Some("application/json"),
+            discard_body: true,
+        })?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail temporal.EnvConfigError.IoError {
+                path: move path,
+                detail: "Lambda Runtime API /response returned HTTP ${resp.status}",
+            }
+        }
+    }
+
+    fn post_error(
+        request_id: str,
+        error_type: str,
+        error_message: str,
+    ) fails { temporal.EnvConfigError } {
+        validate_lambda_request_id(request_id)?
+        let path = "${LAMBDA_RUNTIME_API_PREFIX}/invocation/${request_id}/error"
+        let payload = encode_lambda_error_json(error_type, error_message)
+        let resp = send_lambda_http_request(LambdaHttpRequest {
+            endpoint: endpoint.clone(),
+            method: "POST",
+            path: path.clone(),
+            body: move payload,
+            content_type: .Some("application/json"),
+            discard_body: true,
+        })?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail temporal.EnvConfigError.IoError {
+                path: move path,
+                detail: "Lambda Runtime API /error returned HTTP ${resp.status}",
+            }
+        }
+    }
+
+    fn post_init_error(
+        error_type: str,
+        error_message: str,
+    ) fails { temporal.EnvConfigError } {
+        let path = "${LAMBDA_RUNTIME_API_PREFIX}/init/error"
+        let payload = encode_lambda_error_json(error_type, error_message)
+        let resp = send_lambda_http_request(LambdaHttpRequest {
+            endpoint: endpoint.clone(),
+            method: "POST",
+            path: path.clone(),
+            body: move payload,
+            content_type: .Some("application/json"),
+            discard_body: true,
+        })?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail temporal.EnvConfigError.IoError {
+                path: move path,
+                detail: "Lambda Runtime API /init/error returned HTTP ${resp.status}",
+            }
+        }
+    }
+}
+
+/// Execute the sequential AWS Lambda Runtime API loop.
+///
+/// Samples `std.sys.Clock.wall()` once per invocation to convert `Lambda-Runtime-Deadline-Ms`
+/// into monotonic remaining time. On fatal outcomes, POSTs the sanitized error to `/error`
+/// FIRST and retires only after the `/error` POST finishes.
+pub fn run_lambda_runtime_loop(
+    max_invocations: Option<u64>,
+    run_one: |LambdaNextInvocation, std.time.Duration| -> LambdaInvocationOutcome,
+) -> LambdaLoopOutcome
+    needs { LambdaRuntimeTransport, std.sys.Clock, std.Log }
+{
+    let completed_count: u64 = 0
+    let error_count: u64 = 0
+    let retired = false
+    let last_error: Option<str> = .None
+    let processed: u64 = 0
+
+    loop {
+        if max_invocations is .Some(limit) {
+            if processed >= limit {
+                break
+            }
+        }
+        processed += 1
+
+        let invocation = match try { LambdaRuntimeTransport.next_invocation()? } {
+            .Ok(inv) => move inv,
+            .Err(err) => {
+                let safe = sanitize_lambda_error_message("${err}")
+                std.Log.error("lambda runtime /next failed: ${safe}")
+                retired = true
+                last_error = .Some(move safe)
+                break
+            },
+        }
+        let wall = std.sys.Clock.wall()
+        let remaining = match try {
+            compute_remaining_from_deadline_ms(invocation.deadline_ms, wall)?
+        } {
+            .Ok(d) => d,
+            .Err(err) => {
+                let safe = sanitize_lambda_error_message("${err}")
+                error_count += 1
+                last_error = .Some(safe.clone())
+                let post_res = try {
+                    LambdaRuntimeTransport.post_error(
+                        invocation.request_id,
+                        "InvalidDeadline",
+                        safe,
+                    )?
+                }
+                if post_res is .Err(_) {
+                    std.Log.error("lambda runtime failed to POST /error for invalid deadline")
+                    retired = true
+                    break
+                }
+                continue
+            },
+        }
+
+        let req_id = invocation.request_id.clone()
+        let outcome = run_one(invocation, remaining)
+        match move outcome {
+            .Ok => {
+                let post_res = try { LambdaRuntimeTransport.post_response(req_id)? }
+                match move post_res {
+                    .Ok(()) => {
+                        completed_count += 1
+                    },
+                    .Err(err) => {
+                        let safe = sanitize_lambda_error_message("${err}")
+                        std.Log.error("lambda runtime failed to POST /response: ${safe}")
+                        error_count += 1
+                        retired = true
+                        last_error = .Some(move safe)
+                        break
+                    },
+                }
+            },
+            .RetryableError { error_type, message } => {
+                let safe = sanitize_lambda_error_message(message)
+                error_count += 1
+                last_error = .Some(safe.clone())
+                let post_res = try {
+                    LambdaRuntimeTransport.post_error(req_id, error_type, safe)?
+                }
+                if post_res is .Err(_) {
+                    std.Log.error("lambda runtime failed to POST retryable /error")
+                    retired = true
+                    break
+                }
+            },
+            .FatalError { error_type, message } => {
+                let safe = sanitize_lambda_error_message(message)
+                error_count += 1
+                last_error = .Some(safe.clone())
+                // Always finish POSTing /error BEFORE retiring the loop.
+                let post_res = try {
+                    LambdaRuntimeTransport.post_error(req_id, error_type, safe)?
+                }
+                if post_res is .Err(_) {
+                    std.Log.error("lambda runtime failed to POST fatal /error")
+                }
+                retired = true
+                break
+            },
+        }
+    }
+
+    LambdaLoopOutcome {
+        completed_count,
+        error_count,
+        retired,
+        last_error: move last_error,
+    }
+}
