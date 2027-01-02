@@ -1,0 +1,167 @@
+/// Nexus `CancelOperation` validation and per-kind routing helpers
+/// (`namespace temporal.worker`, `caps: [.Scheduler]`).
+namespace temporal.worker
+
+priv fn is_activity_not_found_error(err: temporal.ClientError) -> bool {
+    match err {
+        .Core(.RpcFailed { status_code: 5u32, details, .. }) => {
+            if !details.is_empty() {
+                if (try temporal.proto.decode_rpc_status(details.view_of())) is .Ok(rpc_status) {
+                    for detail in rpc_status.details {
+                        if detail.type_url == temporal.proto.TYPE_URL_NAMESPACE_NOT_FOUND {
+                            return false
+                        }
+                    }
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Validate and dispatch `CancelOperation` through [[temporal.nexus.Dispatch]] before
+/// routing cancellation strictly by the decoded [[temporal.nexus.OperationToken]] kind:
+/// - Callback-only tokens (`.Activity { run_id: .None }`, `.Update { run_id: "" }`):
+///   rejected with `BAD_REQUEST` (0 RPCs, no override).
+/// - Actionable `.Update { run_id != "" }`: consults
+///   [[temporal.nexus.Dispatch.cancel_backing]]; if `.Handled`, returns `()`;
+///   if `.UseDefault`, rejects with `BAD_REQUEST` (0 RPCs — never cancels the backing workflow).
+/// - `.Workflow`: runs `dispatch_cancel`, consults `cancel_backing` (`.Handled` returns `()`),
+///   then falls through to [[temporal.nexus.Dispatch.cancel_workflow]] and
+///   chain-scoped `RequestCancelWorkflowExecution` (`WorkflowNotFound` is idempotent).
+/// - Actionable `.Activity { run_id: .Some(run_id) }`: runs `dispatch_cancel`, consults
+///   `cancel_backing` (`.Handled` returns `()`), then falls through to
+///   [[temporal.nexus.Dispatch.cancel_activity]] and `RequestCancelActivityExecution`
+///   (gRPC `NOT_FOUND` excluding `NamespaceNotFound` is idempotent).
+pub fn dispatch_and_cancel_nexus_operation(
+    client: temporal.Client,
+    context: temporal.nexus.OperationContext,
+    operation_token: str,
+) needs {
+    temporal.Core,
+    temporal.ClientInterceptor,
+    temporal.nexus.Dispatch,
+}
+    fails { temporal.nexus.HandlerError, temporal.Failure }
+{
+    let pre_decoded: Option<temporal.nexus.OperationToken> = match try {
+        temporal.nexus.OperationToken.decode(operation_token)?
+    } {
+        .Ok(tok) => .Some(move tok),
+        .Err(_) => .None,
+    }
+    if pre_decoded is .Some(upd_token) && upd_token is .Update { .. } {
+        let token_namespace = upd_token.namespace_name()
+        let serving_namespace = client.namespace_name()
+        if !context.namespace_name.is_empty() && token_namespace != context.namespace_name {
+            fail temporal.nexus.HandlerError.bad_request(
+                "operation token namespace '${token_namespace}' does not match context namespace '${context.namespace_name}'",
+            )
+        }
+        if token_namespace != serving_namespace {
+            fail temporal.nexus.HandlerError.bad_request(
+                "operation token namespace '${token_namespace}' does not match serving namespace '${serving_namespace}'",
+            )
+        }
+        if upd_token.is_callback_only() {
+            fail temporal.nexus.HandlerError.bad_request(
+                "callback-only update operation token is not valid for cancellation route '${context.service}/${context.operation}'",
+            )
+        }
+        if temporal.nexus.Dispatch.cancel_backing(
+            context.service,
+            context.operation,
+            upd_token.clone(),
+        )? is .Handled {
+            return
+        }
+        fail temporal.nexus.HandlerError.bad_request(
+            "operation token kind 'update' is not valid for cancellation route '${context.service}/${context.operation}'",
+        )
+    }
+    temporal.nexus.Dispatch.dispatch_cancel(context.service, context.operation, operation_token)?
+    let decoded = temporal.nexus.OperationToken.decode(operation_token)?
+    let token_namespace = decoded.namespace_name()
+    let serving_namespace = client.namespace_name()
+    if !context.namespace_name.is_empty() && token_namespace != context.namespace_name {
+        fail temporal.nexus.HandlerError.bad_request(
+            "operation token namespace '${token_namespace}' does not match context namespace '${context.namespace_name}'",
+        )
+    }
+    if token_namespace != serving_namespace {
+        fail temporal.nexus.HandlerError.bad_request(
+            "operation token namespace '${token_namespace}' does not match serving namespace '${serving_namespace}'",
+        )
+    }
+    if decoded.is_callback_only() {
+        fail temporal.nexus.HandlerError.bad_request(
+            "callback-only ${decoded.kind_name()} operation token is not valid for cancellation route '${context.service}/${context.operation}'",
+        )
+    }
+    if temporal.nexus.Dispatch.cancel_backing(
+        context.service,
+        context.operation,
+        decoded.clone(),
+    )? is .Handled {
+        return
+    }
+    match move decoded {
+        .Workflow { workflow_id, .. } => {
+            if temporal.nexus.Dispatch.cancel_workflow(
+                context.service,
+                context.operation,
+                workflow_id,
+            )? is .Handled {
+                return
+            }
+            let cancel_res: Result<(), temporal.ClientError> = try {
+                let handle = client.get_workflow_handle(workflow_id, "")?
+                handle.cancel(client, "nexus operation canceled")?
+            }
+            match move cancel_res {
+                .Ok(()) => {},
+                .Err(temporal.ClientError.WorkflowNotFound { .. }) => {},
+                .Err(temporal.ClientError.InvalidConfig { detail }) =>
+                    fail temporal.nexus.HandlerError.bad_request(detail),
+                .Err(err) => fail temporal.nexus.HandlerError.internal(
+                    "failed to cancel Nexus workflow run: ${std.text.show(err)}",
+                ),
+            }
+        },
+        .Activity { activity_id, run_id: .Some(run_id), .. } => {
+            if temporal.nexus.Dispatch.cancel_activity(
+                context.service,
+                context.operation,
+                activity_id,
+                run_id,
+            )? is .Handled {
+                return
+            }
+            let cancel_res: Result<(), temporal.ClientError> = try {
+                let handle = client.get_activity_handle(activity_id, run_id)?
+                handle.cancel(client, "nexus operation canceled")?
+            }
+            match move cancel_res {
+                .Ok(()) => {},
+                .Err(err) if is_activity_not_found_error(err) => {},
+                .Err(temporal.ClientError.InvalidConfig { detail }) =>
+                    fail temporal.nexus.HandlerError.bad_request(detail),
+                .Err(temporal.ClientError.Core(temporal.CoreError.RpcFailed {
+                    status_code: 5u32,
+                    message,
+                    ..
+                })) => fail temporal.nexus.HandlerError.non_retryable(.NotFound, message),
+                .Err(err) => fail temporal.nexus.HandlerError.internal(
+                    "failed to cancel Nexus activity execution: ${std.text.show(err)}",
+                ),
+            }
+        },
+        .Activity { run_id: .None, .. } => fail temporal.nexus.HandlerError.bad_request(
+            "callback-only activity operation token is not valid for cancellation route '${context.service}/${context.operation}'",
+        ),
+        .Update { .. } => fail temporal.nexus.HandlerError.bad_request(
+            "operation token kind 'update' is not valid for cancellation route '${context.service}/${context.operation}'",
+        ),
+    }
+}

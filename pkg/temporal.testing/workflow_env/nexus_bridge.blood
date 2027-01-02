@@ -1,0 +1,381 @@
+/// Bridge channel types, link helpers, early-resolution buffering, Update waiter
+/// notifications, and standalone Activity cancellation for simulated Nexus backings.
+namespace temporal.testing
+
+priv enum SimNexusDispatchError {
+    Handler { error: temporal.nexus.HandlerError },
+    Failure { failure: temporal.Failure },
+    Payload { error: temporal.PayloadError },
+}
+
+priv enum SimNexusBridgeRequest {
+    Invoke { request: temporal.nexus.OperationRequest },
+    Done { outcome: Result<temporal.nexus.DispatchOutcome, SimNexusDispatchError> },
+}
+
+priv enum SimNexusBridgeReply {
+    Ok { reply: temporal.nexus.OperationReply },
+    Err { error: SimNexusDispatchError },
+}
+
+priv linear struct SimNexusBridgeClient {
+    pub request_tx: std.sync.Sink<SimNexusBridgeRequest>
+    pub reply_rx: std.sync.Receiver<SimNexusBridgeReply>
+}
+
+priv fn release_sim_nexus_bridge_client(move client: SimNexusBridgeClient) {
+    let SimNexusBridgeClient { request_tx, reply_rx } = move client
+    std.sync.Sink.release(move request_tx)
+    std.sync.Receiver.release(move reply_rx)
+}
+
+priv struct SimNexusUpdateWaiter {
+    pub caller_run_id: str
+    pub seq: u32
+    pub workflow_id: str
+}
+
+priv struct SimStandaloneActivity {
+    pub caller_run_id: str
+    pub seq: u32
+    pub activity_id: str
+    pub run_id: str
+    pub context: temporal.SerializationContext
+    pub resolved: bool = false
+}
+
+priv struct SimNexusCallState {
+    pub backing_started: bool = false
+    pub signal_sent: bool = false
+    pub pending_wf_start: Option<PendingNexusWorkflowStart> = .None
+    pub recorded_links: Vec<temporal.nexus.Link> = []
+}
+
+priv fn nexus_op_key(caller_run_id: str, seq: u32) -> str {
+    "${caller_run_id}/${seq}"
+}
+
+priv fn nexus_update_waiter_key(target_run_id: str, protocol_instance_id: str) -> str {
+    "${target_run_id}/${protocol_instance_id}"
+}
+
+priv fn nexus_standalone_activity_key(activity_id: str, run_id: str) -> str {
+    "${activity_id}/${run_id}"
+}
+
+priv fn canonical_sim_workflow_event_link(
+    namespace_name: str,
+    workflow_id: str,
+    run_id: str,
+    event_type: str,
+) -> temporal.nexus.Link {
+    temporal.nexus.Link {
+        url: temporal.proto.format_workflow_event_link_url(
+            namespace_name,
+            workflow_id,
+            run_id,
+            .Some("eventID=1&eventType=${event_type}&referenceType=EventReference"),
+        ),
+        link_type: temporal.proto.COMMON_LINK_TYPE_WORKFLOW_EVENT,
+    }
+}
+
+priv fn canonical_sim_activity_link(
+    namespace_name: str,
+    activity_id: str,
+    run_id: str,
+) -> temporal.nexus.Link {
+    let ns = temporal.proto.encode_link_segment(namespace_name)
+    let aid = temporal.proto.encode_link_segment(activity_id)
+    let rid = temporal.proto.encode_link_segment(run_id)
+    temporal.nexus.Link {
+        url: "temporal:///namespaces/${ns}/activities/${aid}/${rid}",
+        link_type: temporal.proto.COMMON_LINK_TYPE_ACTIVITY,
+    }
+}
+
+priv fn record_unique_sim_link(
+    mut links: Vec<temporal.nexus.Link>,
+    link: temporal.nexus.Link,
+) {
+    for existing in links {
+        if existing.link_type == link.link_type && existing.url == link.url {
+            return
+        }
+    }
+    links.push(link.clone())
+}
+
+/// Queue a Nexus resolution immediately if `active_nexus_ops` already holds `seq`,
+/// otherwise buffer it until `ResolveNexusOperationStart` is emitted so callback
+/// completion never races ahead of start resolution.
+priv fn queue_or_buffer_nexus_resolution(
+    mut env: WorkflowEnvironment,
+    caller_run_id: str,
+    seq: u32,
+    move resolution: temporal.activation.NexusOperationResolution,
+) {
+    let has_op = match env.runs.get_view(caller_run_id) {
+        .Some(parent) => parent.active_nexus_ops.contains(seq),
+        .None => false,
+    }
+    if has_op {
+        notify_parent_nexus_closed(mut env, caller_run_id, seq, move resolution)
+    } else {
+        env.nexus_early_resolutions.insert(
+            nexus_op_key(caller_run_id, seq),
+            move resolution,
+        )
+    }
+}
+
+priv fn flush_early_nexus_resolution(
+    mut env: WorkflowEnvironment,
+    caller_run_id: str,
+    seq: u32,
+) {
+    let key = nexus_op_key(caller_run_id, seq)
+    if env.nexus_early_resolutions.remove(key) is .Some(early) {
+        notify_parent_nexus_closed(mut env, caller_run_id, seq, move early)
+    }
+}
+
+/// Resolve any Nexus Update waiter registered on `(target_run_id, protocol_instance_id)`
+/// when the backing workflow emits an `UpdateResponse` command.
+priv fn notify_nexus_update_waiter(
+    mut env: WorkflowEnvironment,
+    target_run_id: str,
+    protocol_instance_id: str,
+    move response: temporal.activation.UpdateOutcome,
+) {
+    let key = nexus_update_waiter_key(target_run_id, protocol_instance_id)
+    let resolution: temporal.activation.NexusOperationResolution = match move response {
+        .Accepted => return,
+        .Completed { result } => .Completed { result: move result },
+        .Rejected { failure } => .Failed { failure: move failure },
+    }
+    let .Some(waiter) = env.nexus_update_waiters.remove(key) else {
+        return
+    }
+    queue_or_buffer_nexus_resolution(
+        mut env,
+        waiter.caller_run_id,
+        waiter.seq,
+        move resolution,
+    )
+}
+
+/// Cancel a simulated standalone Activity backing a Nexus operation.
+priv fn cancel_sim_standalone_activity(
+    mut env: WorkflowEnvironment,
+    activity_id: str,
+    run_id: str,
+) -> bool
+    needs {
+        temporal.FailureConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    let key = nexus_standalone_activity_key(activity_id, run_id)
+    let .Some(entry) = env.nexus_standalone_activities.get_cloned(key) else {
+        return false
+    }
+    if entry.resolved {
+        return false
+    }
+    let _ = env.nexus_standalone_activities.modify(key) { mut st =>
+        st.resolved = true
+    }
+    let cancel_failure = temporal.Failure.canceled("standalone activity canceled")
+    let encoded = match try {
+        env.config.data_converter.encode_failure(entry.context, cancel_failure)?
+    } {
+        .Ok(enc) => move enc,
+        .Err(_) => move cancel_failure,
+    }
+    queue_or_buffer_nexus_resolution(
+        mut env,
+        entry.caller_run_id,
+        entry.seq,
+        .Cancelled { failure: move encoded },
+    )
+    true
+}
+
+priv fn sim_request_dedup_key(
+    caller_run_id: str,
+    op_context: temporal.nexus.OperationContext,
+    kind: str,
+    request_id: str,
+) -> Option<str> {
+    if request_id.is_empty() {
+        return .None
+    }
+    .Some("${caller_run_id}/${op_context.endpoint}/${op_context.service}/${op_context.operation}/${kind}/${request_id}")
+}
+
+priv fn sim_error_from_handler(
+    err: temporal.nexus.HandlerError,
+) -> SimNexusDispatchError {
+    .Handler { error: err.clone() }
+}
+
+priv fn encode_sim_reply_args(
+    env: WorkflowEnvironment,
+    context: temporal.SerializationContext,
+    values: Vec<temporal.PayloadValue>,
+) -> Result<Vec<temporal.Payload>, SimNexusDispatchError>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    match try {
+        env.config.data_converter.to_payloads(
+            context,
+            temporal.Arguments.from_values(values.clone()),
+        )?
+    } {
+        .Ok(payloads) => .Ok(move payloads),
+        .Err(err) => .Err(.Handler {
+            error: temporal.nexus.HandlerError.bad_request(
+                "failed to encode payload: ${std.text.show(err)}",
+            ),
+        }),
+    }
+}
+
+priv fn claim_sim_backing(mut call: SimNexusCallState) -> Result<(), SimNexusDispatchError> {
+    if call.backing_started {
+        return .Err(sim_error_from_handler(temporal.nexus.HandlerError.bad_request(
+            "Nexus operation handler already started a backing execution",
+        )))
+    }
+    call.backing_started = true
+    .Ok(())
+}
+
+
+priv fn run_sim_nexus_dispatch_bridged(
+    mut env: WorkflowEnvironment,
+    caller_run_id: str,
+    seq: u32,
+    ep_tq: str,
+    context: temporal.nexus.OperationContext,
+    service: str,
+    operation: str,
+    move decoded_input: temporal.PayloadValue,
+) -> (
+    Result<temporal.nexus.DispatchOutcome, temporal.Failure>,
+    Option<PendingNexusWorkflowStart>,
+    Vec<temporal.nexus.Link>,
+)
+    needs { SimulationEffects }
+    fails { temporal.PayloadError }
+{
+    let call_state = SimNexusCallState {}
+    let req_ch = std.sync.Channel.new<SimNexusBridgeRequest>(1)
+    let rep_ch = std.sync.Channel.new<SimNexusBridgeReply>(1)
+    let client_req_tx = req_ch.sink()
+    let client_rep_rx = rep_ch.with_receiver { r => r.share() }
+    SimNexusContext.install_bridge(SimNexusBridgeClient {
+        request_tx: move client_req_tx,
+        reply_rx: move client_rep_rx,
+    })
+
+    let dispatch_res_opt: Option<Result<temporal.nexus.DispatchOutcome, SimNexusDispatchError>> = .None
+    let fork_service = service.clone()
+    let fork_operation = operation.clone()
+    scope {
+        let handler_task = fork {
+            let outcome: Result<temporal.nexus.DispatchOutcome, SimNexusDispatchError> = try {
+                .Ok(temporal.nexus.Dispatch.dispatch_start(fork_service, fork_operation, decoded_input)?)
+            } catch {
+                temporal.nexus.HandlerError { error_type, message, retry_behavior, stack_trace } =>
+                    .Err(.Handler {
+                        error: temporal.nexus.HandlerError {
+                            error_type,
+                            message: move message,
+                            retry_behavior,
+                            stack_trace: move stack_trace,
+                        },
+                    }),
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } =>
+                    .Err(.Failure {
+                        failure: temporal.Failure {
+                            message: move message,
+                            source: move source,
+                            stack_trace: move stack_trace,
+                            encoded_attributes: move encoded_attributes,
+                            cause: move cause,
+                            info: move info,
+                        },
+                    }),
+                payload_err => .Err(.Payload { error: move payload_err }),
+            }
+            let _ = req_ch.send(.Done { outcome: move outcome })
+        }
+        while true {
+            match try { req_ch.recv()? } {
+                .Ok(.Invoke { request }) => {
+                    let reply_res = handle_sim_nexus_bridge_request(
+                        mut env,
+                        caller_run_id,
+                        seq,
+                        ep_tq,
+                        context,
+                        mut call_state,
+                        request,
+                    )
+                    let msg: SimNexusBridgeReply = match move reply_res {
+                        .Ok(reply) => .Ok { reply: move reply },
+                        .Err(error) => .Err { error: move error },
+                    }
+                    let _ = rep_ch.send(move msg)
+                },
+                .Ok(.Done { outcome }) => {
+                    dispatch_res_opt = .Some(move outcome)
+                    break
+                },
+                .Err(_) => break,
+            }
+        }
+        let _ = handler_task.join()
+    }
+    SimNexusContext.clear_bridge()
+    std.sync.Channel.close_drain(move req_ch) { move _ => {} }
+    std.sync.Channel.close_drain(move rep_ch) { move _ => {} }
+
+    let fallback_started_wf = SimNexusContext.take_started_workflow()
+    let started_wf: Option<PendingNexusWorkflowStart> = if call_state.pending_wf_start.is_some() {
+        std.mem.replace(mut call_state.pending_wf_start, .None)
+    } else {
+        move fallback_started_wf
+    }
+    let recorded_links = std.mem.replace(mut call_state.recorded_links, [])
+
+    let dispatch_res: Result<temporal.nexus.DispatchOutcome, temporal.Failure> = match move dispatch_res_opt {
+        .Some(.Ok(out)) => .Ok(temporal.nexus.attach_outcome_links(move out, recorded_links)),
+        .Some(.Err(.Handler { error })) => .Err(error.to_failure()),
+        .Some(.Err(.Failure { failure })) => .Err(move failure),
+        .Some(.Err(.Payload { error })) => fail error,
+        .None => .Err(temporal.nexus.HandlerError.internal(
+            "simulated Nexus handler exited without outcome",
+        ).to_failure()),
+    }
+    (move dispatch_res, move started_wf, [])
+}
+
+/// Return the links attached to the `StartOperationResponse` for Nexus operation
+/// `seq` scheduled by `handle` (defaults to `seq == 1`).
+pub fn WorkflowEnvironment.nexus_operation_links<W>(
+    env: WorkflowEnvironment,
+    handle: TestRunHandle<W>,
+    seq: u32 = 1,
+) -> Vec<temporal.nexus.Link> {
+    env.nexus_start_links.get_cloned(nexus_op_key(handle.run_id, seq)) ?? []
+}

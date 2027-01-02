@@ -1,0 +1,631 @@
+/// Live dev-server end-to-end test for Issue #40 (PR-29):
+/// single disposable `temporal server start-dev` with `activity.enableStandalone=true`,
+/// `frontend.enableUpdateWorkflowExecutionAsyncAccepted=true`, and
+/// `nexusoperation.enableStandalone=true`, and one caller + handler worker pair covering:
+/// - Workflow-backed Nexus operation (link + callback)
+/// - Standalone Activity-backed Nexus operation (with `temporal.activity.heartbeat`)
+/// - Accepted + already-completed Update-backed Nexus operations
+/// - Atomic start (`signal_with_start` / `update_with_start`)
+/// - Scoped `signal` and repeatable `query` (`QueryLinkPolicy.BestEffort`)
+/// - Application failure propagation
+/// - Durable cancellation
+/// - Caller history replay via `Replayer.replay_history_json`
+namespace temporal.integration
+
+@derive(temporal.Data, Eq, Show)
+priv struct Live40Req {
+    pub id: str
+    pub target_wf_id: str = ""
+    pub delta: i64 = 1
+    pub async_update: bool = false
+    pub fail_msg: str = ""
+}
+
+@derive(temporal.Activity)
+priv fn live40_heartbeat_activity(label: str) -> str
+    needs { temporal.activity.Activity }
+{
+    temporal.activity.heartbeat("hb:${label}")
+    "live-act:${label}"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn live40_backed_wf(req: Live40Req) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    if !req.fail_msg.is_empty() {
+        fail temporal.Failure.non_retryable(req.fail_msg, "Live40AppError")
+    }
+    temporal.workflow.sleep(std.time.seconds(30))?
+    "live-wf:${req.id}"
+}
+
+priv struct Live40TargetState {
+    pub count: i64 = 0
+    pub release_updates: bool = false
+    pub finished: bool = false
+}
+
+@derive(temporal.Workflow)
+priv service Live40TargetWf {
+    @temporal.Init
+    fn init(_arg: Live40Req) -> Live40TargetState
+
+    fn run(state: temporal.workflow.State<Live40TargetState>, _arg: Live40Req) -> str
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn bump(mut state: Live40TargetState, delta: i64)
+
+    @temporal.Signal
+    fn release_all(mut state: Live40TargetState)
+
+    @temporal.Signal
+    fn close_target(mut state: Live40TargetState)
+
+    @temporal.Update
+    fn apply_fast(mut state: Live40TargetState, delta: i64) -> i64
+        fails { temporal.Failure }
+
+    @temporal.Update
+    fn apply_async(state: temporal.workflow.State<Live40TargetState>, delta: i64) -> i64
+        fails { temporal.Failure }
+
+    @temporal.Query
+    fn snapshot(state: Live40TargetState, _arg: ()) -> str
+}
+
+priv layer Live40TargetLive: Live40TargetWf
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(_arg: Live40Req) -> Live40TargetState {
+        Live40TargetState {}
+    }
+
+    fn run(state: temporal.workflow.State<Live40TargetState>, _arg: Live40Req) -> str
+        fails { temporal.Failure }
+    {
+        temporal.workflow.wait_condition { => state.read { s => s.finished } }?
+        "live-target:${state.read { s => s.count }}"
+    }
+
+    fn bump(mut state: Live40TargetState, delta: i64) {
+        state.count += delta
+    }
+
+    fn release_all(mut state: Live40TargetState) {
+        state.release_updates = true
+    }
+
+    fn close_target(mut state: Live40TargetState) {
+        state.finished = true
+    }
+
+    fn apply_fast(mut state: Live40TargetState, delta: i64) -> i64
+        fails { temporal.Failure }
+    {
+        state.count += delta
+        state.count
+    }
+
+    fn apply_async(state: temporal.workflow.State<Live40TargetState>, delta: i64) -> i64
+        fails { temporal.Failure }
+    {
+        temporal.workflow.sleep(std.time.seconds(1))?
+        state.write { mut s =>
+            s.count += delta
+        }
+        state.read { s => s.count }
+    }
+
+    fn snapshot(state: Live40TargetState, _arg: ()) -> str {
+        "${state.count}:${state.release_updates}"
+    }
+}
+
+priv fn serve_live40_target(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { Live40TargetLive } { Live40TargetWf.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { Live40TargetLive, Live40TargetWf.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), Live40TargetLive } {
+                        Live40TargetWf.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@derive(temporal.NexusService)
+priv service Live40Svc {
+    fn start_wf(req: Live40Req) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn start_act(req: Live40Req) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn start_upd(req: Live40Req) -> temporal.nexus.OperationOutcome<i64>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn start_upd_ws(req: Live40Req) -> temporal.nexus.OperationOutcome<i64>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn send_sig(req: Live40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn send_sig_ws(req: Live40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn run_query(req: Live40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer Live40SvcLive: Live40Svc needs { temporal.nexus.Context } {
+    fn start_wf(req: Live40Req) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let ctx = temporal.nexus.Context.current()
+        let opts = temporal.StartWorkflowOptions.new(req.target_wf_id, ctx.task_queue)
+        temporal.nexus.start_workflow_operation(live40_backed_wf_workflow, req, opts)?
+    }
+
+    fn start_act(req: Live40Req) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let ctx = temporal.nexus.Context.current()
+        let opts = temporal.StartActivityOptions.new(req.target_wf_id, ctx.task_queue)
+            .with_start_to_close_timeout(std.time.seconds(15))
+        temporal.nexus.start_activity_operation(live40_heartbeat_activity_activity, req.id, opts)?
+    }
+
+    fn start_upd(req: Live40Req) -> temporal.nexus.OperationOutcome<i64>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let opts = temporal.UpdateWorkflowOptions.default()
+            .with_wait_for_stage(.Accepted)
+            .with_update_id("live-upd-${req.id}")
+        if req.async_update {
+            temporal.nexus.start_update_operation(
+                req.target_wf_id,
+                Live40TargetWfWorkflow.apply_async,
+                req.delta,
+                opts,
+            )?
+        } else {
+            temporal.nexus.start_update_operation(
+                req.target_wf_id,
+                Live40TargetWfWorkflow.apply_fast,
+                req.delta,
+                opts,
+            )?
+        }
+    }
+
+    fn start_upd_ws(req: Live40Req) -> temporal.nexus.OperationOutcome<i64>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let ctx = temporal.nexus.Context.current()
+        let start_opts = temporal.StartWorkflowOptions.new(req.target_wf_id, ctx.task_queue)
+            .with_id_conflict_policy(.UseExisting)
+        let ws = try {
+            temporal.nexus.WorkflowStart.new(
+                Live40TargetWfWorkflow.run,
+                req.clone(),
+                start_opts,
+            )?
+        } catch {
+            err => fail temporal.nexus.HandlerError.bad_request(std.text.show(err)),
+        }
+        let upd_opts = temporal.UpdateWorkflowOptions.default()
+            .with_wait_for_stage(.Accepted)
+            .with_update_id("live-upd-ws-${req.id}")
+        temporal.nexus.start_update_with_start_operation(
+            ws,
+            Live40TargetWfWorkflow.apply_fast,
+            req.delta,
+            upd_opts,
+        )?
+    }
+
+    fn send_sig(req: Live40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.signal(
+            req.target_wf_id,
+            Live40TargetWfWorkflow.bump,
+            req.delta,
+        )?
+        "sig-ok"
+    }
+
+    fn send_sig_ws(req: Live40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let ctx = temporal.nexus.Context.current()
+        let start_opts = temporal.StartWorkflowOptions.new(req.target_wf_id, ctx.task_queue)
+            .with_id_conflict_policy(.UseExisting)
+        let ws = try {
+            temporal.nexus.WorkflowStart.new(
+                Live40TargetWfWorkflow.run,
+                req.clone(),
+                start_opts,
+            )?
+        } catch {
+            err => fail temporal.nexus.HandlerError.bad_request(std.text.show(err)),
+        }
+        let _exec = temporal.nexus.signal_with_start(
+            ws,
+            Live40TargetWfWorkflow.bump,
+            req.delta,
+        )?
+        "sws-ok"
+    }
+
+    fn run_query(req: Live40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let q1 = temporal.nexus.query(req.target_wf_id, Live40TargetWfWorkflow.snapshot, ())?
+        let q2 = temporal.nexus.query(req.target_wf_id, Live40TargetWfWorkflow.snapshot, ())?
+        "${q1}|${q2}"
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn live40_caller_wf(input: (str, str, Live40Req)) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure, temporal.PayloadError }
+{
+    let (ep, op_name, req) = input
+    let client = temporal.workflow.create_nexus_client(ep)
+    let opts = temporal.workflow.NexusOperationOptions {
+        schedule_to_close_timeout: std.time.seconds(15),
+    }
+    match op_name {
+        "start_wf" => client.execute_operation(Live40SvcNexus.start_wf, req, opts)?,
+        "start_act" => client.execute_operation(Live40SvcNexus.start_act, req, opts)?,
+        "start_upd" => std.text.show(client.execute_operation(Live40SvcNexus.start_upd, req, opts)?),
+        "start_upd_ws" => std.text.show(client.execute_operation(Live40SvcNexus.start_upd_ws, req, opts)?),
+        "send_sig" => client.execute_operation(Live40SvcNexus.send_sig, req, opts)?,
+        "send_sig_ws" => client.execute_operation(Live40SvcNexus.send_sig_ws, req, opts)?,
+        "run_query" => client.execute_operation(Live40SvcNexus.run_query, req, opts)?,
+        "cancel_wf" => {
+            let h = client.start_operation(
+                Live40SvcNexus.start_wf,
+                req,
+                temporal.workflow.NexusOperationOptions {
+                    schedule_to_close_timeout: std.time.seconds(15),
+                    cancellation_type: .TryCancel,
+                },
+            )?
+            h.cancel()
+            match try { h.result<str>()? } {
+                .Ok(v) => "unexpected:${v}",
+                .Err(f) => match f.info {
+                    .Canceled { .. } => "canceled",
+                    _ => "err:${f.message}",
+                },
+            }
+        },
+        other => fail temporal.Failure.non_retryable("bad op ${other}", "BadOp"),
+    }
+}
+
+priv fn live40_wf_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register_runner(live40_backed_wf_workflow, live40_backed_wf.serve)
+        .register_runner(Live40TargetWfWorkflow.run, serve_live40_target)
+        .register_runner(live40_caller_wf_workflow, live40_caller_wf.serve)
+}
+
+@tag("live-server", "core-ffi")
+test "nexus_backing live dev server all 7 operations, heartbeat, failure, cancel, and replay" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        temporal.core.Runtime,
+    } {
+        let config = live_dev_server_config()
+        config.extra_args = [
+            "--dynamic-config-value",
+            "activity.enableStandalone=true",
+            "--dynamic-config-value",
+            "activity.enableCallbacks=true",
+            "--dynamic-config-value",
+            "frontend.enableUpdateWorkflowExecutionAsyncAccepted=true",
+            "--dynamic-config-value",
+            "nexusoperation.enableStandalone=true",
+        ]
+        let env = temporal.testing.ServerEnvironment.start_local(config)?
+        defer temporal.testing.ServerEnvironment.close(move env)?
+
+        let target_url = env.target_url()
+        let unique = std.sync.next_unique_id()
+        let caller_tq = "live40-caller-${unique}"
+        let handler_tq = "live40-handler-${unique}"
+        let ep_name = "live40-ep-${unique}"
+
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+        defer {
+            let _ = try { temporal.Client.close(move client)? }
+        }
+        let endpoint = client.create_nexus_endpoint(
+            temporal.NexusEndpointSpec.worker(ep_name, "default", handler_tq),
+        )?
+        let ep_id = endpoint.id.clone()
+        let ep_ver = endpoint.version
+        defer {
+            let _ = try { client.delete_nexus_endpoint(ep_id, ep_ver)? }
+        }
+
+        let ready_c = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_c_tx = ready_c.sink()
+        defer drain_shutdown_channel(move ready_c)
+        defer std.sync.Sink.release(move ready_c_tx)
+
+        let ready_h = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_h_tx = ready_h.sink()
+        defer drain_shutdown_channel(move ready_h)
+        defer std.sync.Sink.release(move ready_h_tx)
+
+        let replay_wf_id = "live40-replay-caller-${unique}"
+        let replay_run_id = scope {
+            let c_target = target_url.clone()
+            let c_tq = caller_tq.clone()
+            let h_target = target_url.clone()
+            let h_tq = handler_tq.clone()
+
+            let c_task = fork {
+                match try { temporal.Client.connect(temporal.ClientConfig.from_target(c_target))? } {
+                    .Ok(wc) => {
+                        defer { let _ = try { temporal.Client.close(move wc)? } }
+                        let reg = live40_wf_registry()
+                        provide {
+                            temporal.DataServices,
+                            temporal.ActivityDispatch.Empty,
+                            temporal.worker.ActivityContext,
+                            temporal.worker.NexusContext,
+                            temporal.worker.WorkflowHandler.Empty,
+                            temporal.worker.ActivityHandler.FromDispatch,
+                            temporal.nexus.Dispatch.Empty,
+                        } {
+                            match try {
+                                temporal.worker.Worker.new(
+                                    wc,
+                                    temporal.WorkerConfig {
+                                        task_queue: c_tq.clone(),
+                                        enable_nexus: false,
+                                    },
+                                    reg,
+                                )?
+                            } {
+                                .Ok(w) => {
+                                    let sh = w.shutdown_handle()
+                                    match ready_c_tx.send(.Ok(move sh)) {
+                                        .Ok(()) => { let _ = try temporal.worker.Worker.run(move w) },
+                                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                            if move item is .Ok(hd) {
+                                                temporal.worker.ShutdownHandle.release(move hd)
+                                            }
+                                            let _ = try temporal.worker.Worker.close(move w)
+                                        },
+                                    }
+                                },
+                                .Err(err) => {
+                                    send_ready_error(ready_c_tx, move err)
+                                },
+                            }
+                        }
+                    },
+                    .Err(err) => {
+                        send_ready_error(ready_c_tx, temporal.worker.Error.Client { error: move err })
+                    },
+                }
+            }
+
+            let h_task = fork {
+                match try { temporal.Client.connect(temporal.ClientConfig.from_target(h_target))? } {
+                    .Ok(wh) => {
+                        defer { let _ = try { temporal.Client.close(move wh)? } }
+                        let reg = live40_wf_registry()
+                        let nexus_reg = temporal.NexusRegistry.new()
+                            .register(Live40Svc.registration())
+                        match try { nexus_reg.validate()? } {
+                            .Ok(()) => {
+                                provide {
+                                    temporal.DataServices,
+                                    live40_heartbeat_activity.Dispatch,
+                                    temporal.worker.ActivityContext,
+                                    temporal.worker.NexusContext,
+                                    temporal.worker.WorkflowHandler.Empty,
+                                    temporal.worker.ActivityHandler.FromDispatch,
+                                    temporal.nexus.Dispatch.Empty,
+                                    Live40SvcLive,
+                                    Live40Svc.NexusDispatch,
+                                    temporal.NexusRegistry.Dispatch(move nexus_reg),
+                                } {
+                                    match try {
+                                        temporal.worker.Worker.new(
+                                            wh,
+                                            temporal.WorkerConfig {
+                                                task_queue: h_tq.clone(),
+                                                enable_nexus: true,
+                                            },
+                                            reg,
+                                        )?
+                                    } {
+                                        .Ok(w) => {
+                                            let sh = w.shutdown_handle()
+                                            match ready_h_tx.send(.Ok(move sh)) {
+                                                .Ok(()) => { let _ = try temporal.worker.Worker.run(move w) },
+                                                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                                    if move item is .Ok(hd) {
+                                                        temporal.worker.ShutdownHandle.release(move hd)
+                                                    }
+                                                    let _ = try temporal.worker.Worker.close(move w)
+                                                },
+                                            }
+                                        },
+                                        .Err(err) => {
+                                            send_ready_error(ready_h_tx, move err)
+                                        },
+                                    }
+                                }
+                            },
+                            .Err(err) => {
+                                send_ready_error(ready_h_tx, temporal.worker.Error.Client {
+                                    error: temporal.ClientError.Core(move err),
+                                })
+                            },
+                        }
+                    },
+                    .Err(err) => {
+                        send_ready_error(ready_h_tx, temporal.worker.Error.Client { error: move err })
+                    },
+                }
+            }
+
+            let sc = match try { ready_c.recv()? } {
+                .Ok(.Ok(s)) => move s,
+                .Ok(.Err(err)) => { let _ = c_task.join_ok(); let _ = h_task.join_ok(); fail move err },
+                .Err(_) => { let _ = c_task.join_ok(); let _ = h_task.join_ok(); fail temporal.worker.Error.Shutdown { detail: "caller worker start failed" } },
+            }
+            let sh = match try { ready_h.recv()? } {
+                .Ok(.Ok(s)) => move s,
+                .Ok(.Err(err)) => {
+                    sc.shutdown()
+                    temporal.worker.ShutdownHandle.release(move sc)
+                    let _ = c_task.join_ok()
+                    let _ = h_task.join_ok()
+                    fail move err
+                },
+                .Err(_) => {
+                    sc.shutdown()
+                    temporal.worker.ShutdownHandle.release(move sc)
+                    let _ = c_task.join_ok()
+                    let _ = h_task.join_ok()
+                    fail temporal.worker.Error.Shutdown { detail: "handler worker start failed" }
+                },
+            }
+            defer {
+                sc.shutdown()
+                sh.shutdown()
+                temporal.worker.ShutdownHandle.release(move sc)
+                temporal.worker.ShutdownHandle.release(move sh)
+                let _ = c_task.join_ok()
+                let _ = h_task.join_ok()
+            }
+
+            // 1. Signal-with-start (atomic) + replay target caller history.
+            let tgt_wf_id = "live40-tgt-${unique}"
+            let sws_h = client.start_typed_workflow(
+                live40_caller_wf_workflow,
+                (ep_name.clone(), "send_sig_ws", Live40Req { id: "s1", target_wf_id: tgt_wf_id.clone(), delta: 5 }),
+                temporal.StartWorkflowOptions.new(replay_wf_id, caller_tq)
+                    .with_execution_timeout(std.time.seconds(15)),
+            )?
+            assert sws_h.result(client)? == "sws-ok"
+            let saved_run_id = sws_h.run_id()
+
+            // 2. Scoped signal + repeatable query (BestEffort query links on Server 1.32.2).
+            let sig_h = client.start_typed_workflow(
+                live40_caller_wf_workflow,
+                (ep_name.clone(), "send_sig", Live40Req { id: "s2", target_wf_id: tgt_wf_id.clone(), delta: 3 }),
+                temporal.StartWorkflowOptions.new("live40-sig-${unique}", caller_tq)
+                    .with_execution_timeout(std.time.seconds(15)),
+            )?
+            assert sig_h.result(client)? == "sig-ok"
+
+            let q_h = client.start_typed_workflow(
+                live40_caller_wf_workflow,
+                (ep_name.clone(), "run_query", Live40Req { id: "q1", target_wf_id: tgt_wf_id.clone() }),
+                temporal.StartWorkflowOptions.new("live40-q-${unique}", caller_tq)
+                    .with_execution_timeout(std.time.seconds(15)),
+            )?
+            assert q_h.result(client)? == "8:false|8:false"
+
+            // 3. Already-completed Update + Update-with-Start.
+            let upd_fast_h = client.start_typed_workflow(
+                live40_caller_wf_workflow,
+                (ep_name.clone(), "start_upd", Live40Req { id: "u1", target_wf_id: tgt_wf_id.clone(), delta: 2, async_update: false }),
+                temporal.StartWorkflowOptions.new("live40-uf-${unique}", caller_tq)
+                    .with_execution_timeout(std.time.seconds(15)),
+            )?
+            assert upd_fast_h.result(client)? == "10"
+
+            let upd_ws_h = client.start_typed_workflow(
+                live40_caller_wf_workflow,
+                (ep_name.clone(), "start_upd_ws", Live40Req { id: "uw1", target_wf_id: "live40-tgt-ws-${unique}", delta: 4 }),
+                temporal.StartWorkflowOptions.new("live40-uws-${unique}", caller_tq)
+                    .with_execution_timeout(std.time.seconds(15)),
+            )?
+            assert upd_ws_h.result(client)? == "4"
+
+            // 4. Standalone Activity-backed op with heartbeat.
+            let act_h = client.start_typed_workflow(
+                live40_caller_wf_workflow,
+                (ep_name.clone(), "start_act", Live40Req { id: "a1", target_wf_id: "live40-act-${unique}" }),
+                temporal.StartWorkflowOptions.new("live40-act-caller-${unique}", caller_tq)
+                    .with_execution_timeout(std.time.seconds(15)),
+            )?
+            assert act_h.result(client)? == "live-act:a1"
+
+            // 5. Workflow-backed op application failure propagation.
+            let fail_res = try {
+                let fail_h = client.start_typed_workflow(
+                    live40_caller_wf_workflow,
+                    (ep_name.clone(), "start_wf", Live40Req { id: "f1", target_wf_id: "live40-wf-fail-${unique}", fail_msg: "boom-40" }),
+                    temporal.StartWorkflowOptions.new("live40-fail-caller-${unique}", caller_tq)
+                        .with_execution_timeout(std.time.seconds(15)),
+                )?
+                fail_h.result(client)?
+            } catch {
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                    std.text.show(temporal.Failure {
+                        message: move message,
+                        source: move source,
+                        stack_trace: move stack_trace,
+                        encoded_attributes: move encoded_attributes,
+                        cause: move cause,
+                        info: move info,
+                    })
+                },
+                temporal.ClientError.Payload(err) => std.text.show(err),
+                temporal.ClientError.InvalidConfig { detail } => detail,
+                _ => ?,
+            }
+            assert fail_res.contains("boom-40")
+
+            // 6. Workflow-backed op durable cancellation.
+            let cancel_h = client.start_typed_workflow(
+                live40_caller_wf_workflow,
+                (ep_name.clone(), "cancel_wf", Live40Req { id: "c1", target_wf_id: "live40-wf-cancel-${unique}" }),
+                temporal.StartWorkflowOptions.new("live40-cancel-caller-${unique}", caller_tq)
+                    .with_execution_timeout(std.time.seconds(15)),
+            )?
+            assert cancel_h.result(client)? == "canceled"
+
+            // Clean up async targets.
+            let tgt_h = client.get_workflow_handle(tgt_wf_id, "")?
+            tgt_h.signal(client, Live40TargetWfWorkflow.close_target, ())?
+
+            move saved_run_id
+        }
+
+        // 7. Caller history replay via Replayer.replay_history_json.
+        let hist_json = export_history_json_cli(target_url, replay_wf_id, replay_run_id)?
+        let replayer = temporal.testing.Replayer.new(live40_wf_registry())
+        provide { temporal.testing.TestServices } {
+            let report = replayer.replay_history_json(hist_json)?
+            assert report.turns_replayed >= 1
+        }
+    }
+}
