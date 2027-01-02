@@ -18,7 +18,7 @@ The Quick Start uses the same **`v0.1.0-alpha.3`** tag as the samples. The rest 
 - [Standalone Runnable Samples](samples/) — 16 projects with hermetic tests and live contracts.
 - [Feature Parity Matrix](PARITY.md) — **115/115** applicable GA features supported, with pre-release features tracked separately.
 - [Architecture Overview](docs/architecture.md) and [ADRs (`0001`–`0006`)](docs/adr/) — design decisions and Blood idioms.
-- [Compatibility Matrix](COMPATIBILITY.md) — platform and toolchain background. For current pins, see [the workspace](workspace.blood), [sample manifest](samples/hello_activity/package.blood), and [Core archives](pkg/temporal.core/package.blood).
+- [Compatibility Matrix](COMPATIBILITY.md) — supported platforms and toolchain requirements.
 - [Temporal Application Development Guide](https://docs.temporal.io/develop) — core Temporal concepts.
 
 **Compile-Time Enforced Determinism & Read-Only Views**
@@ -84,7 +84,7 @@ blood --version
 temporal --version
 ```
 
-For a new project, use this `package.blood`, adapted from [Hello Activity](samples/hello_activity/package.blood). The SDK packages declare version `0.1.0`. The Git tag selects the release. Only `temporal.core` needs FFI and the callback grant. Its [manifest](pkg/temporal.core/package.blood) pins SHA-256 digests for `v0.1.0-core.1` archives on Linux and macOS (arm64 and x64). `temporal.testing` is a test dependency.
+For a new project, use this `package.blood`, adapted from [Hello Activity](samples/hello_activity/package.blood). Only `temporal.core` needs FFI and the callback grant; `temporal.testing` is a test dependency.
 
 ```rust
 Package {
