@@ -64,8 +64,6 @@ Blood checks that linear resources such as `Client`, `Worker`, `RegisteredWorker
   - [Observability & Interceptors](#observability--interceptors)
 - [Samples & Parity](#samples--parity)
 - [Development](#development)
-  - [Prerequisites](#prerequisites)
-  - [Building & Testing](#building--testing)
   - [Repository Layout](#repository-layout)
 - [License](#license)
 
@@ -511,42 +509,12 @@ All **16 [standalone samples](samples/README.md)** use `WorkerOptions` and `Work
 [![Omes Load Harness](https://img.shields.io/github/actions/workflow/status/mikeacjones/temporal-sdk-blood/omes.yml?branch=main&style=for-the-badge&label=Omes)](https://github.com/mikeacjones/temporal-sdk-blood/actions/workflows/omes.yml)
 [![Preview Server (Opt-In)](https://img.shields.io/github/actions/workflow/status/mikeacjones/temporal-sdk-blood/preview-server.yml?branch=main&style=for-the-badge&label=Preview%20Server)](https://github.com/mikeacjones/temporal-sdk-blood/actions/workflows/preview-server.yml)
 
-### Prerequisites
-
-- **Blood `0.0.30`** and **Clang** for the [workspace](workspace.blood) and native tests.
-- **Temporal CLI** for live tests, samples, and conformance. [Live CI](.github/workflows/core-ffi-live.yml) pins `1.10.0`. The [opt-in preview workflow](.github/workflows/preview-server.yml) uses separate server versions.
-- **JDK 21+** for [TLA+ model checking](scripts/run-formal.sh) with TLC `1.7.4`.
-- **Rust and Cargo** with the `third_party/sdk-rust` submodule for [building Core locally](scripts/build-core.sh) and the Rust replay harness. The bridge pins `temporalio-sdk-core` `0.13.0`. The [Go replay harness](tests/cross_replay/go_harness/go.mod) and [tracing peer](tests/features_harness/tracing_peer/go.mod) specify Go `1.26.0`.
-
-### Building & Testing
+Contributions are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md) for guidelines, architectural invariants, and PR workflow, and [`docs/development.md`](docs/development.md) for prerequisites, inner-loop commands, specialized test suites, and native core bridge builds.
 
 ```sh
-# Workspace checks and tests from CI
-blood pkg fetch
 bash scripts/check-repo-invariants.sh
-blood check --all-errors
-blood lint
-blood test --skip-tag core-ffi --skip-tag live-server --skip-tag sample-live --fail-fast
-blood test --tag property --skip-tag core-ffi --skip-tag live-server --skip-tag sample-live --fuzz 50
-blood test --release --skip-tag property --skip-tag core-ffi --skip-tag live-server --skip-tag sample-live
-blood test --release --guard --skip-tag property --skip-tag core-ffi --skip-tag live-server --skip-tag sample-live
-
-# Formal verification (TLA+ TLC 1.7.4) & linearizability under TSan
-bash scripts/run-formal.sh
-blood test pkg/temporal.worker --tsan --skip-tag property --skip-tag core-ffi --skip-tag live-server --skip-tag sample-live --fail-fast
-
-# Standalone samples & cross-SDK Blood / Rust / Go replay comparison
-bash scripts/run-samples.sh --check
+bash scripts/run-all-harnesses.sh --ci --trybuild --parity
 bash scripts/run-samples.sh --hermetic
-bash scripts/run-samples.sh --live
-bash scripts/compare-sample-histories.sh --check
-bash scripts/compare-sample-histories.sh --histories-dir .artifacts/cross-sdk
-
-# Live + mandatory-replay temporalio/features conformance
-bash scripts/run-features.sh --check
-bash scripts/run-features.sh --check-upstream
-bash scripts/run-features.sh --hermetic
-bash scripts/run-features.sh --json-report .artifacts/features/report.json
 ```
 
 ### Repository Layout

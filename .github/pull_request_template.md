@@ -1,7 +1,7 @@
 <!--- Note to Contributors -->
 <!-- Thanks for opening a PR!
 If it is a significant code change, please make sure there is an open issue for it first.
-See AGENTS.md and docs/adr/ for architectural invariants and Blood idioms. -->
+See CONTRIBUTING.md, docs/development.md, AGENTS.md, and docs/adr/ for workflow, local checks, and architectural invariants. -->
 
 ## What was changed
 <!-- Describe what has changed in this PR -->

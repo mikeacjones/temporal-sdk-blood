@@ -31,7 +31,7 @@ A small standalone Blood repro (e.g., adapted from `samples/hello_activity/` or 
 <!-- Please complete the following information where relevant. -->
 
 - OS and architecture: [e.g. macOS arm64, Linux x86_64, Linux arm64]
-- Blood toolchain version (`blood --version`): [e.g. 0.0.28]
+- Blood toolchain version (`blood --version`): [e.g. 0.0.30]
 - `temporal-sdk-blood` version / commit: [e.g. v0.1.0]
 - Temporal Server / CLI version (`temporal --version`): [e.g. 1.10.1]
 
