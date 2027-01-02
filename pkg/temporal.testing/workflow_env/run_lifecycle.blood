@@ -43,13 +43,35 @@ priv fn accepts_activation(run: SimRun) -> bool {
     }
 }
 
+priv fn latch_sim_codec_task_failure(
+    mut env: WorkflowEnvironment,
+    run_id: str,
+    err: temporal.PayloadError,
+) {
+    let task_failure = temporal.workflow.TaskFailure.codec_error(std.text.show(err)).to_failure()
+    let _ = env.runs.modify(run_id) { mut run =>
+        if run.state is .Closed { .. } { return }
+        run.pending_jobs = []
+        run.state = .TaskFailed { failure: task_failure.clone() }
+    }
+}
+
 /// Close exactly one run. Its children belong to this run, even when its own
 /// caller will keep waiting on a successor. Follow original child handles so
 /// a later unrelated reuse of a child's workflow ID can never be affected.
-priv fn close_run(mut env: WorkflowEnvironment, run_id: str, outcome: RunClose) {
+priv fn close_run(mut env: WorkflowEnvironment, run_id: str, outcome: RunClose)
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
     let .Some(run) = env.runs.get_view(run_id) else { return }
     if run.state is .Closed { .. } { return }
-    let parent = run.spec.parent.clone()
+    let closing_spec = run.spec.clone()
+    let parent = closing_spec.parent.clone()
     let children: Map<u32, str> = Map.new()
     let _ = env.runs.modify(run_id) { mut closing =>
         closing.state = .Closed { outcome: outcome.clone() }
@@ -78,29 +100,109 @@ priv fn close_run(mut env: WorkflowEnvironment, run_id: str, outcome: RunClose) 
         }
     }
     if parent is .None { return }
-    resolve_caller(mut env, parent, outcome)
+    resolve_caller(mut env, closing_spec, parent, outcome)
 }
 
-priv fn resolve_caller(mut env: WorkflowEnvironment, parent: RunParent, outcome: RunClose) {
-    let resolution: temporal.activation.ChildWorkflowResolution = match outcome {
-        .ContinuedAsNew { .. } => return,
-        .Completed { result } => .Completed { result: result.clone() },
-        .Failed { failure } => .Failed { failure: failure.clone() },
-        .Terminated { failure } => .Failed { failure: failure.clone() },
-        .Canceled { failure } => .Cancelled { failure: failure.clone() },
+priv fn resolve_caller(
+    mut env: WorkflowEnvironment,
+    closing_spec: SimRunSpec,
+    parent: RunParent,
+    outcome: RunClose,
+)
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
     }
+{
     match parent {
         .None => {},
-        .Child { run_id, seq, .. } => push_job_to_run(
-            mut env, run_id, .ResolveChildWorkflowExecution { seq, result: move resolution },
-        ),
-        .Nexus { run_id, seq } => {
-            let result: temporal.activation.NexusOperationResolution = match move resolution {
-                .Completed { result } => .Completed { result: move result },
-                .Failed { failure } => .Failed { failure: move failure },
-                .Cancelled { failure } => .Cancelled { failure: move failure },
+        .Child { run_id, seq, .. } => {
+            let resolution: temporal.activation.ChildWorkflowResolution = match outcome {
+                .ContinuedAsNew { .. } => return,
+                .Completed { result } => .Completed { result: result.clone() },
+                .Failed { failure } => .Failed { failure: failure.clone() },
+                .Terminated { failure } => .Failed { failure: failure.clone() },
+                .Canceled { failure } => .Cancelled { failure: failure.clone() },
             }
-            notify_parent_nexus_closed(mut env, run_id, seq, move result)
+            push_job_to_run(
+                mut env, run_id, .ResolveChildWorkflowExecution { seq, result: move resolution },
+            )
+        },
+        .Nexus { run_id, seq } => {
+            resolve_nexus_caller_outcome(mut env, closing_spec, run_id, seq, outcome)
+        },
+    }
+}
+
+priv fn resolve_nexus_caller_outcome(
+    mut env: WorkflowEnvironment,
+    backing_spec: SimRunSpec,
+    parent_run_id: str,
+    seq: u32,
+    outcome: RunClose,
+)
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    if outcome is .ContinuedAsNew { .. } { return }
+    let op_opt: Option<SimNexusOp> = match env.runs.get_view(parent_run_id) {
+        .Some(parent) => parent.active_nexus_ops.get_cloned(seq),
+        .None => .None,
+    }
+    let .Some(op) = op_opt else { return }
+    if op.resolved { return }
+
+    let backing_wf_context = temporal.SerializationContext.Workflow {
+        namespace_name: env.config.namespace_name.clone(),
+        workflow_id: backing_spec.workflow_id.clone(),
+        workflow_type: backing_spec.workflow_type.clone(),
+    }
+    let nexus_context = sim_nexus_op_context(op)
+    let converter = env.config.data_converter
+
+    let resolution_res: Result<temporal.activation.NexusOperationResolution, temporal.PayloadError> = try {
+        match outcome {
+            .ContinuedAsNew { .. } => {
+                assert false
+                .Cancelled { failure: temporal.Failure.canceled("unreachable") }
+            },
+            .Completed { result } => {
+                let decoded = converter.from_payload<temporal.PayloadValue>(
+                    backing_wf_context,
+                    result.clone(),
+                )?
+                let encoded = encode_sim_nexus_value(converter, nexus_context, decoded)?
+                .Completed { result: move encoded }
+            },
+            .Failed { failure } => {
+                let decoded = converter.decode_failure(backing_wf_context, failure)?
+                let encoded = encode_sim_nexus_failure(converter, nexus_context, decoded)?
+                .Failed { failure: move encoded }
+            },
+            .Terminated { failure } => {
+                let encoded = encode_sim_nexus_failure(converter, nexus_context, failure)?
+                .Failed { failure: move encoded }
+            },
+            .Canceled { failure } => {
+                let encoded = encode_sim_nexus_failure(converter, nexus_context, failure)?
+                .Cancelled { failure: move encoded }
+            },
+        }
+    }
+    match move resolution_res {
+        .Ok(resolution) => {
+            notify_parent_nexus_closed(mut env, parent_run_id, seq, move resolution)
+        },
+        .Err(err) => {
+            latch_sim_codec_task_failure(mut env, parent_run_id, err)
         },
     }
 }

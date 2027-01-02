@@ -83,15 +83,13 @@ priv layer SimNexusContext.FromHost(host: NexusHost): SimNexusContext {
 
     fn prepare_call(context: temporal.nexus.OperationContext, run_id: str) {
         Shared.with_mutex(host.state) { mut st =>
-            st.current_ctx = context.clone()
-            st.allocated_run_id = run_id.clone()
-            st.started = .None
+            prepare_sim_nexus_context_state(mut st, context, run_id)
         }
     }
 
     fn take_started_workflow() -> Option<PendingNexusWorkflowStart> {
         Shared.with_mutex(host.state) { mut st =>
-            std.mem.replace(mut st.started, .None)
+            clear_pending_nexus_start_in_state(mut st)
         }
     }
 
@@ -318,8 +316,21 @@ priv fn notify_parent_nexus_closed(
     }
 }
 
+priv fn sim_nexus_op_context(op: SimNexusOp) -> temporal.nexus.OperationContext {
+    temporal.nexus.OperationContext {
+        endpoint: op.endpoint.clone(),
+        namespace_name: op.namespace_name.clone(),
+        task_queue: op.task_queue.clone(),
+        service: op.service.clone(),
+        operation: op.operation.clone(),
+        headers: Map.new(),
+        callback_headers: Map.new(),
+    }
+}
+
 priv fn encode_sim_nexus_value(
     converter: temporal.DataConverter,
+    context: temporal.nexus.OperationContext,
     value: temporal.PayloadValue,
 ) -> temporal.Payload
     needs {
@@ -328,30 +339,49 @@ priv fn encode_sim_nexus_value(
         temporal.ExternalStorageDriver,
         std.Log,
     }
+    fails { temporal.PayloadError }
 {
-    match try { converter.to_payload(.Unspecified, value)? } {
-        .Ok(p) => move p,
-        .Err(_) => temporal.Payload.null(),
+    converter.to_payload(context.serialization_context(false), value)?
+}
+
+priv fn encode_sim_nexus_failure(
+    converter: temporal.DataConverter,
+    context: temporal.nexus.OperationContext,
+    failure: temporal.Failure,
+) -> temporal.Failure
+    needs {
+        temporal.FailureConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
     }
+    fails { temporal.PayloadError }
+{
+    converter.encode_failure(context.serialization_context(false), failure)?
 }
 
 priv fn decode_sim_nexus_input(
     converter: temporal.DataConverter,
-    input: temporal.Payload,
+    context: temporal.nexus.OperationContext,
+    move input: temporal.Payload,
 ) -> temporal.PayloadValue
     needs {
         temporal.PayloadConverter,
         temporal.PayloadCodec,
         temporal.ExternalStorageDriver,
     }
+    fails { temporal.PayloadError }
 {
-    match try { converter.from_payloads<temporal.Arguments>(.Unspecified, [input.clone()])? } {
-        .Ok(args) => {
-            let vals = temporal.Arguments.into_values(move args)
-            if vals.is_empty() { .Null } else { vals[0].clone() }
-        },
-        .Err(_) => .Null,
+    // Treat an absent protobuf payload (no metadata and no data) as Null, matching
+    // worker_nexus.blood; explicit Payload.null() carries binary/null metadata and
+    // must traverse DataConverter with is_input: true.
+    if input.metadata.is_empty() && input.data.is_empty() {
+        return .Null
     }
+    converter.from_payload<temporal.PayloadValue>(
+        context.serialization_context(true),
+        move input,
+    )?
 }
 
 /// Validate a pending workflow start captured by [[NexusHost]] against the returned
@@ -370,6 +400,7 @@ priv fn validate_and_bind_pending_nexus_start(
     needs {
         temporal.PayloadConverter,
         temporal.PayloadCodec,
+        temporal.FailureConverter,
         temporal.ExternalStorageDriver,
         std.Log,
     }
@@ -419,18 +450,35 @@ priv fn schedule_nexus_operation_sim(
         SimNexusContext,
         temporal.PayloadConverter,
         temporal.PayloadCodec,
+        temporal.FailureConverter,
         temporal.ExternalStorageDriver,
         std.Log,
     }
+    fails { temporal.PayloadError }
 {
     let caller_run_id = caller_spec.run_id
     let key = nexus_mock_key(endpoint, service, operation)
+    let converter = env.config.data_converter
+    let ep_tq_opt = env.nexus_endpoints.get_cloned(endpoint)
+    let context = temporal.nexus.OperationContext {
+        endpoint: endpoint.clone(),
+        namespace_name: env.config.namespace_name.clone(),
+        task_queue: ep_tq_opt.clone() ?? env.config.default_task_queue.clone(),
+        service: service.clone(),
+        operation: operation.clone(),
+        request_id: "sim-req-${seq}",
+        headers: move nexus_header,
+        callback_url: "sim://callback/${caller_run_id}/${seq}",
+        callback_headers: Map.new(),
+        links: [],
+    }
 
-    // 1. Keyed mock override takes precedence.
+    // 1. Keyed mock override takes precedence (works without a registered endpoint).
     let mock_opt = env.nexus_mocks.get_cloned(key)
     match move mock_opt {
         .Some(.Value { payload }) => {
-            let wire = encode_sim_nexus_value(env.config.data_converter, payload)
+            let _ = decode_sim_nexus_input(converter, context, move input)?
+            let wire = encode_sim_nexus_value(converter, context, payload)?
             push_job_to_run(mut env, caller_run_id, .ResolveNexusOperationStart { seq, status: .StartedSync })
             push_job_to_run(
                 mut env,
@@ -440,11 +488,13 @@ priv fn schedule_nexus_operation_sim(
             return
         },
         .Some(.Fail { failure }) => {
+            let _ = decode_sim_nexus_input(converter, context, move input)?
+            let encoded_failure = encode_sim_nexus_failure(converter, context, failure)?
             push_job_to_run(mut env, caller_run_id, .ResolveNexusOperationStart { seq, status: .StartedSync })
             push_job_to_run(
                 mut env,
                 caller_run_id,
-                .ResolveNexusOperation { seq, result: .Failed { failure: move failure } },
+                .ResolveNexusOperation { seq, result: .Failed { failure: move encoded_failure } },
             )
             return
         },
@@ -452,36 +502,23 @@ priv fn schedule_nexus_operation_sim(
     }
 
     // 2. Registered stand-in endpoint -> dispatch through live `temporal.nexus.Dispatch`.
-    let .Some(ep_tq) = env.nexus_endpoints.get_cloned(endpoint) else {
+    let .Some(ep_tq) = move ep_tq_opt else {
         let not_found = temporal.nexus.HandlerError.not_found(
             "Nexus endpoint '${endpoint}' is not registered in WorkflowEnvironment",
         )
+        let encoded_failure = encode_sim_nexus_failure(converter, context, not_found.to_failure())?
         push_job_to_run(
             mut env,
             caller_run_id,
-            .ResolveNexusOperationStart { seq, status: .Failed { failure: not_found.to_failure() } },
+            .ResolveNexusOperationStart { seq, status: .Failed { failure: move encoded_failure } },
         )
         return
     }
 
-    let decoded_input = decode_sim_nexus_input(env.config.data_converter, input)
+    let decoded_input = decode_sim_nexus_input(converter, context, move input)?
     let candidate_run_id = "sim-nexus-run-${env.next_run_seq + 1}"
 
-    let context = temporal.nexus.OperationContext {
-        endpoint: endpoint.clone(),
-        namespace_name: env.config.namespace_name.clone(),
-        task_queue: ep_tq.clone(),
-        service: service.clone(),
-        operation: operation.clone(),
-        request_id: "sim-req-${seq}",
-        headers: move nexus_header,
-        callback_url: "sim://callback/${caller_run_id}/${seq}",
-        callback_headers: Map.new(),
-        links: [],
-    }
-    env.nexus_context.current_ctx = context.clone()
-    env.nexus_context.allocated_run_id = candidate_run_id.clone()
-    env.nexus_context.started = .None
+    prepare_sim_nexus_context_state(mut env.nexus_context, context, candidate_run_id)
     SimNexusContext.prepare_call(context, candidate_run_id)
 
     let dispatch_res: Result<temporal.nexus.DispatchOutcome, temporal.Failure> = try {
@@ -504,25 +541,27 @@ priv fn schedule_nexus_operation_sim(
                 cause: move cause,
                 info: move info,
             }),
-        payload_err => .Err(temporal.Failure.non_retryable(
-            "Nexus payload error: ${std.text.show(payload_err)}",
-            "PayloadError",
-        )),
+        payload_err => {
+            let _ = SimNexusContext.take_started_workflow()
+            let _ = clear_pending_nexus_start_in_state(mut env.nexus_context)
+            fail payload_err
+        },
     }
 
     let started_wf = SimNexusContext.take_started_workflow()
-    env.nexus_context.started = .None
+    let _ = clear_pending_nexus_start_in_state(mut env.nexus_context)
 
     match move dispatch_res {
         .Err(failure) => {
+            let encoded_failure = encode_sim_nexus_failure(converter, context, failure)?
             push_job_to_run(
                 mut env,
                 caller_run_id,
-                .ResolveNexusOperationStart { seq, status: .Failed { failure: move failure } },
+                .ResolveNexusOperationStart { seq, status: .Failed { failure: move encoded_failure } },
             )
         },
         .Ok(.Sync { value, .. }) => {
-            let wire = encode_sim_nexus_value(env.config.data_converter, value)
+            let wire = encode_sim_nexus_value(converter, context, value)?
             push_job_to_run(mut env, caller_run_id, .ResolveNexusOperationStart { seq, status: .StartedSync })
             push_job_to_run(
                 mut env,
@@ -531,19 +570,21 @@ priv fn schedule_nexus_operation_sim(
             )
         },
         .Ok(.OperationFailed { failure }) => {
+            let encoded_failure = encode_sim_nexus_failure(converter, context, failure)?
             push_job_to_run(mut env, caller_run_id, .ResolveNexusOperationStart { seq, status: .StartedSync })
             push_job_to_run(
                 mut env,
                 caller_run_id,
-                .ResolveNexusOperation { seq, result: .Failed { failure: move failure } },
+                .ResolveNexusOperation { seq, result: .Failed { failure: move encoded_failure } },
             )
         },
         .Ok(.OperationCanceled { failure }) => {
+            let encoded_failure = encode_sim_nexus_failure(converter, context, failure)?
             push_job_to_run(mut env, caller_run_id, .ResolveNexusOperationStart { seq, status: .StartedSync })
             push_job_to_run(
                 mut env,
                 caller_run_id,
-                .ResolveNexusOperation { seq, result: .Cancelled { failure: move failure } },
+                .ResolveNexusOperation { seq, result: .Cancelled { failure: move encoded_failure } },
             )
         },
         .Ok(.Async { token, .. }) => {
@@ -559,12 +600,13 @@ priv fn schedule_nexus_operation_sim(
             } {
                 .Ok(rid) => move rid,
                 .Err(failure) => {
+                    let encoded_failure = encode_sim_nexus_failure(converter, context, failure)?
                     push_job_to_run(
                         mut env,
                         caller_run_id,
                         .ResolveNexusOperationStart {
                             seq,
-                            status: .Failed { failure: move failure },
+                            status: .Failed { failure: move encoded_failure },
                         },
                     )
                     return
@@ -609,15 +651,7 @@ priv fn validate_live_nexus_cancel(
     let .Some(tok) = op.operation_token else {
         return true
     }
-    let cancel_context = temporal.nexus.OperationContext {
-        endpoint: op.endpoint.clone(),
-        namespace_name: op.namespace_name.clone(),
-        task_queue: op.task_queue.clone(),
-        service: op.service.clone(),
-        operation: op.operation.clone(),
-        headers: Map.new(),
-        callback_headers: Map.new(),
-    }
+    let cancel_context = sim_nexus_op_context(op)
     SimNexusContext.prepare_call(cancel_context, "")
     let dispatched_ok = try {
         temporal.nexus.Dispatch.dispatch_cancel(op.service, op.operation, tok)?
@@ -649,7 +683,17 @@ priv fn cancel_nexus_operation_sim(
     mut env: WorkflowEnvironment,
     caller_run_id: str,
     seq: u32,
-) needs { temporal.nexus.Dispatch, SimNexusContext, std.Log } {
+)
+    needs {
+        temporal.nexus.Dispatch,
+        SimNexusContext,
+        temporal.FailureConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+    fails { temporal.PayloadError }
+{
     let op_opt: Option<SimNexusOp> = match env.runs.get_view(caller_run_id) {
         .Some(run) => run.active_nexus_ops.get_cloned(seq),
         .None => .None,
@@ -672,6 +716,11 @@ priv fn cancel_nexus_operation_sim(
         .Abandon | .TryCancel | .WaitCancellationRequested => true,
     }
     if resolve_now {
+        let encoded_cancel = encode_sim_nexus_failure(
+            env.config.data_converter,
+            sim_nexus_op_context(op),
+            temporal.Failure.canceled("nexus operation canceled"),
+        )?
         let should_emit = false
         let _ = env.runs.modify(caller_run_id) { mut run =>
             let _ = run.active_nexus_ops.modify(seq) { mut entry =>
@@ -687,7 +736,7 @@ priv fn cancel_nexus_operation_sim(
                 caller_run_id,
                 .ResolveNexusOperation {
                     seq,
-                    result: .Cancelled { failure: temporal.Failure.canceled("nexus operation canceled") },
+                    result: .Cancelled { failure: move encoded_cancel },
                 },
             )
         }

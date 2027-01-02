@@ -1,0 +1,879 @@
+/// Conformance and property tests for issue #38 (PR-20): simulator Nexus payload
+/// and failure conversion must bind strictly to `OperationContext.serialization_context`,
+/// reject `.Unspecified` or reversed direction, preserve identity across workflow-backed
+/// completion and Continue-As-New, and surface conversion errors as workflow task failures
+/// without masquerading as successful nulls or false deadlocks.
+namespace temporal.testing
+
+priv fn dir38_format_context(context: temporal.SerializationContext) -> str {
+    match context {
+        .Unspecified => "unspecified",
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            "workflow:${namespace_name}:${workflow_id}:${workflow_type}"
+        },
+        .Activity {
+            namespace_name,
+            workflow_id,
+            workflow_type,
+            activity_id,
+            activity_type,
+            task_queue,
+            is_local,
+        } => {
+            "activity:${namespace_name}:${workflow_id}:${workflow_type}:${activity_id}:${activity_type}:${task_queue}:${is_local}"
+        },
+        .Nexus { endpoint, service, operation, is_input } => {
+            "nexus:${endpoint}:${service}:${operation}:${is_input}"
+        },
+    }
+}
+
+priv fn dir38_meta_str(payload: temporal.Payload, key: str) -> str fails { temporal.PayloadError } {
+    let .Some(raw) = payload.metadata.get_view(key) else {
+        return ""
+    }
+    try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => fail temporal.PayloadError.InvalidUtf8,
+    }
+}
+
+priv fn dir38_require_not_unspecified(
+    component: str,
+    context: temporal.SerializationContext,
+) fails { temporal.PayloadError } {
+    if context is .Unspecified {
+        fail temporal.PayloadError.CodecError {
+            codec: component.clone(),
+            detail: "${component} rejected SerializationContext.Unspecified",
+        }
+    }
+}
+
+/// Direction-binding `PayloadConverter` that rejects `.Unspecified` and stamps/verifies
+/// `x-dir38-conv` on every payload encode and decode.
+priv layer Dir38Converter: temporal.PayloadConverter needs { temporal.PayloadConverter } {
+    fn to_payload(
+        context: temporal.SerializationContext,
+        move value: temporal.PayloadValue,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        dir38_require_not_unspecified("Dir38Converter", context)?
+        let payload = temporal.PayloadConverter.to_payload(context, move value)?
+        payload.metadata.insert("x-dir38-conv", std.bytes.of_str(dir38_format_context(context)))
+        move payload
+    }
+
+    fn from_payload(
+        context: temporal.SerializationContext,
+        payload: temporal.Payload,
+    ) -> temporal.PayloadValue fails { temporal.PayloadError } {
+        dir38_require_not_unspecified("Dir38Converter", context)?
+        let actual = dir38_meta_str(payload, "x-dir38-conv")?
+        let expected = dir38_format_context(context)
+        if !actual.is_empty() && actual != expected {
+            fail temporal.PayloadError.CodecError {
+                codec: "Dir38Converter",
+                detail: "converter context mismatch: expected '${expected}', got '${actual}'",
+            }
+        }
+        temporal.PayloadConverter.from_payload(context, payload)?
+    }
+}
+
+/// Strict `PayloadCodec` that rejects `.Unspecified`, wraps every encoded payload in a
+/// protobuf envelope stamped with `x-dir38-codec`, prevents double-encoding, and rejects
+/// any identity or direction mismatch on decode.
+priv layer Dir38StrictCodec: temporal.PayloadCodec {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        dir38_require_not_unspecified("Dir38StrictCodec", context)?
+        let tag = dir38_format_context(context)
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            if payload.encoding()? == .Some("binary/dir38-bound") {
+                fail temporal.PayloadError.CodecError {
+                    codec: "Dir38StrictCodec",
+                    detail: "refusing to double-encode payload under '${tag}'",
+                }
+            }
+            let meta: Map<str, Vec<u8>> = Map.new()
+            meta.insert("encoding", std.bytes.of_str("binary/dir38-bound"))
+            meta.insert("x-dir38-codec", std.bytes.of_str(tag))
+            out.push(temporal.Payload {
+                metadata: move meta,
+                data: temporal.proto.encode_payload(payload),
+            })
+        }
+        move out
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        dir38_require_not_unspecified("Dir38StrictCodec", context)?
+        let expected = dir38_format_context(context)
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let actual = dir38_meta_str(payload, "x-dir38-codec")?
+            if actual.is_empty() {
+                fail temporal.PayloadError.CodecError {
+                    codec: "Dir38StrictCodec",
+                    detail: "missing x-dir38-codec marker while decoding under '${expected}'",
+                }
+            }
+            if actual != expected {
+                fail temporal.PayloadError.CodecError {
+                    codec: "Dir38StrictCodec",
+                    detail: "codec context mismatch: expected '${expected}', got '${actual}'",
+                }
+            }
+            out.push(temporal.proto.decode_payload(payload.data.view_of())?)
+        }
+        move out
+    }
+}
+
+/// Faulty codec returning 0 payloads on encode (cardinality violation).
+priv layer Dir38DropEncodeCodec: temporal.PayloadCodec {
+    fn encode(
+        _context: temporal.SerializationContext,
+        move _payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        []
+    }
+
+    fn decode(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        move payloads
+    }
+}
+
+/// Faulty codec duplicating payloads on output decode or Nexus encode (cardinality violation).
+priv layer Dir38DuplicateNexusEncodeCodec: temporal.PayloadCodec {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        if context is .Nexus { is_input: false, .. } {
+            let out: Vec<temporal.Payload> = []
+            for p in move payloads {
+                out.push(p.clone())
+                out.push(move p)
+            }
+            return move out
+        }
+        move payloads
+    }
+
+    fn decode(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        move payloads
+    }
+}
+
+/// Recording codec capturing every `(is_encode, formatted_context)` seen during a test.
+priv layer Dir38TraceCodec(
+    trace: Shared<Mutex<Vec<str>>>,
+): temporal.PayloadCodec needs { temporal.PayloadCodec } {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        Shared.with_mutex(trace) { mut list =>
+            list.push("enc:${dir38_format_context(context)}")
+        }
+        temporal.PayloadCodec.encode(context, move payloads)?
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        Shared.with_mutex(trace) { mut list =>
+            list.push("dec:${dir38_format_context(context)}")
+        }
+        temporal.PayloadCodec.decode(context, move payloads)?
+    }
+}
+
+@derive(Eq, Show, temporal.Data)
+priv struct Dir38Req {
+    pub id: str
+    pub delay_ms: u64 = 0
+    pub mode: str = "sync"
+}
+
+@derive(Eq, Show, temporal.Data)
+priv struct Dir38Resp {
+    pub label: str
+}
+
+@derive(temporal.WorkflowFn)
+priv fn dir38_backing_wf(req: Dir38Req) -> Dir38Resp
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    if req.delay_ms > 0 {
+        temporal.workflow.sleep(std.time.millis(req.delay_ms.to_i64()))?
+    }
+    if req.mode == "fail" {
+        fail temporal.Failure.non_retryable("backing-boom:${req.id}", "BackingErr")
+            .with_details([temporal.Payload.from_json("detail-${req.id}")])
+    }
+    Dir38Resp { label: "backed:${req.id}" }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn dir38_backing_can_target(req: Dir38Req) -> Dir38Resp
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    if req.delay_ms > 0 {
+        temporal.workflow.sleep(std.time.millis(req.delay_ms.to_i64()))?
+    }
+    if req.mode == "can_fail" {
+        fail temporal.Failure.non_retryable("can-target-boom:${req.id}", "CanTargetErr")
+            .with_details([temporal.Payload.from_json("can-detail-${req.id}")])
+    }
+    Dir38Resp { label: "can-done:${req.id}" }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn dir38_backing_can_start(req: Dir38Req) -> Dir38Resp
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.millis(10))?
+    temporal.workflow.continue_as_new_as(
+        dir38_backing_can_target_workflow,
+        Dir38Req {
+            id: "${req.id}:can2",
+            delay_ms: req.delay_ms,
+            mode: req.mode.clone(),
+        },
+    )?
+}
+
+@derive(temporal.WorkflowFn)
+priv fn dir38_ok_sleeper(label: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.millis(5))?
+    "alive:${label}"
+}
+
+priv layer Dir38Dispatch: temporal.nexus.Dispatch needs { temporal.nexus.Context } {
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        let req = temporal.nexus.decode_nexus_input<Dir38Req>(input)?
+        if service_name != "Dir38Svc" {
+            fail temporal.nexus.HandlerError.not_found("unknown service ${service_name}")
+        }
+        match operation_name {
+            "sync_op" => {
+                .Sync { value: Dir38Resp.to_payload_value(Dir38Resp { label: "sync:${req.id}" }) }
+            },
+            "throw_start" => {
+                fail temporal.Failure.non_retryable("start-boom:${req.id}", "StartBoom")
+                    .with_details([temporal.Payload.from_json("start-detail-${req.id}")])
+            },
+            "op_failed" => {
+                .OperationFailed {
+                    failure: temporal.Failure.non_retryable("op-fail:${req.id}", "OpFailed")
+                        .with_details([temporal.Payload.from_json("op-fail-detail-${req.id}")]),
+                }
+            },
+            "op_canceled" => {
+                .OperationCanceled {
+                    failure: temporal.Failure.canceled("op-cancel:${req.id}")
+                        .with_details([temporal.Payload.from_json("op-cancel-detail-${req.id}")]),
+                }
+            },
+            "throw_payload_err" => {
+                fail temporal.PayloadError.CodecError {
+                    codec: "handler-codec",
+                    detail: "handler conversion boom",
+                }
+            },
+            "backed_op" => {
+                let outcome = temporal.nexus.start_workflow_operation(
+                    dir38_backing_wf_workflow,
+                    req.clone(),
+                    temporal.StartWorkflowOptions.new("dir38-wf-${req.id}", "dir38-tq"),
+                )?
+                temporal.nexus.encode_nexus_outcome(outcome)
+            },
+            "backed_can_op" => {
+                let outcome = temporal.nexus.start_workflow_operation(
+                    dir38_backing_can_start_workflow,
+                    req.clone(),
+                    temporal.StartWorkflowOptions.new("dir38-can-${req.id}", "dir38-tq"),
+                )?
+                temporal.nexus.encode_nexus_outcome(outcome)
+            },
+            "echo_op" => {
+                .Sync { value: Dir38Resp.to_payload_value(Dir38Resp { label: "echo:${req.id}" }) }
+            },
+            _ => fail temporal.nexus.HandlerError.not_found("unknown op ${operation_name}"),
+        }
+    }
+
+    fn dispatch_cancel(
+        _service_name: str,
+        _operation_name: str,
+        _operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {}
+}
+
+@derive(temporal.WorkflowFn)
+priv fn dir38_single_caller(input: (str, str, Dir38Req)) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let (endpoint, op_name, req) = input
+    let client = temporal.workflow.create_nexus_client(endpoint)
+    let resp = client.execute_operation<Dir38Req, Dir38Resp, (str, str)>(
+        ("Dir38Svc", op_name.clone()),
+        req,
+    )?
+    resp.label
+}
+
+@derive(temporal.WorkflowFn)
+priv fn dir38_capture_failure_caller(input: (str, str, Dir38Req)) -> str
+    needs { temporal.workflow.Workflow }
+{
+    let (endpoint, op_name, req) = input
+    let client = temporal.workflow.create_nexus_client(endpoint)
+    try {
+        let resp = client.execute_operation<Dir38Req, Dir38Resp, (str, str)>(
+            ("Dir38Svc", op_name.clone()),
+            req,
+        )?
+        "ok:${resp.label}"
+    } catch {
+        temporal.Failure { message, info, .. } => {
+            let kind = match info {
+                .Application { error_type, .. } => error_type,
+                .Canceled { .. } => "Canceled",
+                _ => "Other",
+            }
+            "err:${kind}:${message}"
+        },
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn dir38_cancel_mode_caller(input: (str, Dir38Req)) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let (mode, req) = input
+    let ctype: temporal.workflow.NexusOperationCancellationType = match mode {
+        "try" => .TryCancel,
+        "abandon" => .Abandon,
+        "wait_req" => .WaitCancellationRequested,
+        _ => .WaitCancellationCompleted,
+    }
+    let client = temporal.workflow.create_nexus_client("dir38-ep")
+    let handle = client.start_operation<Dir38Req, Dir38Resp, (str, str)>(
+        ("Dir38Svc", "backed_op"),
+        req,
+        temporal.workflow.NexusOperationOptions { cancellation_type: ctype },
+    )?
+    temporal.workflow.sleep(std.time.millis(5))?
+    handle.cancel()
+    try {
+        let _ = handle.result()?
+        "unexpected-ok"
+    } catch {
+        temporal.Failure { info: .Canceled { .. }, .. } => "canceled:${mode}",
+        _ => ?,
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn dir38_concurrent_same_op_caller(
+    delays: (u64, u64),
+) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let (fast_delay_ms, slow_delay_ms) = delays
+    let client = temporal.workflow.create_nexus_client("dir38-ep")
+    let h1 = client.start_operation<Dir38Req, Dir38Resp, (str, str)>(
+        ("Dir38Svc", "backed_op"),
+        Dir38Req { id: "first", delay_ms: slow_delay_ms },
+    )?
+    let h2 = client.start_operation<Dir38Req, Dir38Resp, (str, str)>(
+        ("Dir38Svc", "backed_op"),
+        Dir38Req { id: "second", delay_ms: fast_delay_ms },
+    )?
+    let r2 = h2.result()?
+    let r1 = h1.result()?
+    "${r1.label}|${r2.label}"
+}
+
+priv fn dir38_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register_runner(dir38_single_caller_workflow, dir38_single_caller.serve)
+        .register_runner(dir38_capture_failure_caller_workflow, dir38_capture_failure_caller.serve)
+        .register_runner(dir38_cancel_mode_caller_workflow, dir38_cancel_mode_caller.serve)
+        .register_runner(dir38_concurrent_same_op_caller_workflow, dir38_concurrent_same_op_caller.serve)
+        .register_runner(dir38_backing_wf_workflow, dir38_backing_wf.serve)
+        .register_runner(dir38_backing_can_start_workflow, dir38_backing_can_start.serve)
+        .register_runner(dir38_backing_can_target_workflow, dir38_backing_can_target.serve)
+        .register_runner(dir38_ok_sleeper_workflow, dir38_ok_sleeper.serve)
+}
+
+@tag("conformance")
+test "issue38 strict codec binds live sync, mock value, mock failure, thrown failure, and replay" {
+    let reg = dir38_registry()
+    let trace = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move trace)
+
+    provide { TestServices } {
+        provide {
+            Dir38Converter,
+            Dir38StrictCodec,
+            Dir38TraceCodec(trace),
+            temporal.FailureConverter.WithEncodedAttributes,
+            Dir38Dispatch,
+        } {
+        // 1. Live stand-in sync dispatch + recorded-history replay under the same strict codec.
+        let env1 = WorkflowEnvironment.new(reg)
+        env1.register_nexus_endpoint("dir38-ep")
+        let h_sync = env1.start_workflow(
+            dir38_single_caller_workflow,
+            ("dir38-ep", "sync_op", Dir38Req { id: "s1" }),
+        )?
+        assert env1.result<str>(h_sync)? == "sync:s1"
+        let turns = env1.history_turns(h_sync)?
+        let report = Replayer.new(reg).replay_activations(turns)?
+        assert report.turns_replayed >= 1
+
+        // 2. Keyed mock_nexus_value WITHOUT registering the endpoint.
+        let env2 = WorkflowEnvironment.new(reg)
+        env2.mock_nexus_value<Dir38Req, Dir38Resp, (str, str)>(
+            "unreg-ep",
+            ("Dir38Svc", "mock_val"),
+            Dir38Resp { label: "mocked-ok" },
+        )
+        assert env2.execute_workflow(
+            dir38_single_caller_workflow,
+            ("unreg-ep", "mock_val", Dir38Req { id: "m1" }),
+        )? == "mocked-ok"
+
+        // 3. Keyed mock_nexus_failure WITHOUT registering the endpoint (with encoded attributes!).
+        let env3 = WorkflowEnvironment.new(reg)
+        env3.mock_nexus_failure<Dir38Req, Dir38Resp, (str, str)>(
+            "unreg-ep",
+            ("Dir38Svc", "mock_fail"),
+            temporal.Failure.non_retryable("mock-declined", "MockDeclined")
+                .with_details([temporal.Payload.from_json("declined-99")]),
+        )
+        assert env3.execute_workflow(
+            dir38_capture_failure_caller_workflow,
+            ("unreg-ep", "mock_fail", Dir38Req { id: "m2" }),
+        )? == "err:MockDeclined:mock-declined"
+
+        // 4. Thrown start failure decoded via codec_nexus_context (NOT workflow_context!).
+        let env4 = WorkflowEnvironment.new(reg)
+        env4.register_nexus_endpoint("dir38-ep")
+        let h_throw = env4.start_workflow(
+            dir38_capture_failure_caller_workflow,
+            ("dir38-ep", "throw_start", Dir38Req { id: "t1" }),
+        )?
+        assert env4.result<str>(h_throw)? == "err:StartBoom:start-boom:t1"
+        let throw_turns = env4.history_turns(h_throw)?
+        let _ = Replayer.new(reg).replay_activations(throw_turns)?
+
+        // 5. OperationFailed & OperationCanceled outcomes preserve encoded attributes under is_input: false.
+        assert env4.execute_workflow(
+            dir38_capture_failure_caller_workflow,
+            ("dir38-ep", "op_failed", Dir38Req { id: "of1" }),
+        )? == "err:OpFailed:op-fail:of1"
+        assert env4.execute_workflow(
+            dir38_capture_failure_caller_workflow,
+            ("dir38-ep", "op_canceled", Dir38Req { id: "oc1" }),
+        )? == "err:Canceled:op-cancel:oc1"
+        }
+    }
+
+    let entries = Shared.with_mutex(trace) { list => list.clone() }
+    assert entries.contains("enc:nexus:dir38-ep:Dir38Svc:sync_op:true")
+    assert entries.contains("dec:nexus:dir38-ep:Dir38Svc:sync_op:true")
+    assert entries.contains("enc:nexus:dir38-ep:Dir38Svc:sync_op:false")
+    assert entries.contains("dec:nexus:dir38-ep:Dir38Svc:sync_op:false")
+    assert entries.contains("enc:nexus:unreg-ep:Dir38Svc:mock_fail:false")
+    assert entries.contains("dec:nexus:unreg-ep:Dir38Svc:mock_fail:false")
+    assert entries.contains("enc:nexus:dir38-ep:Dir38Svc:throw_start:false")
+    assert entries.contains("dec:nexus:dir38-ep:Dir38Svc:throw_start:false")
+    // Must NEVER emit .Unspecified anywhere on Nexus traffic.
+    for entry in entries {
+        assert !entry.contains("unspecified")
+    }
+}
+
+@tag("conformance")
+test "issue38 missing payload maps to Null while explicit binary null goes through DataConverter" {
+    let context = temporal.nexus.OperationContext {
+        endpoint: "null-ep",
+        service: "NullSvc",
+        operation: "check",
+        headers: Map.new(),
+        callback_headers: Map.new(),
+    }
+    let trace = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move trace)
+
+    provide { TestServices } {
+        provide {
+            Dir38Converter,
+            Dir38TraceCodec(trace),
+        } {
+        let converter = temporal.DataConverter.default()
+
+        // Omitted protobuf payload (empty metadata & empty data) maps directly to .Null without invoking DataConverter.
+        let omitted = temporal.Payload { metadata: Map.new(), data: [] }
+        assert decode_sim_nexus_input(converter, context, move omitted)? == .Null
+        assert Shared.with_mutex(trace) { list => list.is_empty() }
+
+        // Explicit Payload.null() (binary/null) MUST traverse DataConverter with is_input: true.
+        let explicit_null = temporal.Payload.null()
+        assert decode_sim_nexus_input(converter, context, move explicit_null)? == .Null
+        let seen = Shared.with_mutex(trace) { list => list.clone() }
+        assert seen == ["dec:nexus:null-ep:NullSvc:check:true"]
+
+        // Malformed payload (invalid UTF-8, unsupported encoding, and invalid JSON) must fail loudly instead of masquerading as .Null.
+        let bad_meta: Map<str, Vec<u8>> = Map.new()
+        bad_meta.insert("encoding", std.bytes.of_str("json/plain"))
+        let malformed_utf8 = temporal.Payload {
+            metadata: bad_meta.clone(),
+            data: [0xFFu8, 0xFEu8],
+        }
+        let utf8_failed = try {
+            let _ = decode_sim_nexus_input(converter, context, move malformed_utf8)?
+            false
+        } catch {
+            temporal.PayloadError.InvalidUtf8 => true,
+            _ => ?,
+        }
+        assert utf8_failed
+
+        let unknown_meta: Map<str, Vec<u8>> = Map.new()
+        unknown_meta.insert("encoding", std.bytes.of_str("application/x-unknown"))
+        let unsupported = temporal.Payload {
+            metadata: move unknown_meta,
+            data: std.bytes.of_str("xyz"),
+        }
+        let unsupported_failed = try {
+            let _ = decode_sim_nexus_input(converter, context, move unsupported)?
+            false
+        } catch {
+            temporal.PayloadError.UnsupportedEncoding { .. } => true,
+            _ => ?,
+        }
+        assert unsupported_failed
+
+        let malformed_json = temporal.Payload {
+            metadata: move bad_meta,
+            data: std.bytes.of_str("{not-valid-json"),
+        }
+        let json_val = decode_sim_nexus_input(converter, context, move malformed_json)?
+        let json_failed = try {
+            let _ = temporal.nexus.decode_nexus_input<Dir38Req>(json_val)?
+            false
+        } catch {
+            temporal.PayloadError.InvalidJson { .. } => true,
+            _ => ?,
+        }
+        assert json_failed
+        }
+    }
+
+    // Strict codec rejecting missing envelope fails on explicit Payload.null() (proving it went through codec).
+    provide { TestServices } {
+        provide {
+            Dir38Converter,
+            Dir38StrictCodec,
+        } {
+        let converter = temporal.DataConverter.default()
+        let explicit_null_rejected = try {
+            let _ = decode_sim_nexus_input(converter, context, temporal.Payload.null())?
+            false
+        } catch {
+            temporal.PayloadError.CodecError { .. } => true,
+            _ => ?,
+        }
+        assert explicit_null_rejected
+        }
+    }
+}
+
+@tag("conformance")
+test "issue38 codec cardinality, handler PayloadError, and oversized output surface task failure without deadlock" {
+    let reg = dir38_registry()
+
+    // 1. Oversized output on mock_nexus_value fails caller result() with CodecError, keeps .Running, leaves unrelated run alive.
+    let tight_config = TestEnvConfig {
+        data_converter: temporal.DataConverter.default().with_limits(
+            temporal.PayloadSizeLimits { warn_bytes: 32, error_bytes: 160 },
+        ),
+    }
+    let big_label = "oversized-nexus-output-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    provide { TestServices } {
+        provide { Dir38Dispatch } {
+        let env_big = WorkflowEnvironment.new(reg, tight_config)
+        env_big.mock_nexus_value<Dir38Req, Dir38Resp, (str, str)>(
+            "big-ep",
+            ("Dir38Svc", "big_op"),
+            Dir38Resp { label: move big_label },
+        )
+        let unrelated = env_big.start_workflow(dir38_ok_sleeper_workflow, "ok")?
+        let caller = env_big.start_workflow(
+            dir38_single_caller_workflow,
+            ("big-ep", "big_op", Dir38Req { id: "x" }),
+        )?
+        let got_codec_err = try {
+            let _ = env_big.result<str>(caller)?
+            false
+        } catch {
+            temporal.Failure { info: .Application { error_type, .. }, .. } =>
+                error_type == "CodecError",
+            _ => ?,
+        }
+        assert got_codec_err
+        assert env_big.run_status(caller) == .Running
+        assert env_big.result<str>(unrelated)? == "alive:ok"
+        }
+    }
+
+    // 2. Codec returning 0 payloads on encode fails caller task with CodecError (no null masquerade).
+    provide { TestServices } {
+        provide { Dir38DropEncodeCodec, Dir38Dispatch } {
+        let context = temporal.nexus.OperationContext {
+            endpoint: "drop-ep",
+            service: "Dir38Svc",
+            operation: "drop_op",
+            headers: Map.new(),
+            callback_headers: Map.new(),
+        }
+        let dropped = try {
+            let _ = encode_sim_nexus_value(
+                temporal.DataConverter.default(),
+                context,
+                Dir38Resp.to_payload_value(Dir38Resp { label: "secret" }),
+            )?
+            false
+        } catch {
+            temporal.PayloadError.CodecError { .. } => true,
+            _ => ?,
+        }
+        assert dropped
+        }
+    }
+
+    // 3. Codec returning 2 payloads on Nexus output encode fails caller result() with CodecError.
+    provide { TestServices } {
+        provide { Dir38DuplicateNexusEncodeCodec, Dir38Dispatch } {
+        let env_dup = WorkflowEnvironment.new(reg)
+        env_dup.register_nexus_endpoint("dup-ep")
+        let caller = env_dup.start_workflow(
+            dir38_single_caller_workflow,
+            ("dup-ep", "sync_op", Dir38Req { id: "d1" }),
+        )?
+        let got_dup_err = try {
+            let _ = env_dup.result<str>(caller)?
+            false
+        } catch {
+            temporal.Failure { info: .Application { error_type, .. }, .. } =>
+                error_type == "CodecError",
+            _ => ?,
+        }
+        assert got_dup_err
+        assert env_dup.run_status(caller) == .Running
+        }
+    }
+
+    // 4. PayloadError thrown by handler fails the workflow task with CodecError instead of null or deadlock.
+    provide { TestServices } {
+        provide { Dir38Converter, Dir38StrictCodec, Dir38Dispatch } {
+        let env_err = WorkflowEnvironment.new(reg)
+        env_err.register_nexus_endpoint("dir38-ep")
+        let caller = env_err.start_workflow(
+            dir38_single_caller_workflow,
+            ("dir38-ep", "throw_payload_err", Dir38Req { id: "p1" }),
+        )?
+        let got_handler_codec_err = try {
+            let _ = env_err.result<str>(caller)?
+            false
+        } catch {
+            temporal.Failure { info: .Application { error_type, .. }, .. } =>
+                error_type == "CodecError",
+            _ => ?,
+        }
+        assert got_handler_codec_err
+        assert env_err.run_status(caller) == .Running
+        }
+    }
+}
+
+@tag("conformance")
+test "issue38 workflow-backed success, failure, cancel, Continue-As-New, and concurrent ops preserve exact context" {
+    let reg = dir38_registry()
+    let trace = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move trace)
+
+    provide { TestServices } {
+        provide {
+            Dir38Converter,
+            Dir38StrictCodec,
+            Dir38TraceCodec(trace),
+            temporal.FailureConverter.WithEncodedAttributes,
+            Dir38Dispatch,
+        } {
+        let env = WorkflowEnvironment.new(reg)
+        env.register_nexus_endpoint("dir38-ep")
+
+        // 1. Workflow-backed success.
+        let h_ok = env.start_workflow(
+            dir38_single_caller_workflow,
+            ("dir38-ep", "backed_op", Dir38Req { id: "b-ok", delay_ms: 15 }),
+        )?
+        assert env.result<str>(h_ok)? == "backed:b-ok"
+
+        // 2. Workflow-backed failure (encoded attributes & details transcoded wf -> nexus).
+        let h_fail = env.start_workflow(
+            dir38_capture_failure_caller_workflow,
+            ("dir38-ep", "backed_op", Dir38Req { id: "b-fail", delay_ms: 10, mode: "fail" }),
+        )?
+        assert env.result<str>(h_fail)? == "err:BackingErr:backing-boom:b-fail"
+
+        // 3. Workflow-backed Continue-As-New success and failure (uses successor workflow type!).
+        let h_can_ok = env.start_workflow(
+            dir38_single_caller_workflow,
+            ("dir38-ep", "backed_can_op", Dir38Req { id: "c1", delay_ms: 10 }),
+        )?
+        assert env.result<str>(h_can_ok)? == "can-done:c1:can2"
+
+        let h_can_fail = env.start_workflow(
+            dir38_capture_failure_caller_workflow,
+            ("dir38-ep", "backed_can_op", Dir38Req { id: "c2", delay_ms: 10, mode: "can_fail" }),
+        )?
+        assert env.result<str>(h_can_fail)? == "err:CanTargetErr:can-target-boom:c2:can2"
+
+        // 4. Workflow-backed cancellation across immediate and waiting cancel modes.
+        for mode in ["try", "abandon", "wait_req", "wait_done"] {
+            assert env.execute_workflow(
+                dir38_cancel_mode_caller_workflow,
+                (mode.clone(), Dir38Req { id: "cancel-${mode}", delay_ms: 50 }),
+            )? == "canceled:${mode}"
+        }
+
+        // 5. Concurrent same-name operations completing out of order across one caller run.
+        let h_conc = env.start_workflow(
+            dir38_concurrent_same_op_caller_workflow,
+            (5u64, 40u64),
+        )?
+        assert env.result<str>(h_conc)? == "backed:first|backed:second"
+        }
+    }
+
+    let entries = Shared.with_mutex(trace) { list => list.clone() }
+    // Verify Continue-As-New decoded under successor workflow type before re-encoding under Nexus output context.
+    assert entries.contains("dec:workflow:default:dir38-can-c1:dir38_backing_can_target")
+    assert entries.contains("dec:workflow:default:dir38-can-c2:dir38_backing_can_target")
+    assert entries.contains("enc:nexus:dir38-ep:Dir38Svc:backed_can_op:false")
+    assert entries.contains("dec:nexus:dir38-ep:Dir38Svc:backed_can_op:false")
+}
+
+@tag("conformance")
+test "issue38 concurrent WorkflowEnvironment direction and operation isolation" {
+    let reg = dir38_registry()
+    let tape = std.tape.fresh(0x3838)
+    let endpoints = ["ep-a", "ep-b"]
+
+    provide { TestServices } {
+        provide {
+            Dir38Converter,
+            Dir38StrictCodec,
+            temporal.FailureConverter.WithEncodedAttributes,
+            Dir38Dispatch,
+        } {
+            for trial in 0..8 {
+                let ep = endpoints[tape.pick(endpoints.len())].clone()
+                let fast_ms = tape.uint_span(1, 10)
+                let slow_ms = tape.uint_span(11, 30)
+                let use_mock = tape.bool()
+                let fail_mode = tape.bool()
+                let id_num = trial * 100 + tape.uint_span(1, 99)
+
+                let env = WorkflowEnvironment.new(reg)
+                if use_mock {
+                    if fail_mode {
+                        env.mock_nexus_failure<Dir38Req, Dir38Resp, (str, str)>(
+                            ep,
+                            ("Dir38Svc", "prop_op"),
+                            temporal.Failure.non_retryable("mock-err-${id_num}", "PropMockErr"),
+                        )
+                        let out = env.execute_workflow(
+                            dir38_capture_failure_caller_workflow,
+                            (ep.clone(), "prop_op", Dir38Req { id: "p-${id_num}" }),
+                        )?
+                        assert out == "err:PropMockErr:mock-err-${id_num}"
+                    } else {
+                        env.mock_nexus_value<Dir38Req, Dir38Resp, (str, str)>(
+                            ep,
+                            ("Dir38Svc", "prop_op"),
+                            Dir38Resp { label: "mock-ok-${id_num}" },
+                        )
+                        let out = env.execute_workflow(
+                            dir38_single_caller_workflow,
+                            (ep.clone(), "prop_op", Dir38Req { id: "p-${id_num}" }),
+                        )?
+                        assert out == "mock-ok-${id_num}"
+                    }
+                } else {
+                    env.register_nexus_endpoint(ep)
+                    let h_a = env.start_workflow(
+                        dir38_single_caller_workflow,
+                        (ep.clone(), "backed_op", Dir38Req { id: "a-${id_num}", delay_ms: slow_ms }),
+                    )?
+                    let h_b = env.start_workflow(
+                        dir38_capture_failure_caller_workflow,
+                        (
+                            ep.clone(),
+                            "backed_op",
+                            Dir38Req {
+                                id: "b-${id_num}",
+                                delay_ms: fast_ms,
+                                mode: if fail_mode { "fail" } else { "sync" },
+                            },
+                        ),
+                    )?
+                    let out_b = env.result<str>(h_b)?
+                    let out_a = env.result<str>(h_a)?
+                    assert out_a == "backed:a-${id_num}"
+                    if fail_mode {
+                        assert out_b == "err:BackingErr:backing-boom:b-${id_num}"
+                    } else {
+                        assert out_b == "ok:backed:b-${id_num}"
+                    }
+                }
+            }
+        }
+    }
+}
