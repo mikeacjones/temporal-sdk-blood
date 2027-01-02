@@ -1,0 +1,198 @@
+/// Runnable AWS Lambda custom runtime entrypoint (`provided.al2023` `bootstrap`).
+///
+/// Staged into a temporary consumer workspace matching `pkg/temporal.integration/package.blood`
+/// grants by `scripts/serverless/lambda-bootstrap.sh`.
+///
+/// - Reads `AWS_LAMBDA_RUNTIME_API`, loads Temporal connection & deployment config via
+///   `temporal.env.load_lambda_config()`.
+/// - Reports init failures to `POST /2018-06-01/runtime/init/error` (sanitized, zero secrets).
+/// - Runs `temporal.env.run_lambda_runtime_loop` invoking
+///   `temporal.worker.run_lambda_invocation_with_state` sequentially for each invocation.
+/// - Ignores the Lambda event body as a source of Temporal tasks.
+namespace temporal.integration
+
+@derive(temporal.Activity)
+pub fn lambda_echo(input: str) -> str {
+    "echo:${input}"
+}
+
+priv layer ProductionLambdaApp(
+    host_config: temporal.env.LambdaHostConfig,
+    identity: str,
+): temporal.worker.LambdaApplication
+    needs { temporal.WorkerEffects, std.sys.Clock }
+{
+    fn now_ns() -> i64 {
+        std.sys.Clock.now().to_i64()
+    }
+
+    fn wait(duration: std.time.Duration, wake: std.sync.Channel<()>) -> bool {
+        if duration.ns <= 0 {
+            return wake.is_closed() || wake.try_recv() is .Ok(())
+        }
+        match wake.recv_timeout(duration.ns.to_u64()) {
+            .Ok(()) => true,
+            .Err(.Closed) => true,
+            .Err(.Timeout) => false,
+        }
+    }
+
+    fn setup(
+        invocation_deadline: std.time.Timestamp,
+        budget: temporal.LambdaBudget,
+    ) -> (temporal.Client, temporal.worker.Worker) fails { temporal.worker.Error } {
+        let client_cfg = host_config.client_config.clone().with_identity(identity)
+        let client = match try { temporal.Client.connect(move client_cfg)? } {
+            .Ok(c) => move c,
+            .Err(err) => fail temporal.worker.Error.Client { error: move err },
+        }
+        let now = std.sys.Clock.now().to_i64()
+        let remaining_ns = invocation_deadline.ns - now
+        let remaining = if remaining_ns > 0 {
+            std.time.Duration { ns: remaining_ns }
+        } else {
+            temporal.ZERO_DURATION
+        }
+        let worker_cfg = temporal.WorkerConfig.lambda_defaults(
+            host_config.target.task_queue,
+            host_config.deployment.clone(),
+            host_config.target.namespace_name,
+        )
+        let worker_res = try {
+            temporal.worker.Worker.new_for_lambda(
+                client,
+                worker_cfg,
+                remaining,
+                temporal.WorkflowRegistry.new(),
+                [],
+                .Some(host_config.target.clone()),
+                budget,
+            )?
+        }
+        let worker = match move worker_res {
+            .Ok((w, _)) => move w,
+            .Err(err) => {
+                let _ = try { temporal.Client.close(move client)? }
+                fail move err
+            },
+        }
+        (move client, move worker)
+    }
+
+    fn run(move worker: temporal.worker.Worker) fails { temporal.worker.Error } {
+        provide {
+            temporal.ScopedActivityContext.None,
+            temporal.ScopedNexusContext.None,
+            lambda_echo.Dispatch,
+            temporal.nexus.Dispatch.Empty,
+            temporal.ClientInterceptor.Identity,
+        } {
+            worker.run()?
+        }
+    }
+
+    fn shutdown(handle: temporal.worker.ShutdownHandle) {
+        handle.shutdown()
+    }
+
+    fn close_worker(move worker: temporal.worker.Worker) fails { temporal.worker.Error } {
+        temporal.worker.Worker.close(move worker)?
+    }
+
+    fn close_client(move client: temporal.Client) fails { temporal.worker.Error } {
+        match try { temporal.Client.close(move client)? } {
+            .Ok(()) => {},
+            .Err(err) => fail temporal.worker.Error.Client { error: move err },
+        }
+    }
+
+    fn cleanup(_remaining: std.time.Duration) fails { temporal.worker.Error } {}
+}
+
+pub fn main() -> i32 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.Fs.Live,
+        std.sys.Net.Live,
+        std.sys.Clock.Live,
+        temporal.env.System,
+        temporal.SecretResolver.None,
+        temporal.core.Runtime,
+    } {
+        let runtime_api = match std.sys.Env.var("AWS_LAMBDA_RUNTIME_API") {
+            .Some(v) if !v.trim_view().is_empty() => v.trim(),
+            _ => {
+                std.Log.error("missing AWS_LAMBDA_RUNTIME_API environment variable")
+                return 1
+            },
+        }
+
+        let host_config = provide { temporal.env.LambdaRuntimeTransport.Http(runtime_api) } {
+            match try { temporal.env.load_lambda_config()? } {
+                .Ok(cfg) => move cfg,
+                .Err(err) => {
+                    let safe = temporal.env.sanitize_lambda_error_message("${err}")
+                    let _ = try {
+                        temporal.env.LambdaRuntimeTransport.post_init_error("ConfigError", safe)?
+                    }
+                    return 1
+                },
+            }
+        }
+
+        let runner_state = temporal.worker.LambdaRunnerState.new()
+        defer temporal.worker.LambdaRunnerState.release(move runner_state)
+        let budget = host_config.budget
+
+        let outcome = provide { temporal.env.LambdaRuntimeTransport.Http(runtime_api) } {
+            temporal.env.run_lambda_runtime_loop(.None) { inv, remaining =>
+                let identity = temporal.env.lambda_worker_identity(
+                    std.sys.Env.var("AWS_LAMBDA_FUNCTION_NAME"),
+                    std.sys.Env.var("AWS_LAMBDA_FUNCTION_VERSION"),
+                    std.sys.Env.var("AWS_LAMBDA_LOG_STREAM_NAME"),
+                    inv.request_id,
+                )
+                let inv_res = provide { ProductionLambdaApp(host_config, identity) } {
+                    try {
+                        temporal.worker.run_lambda_invocation_with_state(
+                            runner_state,
+                            remaining,
+                            budget,
+                        )?
+                    }
+                }
+                match move inv_res {
+                    .Ok(()) => .Ok,
+                    .Err(temporal.worker.Error.InvalidConfig { detail }) => {
+                        if runner_state.is_healthy() {
+                            .RetryableError {
+                                error_type: "InvalidConfig",
+                                message: move detail,
+                            }
+                        } else {
+                            .FatalError {
+                                error_type: "WorkerError",
+                                message: move detail,
+                            }
+                        }
+                    },
+                    .Err(err) => {
+                        if runner_state.is_healthy() {
+                            .RetryableError {
+                                error_type: "InvocationError",
+                                message: "${err}",
+                            }
+                        } else {
+                            .FatalError {
+                                error_type: "WorkerError",
+                                message: "${err}",
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        if outcome.retired { 1 } else { 0 }
+    }
+}
