@@ -91,32 +91,50 @@ bash scripts/serverless/lambda-bootstrap.sh --output ./bootstrap
 zip -j function.zip ./bootstrap
 ```
 
-Deploy to AWS Lambda using runtime `provided.al2023` and handler `bootstrap` on the matching CPU architecture (`x86_64` or `arm64`).
-
-## Provisioning Worker Deployment Versioning (CLI)
-
-Serverless workers require Worker Deployment Versioning enabled with matching `deployment_name`, `build_id`, and `task_queue`:
+A checked-in multi-stage container build targeting `public.ecr.aws/lambda/provided:al2023` (`linux/amd64` default, zero secrets baked in) is available at `scripts/serverless/Dockerfile.lambda`. It builds against Blood `0.0.30` and the shipped `v0.1.0-core.1` Core archive (`pkg/temporal.core/package.blood`) and installs `bootstrap` at `${LAMBDA_RUNTIME_DIR}/bootstrap` (`chmod 755`):
 
 ```sh
-temporal worker deployment describe \
-  --name my-deployment
-
-temporal worker deployment set-current-version \
-  --deployment-name my-deployment \
-  --build-id build-1
+docker build -f scripts/serverless/Dockerfile.lambda -t temporal-blood-lambda:local .
 ```
 
-## Live AWS Lambda Smoke Runbook & Current Status
+Deploy to AWS Lambda using runtime `provided.al2023` and handler `bootstrap` on the matching CPU architecture (`x86_64` or `arm64`).
 
-Automated verification in this repository covers:
+## Provisioning & Verification (`verify-provider.sh`)
 
-- **Hermetic virtual-clock runner tests** (`pkg/temporal.worker/lambda_tests.blood`): cold start, warm reuse, setup budget charging, setup failure/exhaustion, drain overrun with concurrent once-only cleanup and irreversible retirement, worker failure, concurrent rejection, real `Core.Memory` activity shutdown, and `std.Tape` property fuzzing.
-- **Host adapter tests** (`pkg/temporal.env/lambda_config_tests.blood`): TOML/env precedence, deadline conversion & overflow, identity formatting, secret redaction, and `127.0.0.1:0` loopback fake Lambda Runtime API tests (fragmented mixed-case headers, chunked empty body, fatal `/error` ordering).
-- **Live Temporal dev-server integration test** (`pkg/temporal.integration/lambda_worker_tests.blood`, `@tag("live-server", "core-ffi")`): runs the exact same runner and HTTP Runtime API loop against a loopback fake Runtime API and `temporal server start-dev` (CLI 1.10.1, Server 1.32.2) processing a workflow burst on a versioned task queue across cold start and warm reuse.
+Serverless workers require Worker Deployment Versioning enabled with matching `deployment_name`, `build_id`, and `task_queue`. Use the unified safe-by-default CLI `scripts/serverless/verify-provider.sh` (defaults to `--mode dry-run`):
 
-**Provider smoke gap:** No live AWS Lambda deployment was authorized or executed in this PR. To complete provider-level verification (tracked in PR-45), deploy `function.zip` on `provided.al2023`, configure a Temporal Serverless Worker compute trigger against the deployment version, and record:
+```sh
+# Validate Dockerfile.lambda, lambda-bootstrap.sh --check, and env formats:
+bash scripts/serverless/verify-provider.sh --provider lambda --mode check
+
+# Print exact Temporal CLI and AWS commands without mutating anything:
+bash scripts/serverless/verify-provider.sh --provider lambda --mode dry-run
+
+# Run the live dev-server provider_lifecycle E2E test:
+bash scripts/serverless/verify-provider.sh --provider lambda --mode local
+
+# Opt-in live AWS verification (dual-gated: BOTH flag AND env var required):
+TEMPORAL_ALLOW_CLOUD_WRITES=1 bash scripts/serverless/verify-provider.sh \
+  --provider lambda --mode cloud --allow-cloud-writes \
+  --evidence-dir ./evidence/lambda --timeout 120
+```
+
+`--mode cloud` installs `EXIT`/`INT`/`TERM` traps backed by a journal (`journal.tsv`) for idempotent cleanup and residual-resource verification, redacts secrets (`TEMPORAL_API_KEY`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `Authorization: Bearer ...`, PEM keys), and classifies failures deterministically (`wrong_deployment`, `bad_role`, `quota_denied`, `scaling_timeout`, `interrupted_cleanup`, `preflight_error`).
+
+## Verification Status & Live AWS Lambda Smoke Runbook
+
+| Verification Layer | Status | Evidence |
+|---|---|---|
+| Shell fixtures (`verify-provider.sh`, `Dockerfile.lambda`, dual-gate, redaction, 5 failure classes, `SIGTERM` trap) | **Locally verified** | `bash scripts/serverless/verify-provider-test.sh` |
+| Hermetic virtual-clock runner tests | **Locally verified** | `pkg/temporal.worker/lambda_tests.blood` |
+| Host adapter & loopback Runtime API tests | **Locally verified** | `pkg/temporal.env/lambda_config_tests.blood` |
+| Hermetic provider failure-class lifecycle tests (`Core.Memory`) | **Locally verified** | `pkg/temporal.integration/provider_lifecycle_tests.blood` |
+| Live Temporal dev-server E2E (`temporal server start-dev`) | **Locally verified** | `pkg/temporal.integration/lambda_worker_tests.blood`, `pkg/temporal.integration/provider_lifecycle_tests.blood` (`@tag("live-server", "core-ffi")`) |
+| Live AWS Lambda deployment & compute trigger | **Cloud verification pending** | Requires separate AWS credentials & authorization (`TEMPORAL_ALLOW_CLOUD_WRITES=1`) |
+
+To complete cloud verification against a real AWS account, run `verify-provider.sh --provider lambda --mode cloud --allow-cloud-writes` with `TEMPORAL_ALLOW_CLOUD_WRITES=1` and record:
 
 1. Cold trigger starting the `bootstrap` process and registering the deployment version.
 2. Completion of queued workflows on the versioned task queue.
 3. A second warm invocation reusing the healthy process with a fresh client/worker pair.
-4. Clean shutdown drain before `drain_deadline` and HTTP 202 acknowledgement on `/response`.
+4. Clean shutdown drain before `drain_deadline`, HTTP 202 acknowledgement on `/response`, and `residual_resources: 0` in `summary.json`.
