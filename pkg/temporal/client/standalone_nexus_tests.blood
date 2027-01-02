@@ -132,7 +132,7 @@ test "standalone nexus get_nexus_operation_handle requires no initial RPC and fa
                     status: .Completed,
                 }),
             },
-        ),
+        )?,
     )
 
     provide { Core.Memory(control), DataServices } {
@@ -315,7 +315,7 @@ test "standalone nexus rejects empty run_id on Start/Poll, validates execute rpc
                     status: .Completed,
                 }),
             },
-        ),
+        )?,
     )
 
     let op_ref: temporal.nexus.OperationRef<str, str> = temporal.nexus.OperationRef.new("ReqSvc", "ReqOp")
@@ -368,4 +368,324 @@ test "standalone nexus rejects empty run_id on Start/Poll, validates execute rpc
         calls[4].request_bytes.view_of(),
     )?
     assert desc_req.run_id == "run-reused-7"
+}
+
+test "standalone nexus attaches mixed callbacks, distinct ordered links, conflict options, and inspects callback status" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let cb_link_1 = temporal.nexus.Link {
+        link_type: temporal.proto.COMMON_LINK_TYPE_WORKFLOW_EVENT,
+        url: "temporal:///namespaces/billing/workflows/wf-1/run-1/history?eventID=5&eventType=WorkflowExecutionStarted&referenceType=EventReference",
+    }
+    let cb_link_2 = temporal.nexus.Link {
+        link_type: temporal.proto.COMMON_LINK_TYPE_NEXUS_OPERATION,
+        url: "temporal:///namespaces/billing/nexus-operations/op-caller/run-c/details",
+    }
+    let op_link_1 = temporal.nexus.Link {
+        link_type: temporal.proto.COMMON_LINK_TYPE_BATCH_JOB,
+        url: "temporal:///batch-jobs/job-first",
+    }
+    let op_link_2 = temporal.nexus.Link {
+        link_type: temporal.proto.COMMON_LINK_TYPE_ACTIVITY,
+        url: "temporal:///namespaces/billing/activities/act-second",
+    }
+
+    let url_header: Map<str, str> = Map.new()
+    url_header.insert("x-callback", "v1")
+    let url_cb = temporal.nexus.CompletionCallback.nexus(
+        "https://callbacks.example.com/nexus?token=abc",
+        url_header,
+        [cb_link_1.clone(), cb_link_2.clone()],
+    )
+    let handler_context = Payload.from_json("caller-context")
+    let handler_cb = temporal.nexus.CompletionCallback.nexus_handler(
+        "notify-tq",
+        "NotifyService",
+        "on_complete",
+        .Some(handler_context.clone()),
+        [cb_link_2.clone()],
+    )
+    let conflict = NexusConflictOptions {
+        attach_request_id: true,
+        attach_completion_callbacks: true,
+        attach_links: false,
+    }
+
+    let expected_cb_info_1 = NexusCallbackInfo {
+        trigger: .OperationCompleted,
+        callback: .Some(url_cb.clone()),
+        registration_time: .Some(timestamp_from_ms(1_700_000_001_000)),
+        state: .BackingOff,
+        attempt: 2,
+        last_attempt_complete_time: .Some(timestamp_from_ms(1_700_000_002_000)),
+        last_attempt_failure: .Some(Failure.application("transient 503", "HttpError")),
+        next_attempt_schedule_time: .Some(timestamp_from_ms(1_700_000_010_000)),
+        blocked_reason: "",
+        request_id: "cb-delivery-req-1",
+    }
+    let expected_cb_info_2 = NexusCallbackInfo {
+        trigger: .OperationCompleted,
+        callback: .Some(handler_cb.clone()),
+        registration_time: .Some(timestamp_from_ms(1_700_000_003_000)),
+        state: .Blocked,
+        attempt: 3,
+        blocked_reason: "circuit breaker open",
+        request_id: "cb-delivery-req-2",
+    }
+
+    control.script_rpc_response(
+        .Workflow,
+        "StartNexusOperationExecution",
+        temporal.proto.encode_start_nexus_operation_execution_response(
+            temporal.proto.StartNexusOperationExecutionResponse {
+                run_id: "run-cb-1",
+                started: true,
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "DescribeNexusOperationExecution",
+        temporal.proto.encode_describe_nexus_operation_execution_response(
+            NexusOperationExecutionDescription {
+                run_id: "run-cb-1",
+                completion_callbacks: [expected_cb_info_1.clone(), expected_cb_info_2.clone()],
+            },
+        )?,
+    )
+
+    let op_ref: temporal.nexus.OperationRef<str, str> = temporal.nexus.OperationRef.new("Billing", "settle")
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233").with_namespace("billing"),
+        )?
+        defer Client.close(move client)?
+
+        let options = StartNexusOperationOptions.new("op-cb-1", "billing-ep")
+            .with_id_conflict_policy(.UseExisting)
+            .with_on_conflict_options(conflict)
+            .with_request_id("caller-req-1")
+            .with_completion_callback(url_cb)
+            .with_completion_callback(handler_cb)
+            .with_link(op_link_1)
+            .with_link(op_link_2)
+
+        let handle = client.start_nexus_operation(op_ref, "req-body", options)?
+        let description = handle.describe(client)?
+        assert description.run_id == "run-cb-1"
+        assert description.completion_callbacks.len() == 2
+        assert description.completion_callbacks[0] == expected_cb_info_1
+        assert description.completion_callbacks[1] == expected_cb_info_2
+        // Server-generated callback request ID is independent from caller start request_id.
+        assert description.completion_callbacks[0].request_id == "cb-delivery-req-1"
+        assert description.completion_callbacks[1].request_id == "cb-delivery-req-2"
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 2
+    assert calls[0].rpc == "StartNexusOperationExecution"
+    assert calls[1].rpc == "DescribeNexusOperationExecution"
+
+    let decoded_start = temporal.proto.decode_start_nexus_operation_execution_request(
+        calls[0].request_bytes.view_of(),
+    )?
+    assert decoded_start.request_id == "caller-req-1"
+    assert decoded_start.on_conflict_options == .Some(conflict)
+    assert decoded_start.completion_callbacks.len() == 2
+    assert decoded_start.completion_callbacks[0].to_completion_callback() == url_cb
+    assert decoded_start.completion_callbacks[1].to_completion_callback() == handler_cb
+    assert decoded_start.links.len() == 2
+    assert decoded_start.links == temporal.proto.checked_common_links([op_link_1, op_link_2])?
+
+    // Verify exact raw wire field numbers 17, 18, and 19 exist in the encoded Start request.
+    let reader = temporal.proto.ProtoReader.new(calls[0].request_bytes.view_of())
+    let seen_17: u64 = 0
+    let seen_18: u64 = 0
+    let seen_19: u64 = 0
+    while !reader.is_eof() {
+        let (field_number, wire_type) = reader.read_tag()?
+        match field_number {
+            17 => seen_17 += 1,
+            18 => seen_18 += 1,
+            19 => seen_19 += 1,
+            _ => {},
+        }
+        reader.skip_field(wire_type)?
+    }
+    assert seen_17 == 1
+    assert seen_18 == 2
+    assert seen_19 == 2
+}
+
+test "standalone nexus rejects invalid callbacks, links, conflict options, and oversize source_context before any RPC" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let op_ref: temporal.nexus.OperationRef<str, str> = temporal.nexus.OperationRef.new("Svc", "Op")
+    let limits = PayloadSizeLimits.default().with_warn_bytes(0).with_error_bytes(16)
+    let converter = DataConverter.default().with_limits(limits)
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233").with_data_converter(converter),
+        )?
+        defer Client.close(move client)?
+
+        // 1. on_conflict_options without UseExisting.
+        let bad_conflict = try client.start_nexus_operation(
+            op_ref,
+            "x",
+            StartNexusOperationOptions.new("op-1", "ep")
+                .with_on_conflict_options(NexusConflictOptions { attach_links: true }),
+        )
+        assert bad_conflict is .Err(ClientError.InvalidConfig { .. })
+
+        // 2. Empty and malformed callback URLs.
+        let bad_urls: Vec<str> = [
+            "",
+            "   ",
+            "ftp://example.com/cb",
+            "not-a-url",
+            "http://",
+            "https://:8080/cb",
+            "https://example.com:0/cb",
+            "https://example.com:70000/cb",
+            "https://example.com/a b",
+            "https://user:pass@example.com/cb",
+            "https://[::1/cb",
+        ]
+        for bad_url in bad_urls {
+            let res = try client.start_nexus_operation(
+                op_ref,
+                "x",
+                StartNexusOperationOptions.new("op-1", "ep")
+                    .with_completion_callback(temporal.nexus.CompletionCallback.nexus(bad_url)),
+            )
+            assert res is .Err(ClientError.Payload(_))
+        }
+
+        // 3. Incomplete NexusHandler callback target.
+        let bad_handlers: Vec<temporal.nexus.CompletionCallback> = [
+            temporal.nexus.CompletionCallback.nexus_handler("", "Svc", "Op"),
+            temporal.nexus.CompletionCallback.nexus_handler("tq", "", "Op"),
+            temporal.nexus.CompletionCallback.nexus_handler("tq", "Svc", ""),
+        ]
+        for bad_cb in bad_handlers {
+            let res = try client.start_nexus_operation(
+                op_ref,
+                "x",
+                StartNexusOperationOptions.new("op-1", "ep")
+                    .with_completion_callback(bad_cb),
+            )
+            assert res is .Err(ClientError.Payload(_))
+        }
+
+        // 4. Malformed supported operation-level link.
+        let bad_link = temporal.nexus.Link {
+            link_type: temporal.proto.COMMON_LINK_TYPE_ACTIVITY,
+            url: "https://not-a-temporal-link",
+        }
+        let res_link = try client.start_nexus_operation(
+            op_ref,
+            "x",
+            StartNexusOperationOptions.new("op-1", "ep").with_link(bad_link),
+        )
+        assert res_link is .Err(ClientError.Payload(_))
+
+        // 5. Oversize source_context payload rejected against DataConverter limits.
+        let oversize_payload = Payload {
+            metadata: Map.new(),
+            data: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8],
+        }
+        let res_size = try client.start_nexus_operation(
+            op_ref,
+            "x",
+            StartNexusOperationOptions.new("op-1", "ep")
+                .with_completion_callback(
+                    temporal.nexus.CompletionCallback.nexus_handler("tq", "Svc", "Op", .Some(oversize_payload)),
+                ),
+        )
+        assert res_size is .Err(ClientError.Payload(PayloadError.SizeLimitExceeded { .. }))
+    }
+
+    // Zero RPCs emitted for any invalid start request.
+    assert control.recorded_rpc_calls().is_empty()
+}
+
+test "standalone nexus supports batch builders, empty conflict options, and namespace capability accessors" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let cb = temporal.nexus.CompletionCallback.nexus("https://example.com/cb")
+    let op_link = temporal.nexus.Link {
+        link_type: temporal.proto.COMMON_LINK_TYPE_BATCH_JOB,
+        url: "temporal:///batch-jobs/b1",
+    }
+
+    control.script_rpc_response(
+        .Workflow,
+        "StartNexusOperationExecution",
+        temporal.proto.encode_start_nexus_operation_execution_response(
+            temporal.proto.StartNexusOperationExecutionResponse { run_id: "run-empty-conflict", started: false },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "DescribeNamespace",
+        temporal.proto.encode_describe_namespace_response(
+            temporal.proto.DescribeNamespaceResponse {
+                namespace_info: .Some(temporal.proto.NamespaceInfo {
+                    name: "ns-caps",
+                    capabilities: .Some(temporal.proto.NamespaceCapabilities {
+                        standalone_nexus_operation: .Some(true),
+                        standalone_nexus_operation_nexus_handler_callbacks: .Some(false),
+                    }),
+                }),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "DescribeNamespace",
+        temporal.proto.encode_describe_namespace_response(
+            temporal.proto.DescribeNamespaceResponse {
+                namespace_info: .Some(temporal.proto.NamespaceInfo { name: "ns-legacy" }),
+            },
+        ),
+    )
+
+    let op_ref: temporal.nexus.OperationRef<str, str> = temporal.nexus.OperationRef.new("Svc", "Op")
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        // Explicit empty NexusConflictOptions {} must remain .Some(...) on the wire.
+        let _ = client.start_nexus_operation(
+            op_ref,
+            "in",
+            StartNexusOperationOptions.new("op-c", "ep")
+                .with_id_conflict_policy(.UseExisting)
+                .with_on_conflict_options(NexusConflictOptions {})
+                .with_completion_callbacks([cb.clone()])
+                .with_links([op_link.clone()]),
+        )?
+
+        let caps_desc = client.describe_namespace("ns-caps")?
+        assert caps_desc.supports_standalone_nexus_operation() == .Some(true)
+        assert caps_desc.supports_nexus_handler_callbacks() == .Some(false)
+
+        let legacy_desc = client.describe_namespace("ns-legacy")?
+        assert legacy_desc.supports_standalone_nexus_operation() == .None
+        assert legacy_desc.supports_nexus_handler_callbacks() == .None
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 3
+    let req = temporal.proto.decode_start_nexus_operation_execution_request(
+        calls[0].request_bytes.view_of(),
+    )?
+    assert req.on_conflict_options == .Some(NexusConflictOptions {})
+    assert req.completion_callbacks.len() == 1
+    assert req.links.len() == 1
 }
