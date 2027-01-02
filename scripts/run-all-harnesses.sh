@@ -366,8 +366,8 @@ suite_parity() {
 
 suite_core_ffi() {
   ensure_core_staticlib
-  blood test --tag core-ffi --skip-tag live-server --fail-fast
-  blood test --release --tag core-ffi --skip-tag live-server --fail-fast
+  blood test --tag core-ffi --skip-tag live-server --skip-tag preview-server --fail-fast
+  blood test --release --tag core-ffi --skip-tag live-server --skip-tag preview-server --fail-fast
 }
 
 suite_live() {
