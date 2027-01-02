@@ -1,0 +1,995 @@
+/// End-to-end hermetic, property, replay, and wire-fidelity tests for
+/// Issue #33 (PR-24): backing workflow `PropagatedNexusSerializationContext`.
+///
+/// Covers:
+/// - Distinct `caller_tq != handler_tq`
+/// - `StartWorkflowExecution` RPC field `30` -> `InitializeWorkflow` field `27`
+/// - Full comparison matrix: success, structured failure (typed details),
+///   external-storage hydration, retry (attempt 1 -> attempt 2), cancellation,
+///   and legacy absence (`propagate_context: false`)
+/// - Native `std.Tape` comparison of simulator vs mock-Core real-worker traces
+/// - Pure-VM `@tag("property")` wire round-trip (in `nexus_context_support.blood`)
+/// - `Replayer` replay of recorded caller histories under the strict codec
+namespace temporal.integration
+
+@derive(temporal.Data, Eq, Show)
+priv struct Ctx33Req {
+    pub workflow_id: str
+    pub secret: str
+    pub mode: str = "ok"
+    pub delay_ms: u64 = 0
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct Ctx33Resp {
+    pub reply: str
+}
+
+@derive(temporal.Workflow)
+priv fn ctx33_backing_wf(req: Ctx33Req) -> Ctx33Resp
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    if req.delay_ms > 0 {
+        temporal.workflow.sleep(std.time.millis(req.delay_ms.to_i64()))?
+    }
+    if req.mode == "fail" {
+        let detail_payload = temporal.Payload.from_json(
+            "{\"code\":\"DECLINED\",\"secret_note\":\"${req.secret}\"}",
+        )
+        fail temporal.Failure.non_retryable("fail:${req.secret}", "Ctx33Declined")
+            .with_details([move detail_payload])
+    }
+    if req.mode == "wait_cancel" {
+        temporal.workflow.wait_condition { => false }?
+    }
+    Ctx33Resp { reply: "backed:${req.secret}" }
+}
+
+@derive(temporal.Workflow)
+priv fn ctx33_caller_wf(input: (str, Ctx33Req)) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let (endpoint, req) = input
+    let client = temporal.workflow.create_nexus_client(endpoint)
+    let handle = client.start_operation<Ctx33Req, Ctx33Resp, (str, str)>(
+        ("Ctx33Svc", "process"),
+        req,
+        temporal.workflow.NexusOperationOptions {
+            schedule_to_close_timeout: std.time.seconds(30),
+            cancellation_type: .WaitCancellationCompleted,
+        },
+    )?
+    try {
+        let resp = handle.result()?
+        "ok:${resp.reply}"
+    } catch {
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            let f = temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            }
+            if f.is_canceled() {
+                "canceled"
+            } else {
+                "err:${f.error_type()}:${f.message}"
+            }
+        },
+    }
+}
+
+@derive(temporal.Workflow)
+priv fn ctx33_cancel_caller_wf(input: (str, Ctx33Req)) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let (endpoint, req) = input
+    let client = temporal.workflow.create_nexus_client(endpoint)
+    let handle = client.start_operation<Ctx33Req, Ctx33Resp, (str, str)>(
+        ("Ctx33Svc", "process"),
+        req,
+        temporal.workflow.NexusOperationOptions {
+            schedule_to_close_timeout: std.time.seconds(30),
+            cancellation_type: .WaitCancellationCompleted,
+        },
+    )?
+    temporal.workflow.sleep(std.time.millis(5))?
+    handle.cancel()
+    try {
+        let _ = handle.result()?
+        "unexpected-ok"
+    } catch {
+        temporal.Failure { info: .Canceled { .. }, .. } => "canceled",
+        _ => ?,
+    }
+}
+
+priv layer Ctx33Dispatch: temporal.nexus.Dispatch needs { temporal.nexus.Context } {
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        if service_name != "Ctx33Svc" || operation_name != "process" {
+            fail temporal.nexus.HandlerError.not_found("unknown ${service_name}/${operation_name}")
+        }
+        let req = temporal.nexus.decode_nexus_input<Ctx33Req>(input)?
+        let memo: Map<str, temporal.PayloadValue> = Map.new()
+        memo.insert("note", temporal.Data.to_payload_value<str>("memo:${req.secret}"))
+        let options = temporal.StartWorkflowOptions {
+            workflow_id: req.workflow_id.clone(),
+            task_queue: "handler-tq",
+            memo: move memo,
+            static_summary: "summary:${req.secret}",
+            ..temporal.StartWorkflowOptions.new(req.workflow_id, "handler-tq")
+        }
+        let outcome = temporal.nexus.start_workflow_operation(
+            ctx33_backing_wf_workflow,
+            req,
+            options,
+        )?
+        temporal.nexus.encode_nexus_outcome(outcome)
+    }
+
+    fn dispatch_cancel(
+        _service_name: str,
+        _operation_name: str,
+        _operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {}
+}
+
+priv fn ctx33_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register(ctx33_backing_wf.registration())
+        .register(ctx33_caller_wf.registration())
+        .register(ctx33_cancel_caller_wf.registration())
+}
+
+// ============================================================================
+// Helper: Drive One Complete Backed Run Over Mock Core
+// ============================================================================
+
+priv fn drive_mock_core_backed_case(
+    endpoint: str,
+    service: str,
+    operation: str,
+    caller_tq: str,
+    handler_tq: str,
+    backing_wf_id: str,
+    secret: str,
+    mode: str,
+    attempt: u32,
+    storage_threshold: u64,
+    trace: Shared<Mutex<Vec<str>>>,
+    logs: Shared<Mutex<Vec<str>>>,
+    store: temporal.MemoryExternalStore,
+) -> (str, temporal.PropagatedNexusSerializationContext, Vec<temporal.history.HistoryTurn>)
+    needs { std.tasks.Tasks }
+    fails {
+        temporal.PayloadError,
+        temporal.Failure,
+        temporal.CoreError,
+        temporal.nexus.HandlerError,
+        std.tasks.Cancelled,
+        std.sync.ChannelClosed,
+    }
+{
+    assert caller_tq != handler_tq
+    let converter = temporal.DataConverter.default()
+        .with_external_storage(
+            temporal.ExternalStorageConfig.default().with_payload_size_threshold(storage_threshold),
+        )
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let observed = new_observed_wire_state()
+    defer Shared.release_mutex(move observed)
+
+    let start_resp = temporal.proto.encode_start_workflow_execution_response(
+        temporal.proto.StartWorkflowExecutionResponse {
+            run_id: "backing-run-1",
+            started: true,
+        },
+    )
+    control.script_rpc_response(.Workflow, "StartWorkflowExecution", move start_resp)
+
+    let expected_prop = temporal.PropagatedNexusSerializationContext {
+        endpoint: endpoint.clone(),
+        service: service.clone(),
+        operation: operation.clone(),
+    }
+    let req = Ctx33Req {
+        workflow_id: backing_wf_id.clone(),
+        secret: secret.clone(),
+        mode: mode.clone(),
+    }
+    let caller_turns: Vec<temporal.history.HistoryTurn> = []
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.PayloadConverter.Default,
+        StrictCtxCodec(trace),
+        temporal.FailureConverter.WithEncodedAttributes,
+        temporal.ExternalStorageDriver.MemoryShared(store.share_state()),
+        CtxRecordingLog(logs),
+        temporal.ClientInterceptor.Identity,
+        temporal.WorkflowInbound.Identity,
+        temporal.ActivityDispatch.Empty,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        temporal.worker.WorkflowHandler.Empty,
+        temporal.worker.ActivityHandler.FromDispatch,
+        temporal.nexus.Dispatch.Empty,
+    } {
+        provide { ObservingCore(observed) } {
+        // 1. Run caller worker turn 1 to emit real ScheduleNexusOperation command bytes.
+        let caller_wf_context = temporal.SerializationContext.Workflow {
+            namespace_name: "default",
+            workflow_id: "caller-wf-1",
+            workflow_type: ctx33_caller_wf_workflow.name.clone(),
+        }
+        let caller_args = converter.to_payloads(
+            caller_wf_context,
+            temporal.Arguments.from_values(
+                temporal.WorkflowTarget.encode_input(
+                    ctx33_caller_wf_workflow,
+                    (endpoint.clone(), req),
+                )?,
+            ),
+        )?
+        let caller_init = temporal.activation.WorkflowActivation {
+            run_id: "caller-run-1",
+            timestamp_ms: 1_000_000,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: ctx33_caller_wf_workflow.name.clone(),
+                    workflow_id: "caller-wf-1",
+                    arguments: move caller_args,
+                    randomness_seed: 42,
+                    headers: Map.new(),
+                    first_execution_run_id: "caller-run-1",
+                    attempt: 1,
+                    namespace_name: "default",
+                    task_queue: caller_tq.clone(),
+                    memo: Map.new(),
+                    search_attributes: Map.new(),
+                },
+            ],
+        }
+        let comp_1_bytes = {
+            let ready = std.sync.Channel.new<(u64, temporal.worker.ShutdownHandle)>(1)
+            let ready_tx = ready.sink()
+            defer std.sync.Channel.close_drain(move ready) { move item =>
+                let (_, sh) = move item
+                temporal.worker.ShutdownHandle.release(move sh)
+            }
+            defer std.sync.Sink.release(move ready_tx)
+            let ctq = caller_tq.clone()
+            scope {
+                let t = fork {
+                    let res: Result<(), temporal.worker.Error> = match try temporal.Client.connect(
+                        temporal.ClientConfig.from_target("http://memory:7233").with_data_converter(converter),
+                    ) {
+                        .Ok(c_client) => {
+                            defer { let _ = try { temporal.Client.close(move c_client)? } }
+                            match try temporal.worker.Worker.new(
+                                c_client,
+                                temporal.WorkerConfig { task_queue: ctq.clone() },
+                                ctx33_registry(),
+                            ) {
+                                .Ok(w) => {
+                                    let wid = Shared.with_mutex(observed) { st => st.worker_ids[st.worker_ids.len() - 1] }
+                                    let sh = w.shutdown_handle()
+                                    match ready_tx.send((wid, move sh)) {
+                                        .Ok(()) => try temporal.worker.Worker.run(move w),
+                                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                            let (_, hd) = move item
+                                            temporal.worker.ShutdownHandle.release(move hd)
+                                            try temporal.worker.Worker.close(move w)
+                                        },
+                                    }
+                                },
+                                .Err(err) => .Err(move err),
+                            }
+                        },
+                        .Err(err) => .Err(temporal.worker.Error.Client { error: move err }),
+                    }
+                    move res
+                }
+                let (caller_wid, shut_c) = match try ready.recv() {
+                    .Ok((wid, s)) => (wid, move s),
+                    .Err(err) => {
+                        let _ = t.join_ok()
+                        fail move err
+                    },
+                }
+                defer {
+                    shut_c.shutdown()
+                    temporal.worker.ShutdownHandle.release(move shut_c)
+                    assert t.join_ok() is .Ok(())
+                }
+                control.enqueue_workflow_activation(
+                    caller_wid,
+                    temporal.proto.encode_workflow_activation(caller_init.clone()),
+                )?
+                while control.workflow_completions(caller_wid).len() < 1 {
+                    std.tasks.sleep(std.time.millis(1))?
+                }
+                control.workflow_completions(caller_wid)[0].clone()
+            }
+        }
+        let comp_1 = temporal.proto.decode_workflow_activation_completion(
+            comp_1_bytes.view_of(),
+        )?
+        let sched_payload: temporal.Payload = match comp_1 {
+            .Successful { commands, .. } => {
+                caller_init.record_committed_commands(commands.clone())
+                caller_turns.push(temporal.history.HistoryTurn {
+                    activation: caller_init,
+                    expected_commands: commands.clone(),
+                })
+                match commands[0] {
+                    .ScheduleNexusOperation { input, .. } => {
+                        let owned_input = input.clone()
+                        assert_no_sentinel_in_payload(owned_input, secret)
+                        move owned_input
+                    },
+                    _ => {
+                        assert false
+                        temporal.Payload.null()
+                    },
+                }
+            },
+            .Failed { failure, .. } => fail failure,
+        }
+
+        // 2. Dispatch through real Worker + ScopedNexusContext on handler_tq.
+        provide {
+            temporal.worker.NexusContext,
+            Ctx33Dispatch,
+        } {
+            let nexus_task = temporal.proto.NexusTask {
+                endpoint: endpoint.clone(),
+                variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                    task_token: [1u8, 2u8, 3u8],
+                    request: .Some(temporal.proto.NexusRequest {
+                        header: Map.new(),
+                        endpoint: endpoint.clone(),
+                        temporal_failure_responses: true,
+                        variant: .Some(.StartOperation(temporal.proto.NexusStartOperationRequest {
+                            service: service.clone(),
+                            operation: operation.clone(),
+                            request_id: "req-33-1",
+                            callback: "https://temporal.example/cb",
+                            payload: .Some(sched_payload),
+                            callback_header: Map.new(),
+                            links: [],
+                        })),
+                    }),
+                })),
+            }
+            let nexus_task_bytes = temporal.proto.encode_nexus_task(nexus_task)
+            let ready = std.sync.Channel.new<(u64, temporal.worker.ShutdownHandle)>(1)
+            let ready_tx = ready.sink()
+            defer std.sync.Channel.close_drain(move ready) { move item =>
+                let (_, sh) = move item
+                temporal.worker.ShutdownHandle.release(move sh)
+            }
+            defer std.sync.Sink.release(move ready_tx)
+            let htq = handler_tq.clone()
+            scope {
+                let t = fork {
+                    let res: Result<(), temporal.worker.Error> = match try temporal.Client.connect(
+                        temporal.ClientConfig.from_target("http://memory:7233").with_data_converter(converter),
+                    ) {
+                        .Ok(h_client) => {
+                            defer { let _ = try { temporal.Client.close(move h_client)? } }
+                            match try temporal.worker.Worker.new(
+                                h_client,
+                                temporal.WorkerConfig {
+                                    task_queue: htq.clone(),
+                                    enable_nexus: true,
+                                    enable_workflows: false,
+                                },
+                                ctx33_registry(),
+                            ) {
+                                .Ok(w) => {
+                                    let wid = Shared.with_mutex(observed) { st => st.worker_ids[st.worker_ids.len() - 1] }
+                                    let sh = w.shutdown_handle()
+                                    match ready_tx.send((wid, move sh)) {
+                                        .Ok(()) => try temporal.worker.Worker.run(move w),
+                                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                            let (_, hd) = move item
+                                            temporal.worker.ShutdownHandle.release(move hd)
+                                            try temporal.worker.Worker.close(move w)
+                                        },
+                                    }
+                                },
+                                .Err(err) => .Err(move err),
+                            }
+                        },
+                        .Err(err) => .Err(temporal.worker.Error.Client { error: move err }),
+                    }
+                    move res
+                }
+                let (handler_wid, shut_h) = match try ready.recv() {
+                    .Ok((wid, s)) => (wid, move s),
+                    .Err(err) => {
+                        let _ = t.join_ok()
+                        fail move err
+                    },
+                }
+                defer {
+                    shut_h.shutdown()
+                    temporal.worker.ShutdownHandle.release(move shut_h)
+                    assert t.join_ok() is .Ok(())
+                }
+                control.enqueue_nexus_task(handler_wid, move nexus_task_bytes)?
+                while control.nexus_completions(handler_wid).len() < 1 {
+                    std.tasks.sleep(std.time.millis(1))?
+                }
+            }
+        }
+
+        // 3. Inspect captured StartWorkflowExecution RPC bytes: field 30 MUST match,
+        //    while input, memo, and user_metadata stay under SerializationContext.Workflow!
+        let rpc_calls = control.recorded_rpc_calls()
+        assert rpc_calls.len() == 1
+        assert rpc_calls[0].rpc == "StartWorkflowExecution"
+        let start_req = temporal.proto.decode_start_workflow_execution_request(
+            rpc_calls[0].request_bytes.view_of(),
+        )?
+        assert start_req.propagated_nexus_serialization_context == .Some(expected_prop.clone())
+        assert start_req.task_queue == .Some(temporal.TaskQueue {
+            name: handler_tq.clone(),
+            kind: .Normal,
+        })
+        let expected_wf_ctx = "workflow:default:${backing_wf_id}:${ctx33_backing_wf_workflow.name}"
+        let is_offloaded = storage_threshold < 1024
+        assert start_req.input.len() == 1
+        assert_no_sentinel_in_payload(start_req.input[0], secret)
+        if !is_offloaded {
+            assert ctx_meta_str(start_req.input[0], "x-ctx")? == expected_wf_ctx
+        } else {
+            assert start_req.input[0].encoding()? == .Some(temporal.EXTERNAL_STORAGE_REFERENCE_ENCODING)
+        }
+        if start_req.memo.get_view("note") is .Some(memo_p) {
+            assert_no_sentinel_in_payload(memo_p.to_owned(), secret)
+            if !is_offloaded {
+                assert ctx_meta_str(memo_p.to_owned(), "x-ctx")? == expected_wf_ctx
+            }
+        } else {
+            assert false
+        }
+        if start_req.user_metadata is .Some(um) {
+            if um.summary is .Some(sum_p) {
+                assert_no_sentinel_in_payload(sum_p, secret)
+                if !is_offloaded {
+                    assert ctx_meta_str(sum_p, "x-ctx")? == expected_wf_ctx
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // 4. Feed exact field-30 value into backing workflow InitializeWorkflow field 27.
+        let backing_init = temporal.activation.WorkflowActivation {
+            run_id: "backing-run-1",
+            timestamp_ms: 1_000_010,
+            is_replaying: false,
+            history_length: 3,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: start_req.workflow_type.clone(),
+                    workflow_id: start_req.workflow_id.clone(),
+                    arguments: start_req.input.clone(),
+                    randomness_seed: 77,
+                    headers: Map.new(),
+                    first_execution_run_id: "backing-run-1",
+                    attempt,
+                    namespace_name: "default",
+                    task_queue: handler_tq.clone(),
+                    memo: start_req.memo.clone(),
+                    search_attributes: Map.new(),
+                    propagated_nexus_serialization_context: start_req.propagated_nexus_serialization_context.clone(),
+                },
+            ],
+        }
+        let comp_b_bytes = {
+            let ready = std.sync.Channel.new<(u64, temporal.worker.ShutdownHandle)>(1)
+            let ready_tx = ready.sink()
+            defer std.sync.Channel.close_drain(move ready) { move item =>
+                let (_, sh) = move item
+                temporal.worker.ShutdownHandle.release(move sh)
+            }
+            defer std.sync.Sink.release(move ready_tx)
+            let btq = handler_tq.clone()
+            scope {
+                let t = fork {
+                    let res: Result<(), temporal.worker.Error> = match try temporal.Client.connect(
+                        temporal.ClientConfig.from_target("http://memory:7233").with_data_converter(converter),
+                    ) {
+                        .Ok(b_client) => {
+                            defer { let _ = try { temporal.Client.close(move b_client)? } }
+                            match try temporal.worker.Worker.new(
+                                b_client,
+                                temporal.WorkerConfig { task_queue: btq.clone() },
+                                ctx33_registry(),
+                            ) {
+                                .Ok(w) => {
+                                    let wid = Shared.with_mutex(observed) { st => st.worker_ids[st.worker_ids.len() - 1] }
+                                    let sh = w.shutdown_handle()
+                                    match ready_tx.send((wid, move sh)) {
+                                        .Ok(()) => try temporal.worker.Worker.run(move w),
+                                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                            let (_, hd) = move item
+                                            temporal.worker.ShutdownHandle.release(move hd)
+                                            try temporal.worker.Worker.close(move w)
+                                        },
+                                    }
+                                },
+                                .Err(err) => .Err(move err),
+                            }
+                        },
+                        .Err(err) => .Err(temporal.worker.Error.Client { error: move err }),
+                    }
+                    move res
+                }
+                let (backing_wid, shut_b) = match try ready.recv() {
+                    .Ok((wid, s)) => (wid, move s),
+                    .Err(err) => {
+                        let _ = t.join_ok()
+                        fail move err
+                    },
+                }
+                defer {
+                    shut_b.shutdown()
+                    temporal.worker.ShutdownHandle.release(move shut_b)
+                    assert t.join_ok() is .Ok(())
+                }
+                control.enqueue_workflow_activation(
+                    backing_wid,
+                    temporal.proto.encode_workflow_activation(backing_init),
+                )?
+                while control.workflow_completions(backing_wid).len() < 1 {
+                    std.tasks.sleep(std.time.millis(1))?
+                }
+                control.workflow_completions(backing_wid)[0].clone()
+            }
+        }
+        let comp_b = temporal.proto.decode_workflow_activation_completion(
+            comp_b_bytes.view_of(),
+        )?
+        let resolution: temporal.activation.NexusOperationResolution = match comp_b {
+            .Successful { commands, .. } => match commands[0] {
+                .CompleteWorkflowExecution { result } => {
+                    let owned_result = result.clone()
+                    assert_no_sentinel_in_payload(owned_result, secret)
+                    .Completed { result: move owned_result }
+                },
+                .FailWorkflowExecution { failure } => .Failed { failure: failure.clone() },
+                _ => {
+                    assert false
+                    .Cancelled { failure: temporal.Failure.canceled("unexpected") }
+                },
+            },
+            .Failed { failure, .. } => fail failure,
+        }
+
+        // 5. Deliver RAW passthrough resolution to caller worker and capture caller turns.
+        let caller_resolve = temporal.activation.WorkflowActivation {
+            run_id: "caller-run-2",
+            timestamp_ms: 1_000_020,
+            is_replaying: false,
+            history_length: 6,
+            jobs: [
+                .ResolveNexusOperationStart {
+                    seq: 1,
+                    status: .OperationToken {
+                        token: temporal.nexus.WorkflowOperationToken.new("default", backing_wf_id).encode()?,
+                    },
+                },
+                .ResolveNexusOperation { seq: 1, result: resolution },
+            ],
+        }
+        let caller_replay_1 = temporal.activation.WorkflowActivation {
+            run_id: "caller-run-2",
+            ..caller_turns[0].activation.clone()
+        }
+        let comp_c2_bytes = {
+            let ready = std.sync.Channel.new<(u64, temporal.worker.ShutdownHandle)>(1)
+            let ready_tx = ready.sink()
+            defer std.sync.Channel.close_drain(move ready) { move item =>
+                let (_, sh) = move item
+                temporal.worker.ShutdownHandle.release(move sh)
+            }
+            defer std.sync.Sink.release(move ready_tx)
+            let ctq = caller_tq.clone()
+            scope {
+                let t = fork {
+                    let res: Result<(), temporal.worker.Error> = match try temporal.Client.connect(
+                        temporal.ClientConfig.from_target("http://memory:7233").with_data_converter(converter),
+                    ) {
+                        .Ok(c_client) => {
+                            defer { let _ = try { temporal.Client.close(move c_client)? } }
+                            match try temporal.worker.Worker.new(
+                                c_client,
+                                temporal.WorkerConfig { task_queue: ctq.clone() },
+                                ctx33_registry(),
+                            ) {
+                                .Ok(w) => {
+                                    let wid = Shared.with_mutex(observed) { st => st.worker_ids[st.worker_ids.len() - 1] }
+                                    let sh = w.shutdown_handle()
+                                    match ready_tx.send((wid, move sh)) {
+                                        .Ok(()) => try temporal.worker.Worker.run(move w),
+                                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                            let (_, hd) = move item
+                                            temporal.worker.ShutdownHandle.release(move hd)
+                                            try temporal.worker.Worker.close(move w)
+                                        },
+                                    }
+                                },
+                                .Err(err) => .Err(move err),
+                            }
+                        },
+                        .Err(err) => .Err(temporal.worker.Error.Client { error: move err }),
+                    }
+                    move res
+                }
+                let (caller2_wid, shut_c2) = match try ready.recv() {
+                    .Ok((wid, s)) => (wid, move s),
+                    .Err(err) => {
+                        let _ = t.join_ok()
+                        fail move err
+                    },
+                }
+                defer {
+                    shut_c2.shutdown()
+                    temporal.worker.ShutdownHandle.release(move shut_c2)
+                    assert t.join_ok() is .Ok(())
+                }
+                control.enqueue_workflow_activation(
+                    caller2_wid,
+                    temporal.proto.encode_workflow_activation(caller_replay_1),
+                )?
+                control.enqueue_workflow_activation(
+                    caller2_wid,
+                    temporal.proto.encode_workflow_activation(caller_resolve),
+                )?
+                while control.workflow_completions(caller2_wid).len() < 2 {
+                    std.tasks.sleep(std.time.millis(1))?
+                }
+                control.workflow_completions(caller2_wid)[1].clone()
+            }
+        }
+        let comp_c2 = temporal.proto.decode_workflow_activation_completion(
+            comp_c2_bytes.view_of(),
+        )?
+        let final_str = match comp_c2 {
+            .Successful { commands, .. } => {
+                caller_resolve.record_committed_commands(commands)
+                caller_turns.push(temporal.history.HistoryTurn {
+                    activation: caller_resolve,
+                    expected_commands: commands.clone(),
+                })
+                match commands[0] {
+                    .CompleteWorkflowExecution { result } => {
+                        let out_wf_ctx = temporal.SerializationContext.Workflow {
+                            namespace_name: "default",
+                            workflow_id: "caller-wf-1",
+                            workflow_type: ctx33_caller_wf_workflow.name.clone(),
+                        }
+                        converter.from_payload<str>(out_wf_ctx, result.clone())?
+                    },
+                    _ => {
+                        assert false
+                        ""
+                    },
+                }
+            },
+            .Failed { failure, .. } => fail failure,
+        }
+        (move final_str, move expected_prop, move caller_turns)
+        }
+    }
+}
+
+// ============================================================================
+// Hermetic E2E Tests
+// ============================================================================
+
+test "nexus_context_hermetic_wire_handoff_success_failure_storage_retry_cancel_and_replay" {
+    let trace = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move trace)
+    let logs = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move logs)
+    let store = temporal.MemoryExternalStore.new()
+    defer temporal.MemoryExternalStore.release(move store)
+
+    let secret_ok = "SENTINEL-OK-998877"
+    let secret_fail = "SENTINEL-FAIL-554433"
+    let secret_ext = "SENTINEL-EXT-112233-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+    let (ok_out, expected_prop, ok_turns) = provide { std.tasks.PoolTasks } {
+        drive_mock_core_backed_case(
+            "orders-ep",
+            "Ctx33Svc",
+            "process",
+            "caller-tq",
+            "handler-tq",
+            "backing-ok-1",
+            secret_ok,
+            "ok",
+            1,
+            1_048_576,
+            trace,
+            logs,
+            store,
+        )?
+    }
+    assert ok_out == "ok:backed:${secret_ok}"
+    assert expected_prop == temporal.PropagatedNexusSerializationContext {
+        endpoint: "orders-ep",
+        service: "Ctx33Svc",
+        operation: "process",
+    }
+
+    let (fail_out, _, fail_turns) = provide { std.tasks.PoolTasks } {
+        drive_mock_core_backed_case(
+            "orders-ep",
+            "Ctx33Svc",
+            "process",
+            "caller-tq",
+            "handler-tq",
+            "backing-fail-1",
+            secret_fail,
+            "fail",
+            1,
+            1_048_576,
+            trace,
+            logs,
+            store,
+        )?
+    }
+    assert fail_out == "err:Ctx33Declined:fail:${secret_fail}"
+
+    let (ext_out, _, ext_turns) = provide { std.tasks.PoolTasks } {
+        drive_mock_core_backed_case(
+            "orders-ep",
+            "Ctx33Svc",
+            "process",
+            "caller-tq",
+            "handler-tq",
+            "backing-ext-1",
+            secret_ext,
+            "ok",
+            1,
+            32,
+            trace,
+            logs,
+            store,
+        )?
+    }
+    assert ext_out == "ok:backed:${secret_ext}"
+    assert store.store_calls() >= 1
+    assert store.retrieve_calls() >= 1
+
+    let (retry_out, _, _) = provide { std.tasks.PoolTasks } {
+        drive_mock_core_backed_case(
+            "orders-ep",
+            "Ctx33Svc",
+            "process",
+            "caller-tq",
+            "handler-tq",
+            "backing-retry-1",
+            secret_ok,
+            "ok",
+            2,
+            1_048_576,
+            trace,
+            logs,
+            store,
+        )?
+    }
+    assert retry_out == "ok:backed:${secret_ok}"
+
+    provide {
+        std.tasks.PoolTasks,
+        temporal.PayloadConverter.Default,
+        StrictCtxCodec(trace),
+        temporal.FailureConverter.WithEncodedAttributes,
+        temporal.ExternalStorageDriver.MemoryShared(store.share_state()),
+        CtxRecordingLog(logs),
+        temporal.WorkflowInbound.Identity,
+    } {
+        let replayer = temporal.testing.Replayer.new(ctx33_registry())
+        assert replayer.replay_activations(ok_turns)?.turns_replayed >= 2
+        assert replayer.replay_activations(fail_turns)?.turns_replayed >= 2
+        assert replayer.replay_activations(ext_turns)?.turns_replayed >= 2
+    }
+
+    provide { temporal.testing.TestServices } {
+        provide {
+            StrictCtxCodec(trace),
+            temporal.FailureConverter.WithEncodedAttributes,
+            CtxRecordingLog(logs),
+            Ctx33Dispatch,
+        } {
+            let env = temporal.testing.WorkflowEnvironment.new(ctx33_registry())
+            env.register_nexus_endpoint("orders-ep", "handler-tq", true)
+            let cancel_out = env.execute_workflow(
+                ctx33_cancel_caller_wf_workflow,
+                (
+                    "orders-ep",
+                    Ctx33Req {
+                        workflow_id: "backing-cancel-1",
+                        secret: secret_ok.clone(),
+                        mode: "wait_cancel",
+                    },
+                ),
+            )?
+            assert cancel_out == "canceled"
+        }
+    }
+
+    assert_no_sentinel_in_logs(logs, secret_ok)
+    assert_no_sentinel_in_logs(logs, secret_fail)
+    assert_no_sentinel_in_logs(logs, secret_ext)
+
+    let entries = Shared.with_mutex(trace) { list => list.clone() }
+    assert entries.contains("enc:nexus:orders-ep:Ctx33Svc:process:false")
+    assert entries.contains("dec:nexus:orders-ep:Ctx33Svc:process:false")
+}
+
+test "nexus_context_hermetic_legacy_absence_identity_succeeds_strict_fails" {
+    let reg = ctx33_registry()
+    let req = Ctx33Req {
+        workflow_id: "legacy-backing-1",
+        secret: "legacy-secret",
+        mode: "ok",
+    }
+
+    provide { temporal.testing.TestServices } {
+        provide { Ctx33Dispatch } {
+            let env_id = temporal.testing.WorkflowEnvironment.new(reg)
+            env_id.register_nexus_endpoint("legacy-ep", "handler-tq", false)
+            let out = env_id.execute_workflow(
+                ctx33_caller_wf_workflow,
+                ("legacy-ep", req.clone()),
+            )?
+            assert out == "ok:backed:legacy-secret"
+        }
+    }
+
+    let trace = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move trace)
+    provide { temporal.testing.TestServices } {
+        provide {
+            StrictCtxCodec(trace),
+            temporal.FailureConverter.WithEncodedAttributes,
+            Ctx33Dispatch,
+        } {
+            let env_strict = temporal.testing.WorkflowEnvironment.new(reg)
+            env_strict.register_nexus_endpoint("legacy-ep", "handler-tq", false)
+            let handle = env_strict.start_workflow(
+                ctx33_caller_wf_workflow,
+                ("legacy-ep", req),
+            )?
+            let got_codec_error = try {
+                let _ = env_strict.result<str>(handle)?
+                false
+            } catch {
+                temporal.Failure { info: .Application { error_type, .. }, .. } =>
+                    error_type == "CodecError",
+                _ => ?,
+            }
+            assert got_codec_error
+            assert env_strict.run_status(handle) == .Running
+        }
+    }
+}
+
+test "nexus_context_simulator_vs_mock_core_parity" {
+    let tape = std.tape.fresh(0x3324)
+    let endpoints = ["prop-ep-a", "prop-ep-b"]
+    for _trial in 0..8 {
+    let endpoint = endpoints[tape.pick(endpoints.len())].clone()
+    let fail_mode = tape.bool()
+    let val = tape.uint_span(1, 5_000)
+    let mode = if fail_mode { "fail" } else { "ok" }
+    let secret = "PROP-SENTINEL-${val}"
+    let wf_id = "prop-backing-${val}"
+
+    let trace_sim = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move trace_sim)
+    let trace_core = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move trace_core)
+    let logs = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move logs)
+    let store = temporal.MemoryExternalStore.new()
+    defer temporal.MemoryExternalStore.release(move store)
+
+    let sim_out = provide { temporal.testing.TestServices } {
+        provide {
+            StrictCtxCodec(trace_sim),
+            temporal.FailureConverter.WithEncodedAttributes,
+            CtxRecordingLog(logs),
+            Ctx33Dispatch,
+        } {
+            let env = temporal.testing.WorkflowEnvironment.new(ctx33_registry())
+            env.register_nexus_endpoint(endpoint, "handler-tq", true)
+            let h = env.start_workflow(
+                ctx33_caller_wf_workflow,
+                (
+                    endpoint.clone(),
+                    Ctx33Req {
+                        workflow_id: wf_id.clone(),
+                        secret: secret.clone(),
+                        mode: mode.clone(),
+                    },
+                ),
+            )?
+            let out = env.result<str>(h)?
+            let turns = env.history_turns(h)?
+            assert temporal.testing.Replayer.new(ctx33_registry()).replay_activations(turns)?.turns_replayed >= 1
+            move out
+        }
+    }
+
+    let (core_out, prop_ctx, core_turns) = provide { std.tasks.PoolTasks } {
+        drive_mock_core_backed_case(
+            endpoint,
+            "Ctx33Svc",
+            "process",
+            "caller-tq",
+            "handler-tq",
+            wf_id,
+            secret,
+            mode,
+            1,
+            1_048_576,
+            trace_core,
+            logs,
+            store,
+        )?
+    }
+
+    assert sim_out == core_out
+    assert prop_ctx == temporal.PropagatedNexusSerializationContext {
+        endpoint: endpoint.clone(),
+        service: "Ctx33Svc",
+        operation: "process",
+    }
+    let sim_entries = Shared.with_mutex(trace_sim) { list => list.clone() }
+    let core_entries = Shared.with_mutex(trace_core) { list => list.clone() }
+    let expected_enc = "enc:nexus:${endpoint}:Ctx33Svc:process:false"
+    let expected_dec = "dec:nexus:${endpoint}:Ctx33Svc:process:false"
+    assert sim_entries.contains(expected_enc)
+    assert sim_entries.contains(expected_dec)
+    assert core_entries.contains(expected_enc)
+    assert core_entries.contains(expected_dec)
+    assert_no_sentinel_in_logs(logs, secret)
+
+    provide {
+        std.tasks.PoolTasks,
+        temporal.PayloadConverter.Default,
+        StrictCtxCodec(trace_core),
+        temporal.FailureConverter.WithEncodedAttributes,
+        temporal.ExternalStorageDriver.MemoryShared(store.share_state()),
+        CtxRecordingLog(logs),
+        temporal.WorkflowInbound.Identity,
+    } {
+        assert temporal.testing.Replayer.new(ctx33_registry()).replay_activations(core_turns)?.turns_replayed >= 2
+    }
+    }
+}

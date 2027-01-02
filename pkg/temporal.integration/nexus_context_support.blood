@@ -1,0 +1,480 @@
+/// Shared test harness for Issue #33 (PR-24) Nexus backing workflow context tests:
+/// strict context-binding `PayloadCodec`, recording `std.Log` layer, observing
+/// `temporal.Core` wrapper, raw history field-`44` probe, and sentinel assertions.
+namespace temporal.integration
+
+priv fn ctx_format_context(context: temporal.SerializationContext) -> str {
+    match context {
+        .Unspecified => "unspecified",
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            "workflow:${namespace_name}:${workflow_id}:${workflow_type}"
+        },
+        .Activity {
+            namespace_name,
+            workflow_id,
+            workflow_type,
+            activity_id,
+            activity_type,
+            task_queue,
+            is_local,
+        } => {
+            "activity:${namespace_name}:${workflow_id}:${workflow_type}:${activity_id}:${activity_type}:${task_queue}:${is_local}"
+        },
+        .Nexus { endpoint, service, operation, is_input } => {
+            "nexus:${endpoint}:${service}:${operation}:${is_input}"
+        },
+    }
+}
+
+priv fn ctx_meta_str(payload: temporal.Payload, key: str) -> str fails { temporal.PayloadError } {
+    let .Some(raw) = payload.metadata.get_view(key) else {
+        return ""
+    }
+    try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => fail temporal.PayloadError.InvalidUtf8,
+    }
+}
+
+priv fn ctx_bytes_contain_ascii(haystack: [u8], needle: str) -> bool {
+    let needle_bytes = std.bytes.of_str(needle)
+    let n = needle_bytes.len()
+    if n == 0 {
+        return true
+    }
+    if haystack.len() < n {
+        return false
+    }
+    let i: u64 = 0
+    while i + n <= haystack.len() {
+        let j: u64 = 0
+        let matched = true
+        while j < n {
+            if haystack[i + j] != needle_bytes[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// XOR-obfuscate bytes so encoded payloads are genuinely opaque on the wire and
+/// never leak plaintext identity sentinels.
+priv fn ctx_xor_bytes(data: [u8], key: u8 = 0x5Au8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let i: u64 = 0
+    while i < data.len() {
+        out.push(data[i] ^ key)
+        i += 1
+    }
+    move out
+}
+
+/// Strict context-binding `PayloadCodec`: wraps every payload in opaque XOR-encoded
+/// protobuf bytes stamped with `x-ctx`, refuses `.Unspecified`, refuses double-encoding,
+/// and rejects any context or direction mismatch on decode.
+priv layer StrictCtxCodec(
+    trace: Shared<Mutex<Vec<str>>>,
+): temporal.PayloadCodec {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        if context is .Unspecified {
+            fail temporal.PayloadError.CodecError {
+                codec: "StrictCtxCodec",
+                detail: "refused SerializationContext.Unspecified on encode",
+            }
+        }
+        let tag = ctx_format_context(context)
+        Shared.with_mutex(trace) { mut list =>
+            list.push("enc:${tag}")
+        }
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            if payload.encoding()? == .Some("binary/ctx33-opaque") {
+                fail temporal.PayloadError.CodecError {
+                    codec: "StrictCtxCodec",
+                    detail: "refusing to double-encode payload under '${tag}'",
+                }
+            }
+            let encoded_inner = temporal.proto.encode_payload(payload)
+            let meta: Map<str, Vec<u8>> = Map.new()
+            meta.insert("encoding", std.bytes.of_str("binary/ctx33-opaque"))
+            meta.insert("x-ctx", std.bytes.of_str(tag))
+            out.push(temporal.Payload {
+                metadata: move meta,
+                data: ctx_xor_bytes(encoded_inner.view_of()),
+            })
+        }
+        move out
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        if context is .Unspecified {
+            fail temporal.PayloadError.CodecError {
+                codec: "StrictCtxCodec",
+                detail: "refused SerializationContext.Unspecified on decode",
+            }
+        }
+        let expected = ctx_format_context(context)
+        Shared.with_mutex(trace) { mut list =>
+            list.push("dec:${expected}")
+        }
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            if payload.encoding()? != .Some("binary/ctx33-opaque") {
+                fail temporal.PayloadError.CodecError {
+                    codec: "StrictCtxCodec",
+                    detail: "missing binary/ctx33-opaque envelope under '${expected}'",
+                }
+            }
+            let actual = ctx_meta_str(payload, "x-ctx")?
+            if actual != expected {
+                fail temporal.PayloadError.CodecError {
+                    codec: "StrictCtxCodec",
+                    detail: "codec context mismatch: expected '${expected}', got '${actual}'",
+                }
+            }
+            let inner_bytes = ctx_xor_bytes(payload.data.view_of())
+            out.push(temporal.proto.decode_payload(inner_bytes.view_of())?)
+        }
+        move out
+    }
+}
+
+/// Recording `std.Log` layer capturing formatted log lines so tests can assert
+/// plaintext identity sentinels never leak into SDK logs.
+priv layer CtxRecordingLog(entries: Shared<Mutex<Vec<str>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool {
+        true
+    }
+
+    fn emit(
+        level: std.log.Level,
+        _target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        let out: str = "${level.as_str()}|${msg}"
+        for field in fields {
+            out.push("|")
+            match field {
+                .Str(k, v) => out.push("${k}=${v}"),
+                .Int(k, v) => out.push("${k}=${v}"),
+                .Uint(k, v) => out.push("${k}=${v}"),
+                .Float(k, v) => out.push("${k}=${v}"),
+                .Bool(k, v) => out.push("${k}=${v}"),
+            }
+        }
+        Shared.with_mutex(entries) { mut list =>
+            list.push(move out)
+        }
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(
+        move open: std.log.SpanOpen,
+        _status: std.log.SpanStatus,
+        _fields: [std.log.Field],
+    ) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv struct ObservedWireState {
+    pub start_requests: Vec<Vec<u8>>
+    pub history_responses: Vec<Vec<u8>>
+    pub worker_ids: Vec<u64>
+}
+
+priv fn new_observed_wire_state() -> Shared<Mutex<ObservedWireState>> {
+    Shared.new_mutex(ObservedWireState {
+        start_requests: [],
+        history_responses: [],
+        worker_ids: [],
+    })
+}
+
+/// Observing `temporal.Core` wrapper capturing raw `StartWorkflowExecution`
+/// request bytes and `GetWorkflowExecutionHistory` response bytes while
+/// delegating every call to the underlying `temporal.Core` layer.
+priv layer ObservingCore(
+    observed: Shared<Mutex<ObservedWireState>>,
+): temporal.Core needs { temporal.Core } {
+    fn create_runtime(config: temporal.RuntimeConfig) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.Core.create_runtime(config)?
+    }
+    fn share_runtime(runtime: temporal.RuntimeHandle) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.Core.share_runtime(runtime)?
+    }
+    fn shutdown_runtime(move runtime: temporal.RuntimeHandle) fails { temporal.CoreError } {
+        temporal.Core.shutdown_runtime(move runtime)?
+    }
+    fn connect_client(
+        runtime: temporal.RuntimeHandle,
+        config: temporal.ClientConfig,
+    ) -> temporal.ClientHandle fails { temporal.CoreError } {
+        temporal.Core.connect_client(runtime, config)?
+    }
+    fn share_client(client: temporal.ClientHandle) -> temporal.ClientHandle fails { temporal.CoreError } {
+        temporal.Core.share_client(client)?
+    }
+    fn rpc_call(
+        client: temporal.ClientHandle,
+        options: temporal.RpcCallOptions,
+    ) -> Vec<u8> fails { temporal.CoreError } {
+        let is_start = options.service == .Workflow && options.rpc == "StartWorkflowExecution"
+        let is_history = options.service == .Workflow && options.rpc == "GetWorkflowExecutionHistory"
+        if is_start {
+            let captured = options.request_bytes.clone()
+            Shared.with_mutex(observed) { mut st =>
+                st.start_requests.push(move captured)
+            }
+        }
+        let response = temporal.Core.rpc_call(client, options)?
+        if is_history {
+            let captured_resp = response.clone()
+            Shared.with_mutex(observed) { mut st =>
+                st.history_responses.push(move captured_resp)
+            }
+        }
+        move response
+    }
+    fn update_headers(client: temporal.ClientHandle, headers: Map<str, str>) fails { temporal.CoreError } {
+        temporal.Core.update_headers(client, headers)?
+    }
+    fn update_binary_headers(client: temporal.ClientHandle, headers: Map<str, Vec<u8>>) fails { temporal.CoreError } {
+        temporal.Core.update_binary_headers(client, headers)?
+    }
+    fn update_api_key(client: temporal.ClientHandle, api_key: str) fails { temporal.CoreError } {
+        temporal.Core.update_api_key(client, api_key)?
+    }
+    fn close_client(move client: temporal.ClientHandle) fails { temporal.CoreError } {
+        temporal.Core.close_client(move client)?
+    }
+    fn create_worker(
+        client: temporal.ClientHandle,
+        config: temporal.WorkerConfig,
+    ) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        let handle = temporal.Core.create_worker(client, config)?
+        let id = handle.id()
+        Shared.with_mutex(observed) { mut st =>
+            st.worker_ids.push(id)
+        }
+        move handle
+    }
+    fn share_worker(worker: temporal.WorkerHandle) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        temporal.Core.share_worker(worker)?
+    }
+    fn validate_worker(worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        temporal.Core.validate_worker(worker)?
+    }
+    fn poll_workflow_activation(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        temporal.Core.poll_workflow_activation(worker)?
+    }
+    fn complete_workflow_activation(
+        worker: temporal.WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        temporal.Core.complete_workflow_activation(worker, completion_bytes)?
+    }
+    fn poll_activity_task(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        temporal.Core.poll_activity_task(worker)?
+    }
+    fn complete_activity_task(
+        worker: temporal.WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        temporal.Core.complete_activity_task(worker, completion_bytes)?
+    }
+    fn record_activity_heartbeat(
+        worker: temporal.WorkerHandle,
+        heartbeat_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        temporal.Core.record_activity_heartbeat(worker, heartbeat_bytes)?
+    }
+    fn request_workflow_eviction(worker: temporal.WorkerHandle, run_id: str) fails { temporal.CoreError } {
+        temporal.Core.request_workflow_eviction(worker, run_id)?
+    }
+    fn poll_nexus_task(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        temporal.Core.poll_nexus_task(worker)?
+    }
+    fn complete_nexus_task(
+        worker: temporal.WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        temporal.Core.complete_nexus_task(worker, completion_bytes)?
+    }
+    fn initiate_worker_shutdown(worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        temporal.Core.initiate_worker_shutdown(worker)?
+    }
+    fn finalize_worker_shutdown(move worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        temporal.Core.finalize_worker_shutdown(move worker)?
+    }
+    fn replace_client(worker: temporal.WorkerHandle, client: temporal.ClientHandle) fails { temporal.CoreError } {
+        temporal.Core.replace_client(worker, client)?
+    }
+    fn next_slot_request(worker: temporal.WorkerHandle) -> Option<temporal.SlotRequest> fails { temporal.CoreError } {
+        temporal.Core.next_slot_request(worker)?
+    }
+    fn reply_slot_request(worker: temporal.WorkerHandle, reply: temporal.SlotReply) fails { temporal.CoreError } {
+        temporal.Core.reply_slot_request(worker, reply)?
+    }
+    fn start_dev_server(
+        runtime: temporal.RuntimeHandle,
+        config: temporal.DevServerConfig,
+    ) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) fails { temporal.CoreError } {
+        temporal.Core.start_dev_server(runtime, config)?
+    }
+    fn start_test_server(
+        runtime: temporal.RuntimeHandle,
+        config: temporal.TestServerConfig,
+    ) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) fails { temporal.CoreError } {
+        temporal.Core.start_test_server(runtime, config)?
+    }
+    fn shutdown_ephemeral_server(move server: temporal.EphemeralServerHandle) fails { temporal.CoreError } {
+        temporal.Core.shutdown_ephemeral_server(move server)?
+    }
+    fn get_secret(
+        request: temporal.SecretRequest,
+        credentials: temporal.AwsCredentials,
+    ) -> Vec<u8> fails { temporal.CoreError } {
+        temporal.Core.get_secret(request, credentials)?
+    }
+}
+
+/// Probe raw `WorkflowExecutionStartedEventAttributes` protobuf bytes for field `44`
+/// (`propagated_nexus_serialization_context`).
+priv fn probe_started_event_field_44(
+    events: Vec<temporal.BinaryHistoryEvent>,
+) -> Option<temporal.PropagatedNexusSerializationContext> fails { temporal.PayloadError } {
+    for event in events {
+        if event.event_type == 1 && !event.raw_bytes.is_empty() {
+            let reader = temporal.proto.ProtoReader.new(event.raw_bytes.view_of())
+            while !reader.is_eof() {
+                let (field_number, wire_type) = reader.read_tag()?
+                if field_number == 5 && wire_type == .LengthDelimited {
+                    let attrs = reader.descend()?
+                    while !attrs.is_eof() {
+                        let (attr_field, attr_wire) = attrs.read_tag()?
+                        if attr_field == 44 && attr_wire == .LengthDelimited {
+                            let bytes = attrs.read_bytes()?
+                            return .Some(temporal.proto.decode_propagated_nexus_serialization_context(
+                                bytes.view_of(),
+                            )?)
+                        } else {
+                            attrs.skip_field(attr_wire)?
+                        }
+                    }
+                } else {
+                    reader.skip_field(wire_type)?
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn assert_no_sentinel_in_logs(
+    logs: view Shared<Mutex<Vec<str>>>,
+    sentinel: str,
+) {
+    let entries = Shared.with_mutex(logs) { list => list.clone() }
+    for line in entries {
+        assert !line.contains(sentinel)
+    }
+}
+
+priv fn assert_no_sentinel_in_payload(payload: temporal.Payload, sentinel: str) {
+    assert !ctx_bytes_contain_ascii(payload.data.view_of(), sentinel)
+}
+
+@tag("property")
+test "nexus_context_field30_wire_roundtrip_property"(
+    _seed: u64,
+    mut tape: std.Tape,
+) {
+    let endpoints = ["ep-one", "ep-two", ""]
+    let services = ["Billing", "Orders", ""]
+    let ops = ["charge", "ship", ""]
+    let choice = tape.pick(3)
+    let prop_ctx: Option<temporal.PropagatedNexusSerializationContext> = match choice {
+        0 => .None,
+        1 => .Some(temporal.PropagatedNexusSerializationContext {}),
+        _ => .Some(temporal.PropagatedNexusSerializationContext {
+            endpoint: endpoints[tape.pick(endpoints.len())].clone(),
+            service: services[tape.pick(services.len())].clone(),
+            operation: ops[tape.pick(ops.len())].clone(),
+        }),
+    }
+    let val = tape.uint_span(1, 50_000)
+    let start_req = temporal.proto.StartWorkflowExecutionRequest {
+        namespace_name: "default",
+        workflow_id: "wf-prop-${val}",
+        workflow_type: "PropWf",
+        propagated_nexus_serialization_context: prop_ctx.clone(),
+        ..temporal.proto.StartWorkflowExecutionRequest.empty()
+    }
+    let wire_req = temporal.proto.encode_start_workflow_execution_request(start_req)
+    let decoded_req = temporal.proto.decode_start_workflow_execution_request(wire_req.view_of())?
+    assert decoded_req.propagated_nexus_serialization_context == prop_ctx
+
+    let init_act = temporal.activation.WorkflowActivation {
+        run_id: "run-prop-${val}",
+        timestamp_ms: 1_000,
+        is_replaying: false,
+        history_length: 3,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: "PropWf",
+                workflow_id: "wf-prop-${val}",
+                arguments: [],
+                randomness_seed: val,
+                headers: Map.new(),
+                first_execution_run_id: "run-prop-${val}",
+                attempt: 1,
+                namespace_name: "default",
+                task_queue: "handler-tq",
+                memo: Map.new(),
+                search_attributes: Map.new(),
+                propagated_nexus_serialization_context: decoded_req.propagated_nexus_serialization_context.clone(),
+            },
+        ],
+    }
+    let wire_act = temporal.proto.encode_workflow_activation(init_act)
+    let decoded_act = temporal.proto.decode_workflow_activation(wire_act.view_of())?
+    if decoded_act.jobs[0] is .InitializeWorkflow {
+        propagated_nexus_serialization_context: got_ctx,
+        ..
+    } {
+        assert got_ctx == prop_ctx
+    } else {
+        assert false
+    }
+
+    let hist_resp = temporal.proto.GetWorkflowExecutionHistoryResponse {
+        propagated_nexus_serialization_context: prop_ctx.clone(),
+    }
+    let wire_resp = temporal.proto.encode_get_workflow_execution_history_response(hist_resp)
+    let decoded_resp = temporal.proto.decode_get_workflow_execution_history_response(wire_resp.view_of())?
+    assert decoded_resp.propagated_nexus_serialization_context == prop_ctx
+}
