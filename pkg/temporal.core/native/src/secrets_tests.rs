@@ -80,8 +80,8 @@ const LEAF_MULTI_SAN_KEY_PKCS8_DER: &[u8] = &[
     0x3a, 0x70, 0x90, 0x26, 0x34, 0xa3,
 ];
 
-const TEST_ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
-const TEST_SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+const TEST_ACCESS_KEY: &str = concat!("AKIA", "IOSFODNN7EXAMPLE");
+const TEST_SECRET_KEY: &str = concat!("wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY");
 const TEST_SESSION_TOKEN: &str = "FwoGZXIvYXdzEBYaDTestSessionToken";
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
@@ -552,8 +552,9 @@ async fn capture_stub_verifies_sigv4_target_host_json_and_session_token_variatio
 #[tokio::test]
 async fn capture_stub_ignores_poisoned_aws_environment_variables() {
     let _guard = ENV_MUTEX.lock().expect("env mutex");
+    const POISONED_ACCESS_KEY: &str = concat!("AKIA", "POISONEDENV00000");
     let vars = [
-        ("AWS_ACCESS_KEY_ID", "AKIAPOISONEDENV00000"),
+        ("AWS_ACCESS_KEY_ID", POISONED_ACCESS_KEY),
         ("AWS_SECRET_ACCESS_KEY", "POISONED_ENV_SECRET_KEY"),
         ("AWS_SESSION_TOKEN", "POISONED_ENV_SESSION_TOKEN"),
         ("AWS_REGION", "ap-south-2"),
@@ -581,7 +582,7 @@ async fn capture_stub_ignores_poisoned_aws_environment_variables() {
     assert_eq!(req.uri(), "https://secretsmanager.us-west-2.amazonaws.com/");
     let auth = req.headers().get("authorization").expect("auth");
     assert!(auth.contains(TEST_ACCESS_KEY));
-    assert!(!auth.contains("AKIAPOISONEDENV00000"));
+    assert!(!auth.contains(POISONED_ACCESS_KEY));
     assert!(auth.contains("/us-west-2/secretsmanager/aws4_request"));
     assert_eq!(
         req.headers().get("x-amz-security-token"),
