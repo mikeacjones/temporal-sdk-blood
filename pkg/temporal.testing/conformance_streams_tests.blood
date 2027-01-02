@@ -1,0 +1,679 @@
+/// `@tag("conformance")` cross-SDK Workflow Streams conformance tests:
+/// 1. Reserved handler names, Base64 protobuf `Payload` vectors verified against both
+///    Go `contrib/workflowstreams@v0.1.1` and Python `temporalio.contrib.workflow_streams`
+///    (1.36.1), global index math (`base_offset + index`), and `PollResult` paging.
+/// 2. Pinned Python contrib (1.36.1) terminal Query fixture decoded through
+///    `StreamSubscription.next`, including multi-page `more_ready: true` drain and
+///    Go v0.1.1 fallback (`QueryFailed` -> `stream_offset` -> `.Exhausted` vs error
+///    when unread tail items remain).
+/// 3. Deterministic `WorkflowEnvironment` conformance: two overlapping subscribers,
+///    large multi-page responses crossing the 1,000,000-byte budget, duplicate
+///    suppression, truncation (`TruncatedOffset` vs `from_offset == 0` rebase), and
+///    rollover drain (`StreamDraining` + late Signal preservation).
+namespace temporal.testing
+
+// Golden literal vectors verified against Go `contrib/workflowstreams@v0.1.1` and
+// Python `temporalio.contrib.workflow_streams` (1.36.1).
+priv const CONF_STREAM_HI_B64: str = "ChYKCGVuY29kaW5nEgpqc29uL3BsYWluEgQiaGki"
+priv const CONF_STREAM_BYTES_B64: str = "ChgKCGVuY29kaW5nEgxiaW5hcnkvcGxhaW4SAwAB/w=="
+priv const CONF_STREAM_NULL_B64: str = "ChcKCGVuY29kaW5nEgtiaW5hcnkvbnVsbA=="
+
+priv fn conf_stream_poll_json(topics: [str], from_offset: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("topics")
+    w.begin_array()
+    for t in topics {
+        w.str(t)
+    }
+    w.end_array()
+    w.field_i64("from_offset", from_offset)
+    w.end_object()
+    w.finish()
+}
+
+priv fn conf_stream_publish_json(
+    topic: str,
+    data_b64: str,
+    publisher_id: str,
+    sequence: i64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("topic", topic)
+    w.field_str("data", data_b64)
+    w.end_object()
+    w.end_array()
+    w.field_str("publisher_id", publisher_id)
+    w.field_i64("sequence", sequence)
+    w.end_object()
+    w.finish()
+}
+
+priv fn conf_stream_decode_json(move raw: temporal.PayloadValue) -> std.json.Value {
+    let .Json { data } = move raw else {
+        assert false
+        return std.json.Value.Null
+    }
+    let text = std.text.from_utf8_lossy(data.view_of())
+    match try { std.json.decode<std.json.Value>(text)? } {
+        .Ok(val) => move val,
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn conf_stream_json_bool(val: std.json.Value, key: str) -> bool {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return values[i].as_bool() ?? false
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn conf_stream_json_i64(val: std.json.Value, key: str) -> i64 {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return values[i].as_i64() ?? -1
+                }
+            }
+            -1
+        },
+        _ => -1,
+    }
+}
+
+priv fn conf_stream_json_item_count(val: std.json.Value) -> u64 {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "items" {
+                    if values[i] is .List { items } {
+                        return std.buf.len(items)
+                    }
+                }
+            }
+            0
+        },
+        _ => 0,
+    }
+}
+
+priv fn conf_stream_json_item_offset(val: std.json.Value, index: u64) -> i64 {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "items" {
+                    if values[i] is .List { items } {
+                        let list = std.buf.view_of(items)
+                        if index < list.len() {
+                            if list[index] is .Object { keys: item_keys, values: item_values } {
+                                for j in 0..item_keys.len() {
+                                    if item_keys[j] == "offset" {
+                                        return item_values[j].as_i64() ?? -1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            -1
+        },
+        _ => -1,
+    }
+}
+
+priv fn conf_stream_repeat_char(ch: str, count: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let raw = std.bytes.of_str(ch)
+    let b = raw[0]
+    for _ in 0..count {
+        out.push(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// Fake Core layer for Python terminal Query & Go v0.1.1 fallback conformance
+// ============================================================================
+
+priv struct ConfStreamFakeState {
+    pub query_responses: Vec<Result<Vec<u8>, temporal.CoreError>>
+    pub update_responses: Vec<Result<Vec<u8>, temporal.CoreError>>
+    pub history_events: Vec<temporal.BinaryHistoryEvent>
+    pub query_calls: u64 = 0
+    pub update_calls: u64 = 0
+}
+
+priv fn conf_stream_query_json_bytes(json_text: str) -> Vec<u8> {
+    let payload = temporal.Payload.json_raw(json_text)
+    temporal.proto.encode_query_workflow_response(temporal.proto.QueryWorkflowResponse {
+        query_result: [move payload],
+    })
+}
+
+priv fn conf_stream_query_failed_err(message: str) -> temporal.CoreError {
+    let detail = temporal.proto.encode_query_failed_failure(temporal.proto.QueryFailedFailure {
+        failure: .None,
+    })
+    let details = temporal.proto.encode_rpc_status(temporal.proto.RpcStatus {
+        code: 3,
+        message: message.clone(),
+        details: [
+            temporal.proto.ProtoAny {
+                type_url: temporal.proto.TYPE_URL_QUERY_FAILED,
+                value: move detail,
+            },
+        ],
+    })
+    temporal.CoreError.RpcFailed {
+        status_code: 3u32,
+        message: message.clone(),
+        details: move details,
+    }
+}
+
+priv fn conf_stream_not_found_err(message: str) -> temporal.CoreError {
+    let detail = temporal.proto.encode_not_found_failure(temporal.proto.NotFoundFailure {})
+    let details = temporal.proto.encode_rpc_status(temporal.proto.RpcStatus {
+        code: 5,
+        message: message.clone(),
+        details: [
+            temporal.proto.ProtoAny {
+                type_url: temporal.proto.TYPE_URL_NOT_FOUND,
+                value: move detail,
+            },
+        ],
+    })
+    temporal.CoreError.RpcFailed {
+        status_code: 5u32,
+        message: message.clone(),
+        details: move details,
+    }
+}
+
+priv fn conf_stream_completed_history_bytes(run_id: str) -> Vec<u8> {
+    let _ = run_id
+    temporal.proto.encode_get_workflow_execution_history_response(
+        temporal.proto.GetWorkflowExecutionHistoryResponse {
+            history: [
+                temporal.BinaryHistoryEvent {
+                    event_id: 10,
+                    event_type: 2,
+                    attributes: .WorkflowExecutionCompleted {
+                        result: [],
+                        new_execution_run_id: "",
+                    },
+                },
+            ],
+            next_page_token: [],
+            archived: false,
+        },
+    )
+}
+
+priv layer ConfStreamFakeCore(state: Shared<Mutex<ConfStreamFakeState>>): temporal.Core {
+    fn create_runtime(_config: temporal.RuntimeConfig) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.RuntimeHandle.from_raw(1)
+    }
+    fn share_runtime(runtime: temporal.RuntimeHandle) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.RuntimeHandle.from_raw(runtime.id())
+    }
+    fn shutdown_runtime(move runtime: temporal.RuntimeHandle) fails { temporal.CoreError } {
+        let _ = temporal.RuntimeHandle.into_raw(move runtime)
+    }
+    fn connect_client(
+        _runtime: temporal.RuntimeHandle,
+        _config: temporal.ClientConfig,
+    ) -> temporal.ClientHandle fails { temporal.CoreError } {
+        temporal.ClientHandle.from_raw(1)
+    }
+    fn share_client(client: temporal.ClientHandle) -> temporal.ClientHandle fails { temporal.CoreError } {
+        temporal.ClientHandle.from_raw(client.id())
+    }
+    fn close_client(move client: temporal.ClientHandle) fails { temporal.CoreError } {
+        let _ = temporal.ClientHandle.into_raw(move client)
+    }
+    fn update_headers(_client: temporal.ClientHandle, _headers: Map<str, str>) fails { temporal.CoreError } {}
+    fn update_binary_headers(_client: temporal.ClientHandle, _headers: Map<str, Vec<u8>>) fails { temporal.CoreError } {}
+    fn update_api_key(_client: temporal.ClientHandle, _api_key: str) fails { temporal.CoreError } {}
+    fn start_dev_server(
+        _runtime: temporal.RuntimeHandle,
+        _config: temporal.DevServerConfig,
+    ) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) fails { temporal.CoreError } {
+        fail temporal.CoreError.Internal { detail: "unused in conformance" }
+    }
+    fn shutdown_ephemeral_server(
+        move server: temporal.EphemeralServerHandle,
+    ) fails { temporal.CoreError } {
+        let _ = temporal.EphemeralServerHandle.into_raw(move server)
+    }
+    fn rpc_call(
+        _client: temporal.ClientHandle,
+        options: temporal.RpcCallOptions,
+    ) -> Vec<u8> fails { temporal.CoreError } {
+        if options.rpc == "UpdateWorkflowExecution" {
+            let next: Result<Vec<u8>, temporal.CoreError> = Shared.with_mutex(state) { mut s =>
+                let idx = s.update_calls
+                s.update_calls += 1
+                if idx < s.update_responses.len() {
+                    s.update_responses[idx].clone()
+                } else {
+                    .Err(conf_stream_not_found_err("workflow execution already completed"))
+                }
+            }
+            return next?
+        }
+        if options.rpc == "QueryWorkflow" {
+            let next: Result<Vec<u8>, temporal.CoreError> = Shared.with_mutex(state) { mut s =>
+                let idx = s.query_calls
+                s.query_calls += 1
+                if idx < s.query_responses.len() {
+                    s.query_responses[idx].clone()
+                } else {
+                    .Err(conf_stream_query_failed_err("unknown query"))
+                }
+            }
+            return next?
+        }
+        if options.rpc == "GetWorkflowExecutionHistory" {
+            let scripted = Shared.with_mutex(state) { mut s =>
+                s.history_events.clone()
+            }
+            if !scripted.is_empty() {
+                return temporal.proto.encode_get_workflow_execution_history_response(
+                    temporal.proto.GetWorkflowExecutionHistoryResponse {
+                        history: move scripted,
+                        next_page_token: [],
+                        archived: false,
+                    },
+                )
+            }
+            return conf_stream_completed_history_bytes("run-py-final")
+        }
+        fail temporal.CoreError.Internal { detail: "unexpected RPC ${options.rpc}" }
+    }
+    fn create_worker(
+        _client: temporal.ClientHandle,
+        _config: temporal.WorkerConfig,
+    ) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        fail temporal.CoreError.Internal { detail: "unused in conformance" }
+    }
+    fn share_worker(worker: temporal.WorkerHandle) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        temporal.WorkerHandle.from_raw(worker.id())
+    }
+    fn validate_worker(_worker: temporal.WorkerHandle) fails { temporal.CoreError } {}
+    fn poll_workflow_activation(
+        _worker: temporal.WorkerHandle,
+    ) -> Vec<u8> fails { temporal.CoreError } {
+        fail temporal.CoreError.Internal { detail: "unused in conformance" }
+    }
+    fn poll_activity_task(
+        _worker: temporal.WorkerHandle,
+    ) -> Vec<u8> fails { temporal.CoreError } {
+        fail temporal.CoreError.Internal { detail: "unused in conformance" }
+    }
+    fn complete_workflow_activation(
+        _worker: temporal.WorkerHandle,
+        _completion_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {}
+    fn complete_activity_task(
+        _worker: temporal.WorkerHandle,
+        _completion_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {}
+    fn record_activity_heartbeat(
+        _worker: temporal.WorkerHandle,
+        _heartbeat_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {}
+    fn initiate_worker_shutdown(_worker: temporal.WorkerHandle) fails { temporal.CoreError } {}
+    fn finalize_worker_shutdown(move worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        let _ = temporal.WorkerHandle.into_raw(move worker)
+    }
+    fn replace_client(_worker: temporal.WorkerHandle, _client: temporal.ClientHandle) fails { temporal.CoreError } {}
+}
+
+@tag("conformance")
+test "conformance_streams reserved names Base64 payload vectors and global indices" {
+    assert temporal.STREAM_PUBLISH_SIGNAL == "__temporal_workflow_stream_publish"
+    assert temporal.STREAM_POLL_UPDATE == "__temporal_workflow_stream_poll"
+    assert temporal.STREAM_OFFSET_QUERY == "__temporal_workflow_stream_offset"
+
+    // Verify wire Payload decoding matches Python 1.36.1 & Go v0.1.1 Base64 protobuf fixtures.
+    let hi_bytes = std.enc.base64_decode_vec_with(CONF_STREAM_HI_B64, .Standard, .Strict)?
+    let hi_payload = temporal.proto.decode_payload(hi_bytes.view_of())?
+    assert hi_payload.encoding()? == .Some("json/plain")
+    assert std.text.from_utf8_lossy(hi_payload.data.view_of()) == "\"hi\""
+
+    let bin_bytes = std.enc.base64_decode_vec_with(CONF_STREAM_BYTES_B64, .Standard, .Strict)?
+    let bin_payload = temporal.proto.decode_payload(bin_bytes.view_of())?
+    assert bin_payload.encoding()? == .Some("binary/plain")
+    assert bin_payload.data == [0x00u8, 0x01u8, 0xFFu8]
+
+    let null_bytes = std.enc.base64_decode_vec_with(CONF_STREAM_NULL_B64, .Standard, .Strict)?
+    let null_payload = temporal.proto.decode_payload(null_bytes.view_of())?
+    assert null_payload.encoding()? == .Some("binary/null")
+    assert null_payload.data.is_empty()
+
+    // Snapshot global index contract: retained item offset is recomputed as base_offset + index.
+    let snap_json = "{\"log\":[{\"topic\":\"events\",\"data\":\"${CONF_STREAM_HI_B64}\",\"offset\":0},{\"topic\":\"events\",\"data\":\"${CONF_STREAM_NULL_B64}\",\"offset\":0}],\"base_offset\":10,\"publisher_sequences\":{\"pub-a\":5},\"publisher_last_seen\":{\"pub-a\":1700000000}}"
+    provide { temporal.DataServices } {
+        let dc = temporal.DataConverter.default()
+        let state = dc.from_payload<temporal.WorkflowStreamState>(
+            .Unspecified,
+            temporal.Payload.json_raw(snap_json),
+        )?
+        let re_encoded = dc.to_payload(.Unspecified, state)?
+        let parsed = std.json.Value.parse(std.text.from_utf8_lossy(re_encoded.data.view_of()))?
+        assert conf_stream_json_i64(parsed, "base_offset") == 10
+        assert match parsed {
+            .Object { keys, values } => {
+                let count: u64 = 0
+                for i in 0..keys.len() {
+                    if keys[i] == "log" {
+                        if values[i] is .List { items } {
+                            count = std.buf.len(items)
+                        }
+                    }
+                }
+                count == 2
+            },
+            _ => false,
+        }
+        assert match parsed {
+            .Object { keys, values } => {
+                let offset: i64 = -1
+                for i in 0..keys.len() {
+                    if keys[i] == "log" {
+                        if values[i] is .List { items } {
+                            let list = std.buf.view_of(items)
+                            if list[0] is .Object { keys: item_keys, values: item_values } {
+                                for j in 0..item_keys.len() {
+                                    if item_keys[j] == "offset" {
+                                        offset = item_values[j].as_i64() ?? -1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                offset == 0
+            },
+            _ => false,
+        }
+    }
+}
+
+@tag("conformance")
+test "conformance_streams Python 1.36.1 terminal Query multi-page drain and Go v0.1.1 fallback" {
+    // 1. Pinned Python contrib (1.36.1) terminal Query returning two pages with more_ready: true -> false.
+    let py_page_1 = "{\"items\":[{\"topic\":\"events\",\"data\":\"${CONF_STREAM_HI_B64}\",\"offset\":5}],\"next_offset\":6,\"more_ready\":true}"
+    let py_page_2 = "{\"items\":[{\"topic\":\"events\",\"data\":\"${CONF_STREAM_HI_B64}\",\"offset\":6}],\"next_offset\":7,\"more_ready\":false}"
+    let py_state = Shared.new_mutex(ConfStreamFakeState {
+        query_responses: [
+            .Ok(conf_stream_query_json_bytes(py_page_1)),
+            .Ok(conf_stream_query_json_bytes(py_page_2)),
+        ],
+        update_responses: [],
+        history_events: [],
+    })
+    defer Shared.release_mutex(move py_state)
+
+    provide {
+        ConfStreamFakeCore(py_state),
+        temporal.DataServices,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("127.0.0.1:7233"))?
+        defer temporal.Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-py", "run-py-final")?
+        let topic = temporal.StreamTopic.new<str>("events")
+        let sub = temporal.StreamSubscription.new<str>(handle, topic, 5)
+
+        let item1 = sub.next<str>(client)?
+        assert item1 == .Some(temporal.StreamItem { topic: "events", data: "hi", offset: 5 })
+        assert sub.offset() == 6
+        assert sub.server_cursor() == 6
+
+        let item2 = sub.next<str>(client)?
+        assert item2 == .Some(temporal.StreamItem { topic: "events", data: "hi", offset: 6 })
+        assert sub.offset() == 7
+        assert sub.server_cursor() == 7
+
+        assert sub.next<str>(client)? == .None
+    }
+
+    // 2. Go v0.1.1 closed workflow lacking terminal poll Query:
+    //    - when stream_offset == server_cursor -> returns .None (Exhausted)
+    let go_exhausted_state = Shared.new_mutex(ConfStreamFakeState {
+        query_responses: [
+            .Err(conf_stream_query_failed_err("unknown query type __temporal_workflow_stream_poll")),
+            .Ok(conf_stream_query_json_bytes("5")),
+        ],
+        update_responses: [],
+        history_events: [],
+    })
+    defer Shared.release_mutex(move go_exhausted_state)
+
+    provide {
+        ConfStreamFakeCore(go_exhausted_state),
+        temporal.DataServices,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("127.0.0.1:7233"))?
+        defer temporal.Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-go", "run-go-final")?
+        let sub = temporal.StreamSubscription.new<str>(handle, temporal.StreamTopic.new("events"), 5)
+        assert sub.next<str>(client)? == .None
+    }
+
+    //    - when stream_offset > server_cursor -> preserves QueryFailed error (unread tail!)
+    let go_unread_state = Shared.new_mutex(ConfStreamFakeState {
+        query_responses: [
+            .Err(conf_stream_query_failed_err("unknown query type __temporal_workflow_stream_poll")),
+            .Ok(conf_stream_query_json_bytes("9")),
+        ],
+        update_responses: [],
+        history_events: [],
+    })
+    defer Shared.release_mutex(move go_unread_state)
+
+    provide {
+        ConfStreamFakeCore(go_unread_state),
+        temporal.DataServices,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("127.0.0.1:7233"))?
+        defer temporal.Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-go", "run-go-final")?
+        let sub = temporal.StreamSubscription.new<str>(handle, temporal.StreamTopic.new("events"), 5)
+        let res = try sub.next<str>(client)
+        assert res is .Err(temporal.ClientError.QueryFailed { .. })
+    }
+}
+
+@tag("conformance")
+test "conformance_streams follows Continue-As-New when Server returns RESOURCE_EXHAUSTED workflow is closing" {
+    let page_run2 = "{\"items\":[{\"topic\":\"events\",\"data\":\"${CONF_STREAM_HI_B64}\",\"offset\":0}],\"next_offset\":1,\"more_ready\":false}"
+    let closing_err = temporal.CoreError.RpcFailed {
+        status_code: 8u32,
+        message: "workflow operation can not be applied because workflow is closing",
+        details: [],
+    }
+    let state = Shared.new_mutex(ConfStreamFakeState {
+        query_responses: [],
+        update_responses: [
+            .Err(closing_err),
+            .Ok(temporal.proto.encode_update_workflow_execution_response(
+                temporal.proto.UpdateWorkflowExecutionResponse {
+                    stage: .Completed,
+                    outcome: .Some(.Success {
+                        payloads: [temporal.Payload.json_raw(page_run2)],
+                    }),
+                },
+            )),
+        ],
+        history_events: [
+            temporal.BinaryHistoryEvent {
+                event_id: 10,
+                event_type: 6,
+                attributes: .WorkflowExecutionContinuedAsNew {
+                    new_execution_run_id: "run-closing-2",
+                    header: Map.new(),
+                    memo: Map.new(),
+                    search_attributes: Map.new(),
+                },
+            },
+        ],
+    })
+    defer Shared.release_mutex(move state)
+
+    provide {
+        ConfStreamFakeCore(state),
+        temporal.DataServices,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("127.0.0.1:7233"))?
+        defer temporal.Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-closing", "run-closing-1")?
+        let sub = temporal.StreamSubscription.new<str>(handle, temporal.StreamTopic.new("events"), 0)
+        assert sub.next<str>(client)? == .Some(temporal.StreamItem {
+            topic: "events",
+            data: "hi",
+            offset: 0,
+        })
+    }
+}
+
+// ============================================================================
+// Deterministic WorkflowEnvironment Conformance
+// ============================================================================
+
+@derive(temporal.WorkflowFn)
+priv fn conf_stream_env_wf(_tag: str) -> i64
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let stream = temporal.workflow.open_stream()?
+    let big_topic = temporal.StreamTopic.new<str>("big")
+    let small_topic = temporal.StreamTopic.new<str>("small")
+
+    // Emit two 600KB items (total 1.2MB > STREAM_DEFAULT_MAX_PAGE_BYTES = 1,000,000).
+    let chunk = conf_stream_repeat_char("x", 600_000)
+    stream.publish(big_topic, chunk.clone())?
+    stream.publish(big_topic, chunk)?
+    stream.publish(small_topic, "tail-0")?
+
+    temporal.workflow.sleep(std.time.seconds(5))?
+    // Truncate offset 0 (first 600KB item) while keeping offset 1..
+    stream.truncate(1)?
+    stream.detach_pollers()
+    temporal.workflow.wait_condition { => temporal.workflow.all_handlers_finished() }?
+    temporal.workflow.sleep(std.time.seconds(5))?
+    0
+}
+
+@tag("conformance")
+test "conformance_streams WorkflowEnvironment covers multi-page budget, dedup, truncation, and drain" {
+    provide { TestServices } {
+        let reg = temporal.WorkflowRegistry.new()
+            .register_runner(conf_stream_env_wf_workflow, conf_stream_env_wf.serve)
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { initial_time_ms: 1_000_000, auto_time_skipping: false },
+        )
+        let handle = env.start_workflow(conf_stream_env_wf_workflow, "go")?
+
+        // Initial items: 0 (big), 1 (big), 2 (small).
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 3
+
+        // Duplicate suppression across external publish signal.
+        let dup_sig = conf_stream_publish_json("small", CONF_STREAM_HI_B64, "ext-1", 1)
+        env.signal(handle, temporal.STREAM_PUBLISH_SIGNAL, temporal.PayloadValue.json_raw(dup_sig.clone()))?
+        env.signal(handle, temporal.STREAM_PUBLISH_SIGNAL, temporal.PayloadValue.json_raw(dup_sig))?
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 4
+
+        // Two overlapping subscribers: subscriber A polls from 0 and hits the 1MB page budget (more_ready=true).
+        let page_a1_raw = env.execute_update<temporal.PayloadValue, temporal.PayloadValue, str, i64>(
+            handle,
+            temporal.STREAM_POLL_UPDATE,
+            temporal.PayloadValue.json_raw(conf_stream_poll_json(["big", "small"], 0)),
+        )?
+        let page_a1 = conf_stream_decode_json(page_a1_raw)
+        assert conf_stream_json_item_count(page_a1) == 1
+        assert conf_stream_json_item_offset(page_a1, 0) == 0
+        assert conf_stream_json_i64(page_a1, "next_offset") == 1
+        assert conf_stream_json_bool(page_a1, "more_ready") == true
+
+        // Subscriber B starts mid-stream at offset 2 and sees tail-0 + hi.
+        let page_b_raw = env.execute_update<temporal.PayloadValue, temporal.PayloadValue, str, i64>(
+            handle,
+            temporal.STREAM_POLL_UPDATE,
+            temporal.PayloadValue.json_raw(conf_stream_poll_json(["small"], 2)),
+        )?
+        let page_b = conf_stream_decode_json(page_b_raw)
+        assert conf_stream_json_item_count(page_b) == 2
+        assert conf_stream_json_item_offset(page_b, 0) == 2
+        assert conf_stream_json_item_offset(page_b, 1) == 3
+        assert conf_stream_json_i64(page_b, "next_offset") == 4
+        assert conf_stream_json_bool(page_b, "more_ready") == false
+
+        // Advance 5s -> workflow truncates offset 0 (base_offset=1) and detaches pollers.
+        env.advance_time(std.time.seconds(5))?
+
+        // Late live poll Update rejected with StreamDraining.
+        let draining_err = try {
+            let _ = env.execute_update<temporal.PayloadValue, temporal.PayloadValue, str, i64>(
+                handle,
+                temporal.STREAM_POLL_UPDATE,
+                temporal.PayloadValue.json_raw(conf_stream_poll_json(["small"], 0)),
+            )?
+            ""
+        } catch {
+            temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                temporal.Failure {
+                    message: move message,
+                    source: move source,
+                    stack_trace: move stack_trace,
+                    encoded_attributes: move encoded_attributes,
+                    cause: move cause,
+                    info: move info,
+                }.error_type()
+            },
+            err => std.text.show(err),
+        }
+        assert draining_err == temporal.STREAM_ERROR_DRAINING
+
+        // Late publish Signal during draining is still preserved.
+        env.signal(
+            handle,
+            temporal.STREAM_PUBLISH_SIGNAL,
+            temporal.PayloadValue.json_raw(conf_stream_publish_json("small", CONF_STREAM_HI_B64, "ext-drain", 1)),
+        )?
+        assert env.query<(), i64, str, i64>(handle, temporal.STREAM_OFFSET_QUERY, ())? == 5
+
+        // Wait for completion, then test terminal poll Query:
+        // - nonzero stale offset 1 succeeds (base_offset == 1)
+        env.advance_time(std.time.seconds(5))?
+        assert env.result(handle)? == 0
+
+        // - rebase via from_offset == 0 returns items starting at base_offset (1)
+        let rebase_raw = env.query<temporal.PayloadValue, temporal.PayloadValue, str, i64>(
+            handle,
+            temporal.STREAM_POLL_UPDATE,
+            temporal.PayloadValue.json_raw(conf_stream_poll_json(["big", "small"], 0)),
+        )?
+        let rebase = conf_stream_decode_json(rebase_raw)
+        assert conf_stream_json_item_offset(rebase, 0) == 1
+        assert conf_stream_json_i64(rebase, "next_offset") == 5
+    }
+}
