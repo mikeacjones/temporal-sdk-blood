@@ -1,0 +1,711 @@
+/// Wire-decoder, packing, and offline fake-`CoreCBridge` tests for custom slot
+/// callback events (`pkg/temporal.core/live/slot_events.blood`).
+namespace temporal.core
+
+// ---------------------------------------------------------------------------
+// Test wire encoder helpers (mirroring slot_events.h v1 LE protocol)
+// ---------------------------------------------------------------------------
+
+priv fn encode_slot_header(
+    event: u8,
+    slot_kind: u8,
+    flags: u8,
+    request_id: u64,
+    permit_id: u64,
+    supplier_name: str,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(SLOT_EVENT_VERSION)
+    out.push_byte(event)
+    out.push_byte(slot_kind)
+    out.push_byte(flags)
+    out.push_u64_le(request_id)
+    out.push_u64_le(permit_id)
+    push_len_str(mut out, supplier_name)
+    move out
+}
+
+priv fn encode_reserve_event(
+    request_id: u64,
+    slot_kind: u8,
+    is_sticky: bool,
+    supplier_name: str,
+    task_queue: str,
+    worker_identity: str,
+    worker_build_id: str,
+) -> Vec<u8> {
+    let flags: u8 = if is_sticky { SLOT_FLAG_IS_STICKY } else { 0u8 }
+    let out = encode_slot_header(SLOT_EVENT_RESERVE, slot_kind, flags, request_id, 0, supplier_name)
+    push_len_str(mut out, task_queue)
+    push_len_str(mut out, worker_identity)
+    push_len_str(mut out, worker_build_id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_cancel_event(request_id: u64, slot_kind: u8, supplier_name: str) -> Vec<u8> {
+    let out = encode_slot_header(SLOT_EVENT_CANCEL, slot_kind, 0u8, request_id, 0, supplier_name)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_info_event(
+    event: u8,
+    slot_kind: u8,
+    permit_id: u64,
+    supplier_name: str,
+    slot_info: Option<temporal.SlotInfo>,
+) -> Vec<u8> {
+    let flags: u8 = 0u8
+    if slot_info is .Some(info) {
+        flags = flags | SLOT_FLAG_HAS_SLOT_INFO
+        if info is .Workflow { is_sticky: true, .. } {
+            flags = flags | SLOT_FLAG_IS_STICKY
+        }
+    }
+    let out = encode_slot_header(event, slot_kind, flags, 0, permit_id, supplier_name)
+    if slot_info is .Some(info) {
+        match info {
+            .Workflow { workflow_type, .. } => push_len_str(mut out, workflow_type),
+            .Activity { activity_type } => push_len_str(mut out, activity_type),
+            .LocalActivity { activity_type } => push_len_str(mut out, activity_type),
+            .Nexus { service, operation } => {
+                push_len_str(mut out, service)
+                push_len_str(mut out, operation)
+            },
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn expect_slot_decode_internal_error(bytes: [u8]) fails { temporal.CoreError } {
+    let rejected = try {
+        let _ = decode_slot_request(bytes)?
+        false
+    } catch {
+        temporal.CoreError.Internal { detail } => !detail.is_empty(),
+        _ => ?,
+    }
+    assert rejected
+}
+
+priv fn slot_test_read_u32_le(bytes: [u8], pos: u64) -> u64 {
+    bytes[pos].to_u64()
+        + bytes[pos + 1].to_u64() * 256
+        + bytes[pos + 2].to_u64() * 65_536
+        + bytes[pos + 3].to_u64() * 16_777_216
+}
+
+priv fn slot_test_skip_len_slice(bytes: [u8], pos: u64) -> u64 {
+    pos + 4 + slot_test_read_u32_le(bytes, pos)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Strict v1 LE wire decoder tests
+// ---------------------------------------------------------------------------
+
+test "slot_events decode_slot_request round-trips all v1 events and nonsequential IDs" {
+    let req_wf: u64 = 0xDEAD_BEEF_CAFE_0042
+    let req_cancel: u64 = 0xFFFF_FFFF_FFFF_FFFE
+    let permit_wf: u64 = 0x9001_0000_0000_0777
+    let permit_act: u64 = 0x0042_0000_0000_0099
+    let permit_la: u64 = 0x1234_5678_9ABC_DEF0
+    let permit_nx: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+    // Reserve (sticky workflow)
+    let r_wf = decode_slot_request(encode_reserve_event(
+        req_wf,
+        SLOT_KIND_WORKFLOW,
+        true,
+        "shared",
+        "orders-tq",
+        "worker-42@host",
+        "build-7",
+    ))?
+    assert r_wf == temporal.SlotRequest.Reserve {
+        request_id: req_wf,
+        context: temporal.SlotReserveContext {
+            slot_kind: .Workflow,
+            task_queue: "orders-tq",
+            worker_identity: "worker-42@host",
+            worker_build_id: "build-7",
+            is_sticky: true,
+            supplier_name: "shared",
+        },
+    }
+
+    // Reserve (empty optional strings on nexus)
+    let r_nx = decode_slot_request(encode_reserve_event(
+        99,
+        SLOT_KIND_NEXUS,
+        false,
+        "",
+        "nx-tq",
+        "w-1",
+        "",
+    ))?
+    assert r_nx == temporal.SlotRequest.Reserve {
+        request_id: 99,
+        context: temporal.SlotReserveContext {
+            slot_kind: .Nexus,
+            task_queue: "nx-tq",
+            worker_identity: "w-1",
+            worker_build_id: "",
+            is_sticky: false,
+            supplier_name: "",
+        },
+    }
+
+    // CancelReserve
+    let c_act = decode_slot_request(encode_cancel_event(req_cancel, SLOT_KIND_ACTIVITY, "shared"))?
+    assert c_act == temporal.SlotRequest.CancelReserve {
+        request_id: req_cancel,
+        supplier_name: "shared",
+        slot_kind: .Activity,
+    }
+
+    // MarkUsed across all 4 SlotKinds (including Nexus service then operation order).
+    let m_wf = decode_slot_request(encode_info_event(
+        SLOT_EVENT_MARK_USED,
+        SLOT_KIND_WORKFLOW,
+        permit_wf,
+        "shared",
+        .Some(.Workflow { workflow_type: "OrderWf", is_sticky: true }),
+    ))?
+    assert m_wf == temporal.SlotRequest.MarkUsed {
+        context: temporal.SlotMarkUsedContext {
+            slot_info: .Workflow { workflow_type: "OrderWf", is_sticky: true },
+            slot_permit: permit_wf,
+            supplier_name: "shared",
+            slot_kind: .Some(.Workflow),
+        },
+    }
+
+    let m_act = decode_slot_request(encode_info_event(
+        SLOT_EVENT_MARK_USED,
+        SLOT_KIND_ACTIVITY,
+        permit_act,
+        "shared",
+        .Some(.Activity { activity_type: "ChargeCard" }),
+    ))?
+    assert m_act == temporal.SlotRequest.MarkUsed {
+        context: temporal.SlotMarkUsedContext {
+            slot_info: .Activity { activity_type: "ChargeCard" },
+            slot_permit: permit_act,
+            supplier_name: "shared",
+            slot_kind: .Some(.Activity),
+        },
+    }
+
+    let m_la = decode_slot_request(encode_info_event(
+        SLOT_EVENT_MARK_USED,
+        SLOT_KIND_LOCAL_ACTIVITY,
+        permit_la,
+        "shared",
+        .Some(.LocalActivity { activity_type: "Normalize" }),
+    ))?
+    assert m_la == temporal.SlotRequest.MarkUsed {
+        context: temporal.SlotMarkUsedContext {
+            slot_info: .LocalActivity { activity_type: "Normalize" },
+            slot_permit: permit_la,
+            supplier_name: "shared",
+            slot_kind: .Some(.LocalActivity),
+        },
+    }
+
+    let m_nx = decode_slot_request(encode_info_event(
+        SLOT_EVENT_MARK_USED,
+        SLOT_KIND_NEXUS,
+        permit_nx,
+        "shared",
+        .Some(.Nexus { service: "PaymentsSvc", operation: "Refund" }),
+    ))?
+    assert m_nx == temporal.SlotRequest.MarkUsed {
+        context: temporal.SlotMarkUsedContext {
+            slot_info: .Nexus { service: "PaymentsSvc", operation: "Refund" },
+            slot_permit: permit_nx,
+            supplier_name: "shared",
+            slot_kind: .Some(.Nexus),
+        },
+    }
+
+    // Release with slot_info: .None retains slot_kind from route and permit_id.
+    let rel_none = decode_slot_request(encode_info_event(
+        SLOT_EVENT_RELEASE,
+        SLOT_KIND_LOCAL_ACTIVITY,
+        permit_la,
+        "shared",
+        .None,
+    ))?
+    assert rel_none == temporal.SlotRequest.Release {
+        context: temporal.SlotReleaseContext {
+            slot_info: .None,
+            slot_permit: permit_la,
+            supplier_name: "shared",
+            slot_kind: .Some(.LocalActivity),
+        },
+    }
+
+    // Release with slot_info: .Some(Nexus).
+    let rel_nx = decode_slot_request(encode_info_event(
+        SLOT_EVENT_RELEASE,
+        SLOT_KIND_NEXUS,
+        permit_nx,
+        "shared",
+        .Some(.Nexus { service: "BillingSvc", operation: "Capture" }),
+    ))?
+    assert rel_nx == temporal.SlotRequest.Release {
+        context: temporal.SlotReleaseContext {
+            slot_info: .Some(.Nexus { service: "BillingSvc", operation: "Capture" }),
+            slot_permit: permit_nx,
+            supplier_name: "shared",
+            slot_kind: .Some(.Nexus),
+        },
+    }
+}
+
+test "slot_events decode_slot_request strictly rejects malformed v1 buffers" {
+    // Truncated headers.
+    expect_slot_decode_internal_error([])?
+    expect_slot_decode_internal_error([1u8, 2u8, 0u8, 0u8, 1u8])?
+
+    // Bad version, event, slot kind, unknown flag bit.
+    let bad_ver = encode_cancel_event(1, SLOT_KIND_WORKFLOW, "s")
+    bad_ver[0] = 2u8
+    expect_slot_decode_internal_error(bad_ver)?
+
+    let bad_ev = encode_cancel_event(1, SLOT_KIND_WORKFLOW, "s")
+    bad_ev[1] = 5u8
+    expect_slot_decode_internal_error(bad_ev)?
+
+    let bad_kind = encode_cancel_event(1, SLOT_KIND_WORKFLOW, "s")
+    bad_kind[2] = 4u8
+    expect_slot_decode_internal_error(bad_kind)?
+
+    let bad_flag = encode_cancel_event(1, SLOT_KIND_WORKFLOW, "s")
+    bad_flag[3] = 0x04u8
+    expect_slot_decode_internal_error(bad_flag)?
+
+    // Cancel with nonzero flags.
+    let cancel_sticky = encode_cancel_event(1, SLOT_KIND_WORKFLOW, "s")
+    cancel_sticky[3] = SLOT_FLAG_IS_STICKY
+    expect_slot_decode_internal_error(cancel_sticky)?
+
+    // Forbidden zero/nonzero IDs.
+    expect_slot_decode_internal_error(encode_reserve_event(0, SLOT_KIND_WORKFLOW, false, "s", "tq", "w", "b"))?
+    let reserve_with_permit = encode_reserve_event(1, SLOT_KIND_WORKFLOW, false, "s", "tq", "w", "b")
+    reserve_with_permit[12] = 7u8
+    expect_slot_decode_internal_error(reserve_with_permit)?
+
+    let reserve_has_info = encode_reserve_event(1, SLOT_KIND_WORKFLOW, false, "s", "tq", "w", "b")
+    reserve_has_info[3] = SLOT_FLAG_HAS_SLOT_INFO
+    expect_slot_decode_internal_error(reserve_has_info)?
+
+    expect_slot_decode_internal_error(encode_cancel_event(0, SLOT_KIND_ACTIVITY, "s"))?
+    let cancel_with_permit = encode_cancel_event(1, SLOT_KIND_ACTIVITY, "s")
+    cancel_with_permit[12] = 9u8
+    expect_slot_decode_internal_error(cancel_with_permit)?
+
+    expect_slot_decode_internal_error(encode_info_event(
+        SLOT_EVENT_MARK_USED,
+        SLOT_KIND_ACTIVITY,
+        0,
+        "s",
+        .Some(.Activity { activity_type: "a" }),
+    ))?
+    expect_slot_decode_internal_error(encode_info_event(
+        SLOT_EVENT_MARK_USED,
+        SLOT_KIND_ACTIVITY,
+        5,
+        "s",
+        .None,
+    ))?
+    let mark_with_req = encode_info_event(
+        SLOT_EVENT_MARK_USED,
+        SLOT_KIND_ACTIVITY,
+        5,
+        "s",
+        .Some(.Activity { activity_type: "a" }),
+    )
+    mark_with_req[4] = 1u8
+    expect_slot_decode_internal_error(mark_with_req)?
+
+    let mark_act_sticky = encode_info_event(
+        SLOT_EVENT_MARK_USED,
+        SLOT_KIND_ACTIVITY,
+        5,
+        "s",
+        .Some(.Activity { activity_type: "a" }),
+    )
+    mark_act_sticky[3] = SLOT_FLAG_HAS_SLOT_INFO | SLOT_FLAG_IS_STICKY
+    expect_slot_decode_internal_error(mark_act_sticky)?
+
+    expect_slot_decode_internal_error(encode_info_event(SLOT_EVENT_RELEASE, SLOT_KIND_WORKFLOW, 0, "s", .None))?
+    let rel_none_sticky = encode_info_event(SLOT_EVENT_RELEASE, SLOT_KIND_WORKFLOW, 5, "s", .None)
+    rel_none_sticky[3] = SLOT_FLAG_IS_STICKY
+    expect_slot_decode_internal_error(rel_none_sticky)?
+
+    // Truncated string field & invalid UTF-8.
+    let truncated_str = encode_reserve_event(1, SLOT_KIND_WORKFLOW, false, "shared", "tq", "id", "b")
+    let shortened: Vec<u8> = []
+    for i in 0..(truncated_str.len() - 1) {
+        shortened.push(truncated_str[i])
+    }
+    expect_slot_decode_internal_error(shortened)?
+
+    let bad_utf8 = encode_slot_header(SLOT_EVENT_CANCEL, SLOT_KIND_WORKFLOW, 0u8, 1, 0, "")
+    let bad_utf8_vec = std.bytes.Bytes.into_vec(move bad_utf8)
+    bad_utf8_vec[20] = 2u8
+    bad_utf8_vec.push(0xFFu8)
+    bad_utf8_vec.push(0xFEu8)
+    expect_slot_decode_internal_error(bad_utf8_vec)?
+
+    // Trailing byte.
+    let trailing = encode_cancel_event(42, SLOT_KIND_NEXUS, "nx")
+    trailing.push(0u8)
+    expect_slot_decode_internal_error(trailing)?
+}
+
+// ---------------------------------------------------------------------------
+// 2. Worker packing tests for custom_use_handler + 4 supplier names
+// ---------------------------------------------------------------------------
+
+test "slot_events build_worker_payload packs custom_use_handler and all 4 supplier names" {
+    let tuner = temporal.WorkerTuner.composite(
+        temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new("wf-bound", 0).with_handler()),
+        temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new("act-local", 8)),
+        temporal.SlotSupplier.fixed_size(4),
+        temporal.SlotSupplier.custom(temporal.CustomSlotSupplier.new("nx-bound", 2).with_handler()),
+    )
+    let config = temporal.WorkerConfig { task_queue: "slot-q" }.with_tuner(move tuner)
+    let (scalars, blobs) = build_worker_payload(config)
+
+    assert scalars.workflow_slot.kind == 2u8
+    assert scalars.workflow_slot.custom_use_handler == 1u8
+    assert scalars.activity_slot.kind == 2u8
+    assert scalars.activity_slot.custom_use_handler == 0u8
+    assert scalars.local_activity_slot.kind == 0u8
+    assert scalars.local_activity_slot.custom_use_handler == 0u8
+    assert scalars.nexus_slot.kind == 2u8
+    assert scalars.nexus_slot.custom_use_handler == 1u8
+
+    // Skip 6 worker strings + nd_fail_types(0) + plugins(0) + storage_drivers(0).
+    let pos: u64 = 0
+    for _ in 0..6 {
+        pos = slot_test_skip_len_slice(blobs, pos)
+    }
+    pos += 12
+
+    let expected_names = ["wf-bound", "act-local", "", "nx-bound"]
+    for expected in expected_names {
+        let name_len = slot_test_read_u32_le(blobs, pos)
+        pos += 4
+        let actual = if name_len == 0 {
+            ""
+        } else {
+            std.text.from_utf8_slice(blobs[pos..(pos + name_len)])?
+        }
+        assert actual == expected
+        pos += name_len
+    }
+    assert pos == blobs.len()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Offline @tag("core-ffi") fake CoreCBridge tests (zero Tokio / zero network)
+// ---------------------------------------------------------------------------
+
+priv struct FakeSlotBridgeState {
+    next_events: std.VecDeque<Vec<u8>>
+    next_shutdown: bool
+    next_error: Option<str>
+    next_hold: bool
+    next_calls: Vec<u64>
+    reply_calls: Vec<(u64, u64, u64)>
+    reply_statuses: std.VecDeque<u8>
+    worker_releases: Vec<u64>
+    client_releases: Vec<u64>
+    runtime_releases: Vec<u64>
+}
+
+priv fn new_fake_slot_bridge_state() -> Shared<Mutex<FakeSlotBridgeState>> {
+    Shared.new_mutex(FakeSlotBridgeState {
+        next_events: std.VecDeque.new(),
+        next_shutdown: false,
+        next_error: .None,
+        next_hold: false,
+        next_calls: [],
+        reply_calls: [],
+        reply_statuses: std.VecDeque.new(),
+        worker_releases: [],
+        client_releases: [],
+        runtime_releases: [],
+    })
+}
+
+priv fn release_fake_slot_bridge_state(move st: Shared<Mutex<FakeSlotBridgeState>>) {
+    Shared.release_mutex(move st)
+}
+
+priv layer FakeSlotTransport(state: view Shared<Mutex<FakeSlotBridgeState>>): SlotTransport {
+    fn slot_next(worker: u64, box_id: u64) {
+        let popped: Option<Vec<u8>> = .None
+        let err: Option<str> = .None
+        let send_shutdown = false
+        let hold = false
+        Shared.with_mutex(state) { mut s =>
+            s.next_calls.push(worker)
+            hold = s.next_hold
+            if !hold {
+                popped = s.next_events.pop_front()
+                if popped.is_none() {
+                    if std.mem.replace(mut s.next_error, .None) is .Some(msg) {
+                        err = .Some(move msg)
+                    } else if s.next_shutdown {
+                        send_shutdown = true
+                    }
+                }
+            }
+        }
+        if hold {
+            return
+        }
+        match move popped {
+            .Some(bytes) => {
+                let _ = deliver_callback_result(box_id, CallbackResult.BytesOk { bytes: move bytes })
+            },
+            .None => {
+                if move err is .Some(message) {
+                    let _ = deliver_callback_result(box_id, CallbackResult.ErrorText { message: move message })
+                } else if send_shutdown {
+                    let _ = deliver_callback_result(box_id, CallbackResult.PollShutdown)
+                }
+            },
+        }
+    }
+
+    fn slot_reply(worker: u64, request_id: u64, permit_id: u64) -> u8 {
+        Shared.with_mutex(state) { mut s =>
+            s.reply_calls.push((worker, request_id, permit_id))
+            s.reply_statuses.pop_front() ?? 0u8
+        }
+    }
+
+    fn worker_release(worker: u64) {
+        Shared.with_mutex(state) { mut s => s.worker_releases.push(worker) }
+    }
+
+    fn client_release(client: u64) {
+        Shared.with_mutex(state) { mut s => s.client_releases.push(client) }
+    }
+
+    fn runtime_release(runtime: u64) {
+        Shared.with_mutex(state) { mut s => s.runtime_releases.push(runtime) }
+    }
+}
+
+@tag("core-ffi")
+test "slot_events live_next_slot_request and live_reply_slot_request map all outcomes cleanly" {
+    let bridge = new_fake_slot_bridge_state()
+    defer release_fake_slot_bridge_state(move bridge)
+
+    let registry = Shared.new_mutex(seed_registry_with_worker(1))
+    defer Shared.release_mutex(move registry)
+
+    let req_a: u64 = 0x1111_2222_3333_4444
+    let req_b: u64 = 0x9999_0000_0000_0007
+    let permit_a: u64 = 0xAAAA_BBBB_CCCC_0001
+
+    Shared.with_mutex(bridge) { mut s =>
+        s.next_events.push_back(encode_reserve_event(req_a, SLOT_KIND_WORKFLOW, true, "shared", "tq", "id", "b1"))
+        s.next_events.push_back(encode_reserve_event(req_b, SLOT_KIND_ACTIVITY, false, "shared", "tq", "id", "b1"))
+        s.next_events.push_back(encode_cancel_event(req_b, SLOT_KIND_ACTIVITY, "shared"))
+        s.next_shutdown = true
+
+        s.reply_statuses.push_back(1u8) // ACCEPTED
+        s.reply_statuses.push_back(2u8) // CANCELED
+        s.reply_statuses.push_back(3u8) // WORKER_CLOSED
+        s.reply_statuses.push_back(0u8) // INVALID
+        s.reply_statuses.push_back(77u8) // unknown -> InvalidHandle
+    }
+
+    provide { std.tasks.PoolTasks, FakeSlotTransport(bridge) } {
+        let worker = temporal.WorkerHandle.from_raw(30)
+        defer drop_worker(move worker)
+
+        let ev1 = live_next_slot_request_via(registry, worker)?
+        assert ev1 is .Some(.Reserve { request_id, .. }) && request_id == req_a
+
+        let ev2 = live_next_slot_request_via(registry, worker)?
+        assert ev2 is .Some(.Reserve { request_id, .. }) && request_id == req_b
+
+        let ev3 = live_next_slot_request_via(registry, worker)?
+        assert ev3 is .Some(.CancelReserve { request_id, .. }) && request_id == req_b
+
+        // Shutdown returns .None cleanly.
+        assert live_next_slot_request_via(registry, worker)? == .None
+
+        // ErrorText maps to CoreError.Internal.
+        Shared.with_mutex(bridge) { mut s =>
+            s.next_shutdown = false
+            s.next_error = .Some("slot_next waiter already registered")
+        }
+        let saw_err = try {
+            let _ = live_next_slot_request_via(registry, worker)?
+            false
+        } catch {
+            temporal.CoreError.Internal { detail } => detail == "slot_next waiter already registered",
+            _ => ?,
+        }
+        assert saw_err
+
+        // Zero request_id or permit_id is rejected before calling FFI.
+        let saw_zero_req = try {
+            live_reply_slot_request_via(registry, worker, temporal.SlotReply { request_id: 0, permit_id: permit_a })?
+            false
+        } catch {
+            temporal.CoreError.InvalidConfig { .. } => true,
+            _ => ?,
+        }
+        assert saw_zero_req
+
+        let saw_zero_permit = try {
+            live_reply_slot_request_via(registry, worker, temporal.SlotReply { request_id: req_a, permit_id: 0 })?
+            false
+        } catch {
+            temporal.CoreError.InvalidConfig { .. } => true,
+            _ => ?,
+        }
+        assert saw_zero_permit
+
+        // Status mappings: 1 ok, 2 Cancelled, 3 PollShutdown, 0/unknown InvalidHandle.
+        live_reply_slot_request_via(registry, worker, temporal.SlotReply { request_id: req_a, permit_id: permit_a })?
+
+        let saw_canceled = try {
+            live_reply_slot_request_via(registry, worker, temporal.SlotReply { request_id: req_b, permit_id: 7 })?
+            false
+        } catch {
+            temporal.CoreError.Cancelled => true,
+            _ => ?,
+        }
+        assert saw_canceled
+
+        let saw_closed = try {
+            live_reply_slot_request_via(registry, worker, temporal.SlotReply { request_id: req_b, permit_id: 8 })?
+            false
+        } catch {
+            temporal.CoreError.PollShutdown => true,
+            _ => ?,
+        }
+        assert saw_closed
+
+        let saw_invalid_zero = try {
+            live_reply_slot_request_via(registry, worker, temporal.SlotReply { request_id: req_b, permit_id: 9 })?
+            false
+        } catch {
+            temporal.CoreError.InvalidHandle { resource, id } => resource == "slot_request" && id == req_b,
+            _ => ?,
+        }
+        assert saw_invalid_zero
+
+        let saw_invalid_unknown = try {
+            live_reply_slot_request_via(registry, worker, temporal.SlotReply { request_id: req_b, permit_id: 10 })?
+            false
+        } catch {
+            temporal.CoreError.InvalidHandle { resource, id } => resource == "slot_request" && id == req_b,
+            _ => ?,
+        }
+        assert saw_invalid_unknown
+    }
+
+    Shared.with_mutex(bridge) { s =>
+        assert s.next_calls.len() == 5
+        assert s.reply_calls.len() == 5
+        assert s.reply_calls[0] == (300, req_a, permit_a)
+    }
+    Shared.with_mutex(registry) { st =>
+        match st.workers.get_view(30) {
+            .Some(w) => {
+                assert w.internal_refs == 0
+                assert w.slot_refs == 0
+            },
+            .None => assert false,
+        }
+    }
+}
+
+@tag("core-ffi")
+test "slot_events slot_refs keeps worker alive without blocking finalize shutdown" {
+    let bridge = new_fake_slot_bridge_state()
+    defer release_fake_slot_bridge_state(move bridge)
+
+    let registry = Shared.new_mutex(seed_registry_with_worker(1))
+    defer Shared.release_mutex(move registry)
+
+    provide { std.tasks.PoolTasks, FakeSlotTransport(bridge) } {
+        // Close parent client external ref so worker holds the last ref to client & runtime.
+        let c_cleanup = Shared.with_mutex(registry) { mut st =>
+            drop_external_client_ref_locked(mut st, 10)
+        }
+        assert c_cleanup.client_raw == 0 && c_cleanup.runtime_raw == 0
+
+        // Simulate an active slot_next call holding slot_refs == 1.
+        let slot_raw = acquire_worker_slot_raw(registry, 30)?
+        assert slot_raw == 300
+
+        // Scope cancellation inside live_next_slot_request_via releases its own slot_ref.
+        Shared.with_mutex(bridge) { mut s => s.next_hold = true }
+        let worker = temporal.WorkerHandle.from_raw(30)
+        defer drop_worker(move worker)
+        let was_cancelled = false
+        scope {
+            std.tasks.scope_token().cancel()
+            was_cancelled = try {
+                let _ = live_next_slot_request_via(registry, worker)?
+                false
+            } catch {
+                temporal.CoreError.Cancelled => true,
+                _ => ?,
+            }
+        }
+        assert was_cancelled
+
+        // Finalize does NOT wait for the remaining slot_ref (needs_wait == false).
+        let (should_fin, fin_raw, needs_wait) = Shared.with_mutex(registry) { mut st =>
+            begin_finalize_worker_shutdown_locked(mut st, 30)?
+        }
+        assert should_fin
+        assert fin_raw == 300
+        assert !needs_wait
+
+        // Even after finalize drops internal_refs, worker_raw is held until slot_refs reaches 0.
+        let fin_cleanup = Shared.with_mutex(registry) { mut st =>
+            release_worker_internal_locked(mut st, 30)
+        }
+        assert fin_cleanup.worker_raw == 0
+        assert fin_cleanup.client_raw == 0
+        assert fin_cleanup.runtime_raw == 0
+        assert Shared.with_mutex(registry) { st => st.workers.contains(30) }
+
+        // Late slot_next / slot_reply after finalize begins is rejected with InvalidHandle.
+        let late_next_rejected = try {
+            let _ = live_next_slot_request_via(registry, worker)?
+            false
+        } catch {
+            temporal.CoreError.InvalidHandle { resource, id } => resource == "worker" && id == 30,
+            _ => ?,
+        }
+        assert late_next_rejected
+
+        // Once the active slot op finishes, worker -> client -> runtime teardown cascades once.
+        release_worker_slot_ref_via(registry, 30)
+        Shared.with_mutex(registry) { st =>
+            assert st.workers.is_empty()
+            assert st.clients.is_empty()
+            assert st.runtimes.is_empty()
+        }
+        Shared.with_mutex(bridge) { s =>
+            assert s.worker_releases == [300]
+            assert s.client_releases == [200]
+            assert s.runtime_releases == [100]
+        }
+    }
+}
