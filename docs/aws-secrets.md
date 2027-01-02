@@ -27,7 +27,7 @@ flowchart LR
 
 ## Production Wiring
 
-```blood
+```rust
 provide {
     std.sys.SystemEnv,
     std.sys.SystemFs,
