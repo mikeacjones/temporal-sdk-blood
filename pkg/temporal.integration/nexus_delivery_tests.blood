@@ -670,3 +670,129 @@ test "nexus_delivery_async_application_failure_propagates_to_caller" {
         }?
     }
 }
+
+@tag("live-server", "core-ffi")
+test "nexus_delivery_distinct_queues_sends_field30_on_backing_start" {
+    let observed = new_observed_wire_state()
+    defer Shared.release_mutex(move observed)
+
+    provide { std.sys.SystemEnv, temporal.core.Runtime } {
+        provide { ObservingCore(observed) } {
+            run_with_live_nexus_target { target_url =>
+                let unique = std.sync.next_unique_id()
+                let caller_tq = "nexus-delivery-caller-tq-${unique}"
+                let handler_tq = "nexus-delivery-handler-tq-${unique}"
+                let endpoint_name = "nexus-delivery-f30-ep-${unique}"
+                let caller_wf_id = "nexus-delivery-f30-caller-${unique}"
+                let backing_wf_id = "nexus-delivery-f30-backing-${unique}"
+
+                let result = run_delivery_worker_case(
+                    target_url,
+                    handler_tq.clone(),
+                    endpoint_name.clone(),
+                ) { client, endpoint =>
+                    let caller_handle = client.start_typed_workflow(
+                        call_delivery_async_workflow,
+                        CallerDeliveryRequest {
+                            endpoint: move endpoint,
+                            backing_workflow_id: backing_wf_id.clone(),
+                            payload: "order-f30",
+                        },
+                        temporal.StartWorkflowOptions.new(caller_wf_id.clone(), caller_tq.clone())
+                            .with_execution_timeout(std.time.seconds(30)),
+                    )?
+                    let ready_c = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+                    let ready_c_tx = ready_c.sink()
+                    defer drain_shutdown_channel(move ready_c)
+                    defer std.sync.Sink.release(move ready_c_tx)
+                    let caller_target = target_url.clone()
+                    let c_tq = caller_tq.clone()
+                    let delivery = scope {
+                        let wt = fork {
+                            let res: Result<(), temporal.worker.Error> = match try {
+                                temporal.Client.connect(temporal.ClientConfig.from_target(caller_target))?
+                            } {
+                                .Ok(cc) => {
+                                    defer {
+                                        let _ = try { temporal.Client.close(move cc)? }
+                                    }
+                                    match try {
+                                        temporal.worker.Worker.new(
+                                            cc,
+                                            temporal.WorkerConfig {
+                                                task_queue: c_tq.clone(),
+                                                enable_nexus: false,
+                                            },
+                                            delivery_workflow_registry(),
+                                        )?
+                                    } {
+                                        .Ok(cw) => {
+                                            let sh = cw.shutdown_handle()
+                                            match ready_c_tx.send(.Ok(move sh)) {
+                                                .Ok(()) => try temporal.worker.Worker.run(move cw),
+                                                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                                    if move item is .Ok(hd) {
+                                                        temporal.worker.ShutdownHandle.release(move hd)
+                                                    }
+                                                    try temporal.worker.Worker.close(move cw)
+                                                },
+                                            }
+                                        },
+                                        .Err(err) => {
+                                            send_ready_error(ready_c_tx, err.clone())
+                                            .Err(move err)
+                                        },
+                                    }
+                                },
+                                .Err(err) => {
+                                    let wrapped = temporal.worker.Error.Client { error: move err }
+                                    send_ready_error(ready_c_tx, wrapped.clone())
+                                    .Err(move wrapped)
+                                },
+                            }
+                            move res
+                        }
+                        let sc = match try { ready_c.recv()? } {
+                            .Ok(.Ok(s)) => move s,
+                            .Ok(.Err(err)) => {
+                                let _ = wt.join_ok()
+                                fail move err
+                            },
+                            .Err(_) => {
+                                let _ = wt.join_ok()
+                                fail temporal.worker.Error.Shutdown {
+                                    detail: "caller worker exited before reporting readiness",
+                                }
+                            },
+                        }
+                        defer {
+                            sc.shutdown()
+                            temporal.worker.ShutdownHandle.release(move sc)
+                            let _ = wt.join_ok()
+                        }
+                        caller_handle.result(client)?
+                    }
+                    move delivery
+                }?
+
+                assert result.reply == "delivered:order-f30"
+                let saw_backing_start = false
+                let start_reqs = Shared.with_mutex(observed) { st => st.start_requests.clone() }
+                for raw in start_reqs {
+                    let req = temporal.proto.decode_start_workflow_execution_request(raw.view_of())?
+                    if req.workflow_id == backing_wf_id {
+                        assert req.propagated_nexus_serialization_context == .Some(
+                            temporal.PropagatedNexusSerializationContext {
+                                endpoint: endpoint_name.clone(),
+                                service: "OrderDelivery",
+                                operation: "deliver_async",
+                            },
+                        )
+                        saw_backing_start = true
+                    }
+                }
+                assert saw_backing_start
+            }?
+        }
+    }
+}

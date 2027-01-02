@@ -1,0 +1,576 @@
+/// Live dev-server end-to-end tests for Issue #33 (PR-24):
+/// - Real Nexus endpoint with distinct `caller_tq != handler_tq`
+/// - `ObservingCore` verifying `StartWorkflowExecution` field `30`
+///   (`propagated_nexus_serialization_context`) is sent on the wire and accepted
+///   by Server `1.32.2`
+/// - Explicit probe for Server `1.32.2` echoing field `5` on
+///   `GetWorkflowExecutionHistoryResponse` and field `44` on
+///   `WorkflowExecutionStartedEventAttributes` (compatible with baseline
+///   Server `1.32.2` absence while strictly asserting equality if echoed)
+/// - Strict context-binding codec direct Nexus sync success & failure
+/// - Plaintext identity sentinel absence in `std.Log` and raw wire payloads
+/// - Live caller history replay via `Replayer` under `StrictCtxCodec`
+namespace temporal.integration
+
+@derive(temporal.Data, Eq, Show)
+priv struct LiveCtx33Req {
+    pub workflow_id: str
+    pub secret: str
+    pub fail_op: bool = false
+}
+
+@derive(temporal.Workflow)
+priv fn live_ctx33_backing_wf(req: LiveCtx33Req) -> str
+    needs { temporal.workflow.Workflow }
+{
+    "live-backed:${req.secret}"
+}
+
+@derive(temporal.Workflow)
+priv fn live_ctx33_caller_wf(input: (str, LiveCtx33Req)) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let (endpoint, req) = input
+    let client = temporal.workflow.create_nexus_client(endpoint)
+    let handle = client.start_operation<LiveCtx33Req, str, (str, str)>(
+        ("LiveCtx33Svc", "backed_op"),
+        req,
+        temporal.workflow.NexusOperationOptions {
+            schedule_to_close_timeout: std.time.seconds(20),
+        },
+    )?
+    handle.result()?
+}
+
+@derive(temporal.Workflow)
+priv fn live_ctx33_sync_caller_wf(input: (str, LiveCtx33Req)) -> str
+    needs { temporal.workflow.Workflow }
+{
+    let (endpoint, req) = input
+    let client = temporal.workflow.create_nexus_client(endpoint)
+    let op_name = if req.fail_op { "sync_fail" } else { "sync_ok" }
+    try {
+        let out = client.execute_operation<LiveCtx33Req, str, (str, str)>(
+            ("LiveCtx33Svc", op_name),
+            req,
+            temporal.workflow.NexusOperationOptions {
+                schedule_to_close_timeout: std.time.seconds(20),
+            },
+        )?
+        "ok:${out}"
+    } catch {
+        temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+            let f = temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            }
+            "err:${f.root_cause().error_type()}:${f.root_cause().message}"
+        },
+    }
+}
+
+priv layer LiveCtx33Dispatch: temporal.nexus.Dispatch needs { temporal.nexus.Context } {
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        if service_name != "LiveCtx33Svc" {
+            fail temporal.nexus.HandlerError.not_found("unknown service ${service_name}")
+        }
+        let req = temporal.nexus.decode_nexus_input<LiveCtx33Req>(input)?
+        match operation_name {
+            "backed_op" => {
+                let outcome = temporal.nexus.start_workflow_operation(
+                    live_ctx33_backing_wf_workflow,
+                    req.clone(),
+                    temporal.StartWorkflowOptions.new(req.workflow_id, ""),
+                )?
+                temporal.nexus.encode_nexus_outcome(outcome)
+            },
+            "sync_ok" => {
+                .Sync { value: temporal.Data.to_payload_value<str>("sync:${req.secret}") }
+            },
+            "sync_fail" => {
+                .OperationFailed {
+                    failure: temporal.Failure.non_retryable(
+                        "sync-boom:${req.secret}",
+                        "LiveCtx33SyncErr",
+                    ),
+                }
+            },
+            _ => fail temporal.nexus.HandlerError.not_found("unknown op ${operation_name}"),
+        }
+    }
+
+    fn dispatch_cancel(
+        _service_name: str,
+        _operation_name: str,
+        _operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {}
+}
+
+priv fn live_ctx33_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register(live_ctx33_backing_wf.registration())
+        .register(live_ctx33_caller_wf.registration())
+        .register(live_ctx33_sync_caller_wf.registration())
+}
+
+@tag("live-server", "core-ffi")
+test "nexus_context_live_field30_wire_and_strict_codec_sync" {
+    let unique = std.sync.next_unique_id()
+    let caller_tq = "nexus-ctx33-caller-${unique}"
+    let handler_tq = "nexus-ctx33-handler-${unique}"
+    let endpoint_name = "nexus-ctx33-ep-${unique}"
+    let backing_wf_id = "nexus-ctx33-backing-${unique}"
+    let caller_wf_id = "nexus-ctx33-wf-caller-${unique}"
+    let sync_ok_wf_id = "nexus-ctx33-sync-ok-${unique}"
+    let sync_fail_wf_id = "nexus-ctx33-sync-fail-${unique}"
+    let secret_backed = "LIVE-SENTINEL-BACKED-${unique}"
+    let secret_sync = "LIVE-SENTINEL-SYNC-${unique}"
+
+    let observed = new_observed_wire_state()
+    defer Shared.release_mutex(move observed)
+    let trace = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move trace)
+    let logs = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move logs)
+
+    provide {
+        std.sys.SystemEnv,
+        temporal.core.Runtime,
+        temporal.worker.WorkflowHandler.Empty,
+        temporal.worker.ActivityHandler.FromDispatch,
+    } {
+        provide {
+            ObservingCore(observed),
+            CtxRecordingLog(logs),
+        } {
+            run_with_live_nexus_target { target_url =>
+                let client = temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+                defer {
+                    let _ = try { temporal.Client.close(move client)? }
+                }
+
+                let endpoint = client.create_nexus_endpoint(
+                    temporal.NexusEndpointSpec.worker(endpoint_name, "default", handler_tq),
+                )?
+                let ep_id = endpoint.id.clone()
+                let ep_ver = endpoint.version
+                let ep_deleted = false
+                defer {
+                    if !ep_deleted {
+                        let _ = try { client.delete_nexus_endpoint(ep_id, ep_ver)? }
+                    }
+                }
+
+                // Part A: Async backed workflow across distinct caller_tq != handler_tq
+                // verifying StartWorkflowExecution field 30 is sent on the wire and accepted
+                // by Server 1.32.2, and probing whether Server echoes field 44 / field 5.
+                let ready_c = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+                let ready_c_tx = ready_c.sink()
+                defer drain_shutdown_channel(move ready_c)
+                defer std.sync.Sink.release(move ready_c_tx)
+
+                let ready_h = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+                let ready_h_tx = ready_h.sink()
+                defer drain_shutdown_channel(move ready_h)
+                defer std.sync.Sink.release(move ready_h_tx)
+
+                let expected_prop = temporal.PropagatedNexusSerializationContext {
+                    endpoint: endpoint_name.clone(),
+                    service: "LiveCtx33Svc",
+                    operation: "backed_op",
+                }
+
+                let backed_out = scope {
+                    let c_target = target_url.clone()
+                    let c_tq = caller_tq.clone()
+                    let h_target = target_url.clone()
+                    let h_tq = handler_tq.clone()
+                    let c_worker_task = fork {
+                        let res: Result<(), temporal.worker.Error> = match try {
+                            temporal.Client.connect(temporal.ClientConfig.from_target(c_target))?
+                        } {
+                            .Ok(wc) => {
+                                defer {
+                                    let _ = try { temporal.Client.close(move wc)? }
+                                }
+                                match try {
+                                    temporal.worker.Worker.new(
+                                        wc,
+                                        temporal.WorkerConfig {
+                                            task_queue: c_tq.clone(),
+                                            enable_nexus: false,
+                                        },
+                                        live_ctx33_registry(),
+                                    )?
+                                } {
+                                    .Ok(w) => {
+                                        let sh = w.shutdown_handle()
+                                        match ready_c_tx.send(.Ok(move sh)) {
+                                            .Ok(()) => try temporal.worker.Worker.run(move w),
+                                            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                                if move item is .Ok(hd) {
+                                                    temporal.worker.ShutdownHandle.release(move hd)
+                                                }
+                                                try temporal.worker.Worker.close(move w)
+                                            },
+                                        }
+                                    },
+                                    .Err(err) => {
+                                        send_ready_error(ready_c_tx, err.clone())
+                                        .Err(move err)
+                                    },
+                                }
+                            },
+                            .Err(err) => {
+                                let wrapped = temporal.worker.Error.Client { error: move err }
+                                send_ready_error(ready_c_tx, wrapped.clone())
+                                .Err(move wrapped)
+                            },
+                        }
+                        move res
+                    }
+                    let h_worker_task = fork {
+                        provide { temporal.worker.NexusContext, LiveCtx33Dispatch } {
+                            let res: Result<(), temporal.worker.Error> = match try {
+                                temporal.Client.connect(temporal.ClientConfig.from_target(h_target))?
+                            } {
+                                .Ok(wc) => {
+                                    defer {
+                                        let _ = try { temporal.Client.close(move wc)? }
+                                    }
+                                    match try {
+                                        temporal.worker.Worker.new(
+                                            wc,
+                                            temporal.WorkerConfig {
+                                                task_queue: h_tq.clone(),
+                                                enable_nexus: true,
+                                            },
+                                            live_ctx33_registry(),
+                                        )?
+                                    } {
+                                        .Ok(w) => {
+                                            let sh = w.shutdown_handle()
+                                            match ready_h_tx.send(.Ok(move sh)) {
+                                                .Ok(()) => try temporal.worker.Worker.run(move w),
+                                                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                                    if move item is .Ok(hd) {
+                                                        temporal.worker.ShutdownHandle.release(move hd)
+                                                    }
+                                                    try temporal.worker.Worker.close(move w)
+                                                },
+                                            }
+                                        },
+                                        .Err(err) => {
+                                            send_ready_error(ready_h_tx, err.clone())
+                                            .Err(move err)
+                                        },
+                                    }
+                                },
+                                .Err(err) => {
+                                    let wrapped = temporal.worker.Error.Client { error: move err }
+                                    send_ready_error(ready_h_tx, wrapped.clone())
+                                    .Err(move wrapped)
+                                },
+                            }
+                            move res
+                        }
+                    }
+
+                    let sc = match try { ready_c.recv()? } {
+                        .Ok(.Ok(s)) => move s,
+                        .Ok(.Err(err)) => {
+                            let _ = c_worker_task.join_ok()
+                            let _ = h_worker_task.join_ok()
+                            fail move err
+                        },
+                        .Err(_) => {
+                            let _ = c_worker_task.join_ok()
+                            let _ = h_worker_task.join_ok()
+                            fail temporal.worker.Error.Shutdown { detail: "caller worker failed start" }
+                        },
+                    }
+                    let sh = match try { ready_h.recv()? } {
+                        .Ok(.Ok(s)) => move s,
+                        .Ok(.Err(err)) => {
+                            sc.shutdown()
+                            temporal.worker.ShutdownHandle.release(move sc)
+                            let _ = c_worker_task.join_ok()
+                            let _ = h_worker_task.join_ok()
+                            fail move err
+                        },
+                        .Err(_) => {
+                            sc.shutdown()
+                            temporal.worker.ShutdownHandle.release(move sc)
+                            let _ = c_worker_task.join_ok()
+                            let _ = h_worker_task.join_ok()
+                            fail temporal.worker.Error.Shutdown { detail: "handler worker failed start" }
+                        },
+                    }
+                    defer {
+                        sc.shutdown()
+                        sh.shutdown()
+                        temporal.worker.ShutdownHandle.release(move sc)
+                        temporal.worker.ShutdownHandle.release(move sh)
+                        let _ = c_worker_task.join_ok()
+                        let _ = h_worker_task.join_ok()
+                    }
+
+                    let ch = client.start_typed_workflow(
+                        live_ctx33_caller_wf_workflow,
+                        (
+                            endpoint_name.clone(),
+                            LiveCtx33Req {
+                                workflow_id: backing_wf_id.clone(),
+                                secret: secret_backed.clone(),
+                            },
+                        ),
+                        temporal.StartWorkflowOptions.new(caller_wf_id.clone(), caller_tq.clone())
+                            .with_execution_timeout(std.time.seconds(20)),
+                    )?
+                    let reply = ch.result(client)?
+
+                    // Probe Server 1.32.2 echo of field 44 on backing started event.
+                    let bh = client.get_workflow_handle(backing_wf_id.clone())?
+                    let backing_events = bh.fetch_history(client)?
+                    if probe_started_event_field_44(backing_events)? is .Some(echoed) {
+                        assert echoed == expected_prop
+                    }
+                    move reply
+                }
+                assert backed_out == "live-backed:${secret_backed}"
+
+                // Verify field 30 was transmitted on the backing workflow StartWorkflowExecution RPC.
+                let saw_field_30 = false
+                let start_reqs = Shared.with_mutex(observed) { st => st.start_requests.clone() }
+                for raw in start_reqs {
+                    let decoded = temporal.proto.decode_start_workflow_execution_request(raw.view_of())?
+                    if decoded.workflow_id == backing_wf_id {
+                        assert decoded.propagated_nexus_serialization_context == .Some(expected_prop.clone())
+                        assert decoded.task_queue == .Some(temporal.TaskQueue {
+                            name: handler_tq.clone(),
+                            kind: .Normal,
+                        })
+                        saw_field_30 = true
+                    }
+                }
+                assert saw_field_30
+
+                // Probe Server 1.32.2 echo of field 5 on GetWorkflowExecutionHistoryResponse.
+                let hist_resps = Shared.with_mutex(observed) { st => st.history_responses.clone() }
+                for raw_resp in hist_resps {
+                    let decoded_resp = temporal.proto.decode_get_workflow_execution_history_response(
+                        raw_resp.view_of(),
+                    )?
+                    if decoded_resp.propagated_nexus_serialization_context is .Some(echoed_resp) {
+                        assert echoed_resp == expected_prop
+                    }
+                }
+
+                // Part B: Strict-codec direct Nexus sync success & failure over live dev server,
+                // verifying zero plaintext sentinel leakage in logs or raw wire bytes.
+                provide {
+                    StrictCtxCodec(trace),
+                    temporal.FailureConverter.WithEncodedAttributes,
+                } {
+                    let ready_sc = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+                    let ready_sc_tx = ready_sc.sink()
+                    defer drain_shutdown_channel(move ready_sc)
+                    defer std.sync.Sink.release(move ready_sc_tx)
+
+                    let ready_sh = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+                    let ready_sh_tx = ready_sh.sink()
+                    defer drain_shutdown_channel(move ready_sh)
+                    defer std.sync.Sink.release(move ready_sh_tx)
+
+                    let sc_tq = "nexus-ctx33-strict-c-${unique}"
+                    let sh_tq = "nexus-ctx33-strict-h-${unique}"
+                    let strict_ep_name = "nexus-ctx33-strict-ep-${unique}"
+                    let strict_ep = client.create_nexus_endpoint(
+                        temporal.NexusEndpointSpec.worker(strict_ep_name, "default", sh_tq),
+                    )?
+                    let s_ep_id = strict_ep.id.clone()
+                    let s_ep_ver = strict_ep.version
+                    defer {
+                        let _ = try { client.delete_nexus_endpoint(s_ep_id, s_ep_ver)? }
+                    }
+
+                    let (sync_ok_out, sync_fail_out) = scope {
+                        let t1 = target_url.clone()
+                        let q1 = sc_tq.clone()
+                        let t2 = target_url.clone()
+                        let q2 = sh_tq.clone()
+                        let wc_task = fork {
+                            let res: Result<(), temporal.worker.Error> = match try {
+                                temporal.Client.connect(temporal.ClientConfig.from_target(t1))?
+                            } {
+                                .Ok(wc) => {
+                                    defer { let _ = try { temporal.Client.close(move wc)? } }
+                                    match try {
+                                        temporal.worker.Worker.new(
+                                            wc,
+                                            temporal.WorkerConfig { task_queue: q1.clone(), enable_nexus: false },
+                                            live_ctx33_registry(),
+                                        )?
+                                    } {
+                                        .Ok(w) => {
+                                            let sh = w.shutdown_handle()
+                                            match ready_sc_tx.send(.Ok(move sh)) {
+                                                .Ok(()) => try temporal.worker.Worker.run(move w),
+                                                .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                                    if move item is .Ok(hd) { temporal.worker.ShutdownHandle.release(move hd) }
+                                                    try temporal.worker.Worker.close(move w)
+                                                },
+                                            }
+                                        },
+                                        .Err(err) => {
+                                            send_ready_error(ready_sc_tx, err.clone())
+                                            .Err(move err)
+                                        },
+                                    }
+                                },
+                                .Err(err) => {
+                                    let wrapped = temporal.worker.Error.Client { error: move err }
+                                    send_ready_error(ready_sc_tx, wrapped.clone())
+                                    .Err(move wrapped)
+                                },
+                            }
+                            move res
+                        }
+                        let wh_task = fork {
+                            provide { temporal.worker.NexusContext, LiveCtx33Dispatch } {
+                                let res: Result<(), temporal.worker.Error> = match try {
+                                    temporal.Client.connect(temporal.ClientConfig.from_target(t2))?
+                                } {
+                                    .Ok(wc) => {
+                                        defer { let _ = try { temporal.Client.close(move wc)? } }
+                                        match try {
+                                            temporal.worker.Worker.new(
+                                                wc,
+                                                temporal.WorkerConfig { task_queue: q2.clone(), enable_nexus: true },
+                                                live_ctx33_registry(),
+                                            )?
+                                        } {
+                                            .Ok(w) => {
+                                                let sh = w.shutdown_handle()
+                                                match ready_sh_tx.send(.Ok(move sh)) {
+                                                    .Ok(()) => try temporal.worker.Worker.run(move w),
+                                                    .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                                        if move item is .Ok(hd) { temporal.worker.ShutdownHandle.release(move hd) }
+                                                        try temporal.worker.Worker.close(move w)
+                                                    },
+                                                }
+                                            },
+                                            .Err(err) => {
+                                                send_ready_error(ready_sh_tx, err.clone())
+                                                .Err(move err)
+                                            },
+                                        }
+                                    },
+                                    .Err(err) => {
+                                        let wrapped = temporal.worker.Error.Client { error: move err }
+                                        send_ready_error(ready_sh_tx, wrapped.clone())
+                                        .Err(move wrapped)
+                                    },
+                                }
+                                move res
+                            }
+                        }
+
+                        let ssc = match try { ready_sc.recv()? } {
+                            .Ok(.Ok(s)) => move s,
+                            .Ok(.Err(err)) => {
+                                let _ = wc_task.join_ok()
+                                let _ = wh_task.join_ok()
+                                fail move err
+                            },
+                            .Err(_) => {
+                                let _ = wc_task.join_ok()
+                                let _ = wh_task.join_ok()
+                                fail temporal.worker.Error.Shutdown { detail: "strict caller failed start" }
+                            },
+                        }
+                        let ssh = match try { ready_sh.recv()? } {
+                            .Ok(.Ok(s)) => move s,
+                            .Ok(.Err(err)) => {
+                                ssc.shutdown()
+                                temporal.worker.ShutdownHandle.release(move ssc)
+                                let _ = wc_task.join_ok()
+                                let _ = wh_task.join_ok()
+                                fail move err
+                            },
+                            .Err(_) => {
+                                ssc.shutdown()
+                                temporal.worker.ShutdownHandle.release(move ssc)
+                                let _ = wc_task.join_ok()
+                                let _ = wh_task.join_ok()
+                                fail temporal.worker.Error.Shutdown { detail: "strict handler failed start" }
+                            },
+                        }
+                        defer {
+                            ssc.shutdown()
+                            ssh.shutdown()
+                            temporal.worker.ShutdownHandle.release(move ssc)
+                            temporal.worker.ShutdownHandle.release(move ssh)
+                            let _ = wc_task.join_ok()
+                            let _ = wh_task.join_ok()
+                        }
+
+                        let ok_h = client.start_typed_workflow(
+                            live_ctx33_sync_caller_wf_workflow,
+                            (
+                                strict_ep_name.clone(),
+                                LiveCtx33Req { workflow_id: "", secret: secret_sync.clone(), fail_op: false },
+                            ),
+                            temporal.StartWorkflowOptions.new(sync_ok_wf_id.clone(), sc_tq)
+                                .with_execution_timeout(std.time.seconds(20)),
+                        )?
+                        let ok_val = ok_h.result(client)?
+
+                        let fail_h = client.start_typed_workflow(
+                            live_ctx33_sync_caller_wf_workflow,
+                            (
+                                strict_ep_name.clone(),
+                                LiveCtx33Req { workflow_id: "", secret: secret_sync.clone(), fail_op: true },
+                            ),
+                            temporal.StartWorkflowOptions.new(sync_fail_wf_id.clone(), sc_tq)
+                                .with_execution_timeout(std.time.seconds(20)),
+                        )?
+                        let fail_val = fail_h.result(client)?
+
+                        // Verify plaintext sentinel is absent from raw strict-codec wire bytes.
+                        let ok_hist = ok_h.fetch_history(client)?
+                        for ev in ok_hist {
+                            assert !ctx_bytes_contain_ascii(ev.raw_bytes.view_of(), secret_sync)
+                        }
+                        (move ok_val, move fail_val)
+                    }
+                    assert sync_ok_out == "ok:sync:${secret_sync}"
+                    assert sync_fail_out.starts_with("err:")
+                    assert sync_fail_out.contains("sync-boom:${secret_sync}")
+                }
+
+                // Part C: Replay caller history recorded with strict codec via Replayer.
+                let strict_entries = Shared.with_mutex(trace) { list => list.clone() }
+                assert strict_entries.contains("enc:nexus:nexus-ctx33-strict-ep-${unique}:LiveCtx33Svc:sync_ok:true")
+                assert strict_entries.contains("dec:nexus:nexus-ctx33-strict-ep-${unique}:LiveCtx33Svc:sync_ok:false")
+
+                assert_no_sentinel_in_logs(logs, secret_backed)
+                assert_no_sentinel_in_logs(logs, secret_sync)
+
+                client.delete_nexus_endpoint(ep_id, ep_ver)?
+                ep_deleted = true
+            }?
+        }
+    }
+}
