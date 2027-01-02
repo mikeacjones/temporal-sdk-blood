@@ -1,0 +1,320 @@
+/// Pure Workflow Streams log reducer implementing per-publisher deduplication,
+/// atomic batch appends, deterministic paging, retention truncation, and snapshot
+/// restoration.
+///
+/// Snapshot layout follows Go `contrib/workflowstreams@v0.1.1`, storing `offset: 0`
+/// on retained entries and computing global offsets as `base_offset + index`.
+/// Unlike Go v0.1.1, [[StreamLog.append]] pre-validates every entry before mutating
+/// retained items or publisher deduplication maps.
+namespace temporal
+
+priv fn stream_build_topic_filter(topics: [str]) -> Set<str> {
+    let filter: Set<str> = Set.new()
+    for topic in topics {
+        filter.insert(topic.clone())
+    }
+    move filter
+}
+
+priv fn stream_effective_page_bytes(limits: PayloadSizeLimits) -> u64 {
+    if limits.error_bytes > 0 && limits.error_bytes < STREAM_DEFAULT_MAX_PAGE_BYTES {
+        limits.error_bytes
+    } else {
+        STREAM_DEFAULT_MAX_PAGE_BYTES
+    }
+}
+
+priv fn stream_page_with_byte_limit(
+    log: StreamLog,
+    input: PollInput,
+    max_page_bytes: u64,
+) -> PollResult fails { Failure } {
+    let end = StreamLog.end(log)
+    let cursor = if input.from_offset == 0 {
+        log.state.base_offset
+    } else if input.from_offset < log.state.base_offset {
+        fail Failure.non_retryable(
+            "stream offset ${input.from_offset} has been truncated before base offset ${log.state.base_offset}",
+            STREAM_ERROR_TRUNCATED_OFFSET,
+        )
+    } else {
+        input.from_offset
+    }
+
+    if cursor >= end {
+        return PollResult { items: [], next_offset: end, more_ready: false }
+    }
+
+    let start_index = (cursor - log.state.base_offset).to_u64()
+    let has_filter = !input.topics.is_empty()
+    let topic_filter = if has_filter {
+        stream_build_topic_filter(input.topics.view_of())
+    } else {
+        Set.new()
+    }
+
+    let items: Vec<WireItem> = []
+    let total_bytes: u64 = 0
+    for index in start_index..log.state.log.len() {
+        let entry = log.state.log[index]
+        if has_filter && !topic_filter.contains(entry.topic) {
+            continue
+        }
+        let item_bytes = std.u64.saturating_add(entry.data.len(), entry.topic.len())
+        let next_total = std.u64.saturating_add(total_bytes, item_bytes)
+        let offset = log.state.base_offset + index.to_i64()
+        if !items.is_empty() && next_total > max_page_bytes {
+            return PollResult {
+                items: move items,
+                next_offset: offset,
+                more_ready: true,
+            }
+        }
+        total_bytes = next_total
+        items.push(WireItem {
+            topic: entry.topic.clone(),
+            data: entry.data.clone(),
+            offset,
+        })
+    }
+
+    PollResult { items: move items, next_offset: end, more_ready: false }
+}
+
+/// Construct an empty [[StreamLog]] starting at offset `0`.
+priv fn StreamLog.new() -> StreamLog {
+    StreamLog {
+        state: WorkflowStreamState {
+            log: [],
+            base_offset: 0,
+            publisher_sequences: Map.new(),
+            publisher_last_seen: Map.new(),
+        },
+    }
+}
+
+/// Return the exclusive global end offset (`base_offset + retained_len`).
+priv fn StreamLog.end(log: StreamLog) -> i64 {
+    log.state.base_offset + log.state.log.len().to_i64()
+}
+
+/// Return whether at least one retained entry at or after the effective cursor matches
+/// `input.topics` (empty `topics` matches any entry). Returns `false` for truncated
+/// nonzero cursors.
+priv fn StreamLog.has_ready(log: StreamLog, input: PollInput) -> bool {
+    let end = StreamLog.end(log)
+    let cursor = if input.from_offset == 0 {
+        log.state.base_offset
+    } else if input.from_offset < log.state.base_offset {
+        return false
+    } else {
+        input.from_offset
+    }
+
+    if cursor >= end {
+        return false
+    }
+
+    let start_index = (cursor - log.state.base_offset).to_u64()
+    if input.topics.is_empty() {
+        return true
+    }
+
+    let topic_filter = stream_build_topic_filter(input.topics.view_of())
+    for index in start_index..log.state.log.len() {
+        if topic_filter.contains(log.state.log[index].topic) {
+            return true
+        }
+    }
+    false
+}
+
+/// Atomically validate and append a published batch to `log`.
+///
+/// Non-empty `publisher_id` batches with `sequence <= previous` are ignored before
+/// decoding payloads or updating `publisher_last_seen`. Gaps are accepted. Anonymous
+/// batches (`publisher_id == ""`) always append and are never tracked. Every item
+/// payload is decoded with [[decode_stream_payload]] before any mutation occurs.
+priv fn StreamLog.append(
+    mut log: StreamLog,
+    batch: PublishInput,
+    now: std.time.Timestamp,
+) fails { PayloadError } {
+    if !batch.publisher_id.is_empty() {
+        let previous = log.state.publisher_sequences.get_cloned(batch.publisher_id) ?? 0
+        if batch.sequence <= previous {
+            return
+        }
+    }
+
+    let end = StreamLog.end(log)
+    let remaining = (std.i64.MAX - end).to_u64()
+    if batch.items.len() > remaining {
+        fail PayloadError.InvalidJson {
+            detail: "workflow stream offset overflows i64",
+        }
+    }
+
+    let staged: Vec<WireItem> = Vec.with_capacity(batch.items.len())
+    for entry in batch.items {
+        let _ = decode_stream_payload(entry.data)?
+        staged.push(WireItem {
+            topic: entry.topic.clone(),
+            data: entry.data.clone(),
+            offset: 0,
+        })
+    }
+
+    log.state.log.append_move(move staged)
+    if !batch.publisher_id.is_empty() {
+        let seen_seconds = timestamp_to_proto(now).seconds.to_f64()
+        log.state.publisher_sequences.insert(batch.publisher_id.clone(), batch.sequence)
+        log.state.publisher_last_seen.insert(batch.publisher_id.clone(), seen_seconds)
+    }
+}
+
+/// Return a deterministic page starting at `input.from_offset` (or `base_offset` when
+/// `0`), bounded to [[STREAM_DEFAULT_MAX_PAGE_BYTES]] UTF-8 bytes of `data + topic`
+/// with guaranteed first-item progress.
+priv fn StreamLog.page(
+    log: StreamLog,
+    input: PollInput,
+) -> PollResult fails { Failure } {
+    stream_page_with_byte_limit(log, input, STREAM_DEFAULT_MAX_PAGE_BYTES)?
+}
+
+/// Discard retained entries strictly before `up_to_offset` without changing global end
+/// or publisher deduplication maps.
+///
+/// Offsets in `[0, base_offset]` are no-ops. Negative offsets or offsets past global
+/// end fail with [[STREAM_ERROR_TRUNCATE_OUT_OF_RANGE]].
+priv fn StreamLog.truncate(
+    mut log: StreamLog,
+    up_to_offset: i64,
+) fails { Failure } {
+    if up_to_offset < 0 {
+        fail Failure.non_retryable(
+            "cannot truncate stream to negative offset ${up_to_offset}",
+            STREAM_ERROR_TRUNCATE_OUT_OF_RANGE,
+        )
+    }
+    if up_to_offset <= log.state.base_offset {
+        return
+    }
+    let end = StreamLog.end(log)
+    if up_to_offset > end {
+        fail Failure.non_retryable(
+            "cannot truncate stream to offset ${up_to_offset} past end offset ${end}",
+            STREAM_ERROR_TRUNCATE_OUT_OF_RANGE,
+        )
+    }
+    let drop_count = (up_to_offset - log.state.base_offset).to_u64()
+    let remaining = log.state.log.slice(drop_count, log.state.log.len())
+    log.state.log = move remaining
+    log.state.base_offset = up_to_offset
+}
+
+/// Export a portable [[WorkflowStreamState]] snapshot preserving `base_offset`,
+/// retained entries (with `offset: 0`), and publisher deduplication metadata.
+priv fn StreamLog.snapshot(log: StreamLog) -> WorkflowStreamState {
+    log.state.clone()
+}
+
+/// Restore a [[StreamLog]] from a [[WorkflowStreamState]] snapshot, validating
+/// non-negative `base_offset`, representable global end, every item payload, and
+/// finite `publisher_last_seen` timestamps. Serialized item offsets are ignored and
+/// normalized to `0` while preserving `base_offset` and publisher maps.
+priv fn StreamLog.from_state(
+    move state: WorkflowStreamState,
+) -> StreamLog fails { PayloadError } {
+    if state.base_offset < 0 {
+        fail PayloadError.InvalidJson {
+            detail: "workflow stream base_offset must be non-negative",
+        }
+    }
+    let remaining = (std.i64.MAX - state.base_offset).to_u64()
+    if state.log.len() > remaining {
+        fail PayloadError.InvalidJson {
+            detail: "workflow stream end offset overflows i64",
+        }
+    }
+    for value in state.publisher_last_seen.values_view() {
+        if !std.f64.is_finite(value) {
+            fail PayloadError.InvalidJson {
+                detail: "workflow stream publisher_last_seen must be finite",
+            }
+        }
+    }
+    let normalized: Vec<WireItem> = Vec.with_capacity(state.log.len())
+    for item in move state.log {
+        let _ = decode_stream_payload(item.data)?
+        normalized.push(WireItem {
+            topic: move item.topic,
+            data: move item.data,
+            offset: 0,
+        })
+    }
+    StreamLog {
+        state: WorkflowStreamState {
+            log: move normalized,
+            base_offset: state.base_offset,
+            publisher_sequences: move state.publisher_sequences,
+            publisher_last_seen: move state.publisher_last_seen,
+        },
+    }
+}
+
+// Package-private free-function wrappers so sibling files in `pkg/temporal` can call
+// the file-local `priv fn StreamLog.*` companions.
+
+priv fn stream_log_new() -> StreamLog {
+    StreamLog.new()
+}
+
+priv fn stream_log_end(log: StreamLog) -> i64 {
+    StreamLog.end(log)
+}
+
+priv fn stream_log_has_ready(log: StreamLog, input: PollInput) -> bool {
+    StreamLog.has_ready(log, input)
+}
+
+priv fn stream_log_append(
+    mut log: StreamLog,
+    batch: PublishInput,
+    now: std.time.Timestamp,
+) fails { PayloadError } {
+    StreamLog.append(mut log, batch, now)?
+}
+
+priv fn stream_log_page(
+    log: StreamLog,
+    input: PollInput,
+) -> PollResult fails { Failure } {
+    StreamLog.page(log, input)?
+}
+
+priv fn stream_log_page_with_limits(
+    log: StreamLog,
+    input: PollInput,
+    limits: PayloadSizeLimits,
+) -> PollResult fails { Failure } {
+    stream_page_with_byte_limit(log, input, stream_effective_page_bytes(limits))?
+}
+
+priv fn stream_log_truncate(
+    mut log: StreamLog,
+    up_to_offset: i64,
+) fails { Failure } {
+    StreamLog.truncate(mut log, up_to_offset)?
+}
+
+priv fn stream_log_snapshot(log: StreamLog) -> WorkflowStreamState {
+    StreamLog.snapshot(log)
+}
+
+priv fn stream_log_from_state(
+    move state: WorkflowStreamState,
+) -> StreamLog fails { PayloadError } {
+    StreamLog.from_state(move state)?
+}
