@@ -30,7 +30,7 @@ Review these design documents before structural work:
   - `0004`: Selective handle linearity and effect bundles.
   - `0005`: Data conversion, zero-derive plain DTOs, and failure routing.
   - `0006`: Patching, versioning, and `temporalio/features` conformance.
-- [`AGENTS.md`](AGENTS.md) — full contributor and coding-agent conventions.
+- [`AGENTS.md`](AGENTS.md) — quick reference for coding agents.
 
 ### Repository Conventions
 

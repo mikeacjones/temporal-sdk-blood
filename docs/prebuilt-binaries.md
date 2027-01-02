@@ -5,7 +5,7 @@
 Applications and live integration tests that wire **`pkg/temporal.core`** (`temporal.core.Live`) link `libtemporalio_sdk_core_c_bridge.a` (the static C-bridge wrapper around Temporal's Rust `sdk-core`). To let Blood consumers run live Temporal workers and clients **without installing Rust or Cargo**, tagged releases publish prebuilt, SHA-256 verified archives for macOS and Linux.
 
 > [!NOTE]
-> Blood `0.0.28` keeps `package.blood` `ffi: Ffi { ... }` blocks strictly declarative (`c_sources`, `include_dirs`, `lib_dirs`, `libs`, `frameworks`, `ld_flags`) with no arbitrary build or download hooks. Consumers therefore fetch the prebuilt static library with [`scripts/fetch-core.sh`](../scripts/fetch-core.sh), which stages `libtemporalio_sdk_core_c_bridge.a` into `pkg/temporal.core/native/lib/` where `pkg/temporal.core/package.blood` links it automatically.
+> [`pkg/temporal.core/package.blood`](../pkg/temporal.core/package.blood) pins `Ffi.archives` to published, SHA-256 verified release archives (`v0.1.0-core.1`) so Blood `0.0.30` fetches the prebuilt static library automatically. For manual, offline, or air-gapped staging, use [`scripts/fetch-core.sh`](../scripts/fetch-core.sh) or `TEMPORAL_CORE_LIB_DIR` to stage `libtemporalio_sdk_core_c_bridge.a` into `pkg/temporal.core/native/lib/`.
 
 ## Supported Platforms & Release Assets
 
