@@ -46,7 +46,7 @@ flowchart TD
 
 ## Usage
 
-```blood
+```rust
 let worker = temporal.worker.Worker.from_options(
     client,
     temporal.WorkerOptions.new("orders")

@@ -85,7 +85,7 @@ blood --version
 
 Add `temporal`, `temporal.worker`, `temporal.core`, and `temporal.testing` to your project's `package.blood` (see [samples/hello_activity/package.blood](samples/hello_activity/package.blood)):
 
-```blood
+```rust
 Package {
     name: "my_app"
     version: "0.1.0"
@@ -124,7 +124,7 @@ Package {
 
 Plain structs need no serialization derives. Annotate standalone functions with `@derive(temporal.Activity)` and `@derive(temporal.Workflow)`:
 
-```blood
+```rust
 pub struct GreetInput {
     pub name: str
 }
@@ -160,7 +160,7 @@ pub fn say_hello(input: GreetInput) -> GreetOutput
 
 Register the workflow and activity on the same task queue. `Worker.from_options` enables the pollers for the registered task types. The worker invokes `greet` directly.
 
-```blood
+```rust
 provide { temporal.core.Runtime } {
     let client = temporal.Client.connect()?
     defer temporal.Client.close(move client)?
@@ -203,7 +203,7 @@ temporal workflow execute \
 
 `temporal.Client` is a `linear` handle that manages the underlying gRPC connection. Always close it via `defer temporal.Client.close(move client)?`. `WorkflowHandle`, `TypedWorkflowHandle<Resp>`, and `UpdateHandle` are pure droppable value structs that take `client` on RPC calls:
 
-```blood
+```rust
 provide { temporal.core.Runtime } {
     let client = temporal.Client.connect()?
     defer temporal.Client.close(move client)?
@@ -229,7 +229,7 @@ provide { temporal.core.Runtime } {
 
 Configure `temporal.ClientConfig` with `tls` (`temporal.TlsConfig`, including multi-SAN / `disable_host_verification` policies via `rustls-webpki`) and/or `api_key`:
 
-```blood
+```rust
 let client = temporal.Client.connect(temporal.ClientConfig {
     target_url: "https://<namespace>.<account>.tmprl.cloud:7233",
     namespace_name: "<namespace>.<account>",
@@ -257,7 +257,7 @@ Data conversion runs through a 3-layer pipeline:
 
 Build a separate `temporal.WorkerOptions` for each task queue. This example uses `RUN_GREETINGS` to control whether the Quick Start worker also handles greeting activities.
 
-```blood
+```rust
 provide { std.sys.SystemEnv, temporal.core.Runtime } {
     let client = temporal.Client.connect()?
     defer temporal.Client.close(move client)?
@@ -275,7 +275,7 @@ When the flag is false, another worker must handle the greeting activity on that
 
 Standalone functions that use only `temporal.activity.Activity` or have no effects run directly. For activities with additional effects, supply the function's `.Dispatch` layer and its dependencies. For services, provide the implementation and generated layer at the application boundary. Each worker selects which operations from that stack it accepts, including Nexus cancellation requests.
 
-```blood
+```rust
 provide {
     temporal.core.Runtime,
     temporal.worker.ActivityContext,
@@ -309,7 +309,7 @@ Configure `WorkerDeploymentOptions` on `WorkerConfig` (`deployment_name`, `build
 
 Use `@derive(temporal.Workflow)` on either a standalone `pub fn` or a stateful `pub service` with `@temporal.Init`, `@temporal.Signal`, `@temporal.Query`, and `@temporal.Update` (with optional `validator`):
 
-```blood
+```rust
 @derive(temporal.Workflow)
 pub service Order {
     @temporal.Init
@@ -351,7 +351,7 @@ Workflows interact with Temporal through durable single-turn handles (`ActivityH
 
 `temporal.testing.WorkflowEnvironment` executes workflows deterministically in pure Blood with automatic or manual virtual-clock time skipping, activity mocking, interactive pending-activity inspection, and opt-in virtual-time `RetryPolicy` simulation (`TestEnvConfig { simulate_activity_retries: true }`):
 
-```blood
+```rust
 @tag("sample-hermetic")
 test "say_hello supports interactive activity completion" {
     provide { temporal.testing.TestServices } {
@@ -380,7 +380,7 @@ Use `temporal.testing.Replayer` to replay recorded Temporal JSON event histories
 
 Define single-function activities with `@derive(temporal.Activity)` or group related activities into a `caps: []` service with `@derive(temporal.Activities)`:
 
-```blood
+```rust
 @derive(temporal.Activities)
 pub service Billing {
     fn charge(req: ChargeReq) -> ChargeReceipt fails { temporal.Failure }
@@ -390,7 +390,7 @@ pub service Billing {
 
 Inside activities, use `temporal.activity.info()`, `heartbeat`, `sleep`, `check_canceled`, `cancellation_reason`, and `is_worker_shutdown`. For asynchronous completion from a client (`task_token: Vec<u8>` must be non-empty, `result` must implement `temporal.Data`):
 
-```blood
+```rust
 let handle = client.get_async_activity_handle(move task_token)?
 handle.complete(client, result)?
 ```
@@ -399,7 +399,7 @@ handle.complete(client, result)?
 
 Define typed Nexus services with `@derive(temporal.NexusService)` supporting both synchronous handlers and workflow-run operations:
 
-```blood
+```rust
 @derive(temporal.NexusService)
 pub service Payments {
     fn authorize(req: ChargeReq) -> ChargeReceipt fails { temporal.nexus.HandlerError }
@@ -407,12 +407,12 @@ pub service Payments {
 ```
 
 - Workflows call Nexus operations via `NexusClient`:
-  ```blood
+  ```rust
   let nexus = temporal.workflow.create_nexus_client(ECHO_ENDPOINT)
   let response = nexus.execute_operation(EchoNexus.echo, req)?
   ```
   For asynchronous operations:
-  ```blood
+  ```rust
   let handle = nexus.start_operation(EchoNexus.echo_async, req)?
   let response = handle.result()?
   ```

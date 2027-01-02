@@ -13,7 +13,7 @@
 Blood models side effects, host capabilities, and open polymorphism through **statically resolved `service` declarations** and **`layer` implementations** wired with `provide` (`blood guide effects`, `blood guide packages`, `std/sys/host.blood`).
 
 - **Function signature order:** Return type always precedes `needs` and `fails`:
-  ```blood
+  ```rust
   pub fn charge_order(id: str) -> Receipt
       needs { std.sys.Net, std.Log }
       fails { BillingError, std.sys.IoError }
@@ -222,7 +222,7 @@ Should manual `const COMPOSE_GREETING: ActivityRef<Req, Resp> = ActivityRef { na
 
 We live-compiled and executed a full `@deriver` prototype in Blood `0.0.25` (`std.meta.DerivePlan.Items`) proving that **one pure `caps: []` `service` declaration** can generate **all three surfaces** with zero manual strings, zero `dyn`, and 100% compile-time contract matching:
 
-```blood
+```rust
 // Shared contract package (`caps: []`, zero host dependencies!)
 namespace billing.contract
 
@@ -293,7 +293,7 @@ Because Blood has no ambient globals and traits cannot declare `needs`, naive SD
 1. **Workflows declare ONLY `needs { temporal.workflow.Workflow }`** (plus any `@derive(temporal.Activities)` contract services they choose to require). `DataConverter` (`PayloadConverter`, `PayloadCodec`, `FailureConverter`, `PayloadSizeLimits`, `std.Log`) runs inside the `Workflow` layer boundary — never leaking into workflow signatures.
 2. **Service `bundle`s for `Client` & `Worker` callers:**
    Because Blood `0.0.25` supports `bundle` in **`needs { ... }`** as well as `provide { ... }` (verified live!), export:
-   ```blood
+   ```rust
    pub bundle ClientEffects = { Core, PayloadConverter, PayloadCodec, FailureConverter, std.Log }
    pub bundle WorkerEffects = { Core, PayloadConverter, PayloadCodec, FailureConverter, std.Log, std.tasks.Tasks }
    ```
@@ -310,7 +310,7 @@ All five sketches below follow exact Blood `0.0.25` syntax (`//` comments, no `;
 
 ### Sketch 1: Simple Workflow + Activity (Definition, Invocation & Typed Error Handling)
 
-```blood
+```rust
 // pkg/orders.contract/contract.blood  (`caps: []`, zero host deps!)
 namespace orders.contract
 
@@ -336,7 +336,7 @@ pub service Billing {
 }
 ```
 
-```blood
+```rust
 // pkg/orders.workflows/checkout.blood  (`caps: []`, compile-time deterministic!)
 namespace orders.workflows
 
@@ -364,7 +364,7 @@ pub fn checkout(request: orders.contract.ChargeRequest) -> orders.contract.Recei
 }
 ```
 
-```blood
+```rust
 // pkg/orders.activities/billing_live.blood  (`caps: [.Net, .Clock]`)
 namespace orders.activities
 
@@ -388,7 +388,7 @@ pub layer BillingLive: orders.contract.Billing needs { temporal.activity.Activit
 
 ### Sketch 2: Realistic Workflow — Timers, Signals, Queries, Updates, Concurrency (`select`/`join`) & Cancellation Cleanup
 
-```blood
+```rust
 namespace orders.workflows
 
 @derive(std.Json, temporal.Data, Eq, Show)
@@ -478,7 +478,7 @@ pub fn fulfillment(order_id: str, initial_cents: u64) -> OrderStatus
 
 ### Sketch 3: Client Starting, Signaling, Querying, Updating & Awaiting a Workflow
 
-```blood
+```rust
 namespace orders.cli
 
 pub fn run_order_flow(order_id: str) -> orders.workflows.OrderStatus
@@ -532,7 +532,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 
 ### Sketch 4: Worker Registering & Running Workflows + Activities (Zero-Boilerplate Stacking Layers)
 
-```blood
+```rust
 namespace orders.worker
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
@@ -576,7 +576,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
 
 ### Sketch 5: Zero-Mock Unit Tests, `WorkflowReplayer` Tests & `pkg/verify` Model Check
 
-```blood
+```rust
 namespace orders.workflows
 
 // 1. Zero-mock pure unit test: provide a fake Billing layer directly — zero server, runs in <1ms!
