@@ -1,0 +1,454 @@
+/// Unit and property tests for pure-Blood serverless deployment validation and
+/// AWS Lambda deadline budgeting (`pkg/temporal/serverless.blood`).
+namespace temporal
+
+priv fn test_deployment(
+    deployment_name: str = "orders-deployment",
+    build_id: str = "build-1",
+    use_worker_versioning: bool = true,
+    behavior: VersioningBehavior = .AutoUpgrade,
+) -> DeploymentOptions {
+    DeploymentOptions {
+        version: WorkerDeploymentVersion {
+            deployment_name: deployment_name.clone(),
+            build_id: build_id.clone(),
+        },
+        use_worker_versioning,
+        default_versioning_behavior: behavior,
+    }
+}
+
+priv fn expect_serverless_invalid_config<T>(result: Result<T, CoreError>, expected_substring: str) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(.InvalidConfig { detail }) => assert detail.contains(expected_substring),
+        .Err(_) => assert false,
+    }
+}
+
+test "serverless LambdaBudget exact work_time and reserve boundaries" {
+    let budget = LambdaBudget.default()
+
+    // 30s remaining, 2s graceful => 30 - (2 + 1 + 2 + 0.1) = 24.9s
+    assert budget.work_time(std.time.seconds(30), std.time.seconds(2))?
+        == std.time.millis(24_900)
+
+    // 30s remaining, 0s graceful => 30 - (0 + 1 + 2 + 0.1) = 26.9s
+    assert budget.work_time(std.time.seconds(30), ZERO_DURATION)?
+        == std.time.millis(26_900)
+
+    // 4.1s remaining, 0s graceful => 1.0s available, must be strictly > 1.0s
+    expect_serverless_invalid_config(
+        try { budget.work_time(std.time.millis(4_100), ZERO_DURATION)? },
+        "insufficient",
+    )
+
+    // 4.1s + 1ns remaining, 0s graceful => 1s + 1ns available (strictly > 1s)
+    assert budget.work_time(
+        std.time.Duration { ns: 4_100_000_001 },
+        ZERO_DURATION,
+    )? == std.time.Duration { ns: 1_000_000_001 }
+
+    // 1ns graceful rounds up to 1ms => reserves 3.101s
+    assert budget.reserve(std.time.Duration { ns: 1 })?
+        == std.time.millis(3_101)
+    assert budget.work_time(std.time.seconds(30), std.time.Duration { ns: 1 })?
+        == std.time.millis(26_899)
+
+    // Exact whole millisecond graceful does not round up further
+    assert budget.reserve(std.time.millis(2))? == std.time.millis(3_102)
+}
+
+test "serverless LambdaBudget rejects zero, negative, and overflowing durations" {
+    let default_budget = LambdaBudget.default()
+
+    expect_serverless_invalid_config(
+        try {
+            LambdaBudget.validate(LambdaBudget {
+                worker_shutdown_buffer: ZERO_DURATION,
+                ..default_budget
+            })?
+        },
+        "worker_shutdown_buffer",
+    )
+    expect_serverless_invalid_config(
+        try {
+            LambdaBudget.validate(LambdaBudget {
+                worker_shutdown_buffer: std.time.Duration { ns: -1 },
+                ..default_budget
+            })?
+        },
+        "worker_shutdown_buffer",
+    )
+    expect_serverless_invalid_config(
+        try {
+            LambdaBudget.validate(LambdaBudget {
+                shutdown_hook_buffer: ZERO_DURATION,
+                ..default_budget
+            })?
+        },
+        "shutdown_hook_buffer",
+    )
+    expect_serverless_invalid_config(
+        try {
+            LambdaBudget.validate(LambdaBudget {
+                shutdown_hook_buffer: std.time.Duration { ns: -5 },
+                ..default_budget
+            })?
+        },
+        "shutdown_hook_buffer",
+    )
+    expect_serverless_invalid_config(
+        try {
+            LambdaBudget.validate(LambdaBudget {
+                response_buffer: std.time.Duration { ns: -1 },
+                ..default_budget
+            })?
+        },
+        "response_buffer",
+    )
+    expect_serverless_invalid_config(
+        try {
+            LambdaBudget.validate(LambdaBudget {
+                minimum_work_time: std.time.Duration { ns: -1 },
+                ..default_budget
+            })?
+        },
+        "minimum_work_time",
+    )
+
+    // Zero response_buffer and zero minimum_work_time are valid.
+    LambdaBudget.validate(LambdaBudget {
+        response_buffer: ZERO_DURATION,
+        minimum_work_time: ZERO_DURATION,
+        ..default_budget
+    })?
+
+    // Negative / zero remaining and negative graceful.
+    expect_serverless_invalid_config(
+        try { default_budget.work_time(ZERO_DURATION, std.time.seconds(1))? },
+        "remaining",
+    )
+    expect_serverless_invalid_config(
+        try { default_budget.work_time(std.time.seconds(-1), std.time.seconds(1))? },
+        "remaining",
+    )
+    expect_serverless_invalid_config(
+        try { default_budget.reserve(std.time.Duration { ns: -1 })? },
+        "graceful_shutdown_period",
+    )
+
+    // i64.MAX overflows in validate, reserve, ceil_duration_to_ms, and deadlines.
+    expect_serverless_invalid_config(
+        try {
+            LambdaBudget.validate(LambdaBudget {
+                worker_shutdown_buffer: std.time.Duration { ns: std.i64.MAX },
+                ..default_budget
+            })?
+        },
+        "overflow",
+    )
+    expect_serverless_invalid_config(
+        try { default_budget.reserve(std.time.Duration { ns: std.i64.MAX })? },
+        "overflow",
+    )
+    expect_serverless_invalid_config(
+        try { default_budget.reserve(std.time.Duration { ns: std.i64.MAX - 1_000_000 })? },
+        "overflow",
+    )
+    expect_serverless_invalid_config(
+        try {
+            default_budget.deadlines(
+                std.time.Timestamp { ns: std.i64.MAX - 1_000 },
+                std.time.seconds(30),
+                std.time.seconds(5),
+            )?
+        },
+        "overflow",
+    )
+}
+
+test "serverless WorkerConfig.validate_serverless enforces deployment and target matching" {
+    // Legacy build_id without deployment_options is rejected.
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(WorkerConfig {
+                namespace_name: "prod",
+                task_queue: "orders",
+                build_id: "legacy-build",
+            })?
+        },
+        "deployment_options",
+    )
+
+    // Disabled use_worker_versioning is rejected.
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(WorkerConfig {
+                namespace_name: "prod",
+                task_queue: "orders",
+                deployment_options: .Some(test_deployment("orders", "b1", false, .AutoUpgrade)),
+            })?
+        },
+        "use_worker_versioning",
+    )
+
+    // Unspecified default_versioning_behavior is rejected.
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(WorkerConfig {
+                namespace_name: "prod",
+                task_queue: "orders",
+                deployment_options: .Some(test_deployment("orders", "b1", true, .Unspecified)),
+            })?
+        },
+        "default_versioning_behavior",
+    )
+
+    // Blank namespace, task_queue, deployment_name, build_id are rejected.
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(WorkerConfig {
+                namespace_name: "   ",
+                task_queue: "orders",
+                deployment_options: .Some(test_deployment()),
+            })?
+        },
+        "namespace_name",
+    )
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(WorkerConfig {
+                namespace_name: "prod",
+                task_queue: " \t ",
+                deployment_options: .Some(test_deployment()),
+            })?
+        },
+        "task_queue",
+    )
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(WorkerConfig {
+                namespace_name: "prod",
+                task_queue: "orders",
+                deployment_options: .Some(test_deployment("  ", "b1")),
+            })?
+        },
+        "deployment_name",
+    )
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(WorkerConfig {
+                namespace_name: "prod",
+                task_queue: "orders",
+                deployment_options: .Some(test_deployment("orders", "  ")),
+            })?
+        },
+        "build_id",
+    )
+
+    let valid = WorkerConfig {
+        namespace_name: "prod",
+        task_queue: "orders",
+        deployment_options: .Some(test_deployment("orders-deployment", "build-1", true, .Pinned)),
+    }
+    let expected = ServerlessTarget {
+        namespace_name: "prod",
+        task_queue: "orders",
+        version: WorkerDeploymentVersion {
+            deployment_name: "orders-deployment",
+            build_id: "build-1",
+        },
+    }
+    WorkerConfig.validate_serverless(valid, .Some(expected.clone()))?
+
+    // Mismatches and blank expected target fields are rejected.
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(
+                valid,
+                .Some(ServerlessTarget { namespace_name: "staging", ..expected.clone() }),
+            )?
+        },
+        "namespace_name",
+    )
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(
+                valid,
+                .Some(ServerlessTarget { task_queue: "billing", ..expected.clone() }),
+            )?
+        },
+        "task_queue",
+    )
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(
+                valid,
+                .Some(ServerlessTarget {
+                    version: WorkerDeploymentVersion {
+                        deployment_name: "other",
+                        build_id: "build-1",
+                    },
+                    ..expected.clone()
+                }),
+            )?
+        },
+        "deployment_name",
+    )
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(
+                valid,
+                .Some(ServerlessTarget {
+                    version: WorkerDeploymentVersion {
+                        deployment_name: "orders-deployment",
+                        build_id: "build-2",
+                    },
+                    ..expected.clone()
+                }),
+            )?
+        },
+        "build_id",
+    )
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(
+                valid,
+                .Some(ServerlessTarget { namespace_name: "  ", ..expected.clone() }),
+            )?
+        },
+        "expected serverless target namespace_name",
+    )
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(
+                valid,
+                .Some(ServerlessTarget { task_queue: "  ", ..expected.clone() }),
+            )?
+        },
+        "expected serverless target task_queue",
+    )
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(
+                valid,
+                .Some(ServerlessTarget {
+                    version: WorkerDeploymentVersion {
+                        deployment_name: " ",
+                        build_id: "build-1",
+                    },
+                    ..expected.clone()
+                }),
+            )?
+        },
+        "expected serverless target deployment_name",
+    )
+    expect_serverless_invalid_config(
+        try {
+            WorkerConfig.validate_serverless(
+                valid,
+                .Some(ServerlessTarget {
+                    version: WorkerDeploymentVersion {
+                        deployment_name: "orders-deployment",
+                        build_id: " ",
+                    },
+                    ..expected.clone()
+                }),
+            )?
+        },
+        "expected serverless target build_id",
+    )
+}
+
+test "serverless for_lambda is idempotent while for_worker_pool preserves eager activities" {
+    let base_pool = WorkerConfig {
+        namespace_name: "prod",
+        task_queue: "orders",
+        disable_eager_activity_execution: false,
+        max_eager_activity_reservations_per_workflow_task: 7,
+        graceful_shutdown_period: ZERO_DURATION,
+        deployment_options: .Some(test_deployment("orders", "b1", true, .AutoUpgrade)),
+    }
+
+    // Worker pool keeps eager execution and allows zero graceful shutdown period.
+    let pool = WorkerConfig.for_worker_pool(base_pool.clone())?
+    assert pool.effective_eager_activity_reservations() == 7
+    assert pool.graceful_shutdown_period == ZERO_DURATION
+
+    // Lambda rejects zero graceful shutdown period.
+    expect_serverless_invalid_config(
+        try { let _ = WorkerConfig.for_lambda(base_pool.clone())? },
+        "graceful_shutdown_period",
+    )
+
+    // Lambda disables eager activities and is idempotent.
+    let lambda_input = WorkerConfig.lambda_defaults(
+        "orders",
+        test_deployment("orders", "b1", true, .Pinned),
+        "prod",
+    )
+    assert lambda_input.max_cached_workflows == 30
+    assert lambda_input.graceful_shutdown_period == DEFAULT_LAMBDA_GRACEFUL_SHUTDOWN_PERIOD
+    assert lambda_input.workflow_task_poller_behavior == .SimpleMaximum { maximum: 2 }
+    assert lambda_input.activity_task_poller_behavior == .SimpleMaximum { maximum: 1 }
+    assert lambda_input.tuner == .Some(WorkerTuner.fixed_size(10, 2, 2, 1))
+
+    let with_eager = WorkerConfig {
+        disable_eager_activity_execution: false,
+        max_eager_activity_reservations_per_workflow_task: 9,
+        ..lambda_input
+    }
+    let once = WorkerConfig.for_lambda(move with_eager)?
+    assert once.disable_eager_activity_execution
+    assert once.max_eager_activity_reservations_per_workflow_task == 0
+    assert once.effective_eager_activity_reservations() == 0
+
+    let twice = WorkerConfig.for_lambda(once.clone())?
+    assert twice == once
+}
+
+@tag("property")
+test "serverless property LambdaBudget work_time bounds and monotonicity" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let budget = LambdaBudget.default()
+    let remaining_ms = 5_000 + random.pick(300_000)
+    let remaining = std.time.millis(remaining_ms.to_i64())
+    let graceful_a_ns = random.pick(10_000_000_000)
+    let extra_ns = random.pick(5_000_000_000)
+    let graceful_a = std.time.Duration { ns: graceful_a_ns.to_i64() }
+    let graceful_b = std.time.Duration { ns: (graceful_a_ns + extra_ns).to_i64() }
+
+    if try { budget.work_time(remaining, graceful_a)? } is .Ok(work_a) {
+        assert work_a.ns < remaining.ns
+        assert work_a.ns > budget.minimum_work_time.ns
+        if try { budget.work_time(remaining, graceful_b)? } is .Ok(work_b) {
+            assert work_b.ns <= work_a.ns
+        }
+    }
+}
+
+@tag("property")
+test "serverless property LambdaBudget deadlines remain monotonic" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let budget = LambdaBudget.default()
+    let start_ns = (1_700_000_000_000 + random.pick(1_000_000_000)).to_i64()
+    let start = std.time.Timestamp { ns: start_ns }
+    let remaining = std.time.millis((5_000 + random.pick(120_000)).to_i64())
+    let graceful = std.time.Duration { ns: random.pick(5_000_000_000).to_i64() }
+
+    if try { budget.deadlines(start, remaining, graceful)? } is .Ok(schedule) {
+        assert schedule.work_time.ns < remaining.ns
+        assert schedule.work_time.ns > budget.minimum_work_time.ns
+        assert start.ns < schedule.shutdown_at.ns
+        assert schedule.shutdown_at.ns < schedule.drain_deadline.ns
+        assert schedule.drain_deadline.ns < schedule.response_deadline.ns
+        assert schedule.response_deadline.ns <= schedule.invocation_deadline.ns
+        assert schedule.shutdown_at.ns == start.ns + schedule.work_time.ns
+        assert schedule.invocation_deadline.ns == start.ns + remaining.ns
+    }
+}

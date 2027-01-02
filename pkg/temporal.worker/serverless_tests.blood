@@ -1,0 +1,398 @@
+/// `Core.Memory` worker tests verifying Lambda and Worker Pool validation,
+/// post-plugin enforcement, eager activity reservation handling, and single-pass
+/// plugin execution (`pkg/temporal.worker/serverless.blood`).
+namespace temporal.worker
+
+@derive(temporal.Activity)
+priv fn serverless_ping(input: str) -> str {
+    "pong:${input}"
+}
+
+priv fn serverless_deployment(
+    deployment_name: str = "orders-svc",
+    build_id: str = "build-1",
+    behavior: temporal.VersioningBehavior = .AutoUpgrade,
+) -> temporal.DeploymentOptions {
+    temporal.DeploymentOptions {
+        version: temporal.WorkerDeploymentVersion {
+            deployment_name: deployment_name.clone(),
+            build_id: build_id.clone(),
+        },
+        use_worker_versioning: true,
+        default_versioning_behavior: behavior,
+    }
+}
+
+priv fn plugin_zero_graceful(
+    move config: temporal.WorkerConfig,
+) -> Result<temporal.WorkerConfig, temporal.CoreError> {
+    .Ok(temporal.WorkerConfig {
+        graceful_shutdown_period: temporal.ZERO_DURATION,
+        ..config
+    })
+}
+
+priv fn plugin_excessive_graceful(
+    move config: temporal.WorkerConfig,
+) -> Result<temporal.WorkerConfig, temporal.CoreError> {
+    .Ok(temporal.WorkerConfig {
+        graceful_shutdown_period: std.time.seconds(26),
+        ..config
+    })
+}
+
+priv fn plugin_reenable_eager(
+    move config: temporal.WorkerConfig,
+) -> Result<temporal.WorkerConfig, temporal.CoreError> {
+    .Ok(temporal.WorkerConfig {
+        disable_eager_activity_execution: false,
+        max_eager_activity_reservations_per_workflow_task: 9,
+        ..config
+    })
+}
+
+priv fn plugin_clear_deployment(
+    move config: temporal.WorkerConfig,
+) -> Result<temporal.WorkerConfig, temporal.CoreError> {
+    .Ok(temporal.WorkerConfig {
+        deployment_options: .None,
+        ..config
+    })
+}
+
+priv fn plugin_change_namespace(
+    move config: temporal.WorkerConfig,
+) -> Result<temporal.WorkerConfig, temporal.CoreError> {
+    .Ok(temporal.WorkerConfig {
+        namespace_name: "other-ns",
+        ..config
+    })
+}
+
+priv fn plugin_change_task_queue(
+    move config: temporal.WorkerConfig,
+) -> Result<temporal.WorkerConfig, temporal.CoreError> {
+    .Ok(temporal.WorkerConfig {
+        task_queue: "other-tq",
+        ..config
+    })
+}
+
+priv fn plugin_change_build_id(
+    move config: temporal.WorkerConfig,
+) -> Result<temporal.WorkerConfig, temporal.CoreError> {
+    .Ok(temporal.WorkerConfig {
+        deployment_options: .Some(serverless_deployment("orders-svc", "build-mutated")),
+        ..config
+    })
+}
+
+priv fn plugin_append_once(
+    move config: temporal.WorkerConfig,
+) -> Result<temporal.WorkerConfig, temporal.CoreError> {
+    let next = "${config.identity_override}+once"
+    .Ok(temporal.WorkerConfig {
+        identity_override: move next,
+        ..config
+    })
+}
+
+priv fn expect_serverless_worker_error<T>(result: Result<T, Error>, expected_substring: str) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(.InvalidConfig { detail }) => assert detail.contains(expected_substring),
+        .Err(_) => assert false,
+    }
+}
+
+test "serverless Worker eager reservations are disabled only under Lambda" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.default().with_namespace("prod"),
+        )?
+        defer close_client_quiet(move client)
+
+        // Normal unversioned Worker.new with default eager activities still succeeds unchanged.
+        let normal_unversioned = Worker.new(
+            client,
+            temporal.WorkerConfig { task_queue: "legacy-tq" },
+        )?
+        assert normal_unversioned.config().effective_eager_activity_reservations() == 3
+        Worker.close(move normal_unversioned)?
+
+        // Normal Worker.new preserves eager reservations = 7.
+        let normal = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "orders-tq",
+                max_eager_activity_reservations_per_workflow_task: 7,
+                deployment_options: .Some(serverless_deployment()),
+            },
+        )?
+        assert normal.config().effective_eager_activity_reservations() == 7
+        Worker.close(move normal)?
+
+        // Worker Pool preserves eager reservations = 7 and allows zero graceful shutdown.
+        let pool = Worker.new_for_worker_pool(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "orders-tq",
+                max_eager_activity_reservations_per_workflow_task: 7,
+                graceful_shutdown_period: temporal.ZERO_DURATION,
+                deployment_options: .Some(serverless_deployment()),
+            },
+        )?
+        assert pool.config().effective_eager_activity_reservations() == 7
+        assert control.worker_config(pool.core_worker_id()) == .Some(pool.config())
+        Worker.close(move pool)?
+
+        // Lambda forces eager reservations = 0 and computes work_time from remaining - reserve.
+        let (lambda_worker, work_time) = Worker.new_for_lambda(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "orders-tq",
+                max_eager_activity_reservations_per_workflow_task: 7,
+                graceful_shutdown_period: std.time.seconds(5),
+                deployment_options: .Some(serverless_deployment()),
+            },
+            std.time.seconds(30),
+        )?
+        assert work_time == std.time.millis(21_900)
+        assert lambda_worker.config().disable_eager_activity_execution
+        assert lambda_worker.config().effective_eager_activity_reservations() == 0
+        assert control.worker_config(lambda_worker.core_worker_id()) == .Some(lambda_worker.config())
+        Worker.close(move lambda_worker)?
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+}
+
+test "serverless Worker enforces invariants post-plugin before Core allocation and runs plugins once" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.default().with_namespace("prod"),
+        )?
+        defer close_client_quiet(move client)
+
+        let base_config = temporal.WorkerConfig {
+            task_queue: "orders-tq",
+            identity_override: "base",
+            graceful_shutdown_period: std.time.seconds(5),
+            deployment_options: .Some(serverless_deployment("orders-svc", "build-1", .Pinned)),
+        }
+        let target = temporal.ServerlessTarget {
+            namespace_name: "prod",
+            task_queue: "orders-tq",
+            version: temporal.WorkerDeploymentVersion {
+                deployment_name: "orders-svc",
+                build_id: "build-1",
+            },
+        }
+
+        // Plugin zeroing graceful_shutdown_period is rejected before Core.create_worker.
+        expect_serverless_worker_error(
+            try {
+                let (w, _) = Worker.new_for_lambda(
+                    client,
+                    base_config.clone(),
+                    std.time.seconds(30),
+                    temporal.WorkflowRegistry.new(),
+                    [temporal.WorkerPlugin.new(temporal.PluginInfo.new("zero-grace", "1"), plugin_zero_graceful)],
+                    .Some(target.clone()),
+                )?
+                Worker.close(move w)?
+            },
+            "graceful_shutdown_period",
+        )
+
+        // Plugin pushing graceful_shutdown_period past remaining budget is rejected.
+        expect_serverless_worker_error(
+            try {
+                let (w, _) = Worker.new_for_lambda(
+                    client,
+                    base_config.clone(),
+                    std.time.seconds(30),
+                    temporal.WorkflowRegistry.new(),
+                    [temporal.WorkerPlugin.new(temporal.PluginInfo.new("big-grace", "1"), plugin_excessive_graceful)],
+                    .Some(target.clone()),
+                )?
+                Worker.close(move w)?
+            },
+            "insufficient",
+        )
+
+        // Plugin removing deployment_options is rejected.
+        expect_serverless_worker_error(
+            try {
+                let (w, _) = Worker.new_for_lambda(
+                    client,
+                    base_config.clone(),
+                    std.time.seconds(30),
+                    temporal.WorkflowRegistry.new(),
+                    [temporal.WorkerPlugin.new(temporal.PluginInfo.new("drop-dep", "1"), plugin_clear_deployment)],
+                    .Some(target.clone()),
+                )?
+                Worker.close(move w)?
+            },
+            "deployment_options",
+        )
+
+        // Plugin changing namespace, task_queue, or build_id is rejected.
+        expect_serverless_worker_error(
+            try {
+                let (w, _) = Worker.new_for_lambda(
+                    client,
+                    base_config.clone(),
+                    std.time.seconds(30),
+                    temporal.WorkflowRegistry.new(),
+                    [temporal.WorkerPlugin.new(temporal.PluginInfo.new("mut-ns", "1"), plugin_change_namespace)],
+                    .Some(target.clone()),
+                )?
+                Worker.close(move w)?
+            },
+            "namespace",
+        )
+        expect_serverless_worker_error(
+            try {
+                let w = Worker.new_for_worker_pool(
+                    client,
+                    base_config.clone(),
+                    temporal.WorkflowRegistry.new(),
+                    [temporal.WorkerPlugin.new(temporal.PluginInfo.new("mut-tq", "1"), plugin_change_task_queue)],
+                    .Some(target.clone()),
+                )?
+                Worker.close(move w)?
+            },
+            "task_queue",
+        )
+        expect_serverless_worker_error(
+            try {
+                let w = Worker.new_for_worker_pool(
+                    client,
+                    base_config.clone(),
+                    temporal.WorkflowRegistry.new(),
+                    [temporal.WorkerPlugin.new(temporal.PluginInfo.new("mut-build", "1"), plugin_change_build_id)],
+                    .Some(target.clone()),
+                )?
+                Worker.close(move w)?
+            },
+            "build_id",
+        )
+        assert control.allocated_worker_count() == 0
+
+        // Non-idempotent plugin runs exactly once, PluginInfo is preserved, and eager
+        // activity re-enablement is normalized back to 0 under Lambda.
+        let (worker, work_time) = Worker.new_for_lambda(
+            client,
+            base_config.clone(),
+            std.time.seconds(30),
+            temporal.WorkflowRegistry.new(),
+            [
+                temporal.WorkerPlugin.new(temporal.PluginInfo.new("once", "1.0.0"), plugin_append_once),
+                temporal.WorkerPlugin.new(temporal.PluginInfo.new("eager", "2.0.0"), plugin_reenable_eager),
+            ],
+            .Some(target.clone()),
+        )?
+        let worker_id = worker.core_worker_id()
+        let resolved = worker.config()
+        assert work_time == std.time.millis(21_900)
+        assert resolved.identity_override == "base+once"
+        assert resolved.disable_eager_activity_execution
+        assert resolved.effective_eager_activity_reservations() == 0
+        assert resolved.plugins == [
+            temporal.PluginInfo.new("once", "1.0.0"),
+            temporal.PluginInfo.new("eager", "2.0.0"),
+        ]
+        assert control.worker_plugins(worker_id) == .Some(resolved.plugins.clone())
+        Worker.close(move worker)?
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+}
+
+test "serverless Worker.from_options_for_lambda and Worker.from_options_for_worker_pool" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.default().with_namespace("prod"),
+        )?
+        defer close_client_quiet(move client)
+
+        let target = temporal.ServerlessTarget {
+            namespace_name: "prod",
+            task_queue: "orders-tq",
+            version: temporal.WorkerDeploymentVersion {
+                deployment_name: "orders-svc",
+                build_id: "build-1",
+            },
+        }
+
+        let lambda_options = temporal.WorkerOptions.from_config(temporal.WorkerConfig {
+            task_queue: "orders-tq",
+            identity_override: "opt",
+            max_eager_activity_reservations_per_workflow_task: 7,
+            graceful_shutdown_period: std.time.seconds(5),
+            deployment_options: .Some(serverless_deployment("orders-svc", "build-1", .Pinned)),
+        })
+            .with_plugin(temporal.WorkerPlugin.new(temporal.PluginInfo.new("once", "1.0"), plugin_append_once))
+            .with_plugin(temporal.WorkerPlugin.new(temporal.PluginInfo.new("eager", "1.0"), plugin_reenable_eager))
+            .register_activity(serverless_ping.registration())
+
+        let (lambda_worker, work_time) = Worker.from_options_for_lambda(
+            client,
+            move lambda_options,
+            std.time.seconds(30),
+            .Some(target.clone()),
+        )?
+        let lambda_cfg = lambda_worker.config()
+        assert work_time == std.time.millis(21_900)
+        assert lambda_cfg.identity_override == "opt+once"
+        assert lambda_cfg.effective_eager_activity_reservations() == 0
+        assert control.worker_plugins(lambda_worker.core_worker_id()) == .Some([
+            temporal.PluginInfo.new("once", "1.0"),
+            temporal.PluginInfo.new("eager", "1.0"),
+        ])
+        RegisteredWorker.close(move lambda_worker)?
+
+        let pool_options = temporal.WorkerOptions.from_config(temporal.WorkerConfig {
+            task_queue: "orders-tq",
+            max_eager_activity_reservations_per_workflow_task: 7,
+            graceful_shutdown_period: temporal.ZERO_DURATION,
+            deployment_options: .Some(serverless_deployment("orders-svc", "build-1", .AutoUpgrade)),
+        })
+            .register_activity(serverless_ping.registration())
+
+        let pool_worker = Worker.from_options_for_worker_pool(
+            client,
+            move pool_options,
+            .Some(target.clone()),
+        )?
+        assert pool_worker.config().effective_eager_activity_reservations() == 7
+        RegisteredWorker.close(move pool_worker)?
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+}

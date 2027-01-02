@@ -1,0 +1,375 @@
+/// Pure-Blood (`caps: []`, zero FFI) serverless deployment validation and AWS Lambda
+/// invocation deadline budgeting helpers matching `temporalio/sdk-rust`'s
+/// `aws-lambda-worker` defaults and Cloud Run Worker Pool requirements.
+namespace temporal
+
+/// Default drain and finalization reserve after a Lambda worker's graceful shutdown period (`1s`).
+pub const DEFAULT_LAMBDA_WORKER_SHUTDOWN_BUFFER: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+/// Default shared reserve for telemetry flush and application cleanup hooks (`2s`).
+pub const DEFAULT_LAMBDA_SHUTDOWN_HOOK_BUFFER: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+
+/// Fixed reserve for returning the AWS Lambda invocation response (`100ms`).
+pub const LAMBDA_RESPONSE_BUFFER: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+
+/// Minimum effective polling time required to start a Lambda invocation (`1s`).
+pub const LAMBDA_MINIMUM_WORK_TIME: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+/// Default graceful shutdown period for Lambda workers (`5s`).
+pub const DEFAULT_LAMBDA_GRACEFUL_SHUTDOWN_PERIOD: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+
+/// Cleanup and minimum polling budgets reserved during each AWS Lambda invocation.
+@derive(Copy, Eq, Show)
+pub struct LambdaBudget {
+    pub worker_shutdown_buffer: std.time.Duration = DEFAULT_LAMBDA_WORKER_SHUTDOWN_BUFFER
+    pub shutdown_hook_buffer: std.time.Duration = DEFAULT_LAMBDA_SHUTDOWN_HOOK_BUFFER
+    pub response_buffer: std.time.Duration = LAMBDA_RESPONSE_BUFFER
+    pub minimum_work_time: std.time.Duration = LAMBDA_MINIMUM_WORK_TIME
+}
+
+/// Monotonic deadline schedule computed for a single AWS Lambda invocation.
+@derive(Copy, Eq, Show)
+pub struct LambdaDeadlines {
+    pub work_time: std.time.Duration
+    pub shutdown_at: std.time.Timestamp
+    pub drain_deadline: std.time.Timestamp
+    pub response_deadline: std.time.Timestamp
+    pub invocation_deadline: std.time.Timestamp
+}
+
+/// Expected namespace, task queue, and deployment version identity for a serverless worker.
+@derive(Eq, Show)
+pub struct ServerlessTarget {
+    pub namespace_name: str
+    pub task_queue: str
+    pub version: WorkerDeploymentVersion
+}
+
+/// Return the default [[LambdaBudget]] matching `sdk-rust`'s `aws-lambda-worker`.
+pub fn LambdaBudget.default() -> LambdaBudget {
+    LambdaBudget {}
+}
+
+priv fn is_blank(value: str) -> bool {
+    value.trim_view().is_empty()
+}
+
+priv fn checked_add_duration(
+    first: std.time.Duration,
+    second: std.time.Duration,
+    detail: str,
+) -> std.time.Duration fails { CoreError } {
+    let total_ns = try { std.i64.checked_add(first.ns, second.ns)? } catch {
+        std.Overflow => fail CoreError.InvalidConfig { detail: detail.clone() },
+    }
+    std.time.Duration { ns: total_ns }
+}
+
+priv fn checked_add_timestamp(
+    timestamp: std.time.Timestamp,
+    duration: std.time.Duration,
+    detail: str,
+) -> std.time.Timestamp fails { CoreError } {
+    try { std.time.add(timestamp, duration)? } catch {
+        std.Overflow => fail CoreError.InvalidConfig { detail: detail.clone() },
+    }
+}
+
+priv fn ceil_duration_to_ms(duration: std.time.Duration) -> std.time.Duration fails { CoreError } {
+    if duration.ns <= 0 {
+        return duration
+    }
+    let remainder = duration.ns % NANOS_PER_MILLI
+    if remainder == 0 {
+        return duration
+    }
+    let padding = std.time.Duration { ns: NANOS_PER_MILLI - remainder }
+    checked_add_duration(
+        duration,
+        padding,
+        "graceful_shutdown_period overflows when rounded up to whole milliseconds",
+    )?
+}
+
+/// Validate that all [[LambdaBudget]] fields are within bounds and their cleanup
+/// reserves sum without `i64` nanosecond overflow.
+pub fn LambdaBudget.validate(budget: LambdaBudget) fails { CoreError } {
+    if budget.worker_shutdown_buffer.ns <= 0 {
+        fail CoreError.InvalidConfig {
+            detail: "LambdaBudget.worker_shutdown_buffer must be > 0",
+        }
+    }
+    if budget.shutdown_hook_buffer.ns <= 0 {
+        fail CoreError.InvalidConfig {
+            detail: "LambdaBudget.shutdown_hook_buffer must be > 0",
+        }
+    }
+    if budget.response_buffer.ns < 0 {
+        fail CoreError.InvalidConfig {
+            detail: "LambdaBudget.response_buffer must not be negative",
+        }
+    }
+    if budget.minimum_work_time.ns < 0 {
+        fail CoreError.InvalidConfig {
+            detail: "LambdaBudget.minimum_work_time must not be negative",
+        }
+    }
+    let cleanup = checked_add_duration(
+        budget.worker_shutdown_buffer,
+        budget.shutdown_hook_buffer,
+        "LambdaBudget cleanup buffers overflow i64 nanoseconds",
+    )?
+    let _ = checked_add_duration(
+        cleanup,
+        budget.response_buffer,
+        "LambdaBudget cleanup buffers overflow i64 nanoseconds",
+    )?
+}
+
+/// Compute the total reserved shutdown and response window for a Lambda invocation.
+///
+/// Positive sub-millisecond `graceful` durations are rounded up to the next whole
+/// millisecond so millisecond-resolution runtime APIs never under-reserve.
+pub fn LambdaBudget.reserve(
+    budget: LambdaBudget,
+    graceful: std.time.Duration,
+) -> std.time.Duration fails { CoreError } {
+    LambdaBudget.validate(budget)?
+    if graceful.ns < 0 {
+        fail CoreError.InvalidConfig {
+            detail: "Lambda graceful_shutdown_period must not be negative",
+        }
+    }
+    let graceful_ceiled = ceil_duration_to_ms(graceful)?
+    let with_drain = checked_add_duration(
+        graceful_ceiled,
+        budget.worker_shutdown_buffer,
+        "worker shutdown period and Lambda cleanup buffers overflow i64 nanoseconds",
+    )?
+    let with_hooks = checked_add_duration(
+        with_drain,
+        budget.shutdown_hook_buffer,
+        "worker shutdown period and Lambda cleanup buffers overflow i64 nanoseconds",
+    )?
+    checked_add_duration(
+        with_hooks,
+        budget.response_buffer,
+        "worker shutdown period and Lambda cleanup buffers overflow i64 nanoseconds",
+    )?
+}
+
+/// Compute the effective polling time available for a Lambda invocation.
+///
+/// Fails with `CoreError.InvalidConfig` if `remaining <= 0`, if `remaining <= reserve`,
+/// or if `remaining - reserve` is not strictly greater than `budget.minimum_work_time`.
+pub fn LambdaBudget.work_time(
+    budget: LambdaBudget,
+    remaining: std.time.Duration,
+    graceful: std.time.Duration,
+) -> std.time.Duration fails { CoreError } {
+    if remaining.ns <= 0 {
+        fail CoreError.InvalidConfig {
+            detail: "Lambda remaining invocation time must be > 0",
+        }
+    }
+    let reserved = LambdaBudget.reserve(budget, graceful)?
+    if remaining.ns <= reserved.ns {
+        fail CoreError.InvalidConfig {
+            detail: "insufficient Lambda invocation time for shutdown period and cleanup buffers",
+        }
+    }
+    let available_ns = remaining.ns - reserved.ns
+    if available_ns <= budget.minimum_work_time.ns {
+        fail CoreError.InvalidConfig {
+            detail: "insufficient Lambda invocation time after reserving shutdown and cleanup buffers",
+        }
+    }
+    std.time.Duration { ns: available_ns }
+}
+
+/// Compute the complete monotonic [[LambdaDeadlines]] schedule anchored at `invocation_start`.
+pub fn LambdaBudget.deadlines(
+    budget: LambdaBudget,
+    invocation_start: std.time.Timestamp,
+    remaining: std.time.Duration,
+    graceful: std.time.Duration,
+) -> LambdaDeadlines fails { CoreError } {
+    let work_time = LambdaBudget.work_time(budget, remaining, graceful)?
+    let graceful_ceiled = ceil_duration_to_ms(graceful)?
+    let invocation_deadline = checked_add_timestamp(
+        invocation_start,
+        remaining,
+        "Lambda invocation_deadline overflows i64 timestamp nanoseconds",
+    )?
+    let shutdown_at = checked_add_timestamp(
+        invocation_start,
+        work_time,
+        "Lambda shutdown_at overflows i64 timestamp nanoseconds",
+    )?
+    let drain_window = checked_add_duration(
+        graceful_ceiled,
+        budget.worker_shutdown_buffer,
+        "Lambda drain window overflows i64 nanoseconds",
+    )?
+    let drain_deadline = checked_add_timestamp(
+        shutdown_at,
+        drain_window,
+        "Lambda drain_deadline overflows i64 timestamp nanoseconds",
+    )?
+    let response_deadline = checked_add_timestamp(
+        drain_deadline,
+        budget.shutdown_hook_buffer,
+        "Lambda response_deadline overflows i64 timestamp nanoseconds",
+    )?
+    LambdaDeadlines {
+        work_time,
+        shutdown_at,
+        drain_deadline,
+        response_deadline,
+        invocation_deadline,
+    }
+}
+
+/// Validate that `config` meets serverless Worker Deployment Versioning requirements.
+///
+/// When `expected` is `.Some(target)`, enforces non-blank expected fields and exact
+/// agreement on `namespace_name`, `task_queue`, `deployment_name`, and `build_id`.
+pub fn WorkerConfig.validate_serverless(
+    config: WorkerConfig,
+    expected: Option<ServerlessTarget> = .None,
+) fails { CoreError } {
+    WorkerConfig.validate(config)?
+    if is_blank(config.namespace_name) {
+        fail CoreError.InvalidConfig {
+            detail: "serverless worker namespace_name must not be blank",
+        }
+    }
+    if is_blank(config.task_queue) {
+        fail CoreError.InvalidConfig {
+            detail: "serverless worker task_queue must not be blank",
+        }
+    }
+    match config.deployment_options {
+        .None => fail CoreError.InvalidConfig {
+            detail: "serverless worker requires deployment_options with Worker Deployment Versioning enabled",
+        },
+        .Some(deployment) => {
+            if !deployment.use_worker_versioning {
+                fail CoreError.InvalidConfig {
+                    detail: "serverless worker requires deployment_options.use_worker_versioning = true",
+                }
+            }
+            if is_blank(deployment.version.deployment_name) {
+                fail CoreError.InvalidConfig {
+                    detail: "serverless worker deployment_options.version.deployment_name must not be blank",
+                }
+            }
+            if is_blank(deployment.version.build_id) {
+                fail CoreError.InvalidConfig {
+                    detail: "serverless worker deployment_options.version.build_id must not be blank",
+                }
+            }
+            if deployment.default_versioning_behavior == .Unspecified {
+                fail CoreError.InvalidConfig {
+                    detail: "serverless worker deployment_options.default_versioning_behavior must be Pinned or AutoUpgrade",
+                }
+            }
+            if expected is .Some(target) {
+                if is_blank(target.namespace_name) {
+                    fail CoreError.InvalidConfig {
+                        detail: "expected serverless target namespace_name must not be blank",
+                    }
+                }
+                if is_blank(target.task_queue) {
+                    fail CoreError.InvalidConfig {
+                        detail: "expected serverless target task_queue must not be blank",
+                    }
+                }
+                if is_blank(target.version.deployment_name) {
+                    fail CoreError.InvalidConfig {
+                        detail: "expected serverless target deployment_name must not be blank",
+                    }
+                }
+                if is_blank(target.version.build_id) {
+                    fail CoreError.InvalidConfig {
+                        detail: "expected serverless target build_id must not be blank",
+                    }
+                }
+                if config.namespace_name != target.namespace_name {
+                    fail CoreError.InvalidConfig {
+                        detail: "serverless worker namespace_name '${config.namespace_name}' does not match expected '${target.namespace_name}'",
+                    }
+                }
+                if config.task_queue != target.task_queue {
+                    fail CoreError.InvalidConfig {
+                        detail: "serverless worker task_queue '${config.task_queue}' does not match expected '${target.task_queue}'",
+                    }
+                }
+                if deployment.version.deployment_name != target.version.deployment_name {
+                    fail CoreError.InvalidConfig {
+                        detail: "serverless worker deployment_name '${deployment.version.deployment_name}' does not match expected '${target.version.deployment_name}'",
+                    }
+                }
+                if deployment.version.build_id != target.version.build_id {
+                    fail CoreError.InvalidConfig {
+                        detail: "serverless worker build_id '${deployment.version.build_id}' does not match expected '${target.version.build_id}'",
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Validate and normalize `config` for an AWS Lambda worker invocation.
+///
+/// Requires valid serverless deployment settings and a strictly positive
+/// `graceful_shutdown_period`, disables eager activity execution, and sets
+/// `max_eager_activity_reservations_per_workflow_task` to `0`.
+pub fn WorkerConfig.for_lambda(move config: WorkerConfig) -> WorkerConfig fails { CoreError } {
+    WorkerConfig.validate_serverless(config, .None)?
+    if config.graceful_shutdown_period.ns <= 0 {
+        fail CoreError.InvalidConfig {
+            detail: "Lambda worker requires graceful_shutdown_period > 0",
+        }
+    }
+    let normalized = WorkerConfig {
+        disable_eager_activity_execution: true,
+        max_eager_activity_reservations_per_workflow_task: 0,
+        ..config
+    }
+    WorkerConfig.validate_serverless(normalized, .None)?
+    move normalized
+}
+
+/// Validate `config` for a long-running serverless Worker Pool (e.g. Cloud Run Worker Pool).
+///
+/// Enforces deployment versioning requirements without disabling eager activities or
+/// imposing Lambda invocation deadlines.
+pub fn WorkerConfig.for_worker_pool(move config: WorkerConfig) -> WorkerConfig fails { CoreError } {
+    WorkerConfig.validate_serverless(config, .None)?
+    move config
+}
+
+/// Construct a [[WorkerConfig]] pre-populated with AWS Lambda-oriented defaults
+/// matching `sdk-rust`'s `LambdaWorker::worker_options`.
+pub fn WorkerConfig.lambda_defaults(
+    task_queue: str,
+    move deployment: DeploymentOptions,
+    namespace_name: str = "default",
+) -> WorkerConfig {
+    WorkerConfig {
+        namespace_name: namespace_name.clone(),
+        task_queue: task_queue.clone(),
+        max_cached_workflows: 30,
+        max_outstanding_workflow_tasks: 10,
+        max_outstanding_activities: 2,
+        max_outstanding_local_activities: 2,
+        graceful_shutdown_period: DEFAULT_LAMBDA_GRACEFUL_SHUTDOWN_PERIOD,
+        workflow_task_poller_behavior: .SimpleMaximum { maximum: 2 },
+        activity_task_poller_behavior: .SimpleMaximum { maximum: 1 },
+        disable_eager_activity_execution: true,
+        max_eager_activity_reservations_per_workflow_task: 0,
+        deployment_options: .Some(move deployment),
+        tuner: .Some(WorkerTuner.fixed_size(10, 2, 2, 1)),
+    }
+}
