@@ -1,0 +1,658 @@
+/// End-to-end live dev-server and cross-SDK Go interop tests for Workflow Streams.
+///
+/// - `@tag("live-server", "core-ffi")`: in-process `ServerEnvironment.start_local`
+///   E2E covering overlapping `StreamSubscription` consumers, direct client
+///   `StreamPublisher` with duplicate suppression, Activity `StreamPublisher.from_activity`
+///   retry scoping, >1MB multi-page responses (`more_ready: true`), `truncate` +
+///   `TruncatedOffset`, `detach_pollers` -> `wait_condition(all_handlers_finished)` ->
+///   `snapshot` -> `continue_as_new`, seamless subscriber rollover + terminal Query
+///   drain, and mandatory `Replayer.replay_history_json` on exported live history.
+/// - `@tag("stream-interop", "core-ffi")`: env-gated Go interop peers invoked by
+///   `scripts/run-stream-interop.sh` against `TEMPORAL_STREAM_INTEROP_ADDR`.
+namespace temporal.integration
+
+@derive(temporal.Data, Eq, Show)
+priv struct StreamInteropEvent {
+    pub kind: str
+    pub seq: i64
+    pub label: str
+}
+
+priv struct WfStreamLiveInput {
+    pub generation: u64
+    pub prior: Option<temporal.WorkflowStreamState> = .None
+}
+
+impl temporal.Data for WfStreamLiveInput {
+    fn to_payload_value(value: WfStreamLiveInput) -> temporal.PayloadValue {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("generation", value.generation)
+        w.key("prior")
+        match value.prior {
+            .Some(prior_state) => {
+                let encoded = temporal.Data.to_payload_value<temporal.WorkflowStreamState>(prior_state)
+                if encoded is .Json { data } {
+                    let _ = try w.raw(std.text.from_utf8_lossy(data.view_of()))
+                } else {
+                    w.null()
+                }
+            },
+            .None => w.null(),
+        }
+        w.end_object()
+        temporal.PayloadValue.json_raw(w.finish())
+    }
+
+    fn from_payload_value(
+        value: temporal.PayloadValue,
+    ) -> WfStreamLiveInput fails { temporal.PayloadError } {
+        let reader = temporal.DataObjectReader.from_payload(value)?
+        let generation = match reader.get_json_value("generation") {
+            .Some(raw) => raw.as_u64() ?? 0,
+            .None => 0,
+        }
+        let prior: Option<temporal.WorkflowStreamState> = match reader.get_json_value("prior") {
+            .Some(.Null) | .None => .None,
+            .Some(inner) => {
+                let text = std.json.encode<std.json.Value>(inner)
+                .Some(temporal.Data.from_payload_value<temporal.WorkflowStreamState>(
+                    temporal.PayloadValue.json_raw(text),
+                )?)
+            },
+        }
+        WfStreamLiveInput { generation, prior: move prior }
+    }
+}
+
+priv fn wf_stream_repeat_char(ch: str, count: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let b = std.bytes.of_str(ch)[0]
+    for _ in 0..count {
+        out.push(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// Activity Definition forwarding into StreamActivityDispatch
+// ============================================================================
+
+@derive(Copy)
+priv struct WfStreamPublishActivityDef {}
+
+impl temporal.ActivityDefinition for WfStreamPublishActivityDef {
+    fn activity_types(_handler: WfStreamPublishActivityDef) -> Vec<str> {
+        ["wf_stream_publish_attempt"]
+    }
+
+    fn invoke(
+        _handler: WfStreamPublishActivityDef,
+        _input: Vec<temporal.PayloadValue>,
+        move session: temporal.activity.Session,
+    ) -> temporal.ActivityInvocation fails { temporal.Failure, temporal.PayloadError } {
+        temporal.forward_activity(move session)
+    }
+}
+
+priv layer WfStreamActivityDispatch(
+    shared_client: Shared<Mutex<temporal.Client>>,
+): temporal.ActivityDispatch
+    needs { temporal.activity.Activity, temporal.ClientEffects }
+{
+    fn dispatch(
+        activity_type: str,
+        _input: Vec<temporal.PayloadValue>,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        if activity_type != "wf_stream_publish_attempt" {
+            fail temporal.Failure.non_retryable(
+                "unknown stream activity ${activity_type}",
+                "UnknownActivity",
+            )
+        }
+        let info = temporal.activity.info()
+        let act_client = Shared.with_mutex(shared_client) { mut c => c.share() }
+        defer {
+            let _ = try { temporal.Client.close(move act_client)? }
+        }
+        let publisher = try {
+            temporal.StreamPublisher.from_activity(act_client, "act-pub")?
+        } catch {
+            err => fail temporal.Failure.non_retryable(std.text.show(err), "StreamPublisherInit"),
+        }
+        let topic = temporal.StreamTopic.new<StreamInteropEvent>("events")
+        let label = "act-attempt-${info.attempt}"
+        try {
+            publisher.publish(
+                topic,
+                StreamInteropEvent {
+                    kind: "activity",
+                    seq: info.attempt.to_i64(),
+                    label: label.clone(),
+                },
+            )?
+            publisher.flush(act_client)?
+        } catch {
+            err => fail temporal.Failure.application(std.text.show(err), "StreamPublishFailed"),
+        }
+        if info.attempt == 1 {
+            // Prove attempt-scoped publisher IDs: attempt 1 publishes and fails;
+            // attempt 2 gets `<id>:attempt-2` and succeeds.
+            fail temporal.Failure.application("forced attempt 1 retry", "ForceRetry")
+        }
+        temporal.Data.to_payload_value<str>(publisher.publisher_id())
+    }
+}
+
+// ============================================================================
+// Live E2E Workflow (Run 1: seed + activity retry + large items + truncate + CAN;
+// Run 2: final item + complete for terminal Query drain)
+// ============================================================================
+
+priv fn wf_stream_live_wf(input: WfStreamLiveInput) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let stream = temporal.workflow.open_stream(input.prior)?
+    let events_topic = temporal.StreamTopic.new<StreamInteropEvent>("events")
+    let big_topic = temporal.StreamTopic.new<str>("big")
+
+    if input.generation == 0 {
+        // Offset 0: workflow seed item.
+        stream.publish(
+            events_topic,
+            StreamInteropEvent { kind: "wf", seq: 0, label: "wf-seed" },
+        )?
+        // Offsets 1 & 2: activity attempt 1 publishes & fails, attempt 2 publishes & succeeds.
+        let act_pub_id = temporal.workflow.execute_activity(
+            temporal.ActivityRef.new<str, str>("wf_stream_publish_attempt"),
+            "go",
+            temporal.workflow.ActivityOptions {
+                start_to_close_timeout: std.time.seconds(10),
+                retry_policy: .Some(temporal.RetryPolicy {
+                    initial_interval: std.time.millis(50),
+                    backoff_coefficient: 1.0,
+                    maximum_interval: std.time.millis(100),
+                    maximum_attempts: 3,
+                }),
+            },
+        )?
+        assert act_pub_id == "act-pub:attempt-2"
+
+        // Offsets 3 & 4: two 600KB items crossing the 1,000,000-byte page budget.
+        let chunk = wf_stream_repeat_char("z", 600_000)
+        stream.publish(big_topic, chunk.clone())?
+        stream.publish(big_topic, chunk)?
+
+        // Wait deterministically for driver's `truncate` signal (no fixed sleeps!).
+        let do_truncate = temporal.workflow.signal_channel<bool, str>("truncate")
+        let _ = do_truncate.receive()?
+
+        // Truncate offsets 0 & 1 so a stale cursor at offset 1 hits TruncatedOffset while LIVE.
+        stream.truncate(2)?
+
+        // Wait deterministically for driver's `proceed` signal before rolling over.
+        let proceed = temporal.workflow.signal_channel<bool, str>("proceed")
+        let _ = proceed.receive()?
+
+        stream.detach_pollers()
+        temporal.workflow.wait_condition { => temporal.workflow.all_handlers_finished() }?
+        let snap = stream.snapshot()?
+        temporal.workflow.continue_as_new<WfStreamLiveInput, str>(WfStreamLiveInput {
+            generation: 1,
+            prior: .Some(move snap),
+        })?
+    } else {
+        stream.publish(
+            events_topic,
+            StreamInteropEvent { kind: "wf", seq: 99, label: "run2-final" },
+        )?
+        "stream-live-complete"
+    }
+}
+
+priv fn serve_wf_stream_live_wf(move session: temporal.workflow.CarrierSession) {
+    let (st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.workflow.serve_driver_fn(move driver) { args =>
+            let input = try {
+                temporal.workflow.decode_workflow_args<WfStreamLiveInput>(args)?
+            } catch {
+                err => return .PayloadFailed { error: move err },
+            }
+            try {
+                .Ok { value: wf_stream_live_wf(input)? }
+            } catch {
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                    .Failed {
+                        failure: temporal.Failure {
+                            message: move message,
+                            source: move source,
+                            stack_trace: move stack_trace,
+                            encoded_attributes: move encoded_attributes,
+                            cause: move cause,
+                            info: move info,
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn wf_stream_live_registration() -> temporal.WorkflowRegistration {
+    let wf_ref: temporal.WorkflowRef<WfStreamLiveInput, str> =
+        temporal.WorkflowRef.new("WfStreamLiveWf")
+    temporal.WorkflowRegistration.new(wf_ref, serve_wf_stream_live_wf)
+}
+
+@tag("live-server", "core-ffi")
+test "workflow_streams_live_e2e_subscriptions_retry_paging_truncate_rollover_and_replay" {
+    let unique = std.sync.next_unique_id()
+    let tq = "stream-live-tq-${unique}"
+    let wf_id = "stream-live-wf-${unique}"
+
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        temporal.core.Runtime,
+        temporal.worker.ActivityContext,
+    } {
+        let server = temporal.testing.ServerEnvironment.start_local(live_dev_server_config())?
+        defer temporal.testing.ServerEnvironment.close(move server)?
+        let server_addr = server.target_url()
+
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target(server_addr))?
+        defer temporal.Client.close(move client)?
+        let shared = Shared.new_mutex(client.share())
+        defer Shared.release_mutex_with(move shared) { move c =>
+            let _ = try { temporal.Client.close(move c)? }
+        }
+
+        let worker = temporal.worker.Worker.from_options(
+            client,
+            temporal.WorkerOptions.new(tq)
+                .register_workflow(wf_stream_live_registration())
+                .register_activities(WfStreamPublishActivityDef {}),
+        )?
+        let stop = std.sync.Mutex.new(worker.shutdown_handle())
+        defer temporal.worker.ShutdownHandle.release(std.sync.Mutex.into_inner(move stop))
+
+        let (run1_id, run2_id) = scope {
+            let driver = fork {
+                defer stop.with { mut handle => handle.shutdown() }
+                let driver_client = Shared.with_mutex(shared) { mut c => c.share() }
+                defer temporal.Client.close(move driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+
+                let wf_ref: temporal.WorkflowRef<WfStreamLiveInput, str> =
+                    temporal.WorkflowRef.new("WfStreamLiveWf")
+                let typed_handle = driver_client.start_workflow(
+                    wf_ref,
+                    WfStreamLiveInput { generation: 0, prior: .None },
+                    temporal.StartWorkflowOptions.new(wf_id, tq)
+                        .with_execution_timeout(std.time.seconds(30)),
+                ) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let first_run_id = typed_handle.run_id()
+                let handle = typed_handle.into_untyped()
+
+                let events_topic = temporal.StreamTopic.new<StreamInteropEvent>("events")
+                let big_topic = temporal.StreamTopic.new<str>("big")
+
+                // Subscriber A starts at offset 0 and reads offsets 0, 1, 2 (seed + 2 activity attempts).
+                let sub_a = temporal.StreamSubscription.new<StreamInteropEvent>(handle, events_topic, 0)
+                let a0 = sub_a.next(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let a1 = sub_a.next(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let a2 = sub_a.next(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                assert a0 == .Some(temporal.StreamItem {
+                    topic: "events",
+                    data: StreamInteropEvent { kind: "wf", seq: 0, label: "wf-seed" },
+                    offset: 0,
+                })
+                assert a1 == .Some(temporal.StreamItem {
+                    topic: "events",
+                    data: StreamInteropEvent { kind: "activity", seq: 1, label: "act-attempt-1" },
+                    offset: 1,
+                })
+                assert a2 == .Some(temporal.StreamItem {
+                    topic: "events",
+                    data: StreamInteropEvent { kind: "activity", seq: 2, label: "act-attempt-2" },
+                    offset: 2,
+                })
+
+                // Verify large items cross the 1,000,000-byte page budget (two separate pages).
+                let big_sub = temporal.StreamSubscription.new<str>(handle, big_topic, 0)
+                let b0 = big_sub.next(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let b1 = big_sub.next(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                if b0 is .Some(it0) {
+                    assert it0.offset == 3
+                    assert it0.data.len() == 600_000
+                } else {
+                    assert false
+                }
+                if b1 is .Some(it1) {
+                    assert it1.offset == 4
+                    assert it1.data.len() == 600_000
+                } else {
+                    assert false
+                }
+
+                // Mid-stream offset query confirms end == 5 before direct client publish.
+                let mid_offset = handle.stream_offset(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                assert mid_offset == 5
+
+                // Direct client StreamPublisher (publish + flush) + duplicate suppression.
+                let pub_client = temporal.StreamPublisher.new(handle, "direct-pub") catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                pub_client.publish(
+                    events_topic,
+                    StreamInteropEvent { kind: "client", seq: 10, label: "client-item" },
+                ) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let dup_cp = pub_client.checkpoint()
+                pub_client.flush(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                // Replay exact same checkpoint (same publisher_id + sequence) -> deduplicated!
+                let dup_pub = temporal.StreamPublisher.restore(handle, dup_cp) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                dup_pub.flush(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+
+                // Subscriber B starts mid-stream at offset 5 (from stream_offset) and reads client-item.
+                let sub_b = temporal.StreamSubscription.new<StreamInteropEvent>(handle, events_topic, mid_offset)
+                let b_item = sub_b.next(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                assert b_item == .Some(temporal.StreamItem {
+                    topic: "events",
+                    data: StreamInteropEvent { kind: "client", seq: 10, label: "client-item" },
+                    offset: 5,
+                })
+                let a_client = sub_a.next(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                assert a_client == b_item
+                let end_before_can = handle.stream_offset(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                assert end_before_can == 6
+
+                // Trigger live truncate(2), verify stale cursor at offset 1 gets StreamTruncated
+                // directly from the live __temporal_workflow_stream_poll Update.
+                handle.signal(driver_client, "truncate", true) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let stale_live_sub = temporal.StreamSubscription.new<StreamInteropEvent>(handle, events_topic, 1)
+                let live_trunc = try stale_live_sub.next(driver_client)
+                assert live_trunc is .Err(temporal.ClientError.StreamTruncated { .. })
+
+                // Signal Run 1 to detach_pollers, wait_condition, snapshot, CAN -> Run 2.
+                handle.signal(driver_client, "proceed", true) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let final_result = handle.result<str>(driver_client) catch {
+                    temporal.Failure { message, .. } =>
+                        fail temporal.worker.Error.Protocol { detail: move message },
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                assert final_result == "stream-live-complete"
+
+                // Stale subscriber cursor at offset 1 on completed Run 2: Temporal Server 1.32.2
+                // returns QueryFailedFailure without nested `failure`, so verify either
+                // StreamTruncated or QueryFailed carrying the truncation message.
+                let stale_term_sub = temporal.StreamSubscription.new<StreamInteropEvent>(handle, events_topic, 1)
+                let trunc_res = try stale_term_sub.next(driver_client)
+                match move trunc_res {
+                    .Err(temporal.ClientError.StreamTruncated { .. }) => {},
+                    .Err(temporal.ClientError.QueryFailed { message, .. }) => {
+                        assert message.contains("truncated before base offset 2")
+                    },
+                    .Err(other) => fail temporal.worker.Error.Client { error: move other },
+                    .Ok(_) => assert false,
+                }
+
+                // Both overlapping subscribers seamlessly follow Continue-As-New and drain
+                // through the terminal Query on completed Run 2 to .None.
+                let a_final = sub_a.next(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let b_final = sub_b.next(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                assert a_final == .Some(temporal.StreamItem {
+                    topic: "events",
+                    data: StreamInteropEvent { kind: "wf", seq: 99, label: "run2-final" },
+                    offset: 6,
+                })
+                assert b_final == a_final
+                assert (sub_a.next(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }) == .None
+                assert (sub_b.next(driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }) == .None
+                let final_run_id = sub_a.run_id()
+                assert !final_run_id.is_empty()
+                assert final_run_id != first_run_id
+                (first_run_id, final_run_id)
+            }
+
+            let run = provide { WfStreamActivityDispatch(shared) } {
+                try worker.run()
+            }
+            let ids = driver.join()
+            run?
+            ids?
+        }
+
+        // Mandatory replay via Replayer on exported live histories for Run 1 & Run 2!
+        let reg = temporal.WorkflowRegistry.new()
+            .register(wf_stream_live_registration())
+        let replayer = temporal.testing.Replayer.new(reg)
+        let hist_run1 = export_history_json_cli(server_addr, wf_id, run1_id)?
+        let hist_run2 = export_history_json_cli(server_addr, wf_id, run2_id)?
+        provide { temporal.testing.TestServices } {
+            let r1 = replayer.replay_history_json(hist_run1)?
+            assert r1.turns_replayed >= 2
+            let r2 = replayer.replay_history_json(hist_run2)?
+            assert r2.turns_replayed >= 1
+        }
+    }
+}
+
+// ============================================================================
+// Env-Gated Cross-SDK Go Interop Peers (`@tag("stream-interop", "core-ffi")`)
+// ============================================================================
+
+priv fn stream_interop_blood_host_wf() -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let stream = temporal.workflow.open_stream()?
+    let topic = temporal.StreamTopic.new<StreamInteropEvent>("events")
+    stream.publish(
+        topic,
+        StreamInteropEvent { kind: "blood", seq: 0, label: "blood-seed" },
+    )?
+    let done = temporal.workflow.signal_channel<bool, str>("done")
+    let _ = done.receive()?
+    stream.detach_pollers()
+    temporal.workflow.wait_condition { => temporal.workflow.all_handlers_finished() }?
+    "blood-host-complete"
+}
+
+priv fn serve_stream_interop_blood_host(move session: temporal.workflow.CarrierSession) {
+    let (st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.workflow.serve_driver_fn(move driver) { _args =>
+            try {
+                .Ok { value: stream_interop_blood_host_wf()? }
+            } catch {
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                    .Failed {
+                        failure: temporal.Failure {
+                            message: move message,
+                            source: move source,
+                            stack_trace: move stack_trace,
+                            encoded_attributes: move encoded_attributes,
+                            cause: move cause,
+                            info: move info,
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+@tag("stream-interop", "core-ffi")
+test "stream_interop_blood_host" {
+    provide {
+        std.sys.SystemEnv,
+        temporal.core.Runtime,
+    } {
+        let addr = std.sys.Env.var("TEMPORAL_STREAM_INTEROP_ADDR") ?? ""
+        if addr.is_empty() {
+            return
+        }
+        let tq = std.sys.Env.var("TEMPORAL_STREAM_INTEROP_TQ") ?? "stream-interop-blood"
+        let wf_id = std.sys.Env.var("TEMPORAL_STREAM_INTEROP_WF_ID") ?? "stream-interop-blood-wf"
+        let ns = std.sys.Env.var("TEMPORAL_STREAM_INTEROP_NS") ?? "default"
+
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.from_target(addr).with_namespace(ns),
+        )?
+        defer temporal.Client.close(move client)?
+        let shared = Shared.new_mutex(client.share())
+        defer Shared.release_mutex_with(move shared) { move c =>
+            let _ = try { temporal.Client.close(move c)? }
+        }
+
+        let wf_ref: temporal.WorkflowRef<(), str> =
+            temporal.WorkflowRef.new("BloodStreamInteropWorkflow")
+        let reg_wf = temporal.WorkflowRegistration.new(wf_ref, serve_stream_interop_blood_host)
+        let worker = temporal.worker.Worker.from_options(
+            client,
+            temporal.WorkerOptions.new(tq).register_workflow(reg_wf),
+        )?
+        let stop = std.sync.Mutex.new(worker.shutdown_handle())
+        defer temporal.worker.ShutdownHandle.release(std.sync.Mutex.into_inner(move stop))
+
+        let result = scope {
+            let driver = fork {
+                defer stop.with { mut handle => handle.shutdown() }
+                let driver_client = Shared.with_mutex(shared) { mut c => c.share() }
+                defer temporal.Client.close(move driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let handle = driver_client.start_workflow(
+                    wf_ref,
+                    (),
+                    temporal.StartWorkflowOptions.new(wf_id, tq)
+                        .with_execution_timeout(std.time.seconds(45)),
+                ) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                handle.result(driver_client) catch {
+                    temporal.Failure { message, .. } =>
+                        fail temporal.worker.Error.Protocol { detail: move message },
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+            }
+            let run = try worker.run()
+            let outcome = driver.join()
+            run?
+            outcome?
+        }
+        assert result == "blood-host-complete"
+    }
+}
+
+@tag("stream-interop", "core-ffi")
+test "stream_interop_blood_subscriber" {
+    provide {
+        std.sys.SystemEnv,
+        temporal.core.Runtime,
+    } {
+        let addr = std.sys.Env.var("TEMPORAL_STREAM_INTEROP_ADDR") ?? ""
+        if addr.is_empty() {
+            return
+        }
+        let wf_id = std.sys.Env.var("TEMPORAL_STREAM_INTEROP_WF_ID") ?? "stream-interop-go-wf"
+        let ns = std.sys.Env.var("TEMPORAL_STREAM_INTEROP_NS") ?? "default"
+
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.from_target(addr).with_namespace(ns),
+        )?
+        defer temporal.Client.close(move client)?
+        let handle = client.get_workflow_handle(wf_id, "")?
+        let topic = temporal.StreamTopic.new<StreamInteropEvent>("events")
+        let sub = temporal.StreamSubscription.new<StreamInteropEvent>(handle, topic, 0)
+
+        // Wait until Go Run 1 has published both items.
+        let r1a = sub.next(client)?
+        let r1b = sub.next(client)?
+        assert r1a == .Some(temporal.StreamItem {
+            topic: "events",
+            data: StreamInteropEvent { kind: "go-wf", seq: 1, label: "run1-a" },
+            offset: 0,
+        })
+        assert r1b == .Some(temporal.StreamItem {
+            topic: "events",
+            data: StreamInteropEvent { kind: "go-wf", seq: 2, label: "run1-b" },
+            offset: 1,
+        })
+        assert handle.stream_offset(client)? == 2
+
+        // Trigger Go Continue-As-New rollover; Blood seamlessly follows to Run 2.
+        handle.signal(client, "rollover", true)?
+        let r2a = sub.next(client)?
+        let r2b = sub.next(client)?
+        assert r2a == .Some(temporal.StreamItem {
+            topic: "events",
+            data: StreamInteropEvent { kind: "go-wf", seq: 3, label: "run2-a" },
+            offset: 2,
+        })
+        assert r2b == .Some(temporal.StreamItem {
+            topic: "events",
+            data: StreamInteropEvent { kind: "go-wf", seq: 4, label: "run2-b" },
+            offset: 3,
+        })
+        assert handle.stream_offset(client)? == 4
+
+        // Signal Go Run 2 to complete, then verify Blood drains cleanly via Go v0.1.1
+        // terminal fallback (QueryFailed -> stream_offset == server_cursor -> .None).
+        handle.signal(client, "finish", true)?
+        let go_result = handle.result<str>(client)?
+        assert go_result == "go-stream-complete"
+        assert sub.next(client)? == .None
+    }
+}

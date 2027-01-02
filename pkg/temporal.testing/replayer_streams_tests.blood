@@ -1,0 +1,560 @@
+/// Pure-Blood Workflow Streams replay verification:
+/// - `@tag("property")` `std.Tape` test partitioning activations across co-delivered
+///   and split publish signals, duplicate publisher sequences, poll updates, timers,
+///   queries, truncation, `detach_pollers`, `wait_condition { => all_handlers_finished() }`,
+///   `snapshot`, and `continue_as_new`, asserting `Replayer.replay_activations` succeeds
+///   on every partition with identical final offsets and retained pages.
+/// - Normalized captured-history JSON replay via `Replayer.replay_history_json` plus
+///   a negative control asserting an altered workflow fails with `ReplayError.NonDeterminism`.
+namespace temporal.testing
+
+priv const REPLAYER_STREAM_ITEM_HI: str = "ChYKCGVuY29kaW5nEgpqc29uL3BsYWluEgQiaGki"
+
+priv struct ReplayerStreamInput {
+    pub generation: u64
+    pub truncate_to: i64
+    pub prior: Option<temporal.WorkflowStreamState> = .None
+}
+
+impl temporal.Data for ReplayerStreamInput {
+    fn to_payload_value(value: ReplayerStreamInput) -> temporal.PayloadValue {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("generation", value.generation)
+        w.field_i64("truncate_to", value.truncate_to)
+        w.key("prior")
+        match value.prior {
+            .Some(prior_state) => {
+                let encoded = temporal.Data.to_payload_value<temporal.WorkflowStreamState>(prior_state)
+                if encoded is .Json { data } {
+                    let _ = try w.raw(std.text.from_utf8_lossy(data.view_of()))
+                } else {
+                    w.null()
+                }
+            },
+            .None => w.null(),
+        }
+        w.end_object()
+        temporal.PayloadValue.json_raw(w.finish())
+    }
+
+    fn from_payload_value(
+        value: temporal.PayloadValue,
+    ) -> ReplayerStreamInput fails { temporal.PayloadError } {
+        let reader = temporal.DataObjectReader.from_payload(value)?
+        let generation = match reader.get_json_value("generation") {
+            .Some(raw) => raw.as_u64() ?? 0,
+            .None => 0,
+        }
+        let truncate_to = match reader.get_json_value("truncate_to") {
+            .Some(raw) => raw.as_i64() ?? 0,
+            .None => 0,
+        }
+        let prior: Option<temporal.WorkflowStreamState> = match reader.get_json_value("prior") {
+            .Some(.Null) | .None => .None,
+            .Some(inner) => {
+                let text = std.json.encode<std.json.Value>(inner)
+                .Some(temporal.Data.from_payload_value<temporal.WorkflowStreamState>(
+                    temporal.PayloadValue.json_raw(text),
+                )?)
+            },
+        }
+        ReplayerStreamInput { generation, truncate_to, prior: move prior }
+    }
+}
+
+priv fn replayer_stream_raw_json_payload(json: str) -> temporal.Payload {
+    let meta: Map<str, Vec<u8>> = Map.new()
+    meta.insert("encoding", std.bytes.of_str("json/plain"))
+    temporal.Payload {
+        metadata: move meta,
+        data: std.bytes.of_str(json),
+    }
+}
+
+priv fn replayer_stream_publish_json(
+    topic: str,
+    base64_payload: str,
+    publisher_id: str,
+    sequence: i64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("topic", topic)
+    w.field_str("data", base64_payload)
+    w.end_object()
+    w.end_array()
+    w.field_str("publisher_id", publisher_id)
+    w.field_i64("sequence", sequence)
+    w.end_object()
+    w.finish()
+}
+
+priv fn replayer_stream_poll_json(topics: [str], from_offset: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("topics")
+    w.begin_array()
+    for t in topics {
+        w.str(t)
+    }
+    w.end_array()
+    w.field_i64("from_offset", from_offset)
+    w.end_object()
+    w.finish()
+}
+
+priv fn replayer_stream_activation(
+    run_id: str,
+    timestamp_ms: u64,
+    move jobs: Vec<temporal.activation.ActivationJob>,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying: false,
+        jobs: move jobs,
+    }
+}
+
+priv fn replayer_stream_init_job(
+    workflow_type: str,
+    workflow_id: str,
+    input: ReplayerStreamInput,
+) -> temporal.activation.ActivationJob {
+    let encoded = temporal.Data.to_payload_value<ReplayerStreamInput>(input)
+    let raw = match encoded {
+        .Json { data } => std.text.from_utf8_lossy(data.view_of()),
+        _ => "{}",
+    }
+    .InitializeWorkflow {
+        workflow_type: workflow_type.clone(),
+        workflow_id: workflow_id.clone(),
+        arguments: [replayer_stream_raw_json_payload(raw)],
+        randomness_seed: 7,
+        headers: Map.new(),
+        first_execution_run_id: workflow_id.clone(),
+        task_queue: "replayer-stream-tq",
+        namespace_name: "default",
+    }
+}
+
+priv fn replayer_stream_wf(input: ReplayerStreamInput) -> i64
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let stream = temporal.workflow.open_stream(input.prior)?
+    let topic = temporal.StreamTopic.new<str>("orders")
+    if input.generation == 0 {
+        stream.publish(topic, "gen0-seed")?
+        temporal.workflow.sleep(std.time.seconds(10))?
+        stream.publish(topic, "gen0-tail")?
+        if input.truncate_to > 0 {
+            stream.truncate(input.truncate_to)?
+        }
+        stream.detach_pollers()
+        temporal.workflow.wait_condition { => temporal.workflow.all_handlers_finished() }?
+        let snap = stream.snapshot()?
+        temporal.workflow.continue_as_new<ReplayerStreamInput, i64>(ReplayerStreamInput {
+            generation: 1,
+            truncate_to: input.truncate_to,
+            prior: .Some(move snap),
+        })?
+    } else {
+        stream.publish(topic, "gen1-final")?
+        temporal.workflow.sleep(std.time.seconds(5))?
+        0
+    }
+}
+
+priv fn serve_replayer_stream_wf(move session: temporal.workflow.CarrierSession) {
+    let (st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.workflow.serve_driver_fn(move driver) { args =>
+            let input = try {
+                temporal.workflow.decode_workflow_args<ReplayerStreamInput>(args)?
+            } catch {
+                err => return .PayloadFailed { error: move err },
+            }
+            try {
+                .Ok { value: replayer_stream_wf(input)? }
+            } catch {
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                    .Failed {
+                        failure: temporal.Failure {
+                            message: move message,
+                            source: move source,
+                            stack_trace: move stack_trace,
+                            encoded_attributes: move encoded_attributes,
+                            cause: move cause,
+                            info: move info,
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn replayer_stream_run_partition(
+    reg: temporal.WorkflowRegistry,
+    truncate_to: i64,
+    group_init_with_sig: bool,
+    group_dup_with_poll: bool,
+    group_timer_with_query: bool,
+    extra_dup_count: u64,
+) -> (i64, str)
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+    fails { ReplayError }
+{
+    let wf_ref: temporal.WorkflowRef<ReplayerStreamInput, i64> = temporal.WorkflowRef.new("ReplayerStreamWf")
+    let (engine, handoff) = temporal.workflow.Engine.new()
+    defer temporal.workflow.Engine.close(move engine)
+    defer temporal.workflow.release_carrier_handoff(move handoff)
+
+    let recorded_turns: Vec<temporal.history.HistoryTurn> = []
+    let final_offset: i64 = -1
+    let final_page_json: str = ""
+    let can_args: Vec<temporal.Payload> = []
+
+    let sig_a = temporal.activation.ActivationJob.SignalWorkflow {
+        signal_name: temporal.STREAM_PUBLISH_SIGNAL,
+        input: [replayer_stream_raw_json_payload(replayer_stream_publish_json("orders", REPLAYER_STREAM_ITEM_HI, "pub-a", 1))],
+        headers: Map.new(),
+        originating_event_id: 0,
+    }
+    let sig_a_dup = temporal.activation.ActivationJob.SignalWorkflow {
+        signal_name: temporal.STREAM_PUBLISH_SIGNAL,
+        input: [replayer_stream_raw_json_payload(replayer_stream_publish_json("orders", REPLAYER_STREAM_ITEM_HI, "pub-a", 1))],
+        headers: Map.new(),
+        originating_event_id: 0,
+    }
+    let sig_b = temporal.activation.ActivationJob.SignalWorkflow {
+        signal_name: temporal.STREAM_PUBLISH_SIGNAL,
+        input: [replayer_stream_raw_json_payload(replayer_stream_publish_json("orders", REPLAYER_STREAM_ITEM_HI, "pub-b", 2))],
+        headers: Map.new(),
+        originating_event_id: 0,
+    }
+    let poll_live = temporal.activation.ActivationJob.DoUpdate {
+        id: "upd-poll-1",
+        protocol_instance_id: "proto-poll-1",
+        name: temporal.STREAM_POLL_UPDATE,
+        input: [replayer_stream_raw_json_payload(replayer_stream_poll_json(["orders"], 0))],
+        headers: Map.new(),
+        run_validator: true,
+    }
+    let query_off = temporal.activation.ActivationJob.QueryWorkflow {
+        query_id: "q-off",
+        query_type: temporal.STREAM_OFFSET_QUERY,
+        arguments: [],
+        headers: Map.new(),
+    }
+    let query_page = temporal.activation.ActivationJob.QueryWorkflow {
+        query_id: "q-page",
+        query_type: temporal.STREAM_POLL_UPDATE,
+        arguments: [replayer_stream_raw_json_payload(replayer_stream_poll_json(["orders"], 0))],
+        headers: Map.new(),
+    }
+
+    let batches: Vec<(u64, Vec<temporal.activation.ActivationJob>)> = []
+    let init_job = replayer_stream_init_job(
+        wf_ref.name,
+        "wf-replayer-stream",
+        ReplayerStreamInput { generation: 0, truncate_to, prior: .None },
+    )
+    if group_init_with_sig {
+        batches.push((1_000, [move init_job, sig_a.clone()]))
+    } else {
+        batches.push((1_000, [move init_job]))
+        batches.push((1_100, [sig_a.clone()]))
+    }
+
+    let mid_jobs: Vec<temporal.activation.ActivationJob> = []
+    for _ in 0..extra_dup_count {
+        mid_jobs.push(sig_a_dup.clone())
+    }
+    if group_dup_with_poll {
+        mid_jobs.push(move sig_b)
+        mid_jobs.push(move poll_live)
+        batches.push((1_200, move mid_jobs))
+    } else {
+        if !mid_jobs.is_empty() {
+            batches.push((1_150, move mid_jobs))
+        }
+        batches.push((1_200, [move sig_b]))
+        batches.push((1_250, [move poll_live]))
+    }
+
+    let fire_1 = temporal.activation.ActivationJob.FireTimer { seq: 1 }
+    if group_timer_with_query {
+        batches.push((11_000, [move fire_1, move query_off, move query_page]))
+    } else {
+        batches.push((11_000, [move fire_1]))
+        batches.push((11_050, [move query_off]))
+        batches.push((11_100, [move query_page]))
+    }
+
+    scope {
+        let carrier = fork {
+            match try { temporal.workflow.take_carrier(handoff)? } {
+                .Ok(session) => serve_replayer_stream_wf(move session),
+                .Err(_) => {},
+            }
+        }
+
+        for (ts, jobs) in move batches {
+            let act = replayer_stream_activation("run-1", ts, move jobs)
+            let comp = engine.activate(act)
+            let .Successful { commands, .. } = move comp else {
+                assert false
+                break
+            }
+            for cmd in commands {
+                if cmd is .RespondToQuery { query_id: "q-off", result: .Succeeded { response } } {
+                    let text = std.text.from_utf8_lossy(response.data.view_of())
+                    let parsed: Option<i64> = try std.text.parse_i64(text)
+                    assert parsed.is_some()
+                    final_offset = parsed ?? -1
+                }
+                if cmd is .RespondToQuery { query_id: "q-page", result: .Succeeded { response } } {
+                    final_page_json = std.text.from_utf8_lossy(response.data.view_of())
+                }
+                if cmd is .ContinueAsNewWorkflowExecution { arguments, .. } {
+                    can_args = arguments.clone()
+                }
+            }
+            let replay_act = temporal.activation.WorkflowActivation {
+                run_id: act.run_id.clone(),
+                timestamp_ms: act.timestamp_ms,
+                is_replaying: true,
+                jobs: act.jobs.clone(),
+            }
+            recorded_turns.push(temporal.history.HistoryTurn {
+                activation: move replay_act,
+                expected_commands: move commands,
+            })
+        }
+
+        let _ = try { carrier.join()? }
+    }
+
+    assert !can_args.is_empty()
+    let replayer = Replayer.new(reg)
+    let report = replayer.replay_activations(recorded_turns)?
+    assert report.turns_replayed >= 3
+
+    // Also verify Run 2 accepts the exported snapshot and replays cleanly.
+    let (engine2, handoff2) = temporal.workflow.Engine.new()
+    defer temporal.workflow.Engine.close(move engine2)
+    defer temporal.workflow.release_carrier_handoff(move handoff2)
+    let turns2: Vec<temporal.history.HistoryTurn> = []
+    scope {
+        let carrier2 = fork {
+            match try { temporal.workflow.take_carrier(handoff2)? } {
+                .Ok(session) => serve_replayer_stream_wf(move session),
+                .Err(_) => {},
+            }
+        }
+        let init2 = temporal.activation.ActivationJob.InitializeWorkflow {
+            workflow_type: wf_ref.name,
+            workflow_id: "wf-replayer-stream",
+            arguments: move can_args,
+            randomness_seed: 9,
+            headers: Map.new(),
+            continued_from_execution_run_id: .Some("run-1"),
+            first_execution_run_id: "wf-replayer-stream",
+            task_queue: "replayer-stream-tq",
+            namespace_name: "default",
+        }
+        let act_a = replayer_stream_activation("run-2", 12_000, [move init2])
+        let .Successful { commands: cmds_a, .. } = engine2.activate(act_a) else {
+            assert false
+            return (final_offset, move final_page_json)
+        }
+        turns2.push(temporal.history.HistoryTurn {
+            activation: temporal.activation.WorkflowActivation {
+                run_id: "run-2",
+                timestamp_ms: 12_000,
+                is_replaying: true,
+                jobs: act_a.jobs.clone(),
+            },
+            expected_commands: move cmds_a,
+        })
+        let act_b = replayer_stream_activation(
+            "run-2",
+            17_000,
+            [
+                temporal.activation.ActivationJob.FireTimer { seq: 1 },
+                temporal.activation.ActivationJob.QueryWorkflow {
+                    query_id: "q-end",
+                    query_type: temporal.STREAM_OFFSET_QUERY,
+                    arguments: [],
+                    headers: Map.new(),
+                },
+            ],
+        )
+        let .Successful { commands: cmds_b, .. } = engine2.activate(act_b) else {
+            assert false
+            return (final_offset, move final_page_json)
+        }
+        turns2.push(temporal.history.HistoryTurn {
+            activation: temporal.activation.WorkflowActivation {
+                run_id: "run-2",
+                timestamp_ms: 17_000,
+                is_replaying: true,
+                jobs: act_b.jobs.clone(),
+            },
+            expected_commands: move cmds_b,
+        })
+        let _ = try { carrier2.join()? }
+    }
+    let report2 = replayer.replay_activations(turns2)?
+    assert report2.turns_replayed == 2
+
+    (final_offset, move final_page_json)
+}
+
+@tag("property")
+test "property: stream workflow replays identically across randomized activation partitions" (
+    _seed: u64,
+    mut tape: std.Tape,
+) {
+    let wf_ref: temporal.WorkflowRef<ReplayerStreamInput, i64> = temporal.WorkflowRef.new("ReplayerStreamWf")
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(wf_ref, serve_replayer_stream_wf)
+
+    // Total items published in gen0: gen0-seed (0), pub-a (1), pub-b (2), gen0-tail (3) => end=4.
+    let truncate_to = tape.uint_span(0, 2).to_i64()
+    let group_init_with_sig = tape.bool()
+    let group_dup_with_poll = tape.bool()
+    let group_timer_with_query = tape.bool()
+    let extra_dup_count = tape.uint_span(0, 3)
+
+    provide { TestServices } {
+        provide { std.tasks.Tasks.Deterministic } {
+            // Turn-1 co-delivered publish signals drain into open_stream() before
+            // the workflow body executes stream.publish("gen0-seed"), while split
+            // Turn-2+ signals, duplicates, polls, and queries preserve exact order.
+            let (baseline_offset, baseline_page) = replayer_stream_run_partition(
+                reg,
+                truncate_to,
+                group_init_with_sig,
+                false,
+                false,
+                1,
+            )?
+            let (rand_offset, rand_page) = replayer_stream_run_partition(
+                reg,
+                truncate_to,
+                group_init_with_sig,
+                group_dup_with_poll,
+                group_timer_with_query,
+                extra_dup_count,
+            )?
+            assert baseline_offset == 4
+            assert rand_offset == baseline_offset
+            assert rand_page == baseline_page
+        }
+    }
+}
+
+// ============================================================================
+// Captured-History JSON Replay + Negative Non-Determinism Control
+// ============================================================================
+
+priv fn replayer_stream_history_json(workflow_type: str) -> str {
+    let enc_json = std.enc.base64_str("json/plain", .Standard)
+    let pub_json = replayer_stream_publish_json("orders", REPLAYER_STREAM_ITEM_HI, "pub-json", 1)
+    let pub_data = std.enc.base64_str(pub_json, .Standard)
+    let poll_json = replayer_stream_poll_json(["orders"], 0)
+    let poll_data = std.enc.base64_str(poll_json, .Standard)
+    let res_data = std.enc.base64_str("\"stream-json-ok\"", .Standard)
+
+    let e1 = "{\"eventId\":\"1\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_STARTED\",\"workflowExecutionStartedEventAttributes\":{\"workflowType\":{\"name\":\"${workflow_type}\"},\"taskQueue\":{\"name\":\"stream-json-tq\"},\"workflowId\":\"wf-stream-json\",\"originalExecutionRunId\":\"run-stream-json-1\",\"firstExecutionRunId\":\"run-stream-json-1\"}}"
+    let e2 = "{\"eventId\":\"2\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\",\"workflowTaskScheduledEventAttributes\":{}}"
+    let e3 = "{\"eventId\":\"3\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\",\"workflowTaskStartedEventAttributes\":{\"scheduledEventId\":\"2\"}}"
+    let e4 = "{\"eventId\":\"4\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\",\"workflowTaskCompletedEventAttributes\":{\"scheduledEventId\":\"2\",\"startedEventId\":\"3\"}}"
+    let e5 = "{\"eventId\":\"5\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_TIMER_STARTED\",\"timerStartedEventAttributes\":{\"timerId\":\"1\",\"startToFireTimeout\":\"5s\",\"workflowTaskCompletedEventId\":\"4\"}}"
+    let e6 = "{\"eventId\":\"6\",\"eventTime\":\"2026-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED\",\"workflowExecutionSignaledEventAttributes\":{\"signalName\":\"${temporal.STREAM_PUBLISH_SIGNAL}\",\"input\":{\"payloads\":[{\"metadata\":{\"encoding\":\"${enc_json}\"},\"data\":\"${pub_data}\"}]}}}"
+    let e7 = "{\"eventId\":\"7\",\"eventTime\":\"2026-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\",\"workflowTaskScheduledEventAttributes\":{}}"
+    let e8 = "{\"eventId\":\"8\",\"eventTime\":\"2026-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\",\"workflowTaskStartedEventAttributes\":{\"scheduledEventId\":\"7\"}}"
+    let e9 = "{\"eventId\":\"9\",\"eventTime\":\"2026-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\",\"workflowTaskCompletedEventAttributes\":{\"scheduledEventId\":\"7\",\"startedEventId\":\"8\"}}"
+    let e10 = "{\"eventId\":\"10\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED\",\"workflowExecutionUpdateAdmittedEventAttributes\":{\"request\":{\"meta\":{\"updateId\":\"upd-poll-1\"},\"input\":{\"name\":\"${temporal.STREAM_POLL_UPDATE}\",\"args\":{\"payloads\":[{\"metadata\":{\"encoding\":\"${enc_json}\"},\"data\":\"${poll_data}\"}]}}}}}"
+    let e11 = "{\"eventId\":\"11\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\",\"workflowTaskScheduledEventAttributes\":{}}"
+    let e12 = "{\"eventId\":\"12\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\",\"workflowTaskStartedEventAttributes\":{\"scheduledEventId\":\"11\"}}"
+    let e13 = "{\"eventId\":\"13\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\",\"workflowTaskCompletedEventAttributes\":{\"scheduledEventId\":\"11\",\"startedEventId\":\"12\"}}"
+    let e14 = "{\"eventId\":\"14\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED\",\"workflowExecutionUpdateAcceptedEventAttributes\":{\"protocolInstanceId\":\"proto-poll-1\",\"acceptedRequestMessageId\":\"m1\",\"acceptedRequestSequencingEventId\":\"10\",\"acceptedRequest\":{\"meta\":{\"updateId\":\"upd-poll-1\"},\"input\":{\"name\":\"${temporal.STREAM_POLL_UPDATE}\",\"args\":{\"payloads\":[{\"metadata\":{\"encoding\":\"${enc_json}\"},\"data\":\"${poll_data}\"}]}}}}}"
+    let e15 = "{\"eventId\":\"15\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED\",\"workflowExecutionUpdateCompletedEventAttributes\":{\"meta\":{\"updateId\":\"upd-poll-1\"},\"acceptedEventId\":\"14\"}}"
+    let e16 = "{\"eventId\":\"16\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_TIMER_FIRED\",\"timerFiredEventAttributes\":{\"timerId\":\"1\",\"startedEventId\":\"5\"}}"
+    let e17 = "{\"eventId\":\"17\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\",\"workflowTaskScheduledEventAttributes\":{}}"
+    let e18 = "{\"eventId\":\"18\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\",\"workflowTaskStartedEventAttributes\":{\"scheduledEventId\":\"17\"}}"
+    let e19 = "{\"eventId\":\"19\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\",\"workflowTaskCompletedEventAttributes\":{\"scheduledEventId\":\"17\",\"startedEventId\":\"18\"}}"
+    let e20 = "{\"eventId\":\"20\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED\",\"workflowExecutionCompletedEventAttributes\":{\"result\":{\"payloads\":[{\"metadata\":{\"encoding\":\"${enc_json}\"},\"data\":\"${res_data}\"}]},\"workflowTaskCompletedEventId\":\"19\"}}"
+    "{\"events\":[${e1},${e2},${e3},${e4},${e5},${e6},${e7},${e8},${e9},${e10},${e11},${e12},${e13},${e14},${e15},${e16},${e17},${e18},${e19},${e20}]}"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn json_replay_stream_wf() -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let stream = temporal.workflow.open_stream()?
+    let topic = temporal.StreamTopic.new<str>("orders")
+    stream.publish(topic, "seed")?
+    temporal.workflow.sleep(std.time.seconds(5))?
+    stream.detach_pollers()
+    temporal.workflow.wait_condition { => temporal.workflow.all_handlers_finished() }?
+    "stream-json-ok"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn json_replay_stream_altered_wf() -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let stream = temporal.workflow.open_stream()?
+    let topic = temporal.StreamTopic.new<str>("orders")
+    stream.publish(topic, "seed")?
+    // Divergent extra timer command triggers ReplayError.NonDeterminism.
+    temporal.workflow.sleep(std.time.seconds(1))?
+    temporal.workflow.sleep(std.time.seconds(5))?
+    "stream-json-ok"
+}
+
+test "replayer replays normalized stream history JSON and rejects altered workflow with NonDeterminism" {
+    let wf_type = json_replay_stream_wf_workflow.name.clone()
+    let history_json = replayer_stream_history_json(wf_type)
+
+    let ok_reg = temporal.WorkflowRegistry.new()
+        .register_runner(json_replay_stream_wf_workflow, json_replay_stream_wf.serve)
+    provide { TestServices } {
+        let replayer = Replayer.new(ok_reg)
+        let report = replayer.replay_history_json(history_json)?
+        assert report.turns_replayed == 4
+    }
+
+    // Register altered implementation under the exact same workflow type name.
+    let bad_ref: temporal.WorkflowRef<(), str> = temporal.WorkflowRef.new(wf_type)
+    let bad_reg = temporal.WorkflowRegistry.new()
+        .register_runner(bad_ref, json_replay_stream_altered_wf.serve)
+    provide { TestServices } {
+        let replayer = Replayer.new(bad_reg)
+        let res = try replayer.replay_history_json(history_json)
+        assert res is .Err(ReplayError.NonDeterminism { .. })
+    }
+}
