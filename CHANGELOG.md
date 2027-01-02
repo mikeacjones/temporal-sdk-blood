@@ -7,6 +7,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 > [!WARNING]
 > Both `temporal-sdk-blood` and the Blood programming language (`0.0.28`) are in pre-alpha development. APIs and ABI boundaries may change without backward compatibility prior to `1.0.0`.
 
+## [0.1.0-alpha.2] - 2027-01-01
+
+### Added
+
+- `temporal.WorkerOptions` and `temporal.worker.Worker.from_options` register workflows, standalone activities, activity groups, and Nexus services per task queue. Workers select pollers from the enabled registrations after applying plugins and configuration.
+
+### Changed
+
+- Migrated all 16 standalone samples and the Quick Start to `WorkerOptions`. Standalone activities run directly when they have no effects or need only `temporal.activity.Activity`. Service implementations keep their generated dispatch layers.
+- Updated Go harness dependencies and GitHub Actions pins, enabled Dependabot for Git submodules, and added weekly checks for upstream version changes.
+
+### Security
+
+- Removed the unused `.Clock` capability from `temporal.core`. Samples and test harnesses now grant it only `.Scheduler`.
+- Switched the TLS handshake test key fixture from PEM to PKCS#8 DER to address a scanner finding.
+
 ## [0.1.0-alpha.1] - 2027-01-01
 
 Initial pre-alpha release of `temporal-sdk-blood` on Blood `0.0.28` with **115/115** applicable GA features supported in [PARITY.md](PARITY.md), **8** workspace packages, **16** standalone runnable contract samples, live + mandatory-replay `temporalio/features` conformance, TLA+ TLC formal verification, and Blood / Rust / Go cross-SDK replay verification.
@@ -33,4 +49,5 @@ Initial pre-alpha release of `temporal-sdk-blood` on Blood `0.0.28` with **115/1
 - **Architecture & Research Docs:**
   - Locked ADRs `0001`–`0006` (`docs/adr/`), `docs/architecture.md`, `docs/prebuilt-binaries.md`, `docs/sample-parity.md`, `COMPATIBILITY.md`, `PARITY.md`, `THIRD_PARTY_NOTICES.md`, and cross-SDK & Blood research notes (`docs/research/`).
 
+[0.1.0-alpha.2]: https://github.com/mikeacjones/temporal-sdk-blood/releases/tag/v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/mikeacjones/temporal-sdk-blood/releases/tag/v0.1.0-alpha.1

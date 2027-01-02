@@ -26,7 +26,9 @@ This catalog tracks **95 deduplicated Temporal teaching concepts** across offici
 - **11** preview, partial, or verification-dependent concepts.
 - **7** architecture-specific or out-of-scope concepts.
 
-> **Standalone dependency note:** All sample manifests pin `tag: "v0.1.0-alpha.1"`. `scripts/run-samples.sh` transparently mirrors the current checkout during both `--hermetic` and `--live` verification; after `v0.1.0-alpha.1` is published on GitHub, regenerating `samples/*/package.lock` against the published tag completes standalone copy-and-run lockfile pinning.
+All 16 workers use `temporal.WorkerOptions` and `temporal.worker.Worker.from_options` to select pollers from their registrations. This migration leaves the teaching concepts and live contracts unchanged.
+
+> Sample manifests pin `v0.1.0-alpha.2` and grant only `.Scheduler` to `temporal.core`. The hermetic and live suites use a local mirror of the checkout. Refresh the standalone lockfiles against the release tag after publication.
 
 ## Existing canonical concepts
 

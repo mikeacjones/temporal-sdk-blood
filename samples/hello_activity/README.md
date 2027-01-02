@@ -5,7 +5,7 @@ Minimal runnable Temporal Blood application demonstrating:
 - Zero-derive plain DTOs (`GreetInput`, `GreetOutput`) with no `@derive(temporal.Data)` boilerplate
 - Unified `@derive(temporal.Workflow)` (`say_hello`) and `@derive(temporal.Activity)` (`greet`)
 - Direct typed activity invocation (`temporal.workflow.execute_activity(greet.target(), input, ...)`)
-- Minimal worker and optional `--client <name>` bootstrap via `provide { temporal.core.Runtime }` + `temporal.worker.Worker.new(...)`
+- Worker registration with `temporal.WorkerOptions` and `temporal.worker.Worker.from_options`, plus an optional `--client <name>` mode
 - Deterministic pure-Blood `WorkflowEnvironment` tests, including interactive pending-activity inspection and manual resolution (`workflow_tests.blood`)
 - Declarative live execution & normalized history contract (`expected.json`)
 

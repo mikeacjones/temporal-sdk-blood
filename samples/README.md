@@ -1,10 +1,12 @@
 # Samples (`temporal-sdk-blood`)
 
-Each of the **16 canonical directories** under `samples/<name>/` is a **standalone runnable Blood project** with its own `package.blood` (importing `temporal-sdk-blood` via `.Git` tags), `package.lock`, `main.blood`, `workflow.blood`, `workflow_tests.blood`, `expected.json`, and `README.md`. `package.blood` pins `tag: "v0.1.0-alpha.1"`; during local development and CI, `scripts/run-samples.sh` transparently rewrites the `.Git` sources to a local mirror of the current checkout. Once `v0.1.0-alpha.1` is published and sample lockfiles are refreshed against that tag, copying any `samples/<name>/` directory runs `blood test` or `blood run` standalone with zero edits, zero build scripts, and zero Rust toolchain.
+Each of the **16 samples** is a standalone Blood project. Its `package.blood` pins the SDK dependencies to `v0.1.0-alpha.2` and grants `temporal.core` only `.Scheduler`. After the tag is published, run `blood pkg lock` in each sample directory to refresh its lockfile.
+
+Every `main.blood` builds `temporal.WorkerOptions` for its task queue and passes them to `temporal.worker.Worker.from_options`. The worker selects pollers from the registrations. [Hello Activity](hello_activity/main.blood) registers a standalone function directly. [Money Transfer](money_transfer/main.blood) and [Hello Nexus](hello_nexus/main.blood) also provide their service implementations and generated dispatch layers.
 
 See [Sample concept coverage](../docs/sample-parity.md) for the complete catalog of Temporal sample patterns.
 
-Every sample in this directory is auto-discovered and verified in CI against the current checkout via an isolated local `file://` Git mirror (`scripts/run-samples.sh`) in both pure-Blood hermetic mode (`--hermetic`) and live Temporal dev-server contract mode (`--live`).
+In CI, `scripts/run-samples.sh` discovers every sample and runs both `--hermetic` and `--live` against an isolated local Git mirror of the checkout.
 
 ## Runnable Contract Model
 
@@ -22,8 +24,7 @@ Every sample under `samples/<name>/` satisfies the unified runnable contract mod
 
 ```sh
 # Run any sample's worker directly
-cd samples/hello_activity
-blood run -- --server 127.0.0.1:7233 --namespace default --task-queue hello-activity
+(cd samples/hello_activity && blood run -- --server 127.0.0.1:7233 --namespace default --task-queue hello-activity)
 
 # Validate all 16 sample manifests, locks, and expected.json contracts hermetically
 bash scripts/run-samples.sh --check

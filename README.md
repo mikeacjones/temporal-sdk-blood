@@ -95,17 +95,17 @@ Package {
     deps: [
         Dep {
             name: "temporal"
-            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.1", path: "pkg/temporal" }
+            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.2", path: "pkg/temporal" }
         },
         Dep {
             name: "temporal.worker"
-            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.1", path: "pkg/temporal.worker" }
+            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.2", path: "pkg/temporal.worker" }
             caps: [.Scheduler]
         },
         Dep {
             name: "temporal.core"
-            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.1", path: "pkg/temporal.core" }
-            caps: [.Clock, .Scheduler]
+            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.2", path: "pkg/temporal.core" }
+            caps: [.Scheduler]
             allow_ffi: true
             allow_callbacks: ["temporal_blood_on_callback"]
         },
@@ -113,7 +113,7 @@ Package {
     test_deps: [
         Dep {
             name: "temporal.testing"
-            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.1", path: "pkg/temporal.testing" }
+            source: .Git { url: "https://github.com/mikeacjones/temporal-sdk-blood.git", tag: "v0.1.0-alpha.2", path: "pkg/temporal.testing" }
             caps: [.Scheduler]
         },
     ]
@@ -158,18 +158,17 @@ pub fn say_hello(input: GreetInput) -> GreetOutput
 
 ### Running a Worker
 
-Provide `temporal.core.Runtime` and your generated activity dispatch layer (`greet.Dispatch`), then connect a client and run the worker:
+Register the workflow and activity on the same task queue. `Worker.from_options` enables the pollers for the registered task types. The worker invokes `greet` directly.
 
 ```blood
-provide { temporal.core.Runtime, greet.Dispatch } {
+provide { temporal.core.Runtime } {
     let client = temporal.Client.connect()?
     defer temporal.Client.close(move client)?
 
-    let worker = temporal.worker.Worker.new(
-        client,
-        temporal.WorkerConfig { task_queue: "hello-activity" },
-        temporal.WorkflowRegistry.of([say_hello.registration()]),
-    )?
+    let options = temporal.WorkerOptions.new("hello-activity")
+        .register_workflow(say_hello.registration())
+        .register_activity(greet.registration())
+    let worker = temporal.worker.Worker.from_options(client, move options)?
     worker.run()?
 }
 ```
@@ -256,7 +255,7 @@ Data conversion runs through a 3-layer pipeline:
 
 `temporal.worker.Worker` is a `linear` handle that runs workflow, activity, and Nexus pollers with parked sticky workflow carriers, deadlock detection, and graceful shutdown.
 
-On this branch, build a separate `temporal.WorkerOptions` for each task queue. The following example runs the workflow from the quick start and reads an activity flag at the application boundary. The pinned alpha release in the installation example uses the earlier `Worker.new` API.
+Build a separate `temporal.WorkerOptions` for each task queue. This example uses `RUN_GREETINGS` to control whether the Quick Start worker also handles greeting activities.
 
 ```blood
 provide { std.sys.SystemEnv, temporal.core.Runtime } {
