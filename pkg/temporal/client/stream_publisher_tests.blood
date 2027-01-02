@@ -1,0 +1,634 @@
+/// Tests for `temporal.StreamPublisher`, wire envelope fidelity, ambiguous retry
+/// stability, 10m retry-window exhaustion, payload/batch limits, sequence overflow,
+/// Activity parent-workflow targeting & attempt boundary, and `std.Tape` state machine.
+namespace temporal
+
+priv layer StreamPubTestActivity(info: temporal.activity.Info): temporal.activity.Activity {
+    fn info() -> temporal.activity.Info { info.clone() }
+    fn heartbeat_values(details: Vec<PayloadValue>) { let _ = details }
+    fn heartbeat_details_values() -> Vec<PayloadValue> { [] }
+    fn is_canceled() -> bool { false }
+    fn cancellation_reason() -> Option<temporal.activity.CancelReason> { .None }
+    fn cancellation_details() -> Option<temporal.activity.CancelDetails> { .None }
+    fn wait_for_cancellation() {}
+    fn sleep(duration: std.time.Duration) fails { Failure } { let _ = duration }
+    fn is_worker_shutdown() -> bool { false }
+    fn wait_for_worker_shutdown() {}
+    fn mark_will_complete_async() {}
+    fn log(level: str, message: str) { let _ = level; let _ = message }
+}
+
+@derive(Copy)
+priv struct PubCodecCount {
+    pub encode_calls: u64
+    pub decode_calls: u64
+}
+
+priv layer PubCountingCodec(state: Shared<Mutex<PubCodecCount>>): PayloadCodec needs { PayloadCodec } {
+    fn encode(context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        Shared.with_mutex(state) { mut s => s.encode_calls += 1 }
+        PayloadCodec.encode(context, move payloads)?
+    }
+    fn decode(context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        Shared.with_mutex(state) { mut s => s.decode_calls += 1 }
+        PayloadCodec.decode(context, move payloads)?
+    }
+}
+
+priv layer PubCustomConverter: PayloadConverter needs { PayloadConverter } {
+    fn to_payload(context: SerializationContext, move value: PayloadValue) -> Payload fails { PayloadError } {
+        match move value {
+            .Custom { encoding, metadata, data } if encoding == "x-test/pub-custom" => {
+                let meta = move metadata
+                meta.insert("encoding", std.bytes.of_str("x-test/pub-custom"))
+                meta.insert("x-pub-tag", std.bytes.of_str("kept"))
+                Payload { metadata: move meta, data: move data }
+            },
+            other => PayloadConverter.to_payload(context, move other)?,
+        }
+    }
+    fn from_payload(context: SerializationContext, payload: Payload) -> PayloadValue fails { PayloadError } {
+        if (payload.encoding()? ?? "") == "x-test/pub-custom" {
+            return PayloadValue.custom("x-test/pub-custom", payload.metadata.clone(), payload.data.clone())
+        }
+        PayloadConverter.from_payload(context, payload)?
+    }
+}
+
+priv fn pub_test_decode_signal_json(
+    call: RecordedRpcCall,
+) -> (temporal.proto.SignalWorkflowExecutionRequest, PublishInput, str) needs { PayloadConverter } fails { PayloadError } {
+    let req = temporal.proto.decode_signal_workflow_execution_request(call.request_bytes.view_of())?
+    let json_text = try { std.text.from_utf8_slice(req.input[0].data.view_of())? } catch {
+        std.Malformed { .. } => fail PayloadError.InvalidUtf8,
+    }
+    let val = PayloadConverter.from_payload(SerializationContext.Unspecified, req.input[0].clone())?
+    let input = PublishInput.from_payload_value(val)?
+    (move req, move input, move json_text)
+}
+
+test "stream_publisher emits exact __temporal_workflow_stream_publish envelope for multiple topics" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.default().with_namespace("orders-ns"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-stream-1", "run-stream-1")?
+        let pub_state = StreamPublisher.new(handle, "pub-alpha")?
+
+        let text_topic = StreamTopic.new<str>("events")
+        let num_topic = StreamTopic.new<i64>("metrics")
+        let raw_topic = StreamTopic.new<Payload>("raw")
+
+        pub_state.publish(text_topic, "hello")?
+        pub_state.publish(num_topic, 42)?
+        let raw_meta: Map<str, Vec<u8>> = Map.new()
+        raw_meta.insert("encoding", std.bytes.of_str("x-raw/bytes"))
+        raw_meta.insert("x-origin", std.bytes.of_str("edge"))
+        pub_state.publish(raw_topic, Payload { metadata: move raw_meta, data: [1u8, 2u8, 3u8] })?
+
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        pub_state.flush(client)?
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 1
+        assert calls[0].rpc == "SignalWorkflowExecution"
+        let (req, input, json_text) = pub_test_decode_signal_json(calls[0])?
+        assert req.namespace_name == "orders-ns"
+        assert req.workflow_execution == .Some(WorkflowExecution { workflow_id: "wf-stream-1", run_id: "run-stream-1" })
+        assert req.signal_name == "__temporal_workflow_stream_publish"
+        assert !req.request_id.is_empty()
+        assert req.input.len() == 1
+        assert json_text.contains("\"publisher_id\":\"pub-alpha\"")
+        assert json_text.contains("\"sequence\":1")
+        assert json_text.contains("\"items\":[")
+        assert !json_text.contains("\"offset\"")
+        assert input.publisher_id == "pub-alpha"
+        assert input.sequence == 1
+        assert input.items.len() == 3
+        let ctx = workflow_serialization_context("orders-ns", "wf-stream-1", "")
+        assert decode_stream_data<str>(ctx, input.items[0].data)? == "hello"
+        assert decode_stream_data<i64>(ctx, input.items[1].data)? == 42
+        let decoded_raw = decode_stream_data<Payload>(ctx, input.items[2].data)?
+        assert decoded_raw.metadata.get_cloned("x-origin") == .Some(std.bytes.of_str("edge"))
+        assert decoded_raw.data == [1u8, 2u8, 3u8]
+        assert pub_state.is_empty()
+        assert pub_state.next_sequence() == 2
+    }
+}
+
+test "stream_publisher empty flush emits zero RPCs and validates config" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.default())?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-empty", "")?
+        let pub_state = StreamPublisher.new(handle, "pub-empty")?
+
+        pub_state.flush(client)?
+        pub_state.flush_at(client, 1_000)?
+        let clock = SimulatedStreamClock.new(5_000)
+        defer SimulatedStreamClock.release(move clock)
+        provide { StreamClock.Simulated(clock.share_state()) } {
+            pub_state.flush_with_clock(client)?
+        }
+        assert control.recorded_rpc_calls().is_empty()
+
+        let empty_id = try StreamPublisher.new(handle, "")
+        assert empty_id is .Err(ClientError.InvalidConfig { .. })
+
+        let bad_wf = WorkflowHandle {
+            namespace_name: "default",
+            workflow_id: "",
+            run_id: "",
+            first_execution_run_id: "",
+            workflow_type: "",
+        }
+        let empty_wf = try StreamPublisher.new(bad_wf, "pub-1")
+        assert empty_wf is .Err(ClientError.InvalidConfig { .. })
+
+        let zero_interval = try StreamPublisher.with_options(
+            handle,
+            "pub-1",
+            StreamPublisherOptions { batch_interval: ZERO_DURATION },
+        )
+        assert zero_interval is .Err(ClientError.InvalidConfig { .. })
+
+        let neg_retry = try StreamPublisher.with_options(
+            handle,
+            "pub-1",
+            StreamPublisherOptions { max_retry_duration: std.time.Duration { ns: -1 } },
+        )
+        assert neg_retry is .Err(ClientError.InvalidConfig { .. })
+
+        let bad_topic = try pub_state.publish(StreamTopic.new<str>(""), "x")
+        assert bad_topic is .Err(ClientError.InvalidConfig { .. })
+    }
+}
+
+test "stream_publisher freezes in-flight batch and request_id across ambiguous retries" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.default())?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-retry", "run-1")?
+        let pub_state = StreamPublisher.new(handle, "pub-retry")?
+        let topic = StreamTopic.new<str>("logs")
+
+        pub_state.publish(topic, "item-1")?
+        pub_state.publish(topic, "item-2")?
+
+        control.script_rpc_error(.Workflow, "SignalWorkflowExecution", CoreError.RpcFailed { status_code: 14u32, message: "unavailable", details: [] })
+        let first_attempt = try pub_state.flush_at(client, 1_000)
+        assert first_attempt is .Err(ClientError.Core(CoreError.RpcFailed { status_code: 14u32, .. }))
+        assert pub_state.has_pending()
+        assert pub_state.pending_sequence() == .Some(1)
+        assert pub_state.next_sequence() == 2
+
+        // Publish while batch 1 is in flight; must go ONLY into buffer for batch 2.
+        pub_state.publish(topic, "item-3")?
+        assert pub_state.buffered_len() == 1
+        assert pub_state.pending_sequence() == .Some(1)
+
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        pub_state.flush_at(client, 2_000_000_000)?
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 3
+        let (req0, in0, _) = pub_test_decode_signal_json(calls[0])?
+        let (req1, in1, _) = pub_test_decode_signal_json(calls[1])?
+        let (req2, in2, _) = pub_test_decode_signal_json(calls[2])?
+
+        assert calls[0].request_bytes == calls[1].request_bytes
+        assert req0.request_id == req1.request_id
+        assert in0 == in1
+        assert in1.sequence == 1
+        assert in1.items.len() == 2
+
+        assert req2.request_id != req1.request_id
+        assert in2.sequence == 2
+        assert in2.items.len() == 1
+        let ctx = workflow_serialization_context("default", "wf-retry", "")
+        assert decode_stream_data<str>(ctx, in2.items[0].data)? == "item-3"
+        assert pub_state.is_empty()
+    }
+}
+
+test "stream_publisher enforces exact 10m retry boundary and retires timed-out sequence" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.default())?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-ttl", "")?
+        let pub_state = StreamPublisher.new(handle, "pub-ttl")?
+        let topic = StreamTopic.new<str>("events")
+        let window_ns: u64 = 600_000_000_000
+
+        pub_state.publish(topic, "old-item")?
+        control.script_rpc_error(.Workflow, "SignalWorkflowExecution", CoreError.RpcFailed { status_code: 14u32, message: "down-1", details: [] })
+        let r0 = try pub_state.flush_at(client, 100)
+        assert r0 is .Err(ClientError.Core(CoreError.RpcFailed { .. }))
+        assert pub_state.retry_deadline_ns() == .Some(100 + window_ns)
+
+        pub_state.publish(topic, "new-item")?
+
+        // 1ns below 10m -> still retries seq 1.
+        control.script_rpc_error(.Workflow, "SignalWorkflowExecution", CoreError.RpcFailed { status_code: 14u32, message: "down-2", details: [] })
+        let r1 = try pub_state.flush_at(client, 100 + window_ns - 1)
+        assert r1 is .Err(ClientError.Core(CoreError.RpcFailed { .. }))
+        assert pub_state.pending_sequence() == .Some(1)
+
+        // Exactly at 10m -> still retries seq 1 (Go expires when elapsed > max_retry_duration).
+        control.script_rpc_error(.Workflow, "SignalWorkflowExecution", CoreError.RpcFailed { status_code: 14u32, message: "down-3", details: [] })
+        let r2 = try pub_state.flush_at(client, 100 + window_ns)
+        assert r2 is .Err(ClientError.Core(CoreError.RpcFailed { .. }))
+        assert pub_state.pending_sequence() == .Some(1)
+        assert control.recorded_rpc_calls().len() == 3
+
+        // 1ns past 10m -> retires seq 1 WITHOUT sending another RPC; preserves new-item.
+        let r3 = try pub_state.flush_at(client, 100 + window_ns + 1)
+        assert match r3 {
+            .Err(ClientError.StreamFlushTimeout { publisher_id, sequence, dropped_items, .. }) => {
+                publisher_id == "pub-ttl" && sequence == 1 && dropped_items == 1
+            },
+            _ => false,
+        }
+        assert control.recorded_rpc_calls().len() == 3
+        assert !pub_state.has_pending()
+        assert pub_state.buffered_len() == 1
+
+        // Next flush delivers new-item on sequence 2 (sequence 1 is never reused).
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        pub_state.flush_at(client, 100 + window_ns + 2)?
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 4
+        let (_, in3, _) = pub_test_decode_signal_json(calls[3])?
+        assert in3.sequence == 2
+        assert in3.items.len() == 1
+        let ctx = workflow_serialization_context("default", "wf-ttl", "")
+        assert decode_stream_data<str>(ctx, in3.items[0].data)? == "new-item"
+    }
+}
+
+test "stream_publisher splits batches by items/bytes and rejects oversized single item" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.default())?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-split", "")?
+        let topic = StreamTopic.new<str>("t")
+
+        // Split by max_batch_items = 2.
+        let by_items = StreamPublisher.with_options(
+            handle,
+            "pub-items",
+            StreamPublisherOptions { max_batch_items: 2 },
+        )?
+        for i in 0..5 {
+            by_items.publish(topic, "v${i}")?
+            control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        }
+        by_items.flush(client)?
+        let item_calls = control.recorded_rpc_calls()
+        assert item_calls.len() == 3
+        let (_, b0, _) = pub_test_decode_signal_json(item_calls[0])?
+        let (_, b1, _) = pub_test_decode_signal_json(item_calls[1])?
+        let (_, b2, _) = pub_test_decode_signal_json(item_calls[2])?
+        assert b0.sequence == 1 && b0.items.len() == 2
+        assert b1.sequence == 2 && b1.items.len() == 2
+        assert b2.sequence == 3 && b2.items.len() == 1
+
+        // Reject single item exceeding max_batch_bytes without losing prior buffered item.
+        let one_est = estimate_stream_item_bytes(
+            "pub-bytes",
+            EncodedStreamItem.encode(handle, topic, "ok")?,
+        )
+        let by_bytes = StreamPublisher.with_options(
+            handle,
+            "pub-bytes",
+            StreamPublisherOptions { max_batch_bytes: one_est + 5 },
+        )?
+        by_bytes.publish(topic, "ok")?
+        let too_big = try by_bytes.publish(topic, "this-value-is-definitely-too-large-for-cap")
+        assert too_big is .Err(ClientError.Payload(PayloadError.SizeLimitExceeded { .. }))
+        assert by_bytes.buffered_len() == 1
+
+        // Split multiple fitting items across batches when combined size exceeds max_batch_bytes.
+        let two_cap = one_est + 2
+        let split_bytes = StreamPublisher.with_options(
+            handle,
+            "pub-bytes",
+            StreamPublisherOptions { max_batch_bytes: two_cap, max_batch_items: 100 },
+        )?
+        split_bytes.publish(topic, "ok")?
+        split_bytes.publish(topic, "ok")?
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        split_bytes.flush(client)?
+        assert control.recorded_rpc_calls().len() == 5
+    }
+}
+
+test "stream_publisher sequence overflow fails before moving buffered data" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.default())?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-ovf", "")?
+        let topic = StreamTopic.new<str>("t")
+        let pub_state = StreamPublisher.restore(
+            handle,
+            StreamPublisherCheckpoint {
+                publisher_id: "pub-ovf",
+                next_sequence: std.i64.MAX,
+                in_flight: .None,
+                buffer: [],
+            },
+        )?
+        pub_state.publish(topic, "last")?
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        pub_state.flush(client)?
+        let (_, sent, _) = pub_test_decode_signal_json(control.recorded_rpc_calls()[0])?
+        assert sent.sequence == std.i64.MAX
+
+        pub_state.publish(topic, "overflow-item")?
+        let err = try pub_state.flush(client)
+        assert err is .Err(ClientError.InvalidConfig { .. })
+        assert !pub_state.has_pending()
+        assert pub_state.buffered_len() == 1
+    }
+}
+
+test "stream_publisher Activity targeting uses empty run_id, attempt scope, and checkpoint restore" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.default().with_namespace("ns-act"))?
+        defer Client.close(move client)?
+        let topic = StreamTopic.new<str>("updates")
+
+        let info_a1 = temporal.activity.Info {
+            workflow_namespace: "ns-act",
+            workflow_execution: .Some(WorkflowExecution { workflow_id: "parent-wf", run_id: "run-1" }),
+            attempt: 1,
+        }
+        let info_a2 = temporal.activity.Info {
+            workflow_namespace: "ns-act",
+            workflow_execution: .Some(WorkflowExecution { workflow_id: "parent-wf", run_id: "run-1" }),
+            attempt: 2,
+        }
+
+        let p1: StreamPublisher = provide { StreamPubTestActivity(info_a1) } {
+            StreamPublisher.from_activity(client, "worker-act")?
+        }
+        let p2 = StreamPublisher.from_activity_info(client, info_a2, "worker-act")?
+        assert p1.handle().run_id() == ""
+        assert p1.handle().workflow_id() == "parent-wf"
+        assert p1.publisher_id() == "worker-act:attempt-1"
+        assert p2.publisher_id() == "worker-act:attempt-2"
+        assert p1.publisher_id() != p2.publisher_id()
+
+        // Deliberate restore across attempt 2 preserves attempt-1 identity, pending batch, and sequence.
+        p1.publish(topic, "durable")?
+        control.script_rpc_error(.Workflow, "SignalWorkflowExecution", CoreError.RpcFailed { status_code: 14u32, message: "drop", details: [] })
+        let _ = try p1.flush_at(client, 0)
+        let saved = p1.checkpoint()
+        let restored: StreamPublisher = provide { StreamPubTestActivity(info_a2) } {
+            StreamPublisher.from_activity_checkpoint(client, saved)?
+        }
+        assert restored.publisher_id() == "worker-act:attempt-1"
+        assert restored.pending_sequence() == .Some(1)
+        assert restored.next_sequence() == 2
+        assert restored.handle().run_id() == ""
+
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        restored.flush_at(client, 1_000_000)?
+        let calls = control.recorded_rpc_calls()
+        assert calls[0].request_bytes == calls[1].request_bytes
+
+        // Validation failures: missing execution, mismatched namespace, attempt 0, bad checkpoint.
+        let no_exec = try StreamPublisher.from_activity_info(
+            client,
+            temporal.activity.Info { workflow_namespace: "ns-act", attempt: 1 },
+            "p",
+        )
+        assert no_exec is .Err(ClientError.InvalidConfig { .. })
+
+        let bad_ns = try StreamPublisher.from_activity_info(
+            client,
+            temporal.activity.Info {
+                workflow_namespace: "other-ns",
+                workflow_execution: .Some(WorkflowExecution { workflow_id: "w", run_id: "r" }),
+                attempt: 1,
+            },
+            "p",
+        )
+        assert bad_ns is .Err(ClientError.InvalidConfig { .. })
+
+        let attempt_zero = try StreamPublisher.from_activity_info(
+            client,
+            temporal.activity.Info {
+                workflow_namespace: "ns-act",
+                workflow_execution: .Some(WorkflowExecution { workflow_id: "w", run_id: "r" }),
+                attempt: 0,
+            },
+            "p",
+        )
+        assert attempt_zero is .Err(ClientError.InvalidConfig { .. })
+
+        let bad_cp = try StreamPublisher.restore(
+            client.get_workflow_handle("parent-wf", "")?,
+            StreamPublisherCheckpoint {
+                publisher_id: "other",
+                next_sequence: 1,
+                in_flight: saved.in_flight.clone(),
+                buffer: [],
+            },
+        )
+        assert bad_cp is .Err(ClientError.InvalidConfig { .. })
+    }
+}
+
+test "stream_publisher preserves custom PayloadConverter metadata and runs outer codec once per send" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    let codec_state = Shared.new_mutex(PubCodecCount { encode_calls: 0, decode_calls: 0 })
+    defer Shared.release_mutex(move codec_state)
+
+    let codec_share = Shared.share(codec_state)
+    defer Shared.release_mutex(move codec_share)
+
+    provide {
+        Core.Memory(control),
+        DataServices,
+        PubCustomConverter,
+        PubCountingCodec(codec_share),
+    } {
+        let client = Client.connect(ClientConfig.default())?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-codec", "")?
+        let pub_state = StreamPublisher.new(handle, "pub-codec")?
+        let custom_topic = StreamTopic.new<PayloadValue>("custom")
+        let meta: Map<str, Vec<u8>> = Map.new()
+        pub_state.publish(custom_topic, PayloadValue.custom("x-test/pub-custom", move meta, [7u8, 8u8]))?
+        pub_state.publish(custom_topic, PayloadValue.custom("x-test/pub-custom", Map.new(), [9u8]))?
+
+        // Codec does NOT run during inner publish().
+        assert (Shared.with_mutex(codec_state) { mut s => s.encode_calls }) == 0
+
+        control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+        pub_state.flush(client)?
+
+        // Codec runs exactly ONCE for the outer PublishInput envelope.
+        assert (Shared.with_mutex(codec_state) { mut s => s.encode_calls }) == 1
+        let (_, input, _) = pub_test_decode_signal_json(control.recorded_rpc_calls()[0])?
+        let decoded = decode_stream_payload(input.items[0].data)?
+        assert decoded.metadata.get_cloned("x-pub-tag") == .Some(std.bytes.of_str("kept"))
+        assert decoded.data == [7u8, 8u8]
+    }
+}
+
+priv struct StreamPubModel {
+    now_ns: u64 = 0
+    next_item_id: i64 = 0
+    delivered: u64 = 0
+    retired: u64 = 0
+    last_delivered_seq: i64 = 0
+    locked_req_id: Option<str> = .None
+    locked_seq: Option<i64> = .None
+    seen_calls: u64 = 0
+}
+
+priv fn step_stream_pub_tape_model(
+    op: u64,
+    time_delta_s: u64,
+    control: view MemoryCoreControl,
+    client: Client,
+    mut pub_state: StreamPublisher,
+    topic: StreamTopic<i64>,
+    ctx: SerializationContext,
+    mut model: StreamPubModel,
+) needs { ClientEffects } fails { ClientError } {
+    if op == 0 || op == 1 {
+        pub_state.publish(topic, model.next_item_id)?
+        model.next_item_id += 1
+    } else if op == 2 {
+        model.now_ns += time_delta_s * 1_000_000_000
+    } else {
+        let expect_error = op == 3
+        let will_expire = match pub_state.retry_deadline_ns() {
+            .Some(dl) => model.now_ns > dl,
+            .None => false,
+        }
+        if !pub_state.is_empty() && !will_expire {
+            if expect_error {
+                control.script_rpc_error(.Workflow, "SignalWorkflowExecution", CoreError.RpcFailed { status_code: 14u32, message: "ambiguous", details: [] })
+            } else {
+                control.script_rpc_response(.Workflow, "SignalWorkflowExecution", [])
+            }
+        }
+        let res = try pub_state.flush_next_batch_at(client, model.now_ns)
+        let calls = control.recorded_rpc_calls()
+        match res {
+            .Ok(false) => assert pub_state.is_empty(),
+            .Ok(true) => {
+                assert !expect_error
+                assert calls.len() == model.seen_calls + 1
+                let (req, input, _) = try { pub_test_decode_signal_json(calls[model.seen_calls])? } catch {
+                    err => fail map_payload_error(move err),
+                }
+                model.seen_calls = calls.len()
+                assert input.sequence > model.last_delivered_seq
+                if model.locked_req_id is .Some(expected_id) {
+                    assert req.request_id == expected_id
+                }
+                if model.locked_seq is .Some(expected_seq) {
+                    assert input.sequence == expected_seq
+                }
+                model.last_delivered_seq = input.sequence
+                model.delivered += input.items.len()
+                let _ = try { decode_stream_data<i64>(ctx, input.items[0].data)? } catch {
+                    err => fail map_payload_error(move err),
+                }
+                model.locked_req_id = .None
+                model.locked_seq = .None
+            },
+            .Err(ClientError.StreamFlushTimeout { sequence, dropped_items, .. }) => {
+                assert model.locked_seq == .Some(sequence)
+                assert calls.len() == model.seen_calls
+                model.retired += dropped_items
+                model.locked_req_id = .None
+                model.locked_seq = .None
+            },
+            .Err(_) => {
+                assert expect_error
+                assert calls.len() == model.seen_calls + 1
+                let (req, input, _) = try { pub_test_decode_signal_json(calls[model.seen_calls])? } catch {
+                    err => fail map_payload_error(move err),
+                }
+                model.seen_calls = calls.len()
+                match model.locked_req_id {
+                    .Some(expected_id) => assert req.request_id == expected_id,
+                    .None => model.locked_req_id = .Some(req.request_id.clone()),
+                }
+                match model.locked_seq {
+                    .Some(expected_seq) => assert input.sequence == expected_seq,
+                    .None => model.locked_seq = .Some(input.sequence),
+                }
+            },
+        }
+    }
+    let pending_items: u64 = match pub_state.checkpoint().in_flight {
+        .Some(b) => b.item_count(),
+        .None => 0,
+    }
+    assert model.delivered + model.retired + pending_items + pub_state.buffered_len() == model.next_item_id.to_u64()
+}
+
+@tag("property")
+test "stream_publisher Tape state machine preserves ordering, retry identity, and zero silent drops" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let _ = seed
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect(ClientConfig.default())?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-prop", "")?
+        let topic = StreamTopic.new<i64>("seq")
+
+        let max_items = 1 + random.pick(4)
+        let max_retry_s = 1 + random.pick(5)
+        let pub_state = StreamPublisher.with_options(
+            handle,
+            "pub-prop",
+            StreamPublisherOptions {
+                max_batch_items: max_items,
+                max_retry_duration: std.time.seconds(max_retry_s.to_i64()),
+            },
+        )?
+        let ctx = workflow_serialization_context("default", "wf-prop", "")
+        let model = StreamPubModel {}
+        for _ in 0..24 {
+            let op = random.pick(5)
+            let delta = random.pick(3)
+            step_stream_pub_tape_model(op, delta, control, client, mut pub_state, topic, ctx, mut model)?
+        }
+    }
+}
