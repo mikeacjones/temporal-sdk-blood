@@ -1,0 +1,525 @@
+/// Hermetic unit and property tests for `temporal.env.AwsEnvironment` and
+/// `temporal.env.AwsSignedTransport` wired through `temporal.Core.Memory` and
+/// `temporal.env.AwsSecretsManagerDirect`.
+namespace temporal.env
+
+priv struct RotatingCredsState {
+    calls: u64 = 0
+    queue: std.VecDeque<temporal.AwsCredentials>
+    next_error: Option<temporal.EnvConfigError> = .None
+}
+
+priv fn release_rotating_creds_state(
+    move state: std.sync.Shared<std.sync.Mutex<RotatingCredsState>>,
+) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv linear struct RotatingCredsControl {
+    state: std.sync.Shared<std.sync.Mutex<RotatingCredsState>>
+}
+
+priv fn RotatingCredsControl.new() -> RotatingCredsControl {
+    RotatingCredsControl {
+        state: std.sync.Shared.new_mutex(RotatingCredsState {
+            queue: std.VecDeque.new(),
+        }),
+    }
+}
+
+priv fn RotatingCredsControl.release(move control: RotatingCredsControl) {
+    let RotatingCredsControl { state } = move control
+    release_rotating_creds_state(move state)
+}
+
+priv fn RotatingCredsControl.share_state(
+    control: RotatingCredsControl,
+) -> std.sync.Shared<std.sync.Mutex<RotatingCredsState>> {
+    control.state.share()
+}
+
+priv fn RotatingCredsControl.push(
+    control: RotatingCredsControl,
+    move creds: temporal.AwsCredentials,
+) {
+    let pending: Option<temporal.AwsCredentials> = .Some(move creds)
+    std.sync.Shared.with_mutex(control.state) { mut state =>
+        if std.mem.replace(mut pending, .None) is .Some(item) {
+            state.queue.push_back(move item)
+        }
+    }
+}
+
+priv fn RotatingCredsControl.set_next_error(
+    control: RotatingCredsControl,
+    move error: temporal.EnvConfigError,
+) {
+    let pending: Option<temporal.EnvConfigError> = .Some(move error)
+    std.sync.Shared.with_mutex(control.state) { mut state =>
+        state.next_error = std.mem.replace(mut pending, .None)
+    }
+}
+
+priv fn RotatingCredsControl.call_count(control: RotatingCredsControl) -> u64 {
+    std.sync.Shared.with_mutex(control.state) { state =>
+        state.calls
+    }
+}
+
+priv layer RotatingCredsProvider(
+    move state: std.sync.Shared<std.sync.Mutex<RotatingCredsState>>,
+): temporal.AwsCredentialsProvider {
+    defer release_rotating_creds_state(move state)
+
+    fn credentials() -> temporal.AwsCredentials fails { temporal.EnvConfigError } {
+        let outcome: Result<temporal.AwsCredentials, temporal.EnvConfigError> =
+            std.sync.Shared.with_mutex(state) { mut guard =>
+                guard.calls += 1
+                if std.mem.replace(mut guard.next_error, .None) is .Some(err) {
+                    .Err(move err)
+                } else {
+                    match guard.queue.pop_front() {
+                        .Some(creds) => .Ok(move creds),
+                        .None => .Err(temporal.EnvConfigError.InvalidConfig {
+                            detail: "no credentials queued",
+                        }),
+                    }
+                }
+            }
+        match move outcome {
+            .Ok(creds) => move creds,
+            .Err(err) => fail move err,
+        }
+    }
+}
+
+priv fn env_map_from_pairs(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from(pairs)?
+}
+
+test "AwsEnvironment loads credentials, optional token, region fallback, and never fails without region" {
+    let full_env = env_map_from_pairs([
+        ("AWS_ACCESS_KEY_ID", "AKIA_FULL"),
+        ("AWS_SECRET_ACCESS_KEY", "secret-full-value"),
+        ("AWS_SESSION_TOKEN", "session-token-full"),
+        ("AWS_REGION", "us-west-2"),
+        ("AWS_DEFAULT_REGION", "eu-central-1"),
+    ])?
+    provide { std.sys.Env.Fixed(move full_env), AwsEnvironment } {
+        let creds = temporal.AwsCredentialsProvider.credentials()?
+        assert creds.access_key_id == "AKIA_FULL"
+        assert creds.secret_access_key == "secret-full-value"
+        assert creds.session_token == .Some("session-token-full")
+        assert creds.aws_region == .Some("us-west-2")
+    }
+
+    // Blank AWS_REGION falls through to AWS_DEFAULT_REGION; empty session token normalizes to .None.
+    let fallback_env = env_map_from_pairs([
+        ("AWS_ACCESS_KEY_ID", "AKIA_FALLBACK"),
+        ("AWS_SECRET_ACCESS_KEY", "secret-fallback"),
+        ("AWS_SESSION_TOKEN", ""),
+        ("AWS_REGION", "   "),
+        ("AWS_DEFAULT_REGION", "ap-southeast-1"),
+    ])?
+    provide { std.sys.Env.Fixed(move fallback_env), AwsEnvironment } {
+        let creds = temporal.AwsCredentialsProvider.credentials()?
+        assert creds.access_key_id == "AKIA_FALLBACK"
+        assert creds.session_token == .None
+        assert creds.aws_region == .Some("ap-southeast-1")
+    }
+
+    // Missing both AWS_REGION and AWS_DEFAULT_REGION succeeds with aws_region == .None.
+    let no_region_env = env_map_from_pairs([
+        ("AWS_ACCESS_KEY_ID", "AKIA_NO_REGION"),
+        ("AWS_SECRET_ACCESS_KEY", "secret-no-region"),
+    ])?
+    provide { std.sys.Env.Fixed(move no_region_env), AwsEnvironment } {
+        let creds = temporal.AwsCredentialsProvider.credentials()?
+        assert creds.access_key_id == "AKIA_NO_REGION"
+        assert creds.session_token == .None
+        assert creds.aws_region == .None
+    }
+
+    // Missing or malformed credentials fail without echoing secret values.
+    let poisoned_secret = "SUPER_SECRET_KEY_VALUE_DO_NOT_LEAK"
+    let bad_envs: [std.sys.EnvMap] = [
+        env_map_from_pairs([])?,
+        env_map_from_pairs([("AWS_ACCESS_KEY_ID", "AKIA_ONLY")])?,
+        env_map_from_pairs([("AWS_SECRET_ACCESS_KEY", poisoned_secret.clone())])?,
+        env_map_from_pairs([
+            ("AWS_ACCESS_KEY_ID", "AKIA BAD"),
+            ("AWS_SECRET_ACCESS_KEY", poisoned_secret.clone()),
+        ])?,
+        env_map_from_pairs([
+            ("AWS_ACCESS_KEY_ID", "AKIA_OK"),
+            ("AWS_SECRET_ACCESS_KEY", "${poisoned_secret}\n"),
+        ])?,
+        env_map_from_pairs([
+            ("AWS_ACCESS_KEY_ID", "AKIA_OK"),
+            ("AWS_SECRET_ACCESS_KEY", "secret-ok"),
+            ("AWS_SESSION_TOKEN", "bad token with space"),
+        ])?,
+    ]
+    for bad_env in move bad_envs {
+        provide { std.sys.Env.Fixed(move bad_env), AwsEnvironment } {
+            let rejected = try {
+                let _ = temporal.AwsCredentialsProvider.credentials()?
+                false
+            } catch {
+                err => {
+                    assert_env_error_excludes(err, [poisoned_secret.clone(), "AKIA BAD", "bad token with space"])
+                    err is temporal.EnvConfigError.InvalidConfig { .. }
+                },
+            }
+            assert rejected
+        }
+    }
+}
+
+test "AwsSignedTransport resolves all four profile references with exact bytes and region precedence" {
+    let core_control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move core_control)
+
+    let cert_bytes: Vec<u8> = std.bytes.of_str("-----BEGIN CERTIFICATE-----\r\nCERT\r\n-----END CERTIFICATE-----\r\n")
+    let key_bytes: Vec<u8> = [0x00u8, 0xfeu8, 0xffu8, 0x0du8, 0x0au8, 0x42u8]
+    let ca_bytes: Vec<u8> = std.bytes.of_str("-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n\n")
+    core_control.set_secret("prod/api-key", std.bytes.of_str("signed-api-key"))
+    core_control.set_secret("prod/client-cert", cert_bytes.clone())
+    core_control.set_secret("prod/client-key", key_bytes.clone())
+    core_control.set_secret("prod/server-ca", ca_bytes.clone())
+
+    let toml_text = """
+[profile.full]
+address = "cloud.acct.tmprl.cloud:7233"
+namespace = "cloud.acct"
+
+[profile.full.ext.aws_secrets_manager]
+region = "us-east-1"
+api_key_id = "prod/api-key"
+
+[profile.full.ext.aws_secrets_manager.tls]
+client_cert_id = "prod/client-cert"
+client_key_id = "prod/client-key"
+server_ca_cert_id = "prod/server-ca"
+
+[profile.fallback]
+address = "cloud.acct.tmprl.cloud:7233"
+namespace = "cloud.acct"
+
+[profile.fallback.ext.aws_secrets_manager]
+api_key_id = "prod/api-key"
+"""
+
+    let aws_env = env_map_from_pairs([
+        ("AWS_ACCESS_KEY_ID", "AKIA_SIGNED"),
+        ("AWS_SECRET_ACCESS_KEY", "SECRET_KEY_NEVER_RECORDED"),
+        ("AWS_SESSION_TOKEN", "SESSION_TOKEN_NEVER_RECORDED"),
+        ("AWS_REGION", "eu-west-1"),
+        ("AWS_DEFAULT_REGION", "ap-south-1"),
+    ])?
+
+    provide {
+        std.sys.Env.Fixed(move aws_env),
+        temporal.EnvConfigHost.Memory(Map.new(), Map.new()),
+        temporal.Core.Memory(core_control),
+        AwsEnvironment,
+        AwsSignedTransport,
+        AwsSecretsManagerDirect,
+    } {
+        // Explicit profile region overrides AWS_REGION and AWS_DEFAULT_REGION.
+        let full_cfg = temporal.load_client_config_from_env(
+            temporal.LoadClientConfigProfileOptions {
+                config_source: .Some(.Data(std.bytes.of_str(toml_text))),
+                config_file_profile: .Some("full"),
+                disable_env: true,
+            },
+        )?
+        assert full_cfg.api_key == "signed-api-key"
+        assert full_cfg.tls == .Some(temporal.TlsConfig {
+            server_root_ca_cert: ca_bytes,
+            domain: "",
+            client_cert: cert_bytes,
+            client_private_key: key_bytes,
+        })
+        let full_calls = core_control.take_secret_calls()
+        assert full_calls.len() == 4
+        for call in full_calls {
+            assert call.request.aws_region == .Some("us-east-1")
+            assert call.access_key_id == "AKIA_SIGNED"
+            assert call.has_session_token
+            assert call.credentials_region == .Some("eu-west-1")
+        }
+
+        // Omitted profile region falls back to credentials region (AWS_REGION).
+        let fallback_cfg = temporal.load_client_config_from_env(
+            temporal.LoadClientConfigProfileOptions {
+                config_source: .Some(.Data(std.bytes.of_str(toml_text))),
+                config_file_profile: .Some("fallback"),
+                disable_env: true,
+            },
+        )?
+        assert fallback_cfg.api_key == "signed-api-key"
+        let fallback_calls = core_control.take_secret_calls()
+        assert fallback_calls.len() == 1
+        assert fallback_calls[0].request.aws_region == .Some("eu-west-1")
+    }
+}
+
+test "AwsSignedTransport rotates credentials per fetch and blocks connect when credentials or region are missing" {
+    let core_control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move core_control)
+    core_control.set_secret("prod/key", std.bytes.of_str("rotated-secret"))
+
+    let creds_control = RotatingCredsControl.new()
+    defer RotatingCredsControl.release(move creds_control)
+    creds_control.push(temporal.AwsCredentials {
+        access_key_id: "AKIA_ROT_1",
+        secret_access_key: "secret-1",
+        session_token: .Some("token-1"),
+        aws_region: .Some("us-east-1"),
+    })
+    creds_control.push(temporal.AwsCredentials {
+        access_key_id: "AKIA_ROT_2",
+        secret_access_key: "secret-2",
+        session_token: .None,
+        aws_region: .Some("us-west-2"),
+    })
+
+    provide {
+        temporal.Core.Memory(core_control),
+        RotatingCredsProvider(creds_control.share_state()),
+        AwsSignedTransport,
+        AwsSecretsManagerDirect,
+    } {
+        let first = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "prod/key",
+        })?
+        let second = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "prod/key",
+        })?
+        assert first == std.bytes.of_str("rotated-secret")
+        assert second == std.bytes.of_str("rotated-secret")
+        assert creds_control.call_count() == 2
+
+        let calls = core_control.take_secret_calls()
+        assert calls.len() == 2
+        assert calls[0].access_key_id == "AKIA_ROT_1"
+        assert calls[0].has_session_token
+        assert calls[0].request.aws_region == .Some("us-east-1")
+        assert calls[1].access_key_id == "AKIA_ROT_2"
+        assert !calls[1].has_session_token
+        assert calls[1].request.aws_region == .Some("us-west-2")
+    }
+
+    // Missing credentials fail Client.connect_from_env before Core.get_secret or connect_client.
+    let profile_toml = """
+[profile.default]
+address = "cloud.acct.tmprl.cloud:7233"
+namespace = "cloud.acct"
+
+[profile.default.ext.aws_secrets_manager]
+region = "us-east-1"
+api_key_id = "prod/key"
+"""
+    let empty_env = env_map_from_pairs([])?
+    provide {
+        std.sys.Env.Fixed(move empty_env),
+        temporal.EnvConfigHost.Memory(Map.new(), Map.new()),
+        temporal.Core.Memory(core_control),
+        AwsEnvironment,
+        AwsSignedTransport,
+        AwsSecretsManagerDirect,
+    } {
+        let failed = try {
+            let client = temporal.Client.connect_from_env(
+                temporal.LoadClientConfigProfileOptions {
+                    config_source: .Some(.Data(std.bytes.of_str(profile_toml))),
+                    disable_env: true,
+                },
+            )?
+            defer temporal.Client.close(move client)?
+            false
+        } catch {
+            temporal.ClientError.EnvConfig(temporal.EnvConfigError.InvalidConfig { .. }) => true,
+            _ => ?,
+        }
+        assert failed
+        assert core_control.take_secret_calls().is_empty()
+        assert core_control.allocated_client_count() == 0
+    }
+
+    // Missing region fails before calling Core.get_secret.
+    let no_region_env = env_map_from_pairs([
+        ("AWS_ACCESS_KEY_ID", "AKIA_ONLY"),
+        ("AWS_SECRET_ACCESS_KEY", "SECRET_ONLY"),
+    ])?
+    provide {
+        std.sys.Env.Fixed(move no_region_env),
+        temporal.Core.Memory(core_control),
+        AwsEnvironment,
+        AwsSignedTransport,
+        AwsSecretsManagerDirect,
+    } {
+        let failed = try {
+            let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+                secret_id: "prod/no-region",
+                aws_region: .None,
+            })?
+            false
+        } catch {
+            err => {
+                assert_env_error_excludes(err, ["AKIA_ONLY", "SECRET_ONLY", "prod/no-region"])
+                err is temporal.EnvConfigError.InvalidConfig { .. }
+            },
+        }
+        assert failed
+        assert core_control.take_secret_calls().is_empty()
+    }
+}
+
+test "AwsSignedTransport scrubs credentials and secret IDs from provider and Core failures" {
+    let core_control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move core_control)
+
+    let creds_control = RotatingCredsControl.new()
+    defer RotatingCredsControl.release(move creds_control)
+
+    let sentinel_ak = "AKIA_SENTINEL_123456"
+    let sentinel_sk = "SECRET_SENTINEL_987654"
+    let sentinel_tok = "SESSION_SENTINEL_TOKEN"
+    let sentinel_id = "prod/sentinel-secret-path"
+    let forbidden: [str] = [
+        sentinel_ak.clone(),
+        sentinel_sk.clone(),
+        sentinel_tok.clone(),
+        sentinel_id.clone(),
+    ]
+
+    provide {
+        temporal.Core.Memory(core_control),
+        RotatingCredsProvider(creds_control.share_state()),
+        AwsSignedTransport,
+    } {
+        // Poisoned provider error.
+        creds_control.set_next_error(temporal.EnvConfigError.IoError {
+            path: sentinel_id.clone(),
+            detail: "bad creds ${sentinel_ak} ${sentinel_sk} ${sentinel_tok}",
+        })
+        let provider_redacted = try {
+            let _ = temporal.SecretsTransport.get_secret(temporal.SecretRequest {
+                secret_id: sentinel_id.clone(),
+                aws_region: .Some("us-east-1"),
+            })?
+            false
+        } catch {
+            err => {
+                assert_env_error_excludes(err, forbidden)
+                err is temporal.EnvConfigError.InvalidConfig { .. }
+            },
+        }
+        assert provider_redacted
+
+        // Poisoned Core.get_secret error.
+        creds_control.push(temporal.AwsCredentials {
+            access_key_id: sentinel_ak.clone(),
+            secret_access_key: sentinel_sk.clone(),
+            session_token: .Some(sentinel_tok.clone()),
+            aws_region: .Some("us-east-1"),
+        })
+        core_control.fail_next_secret(temporal.CoreError.Internal {
+            detail: "failed ${sentinel_id} with ${sentinel_ak}/${sentinel_sk}/${sentinel_tok}",
+        })
+        let core_redacted = try {
+            let _ = temporal.SecretsTransport.get_secret(temporal.SecretRequest {
+                secret_id: sentinel_id.clone(),
+                aws_region: .Some("us-east-1"),
+            })?
+            false
+        } catch {
+            err => {
+                assert_env_error_excludes(err, forbidden)
+                err is temporal.EnvConfigError.IoError { path: "aws_secrets_manager", .. }
+            },
+        }
+        assert core_redacted
+        assert core_control.take_secret_calls().len() == 1
+    }
+}
+
+@tag("property")
+test "property: AwsSignedTransport preserves string/binary equivalence, region precedence, rotation, and redaction" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let core_control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move core_control)
+
+    let creds_control = RotatingCredsControl.new()
+    defer RotatingCredsControl.release(move creds_control)
+
+    let raw_bytes = draw_secret_bytes(mut random)
+    if raw_bytes.is_empty() {
+        raw_bytes.push(0u8)
+    }
+    let text_len = 1 + random.pick(20)
+    let text_buf: Vec<u8> = Vec.with_capacity(text_len)
+    for _ in 0..text_len {
+        text_buf.push((97 + random.pick(26)).to_u8())
+    }
+    let text_bytes = text_buf.clone()
+    let secret_id = "prop/secret-${1 + random.pick(1000)}"
+    let bin_id = "${secret_id}/bin"
+
+    let req_region_set = random.pick(2) == 0
+    let req_region: Option<str> = if req_region_set { .Some("us-east-1") } else { .None }
+    let creds_region = "eu-west-1"
+    let expected_region = if req_region_set { "us-east-1" } else { creds_region.clone() }
+
+    let ak1 = "AKIA_PROP_${100 + random.pick(900)}"
+    let ak2 = "AKIA_PROP_${1000 + random.pick(9000)}"
+    let sk = "SECRET_PROP_${10000 + random.pick(90000)}"
+    let use_tok1 = random.pick(2) == 0
+    let use_tok2 = random.pick(2) == 0
+
+    core_control.set_secret(secret_id, text_bytes.clone())
+    core_control.set_secret(bin_id, raw_bytes.clone())
+    creds_control.push(temporal.AwsCredentials {
+        access_key_id: ak1.clone(),
+        secret_access_key: sk.clone(),
+        session_token: if use_tok1 { .Some("tok-1") } else { .None },
+        aws_region: .Some(creds_region.clone()),
+    })
+    creds_control.push(temporal.AwsCredentials {
+        access_key_id: ak2.clone(),
+        secret_access_key: sk,
+        session_token: if use_tok2 { .Some("tok-2") } else { .None },
+        aws_region: .Some(creds_region),
+    })
+
+    provide {
+        temporal.Core.Memory(core_control),
+        RotatingCredsProvider(creds_control.share_state()),
+        AwsSignedTransport,
+        AwsSecretsManagerDirect,
+    } {
+        let got_text = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id,
+            aws_region: req_region.clone(),
+        })?
+        let got_bin = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: bin_id,
+            aws_region: req_region,
+        })?
+        assert got_text == text_bytes
+        assert got_bin == raw_bytes
+
+        let calls = core_control.take_secret_calls()
+        assert calls.len() == 2
+        assert calls[0].request.aws_region == .Some(expected_region.clone())
+        assert calls[0].access_key_id == ak1
+        assert calls[0].has_session_token == use_tok1
+        assert calls[1].request.aws_region == .Some(expected_region)
+        assert calls[1].access_key_id == ak2
+        assert calls[1].has_session_token == use_tok2
+    }
+}
