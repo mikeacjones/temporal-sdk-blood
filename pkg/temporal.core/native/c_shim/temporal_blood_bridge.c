@@ -561,7 +561,7 @@ void temporal_blood_runtime_new(
 
     TemporalCoreRuntimeInfo native_runtime_info[1];
     native_runtime_info[0].runtime_type = TemporalCoreRuntimeType_Native;
-    native_runtime_info[0].version = cstr_byte_ref("0.0.28");
+    native_runtime_info[0].version = cstr_byte_ref("0.0.30");
 
     TemporalCoreRuntimeOptions opts;
     memset(&opts, 0, sizeof(opts));

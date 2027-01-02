@@ -165,7 +165,7 @@ run_blood() {
   if [ "${BLOOD_EXEC_MODE}" = "native" ]; then
     (cd "${REPO_ROOT}" && "${BLOOD_RESOLVED}" "$@")
   else
-    die "blood 0.0.28 is not available on PATH (set BLOOD_BIN or add ~/.blood/bin to PATH)"
+    die "blood 0.0.30 is not available on PATH (set BLOOD_BIN or add ~/.blood/bin to PATH)"
   fi
 }
 
@@ -249,7 +249,7 @@ if [ "${MODE}" = "dry-run" ]; then
 fi
 
 if [ "${MODE}" = "hermetic" ]; then
-  [ -n "${BLOOD_EXEC_MODE}" ] || die "blood 0.0.28 is required for --hermetic"
+  [ -n "${BLOOD_EXEC_MODE}" ] || die "blood 0.0.30 is required for --hermetic"
   printf '==> Running hermetic simulator feature scenarios (no server, no Core FFI)...\n'
   run_blood check "${HERMETIC_RUNNER_REL}" --all-errors --format=compact
   if [ "${#PATTERNS[@]}" -gt 0 ]; then
@@ -260,7 +260,7 @@ if [ "${MODE}" = "hermetic" ]; then
   exit 0
 fi
 
-[ -n "${BLOOD_EXEC_MODE}" ] || die "blood 0.0.28 is required"
+[ -n "${BLOOD_EXEC_MODE}" ] || die "blood 0.0.30 is required"
 
 CORE_LIB="${REPO_ROOT}/pkg/temporal.core/native/lib/libtemporalio_sdk_core_c_bridge.a"
 [ -f "${CORE_LIB}" ] || die "missing Core staticlib at ${CORE_LIB} (run bash scripts/build-core.sh first)"

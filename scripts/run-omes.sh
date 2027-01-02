@@ -161,8 +161,8 @@ fi
 BLOOD_EXEC_MODE=""
 BLOOD_RESOLVED="${BLOOD_BIN:-}"
 BLOOD_DOCKER_IMAGE="${BLOOD_DOCKER_IMAGE:-blood-linux-runner:latest}"
-BLOOD_DOCKER_BIN="${BLOOD_DOCKER_BIN:-/opt/blood/v0.0.28/blood}"
-BLOOD_TOOLCHAIN_DIR="${BLOOD_TOOLCHAIN_DIR:-${HOME}/.blood/toolchains/v0.0.28}"
+BLOOD_DOCKER_BIN="${BLOOD_DOCKER_BIN:-/opt/blood/v0.0.30/blood}"
+BLOOD_TOOLCHAIN_DIR="${BLOOD_TOOLCHAIN_DIR:-${HOME}/.blood/toolchains/v0.0.30}"
 BLOOD_DOCKER_MOUNT_TOOLCHAIN=0
 
 if [ -n "${BLOOD_RESOLVED}" ] && [ -x "${BLOOD_RESOLVED}" ]; then
@@ -197,7 +197,7 @@ run_blood() {
     fi
     docker run "${docker_args[@]}" "${BLOOD_DOCKER_IMAGE}" "${BLOOD_DOCKER_BIN}" "$@"
   else
-    die "blood 0.0.28 is not available on PATH (and no Docker fallback found)"
+    die "blood 0.0.30 is not available on PATH (and no Docker fallback found)"
   fi
 }
 
@@ -270,7 +270,7 @@ fi
 
 command -v git >/dev/null 2>&1 || die "git is required"
 command -v go >/dev/null 2>&1 || die "go is required to build temporalio/omes"
-[ -n "${BLOOD_EXEC_MODE}" ] || die "blood 0.0.28 is required (native on PATH or Docker fallback)"
+[ -n "${BLOOD_EXEC_MODE}" ] || die "blood 0.0.30 is required (native on PATH or Docker fallback)"
 
 CORE_LIB="${REPO_ROOT}/pkg/temporal.core/native/lib/libtemporalio_sdk_core_c_bridge.a"
 [ -f "${CORE_LIB}" ] || die "missing ${CORE_LIB}; build it first via scripts/build-core.sh (or inside ${BLOOD_DOCKER_IMAGE})"

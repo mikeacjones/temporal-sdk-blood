@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-EXPECTED_SUBMODULE_COMMIT="604a6201278458fe01a76e86ec8efcaa353ba2f4"
+EXPECTED_SUBMODULE_COMMIT="5aee6c924f036acff448acb07422745c7e348a95"
 EXPECTED_HEADER_SHA256="11cd4b7aa5aa22ab9c8cb69cafe7bbaea2d4df6845e28d6951b6f03a60c20e70"
 LIB_NAME="libtemporalio_sdk_core_c_bridge.a"
 

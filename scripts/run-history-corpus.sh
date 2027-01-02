@@ -121,7 +121,7 @@ elif command -v blood >/dev/null 2>&1; then
   BLOOD_RESOLVED="$(command -v blood)"
   BLOOD_EXEC_MODE="native"
 elif command -v docker >/dev/null 2>&1; then
-  DEFAULT_TOOLCHAIN_DIR="${HOME}/.blood/toolchains/v0.0.28"
+  DEFAULT_TOOLCHAIN_DIR="${HOME}/.blood/toolchains/v0.0.30"
   BLOOD_TOOLCHAIN_DIR="${BLOOD_TOOLCHAIN_DIR:-${DEFAULT_TOOLCHAIN_DIR}}"
   BLOOD_DOCKER_IMAGE="${BLOOD_DOCKER_IMAGE:-blood-linux-runner:latest}"
   if [ -x "${BLOOD_TOOLCHAIN_DIR}/blood" ] && docker image inspect "${BLOOD_DOCKER_IMAGE}" >/dev/null 2>&1; then

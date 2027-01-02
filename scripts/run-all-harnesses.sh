@@ -8,7 +8,7 @@ TEMPORAL_CLI_VERSION="${TEMPORAL_CLI_VERSION:-1.10.0}"
 TEMPORAL_CLI_LINUX_AMD64_SHA256="${TEMPORAL_CLI_LINUX_AMD64_SHA256:-521f461f3d108902763bb71e85cd0fd382dc9357b59604ae03da6ae734d16890}"
 
 BLOOD_DOCKER_IMAGE="${BLOOD_DOCKER_IMAGE:-blood-linux-runner:latest}"
-DEFAULT_TOOLCHAIN_DIR="${HOME}/.blood/toolchains/v0.0.28"
+DEFAULT_TOOLCHAIN_DIR="${HOME}/.blood/toolchains/v0.0.30"
 BLOOD_TOOLCHAIN_DIR="${BLOOD_TOOLCHAIN_DIR:-${DEFAULT_TOOLCHAIN_DIR}}"
 REPO_CACHE_KEY="$(printf '%s' "${REPO_ROOT}" | cksum | awk '{print $1}')"
 BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-/tmp/blood-pkg-cache-${REPO_CACHE_KEY}}"
@@ -63,7 +63,7 @@ Options:
 
 Environment:
   BLOOD_DOCKER_IMAGE         Docker runner image (default: blood-linux-runner:latest)
-  BLOOD_TOOLCHAIN_DIR        Host Linux Blood v0.0.28 dir mounted at /opt/blood
+  BLOOD_TOOLCHAIN_DIR        Host Linux Blood v0.0.30 dir mounted at /opt/blood
   BLOOD_PKG_CACHE            Host cache dir mounted at /home/runner/.cache/blood
   BLOOD_TEMPORAL_CLI_CACHE   Host cache dir mounted at /home/runner/.temporal-cli
   BLOOD_BIN                  Explicit path to native `blood` binary

@@ -23,4 +23,4 @@ We will acknowledge your report, investigate and assess its impact, and coordina
 
 ## Supported Versions
 
-Because `temporal-sdk-blood` and the Blood programming language (`0.0.28`) are in pre-alpha development, security fixes are applied only to the latest `main` branch and the most recent pre-alpha release tag. See [COMPATIBILITY.md](COMPATIBILITY.md) for current version pins.
+Because `temporal-sdk-blood` and the Blood programming language (`0.0.30`) are in pre-alpha development, security fixes are applied only to the latest `main` branch and the most recent pre-alpha release tag. See [COMPATIBILITY.md](COMPATIBILITY.md) for current version pins.

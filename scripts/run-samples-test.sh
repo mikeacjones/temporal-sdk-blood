@@ -85,7 +85,7 @@ make_fixture_repo() {
   chmod +x "${fixture}/scripts/run-samples.sh"
   cat >"${fixture}/workspace.blood" <<'EOF'
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: ["pkg/temporal"]
 }
 EOF
@@ -241,7 +241,7 @@ make_fixture_repo "${HAS_GLOB_FIXTURE}"
 copy_contract_sample "${HAS_GLOB_FIXTURE}" "good"
 cat >"${HAS_GLOB_FIXTURE}/workspace.blood" <<'EOF'
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: ["pkg/temporal", "samples/*"]
 }
 EOF

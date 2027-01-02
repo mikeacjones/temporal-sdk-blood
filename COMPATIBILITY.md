@@ -9,20 +9,20 @@ This document is the authoritative version compatibility map for **`temporal-sdk
 
 | SDK Version | Blood Toolchain | `temporalio/sdk-core` (`third_party/sdk-rust`) | Temporal Server / CLI | Support Status |
 |---|---|---|---|---|
-| `0.1.0` (`main`) | `0.0.28` | `temporalio-sdk-core` `0.13.0` (`604a6201278458fe01a76e86ec8efcaa353ba2f4`) | `default` (`Core.start_dev_server` / `TEMPORAL_CLI_PATH`) | `pre-alpha` (active development) |
-| `v0.1.0-alpha.2` | `0.0.28` | `temporalio-sdk-core` `0.13.0` (`604a6201278458fe01a76e86ec8efcaa353ba2f4`) | `default` (`Core.start_dev_server` / `TEMPORAL_CLI_PATH`) | `pre-alpha` (WorkerOptions and sample migration) |
-| `v0.1.0-alpha.1` | `0.0.28` | `temporalio-sdk-core` `0.13.0` (`604a6201278458fe01a76e86ec8efcaa353ba2f4`) | `default` (`Core.start_dev_server` / `TEMPORAL_CLI_PATH`) | `pre-alpha` (initial GA-feature release) |
+| `0.1.0` (`main`) | `0.0.30` | `temporalio-sdk-core` `0.13.0` (`5aee6c924f036acff448acb07422745c7e348a95`) | `default` (`Core.start_dev_server` / `TEMPORAL_CLI_PATH`) | `pre-alpha` (active development) |
+| `v0.1.0-alpha.2` | `0.0.28` | `temporalio-sdk-core` `0.13.0` (`5aee6c924f036acff448acb07422745c7e348a95`) | `default` (`Core.start_dev_server` / `TEMPORAL_CLI_PATH`) | `pre-alpha` (WorkerOptions and sample migration) |
+| `v0.1.0-alpha.1` | `0.0.28` | `temporalio-sdk-core` `0.13.0` (`5aee6c924f036acff448acb07422745c7e348a95`) | `default` (`Core.start_dev_server` / `TEMPORAL_CLI_PATH`) | `pre-alpha` (initial GA-feature release) |
 
 ### Pins for `main` and `v0.1.0-alpha.2`
 
 - The SDK packages under `pkg/` retain version `0.1.0`. All 16 sample manifests pin their Git dependencies to `v0.1.0-alpha.2` and grant `temporal.core` only `.Scheduler`. See the [changelog](CHANGELOG.md) for release details.
-- **Blood toolchain (`0.0.28`):** Pinned in `workspace.blood` (`toolchain: "0.0.28"`), `.github/workflows/ci.yml` (`BLOOD_VERSION: "0.0.28"`), and `package.lock` (`refs/tags/v0.0.28` for `verify`).
+- **Blood toolchain (`0.0.30`):** Pinned in `workspace.blood` (`toolchain: "0.0.30"`), `.github/workflows/ci.yml` (`BLOOD_VERSION: "0.0.30"`), and `package.lock` (`refs/tags/v0.0.30` for `verify`).
 - **`temporalio/sdk-core` (`third_party/sdk-rust`):**
-  - Git submodule commit: `604a6201278458fe01a76e86ec8efcaa353ba2f4` (also enforced in `scripts/build-core.sh`, along with vendored C header SHA-256 `11cd4b7aa5aa22ab9c8cb69cafe7bbaea2d4df6845e28d6951b6f03a60c20e70`).
+  - Git submodule commit: `5aee6c924f036acff448acb07422745c7e348a95` (also enforced in `scripts/build-core.sh`, along with vendored C header SHA-256 `11cd4b7aa5aa22ab9c8cb69cafe7bbaea2d4df6845e28d6951b6f03a60c20e70`).
   - Locked crate versions (`pkg/temporal.core/native/Cargo.toml` and `pkg/temporal.core/native/Cargo.lock`): `temporalio-sdk-core =0.13.0`, `temporalio-protos =0.13.0`, `temporalio-client 1.4.0`, `temporalio-common 1.4.0`, and wrapper package `temporalio-sdk-core-c-bridge-staticlib 0.1.0` (compiling upstream `temporalio-sdk-core-c-bridge 0.1.0`).
 - **Temporal Server / CLI:** Live integration tests (`pkg/temporal.integration/live_server_tests.blood`, `@tag("live-server", "core-ffi")`), standalone contract samples (`scripts/run-samples.sh --live`), and cross-SDK comparisons (`scripts/compare-sample-histories.sh`) are verified against Temporal CLI `1.10.0` (CI Linux amd64 SHA-256 pinned in `.github/workflows/{core-ffi-live,cross-replay}.yml`) and `1.10.1` (Server `1.32.2`) locally, or `Core.start_dev_server` with `download_version: "default"`.
 - **Cross-SDK Reference Toolchains (`tests/cross_replay/`):**
-  - **Rust reference SDK:** Pinned `third_party/sdk-rust` commit `604a6201278458fe01a76e86ec8efcaa353ba2f4` (`temporalio-sdk 1.4.0`, `temporalio-sdk-core 0.13.0`, `temporalio-protos 0.13.0`, locked in `tests/cross_replay/rust_harness/Cargo.lock`).
+  - **Rust reference SDK:** Pinned `third_party/sdk-rust` commit `5aee6c924f036acff448acb07422745c7e348a95` (`temporalio-sdk 1.4.0`, `temporalio-sdk-core 0.13.0`, `temporalio-protos 0.13.0`, locked in `tests/cross_replay/rust_harness/Cargo.lock`).
   - **Go reference SDK:** Pinned `go.temporal.io/sdk v1.53.0` (`go 1.26.0` minimum in `tests/cross_replay/go_harness/go.mod`, checksums locked in `tests/cross_replay/go_harness/go.sum`).
 
 ### Support Status Definitions

@@ -110,7 +110,7 @@ elif command -v blood >/dev/null 2>&1; then
   BLOOD_RESOLVED="$(command -v blood)"
   BLOOD_EXEC_MODE="native"
 elif command -v docker >/dev/null 2>&1; then
-  DEFAULT_TOOLCHAIN_DIR="${HOME}/.blood/toolchains/v0.0.28"
+  DEFAULT_TOOLCHAIN_DIR="${HOME}/.blood/toolchains/v0.0.30"
   BLOOD_TOOLCHAIN_DIR="${BLOOD_TOOLCHAIN_DIR:-${DEFAULT_TOOLCHAIN_DIR}}"
   BLOOD_DOCKER_IMAGE="${BLOOD_DOCKER_IMAGE:-blood-linux-runner:latest}"
   if [ -x "${BLOOD_TOOLCHAIN_DIR}/blood" ] && docker image inspect "${BLOOD_DOCKER_IMAGE}" >/dev/null 2>&1; then
@@ -132,7 +132,7 @@ run_blood() {
       "${BLOOD_DOCKER_IMAGE}" \
       /opt/blood/blood "$@"
   else
-    die "blood 0.0.28 is not available on PATH (and no Docker fallback found)"
+    die "blood 0.0.30 is not available on PATH (and no Docker fallback found)"
   fi
 }
 
@@ -186,7 +186,7 @@ if [ "${MODE}" = "dry-run" ]; then
 fi
 
 command -v cargo >/dev/null 2>&1 || die "cargo is required on PATH"
-[ -n "${BLOOD_EXEC_MODE}" ] || die "blood 0.0.28 is required (native on PATH or Docker fallback)"
+[ -n "${BLOOD_EXEC_MODE}" ] || die "blood 0.0.30 is required (native on PATH or Docker fallback)"
 
 if [ -z "${HISTORIES_DIR}" ]; then
   # Put histories under repo-local .tmp when using Docker so container mount sees them cleanly.

@@ -8,7 +8,7 @@ This document records the pinned `temporalio/sdk-rust` C ABI surface, memory/lif
 |---|---|
 | Upstream repository | `https://github.com/temporalio/sdk-rust.git` |
 | Git submodule path | `third_party/sdk-rust` |
-| Pinned commit SHA | `604a6201278458fe01a76e86ec8efcaa353ba2f4` (`fix(core): defer pending inputs during legacy queries (#1934)`) |
+| Pinned commit SHA | `5aee6c924f036acff448acb07422745c7e348a95` (`fix(core): defer pending inputs during legacy queries (#1934)`) |
 | Upstream C header | `third_party/sdk-rust/crates/sdk-core-c-bridge/include/temporal-sdk-core-c-bridge.h` |
 | Vendored C header | `pkg/temporal.core/native/include/temporal-sdk-core-c-bridge.h` |
 | Header SHA-256 | `11cd4b7aa5aa22ab9c8cb69cafe7bbaea2d4df6845e28d6951b6f03a60c20e70` |

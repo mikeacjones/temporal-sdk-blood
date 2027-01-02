@@ -6,7 +6,7 @@ Read [docs/architecture.md](docs/architecture.md) and locked ADRs [docs/adr/0001
 
 ## Toolchain & Commands
 
-Blood **`0.0.28`** is pinned in `workspace.blood` with `blood-lint.json` (`{"lexicon": true}`). Use Blood's fast incremental loop:
+Blood **`0.0.30`** is pinned in `workspace.blood` with `blood-lint.json` (`{"lexicon": true}`). Use Blood's fast incremental loop:
 
 - **Inner loop:**
   ```sh
@@ -37,7 +37,7 @@ Blood **`0.0.28`** is pinned in `workspace.blood` with `blood-lint.json` (`{"lex
 
 1. **`pkg/temporal` MUST stay pure Blood (`caps: []`, zero FFI).** Never add `ffi`, `allow_ffi`, or host capabilities (`Fs`, `Net`, `Clock`, `Random`, `Env`, `Process`) to `pkg/temporal/package.blood`.
 2. **All C / `temporalio/sdk-core` FFI belongs strictly inside `pkg/temporal.core`** behind `temporal.Core` (never leak raw pointers or `std.Unsafe`); host env/fs config belongs strictly inside `pkg/temporal.env`, external payload storage drivers inside `pkg/temporal.storage`, and HTTP codec server inside `pkg/temporal.codec_server`.
-3. **Standing Pre-Code Temporal + Blood Design Check:** Before writing code for any new feature, check how official Temporal SDKs (`docs/research/official-temporal-sdk-design-decisions.md`, `temporalio/sdk-rust`, `sdk-go`, `sdk-python`, `sdk-dotnet`, `sdk-typescript`, `sdk-ruby`, `temporalio/features`) design it and reconcile with idiomatic Blood `0.0.28` — never drift away from Temporal best practice or introduce un-Temporal boilerplate.
+3. **Standing Pre-Code Temporal + Blood Design Check:** Before writing code for any new feature, check how official Temporal SDKs (`docs/research/official-temporal-sdk-design-decisions.md`, `temporalio/sdk-rust`, `sdk-go`, `sdk-python`, `sdk-dotnet`, `sdk-typescript`, `sdk-ruby`, `temporalio/features`) design it and reconcile with idiomatic Blood `0.0.30` — never drift away from Temporal best practice or introduce un-Temporal boilerplate.
 4. **Locked ADRs (`docs/adr/0001`–`0006`):**
    - **ADR 0001 (Activities, Workflows & Typed Invocation):** Define Blood-to-Blood activities with `@derive(temporal.Activities)` on a `caps: []` `pub service` (domain noun, e.g., `pub service Billing`; names ending in `"Activities"` are refused) generating `{T}.Activities`, `const {T}Activities`, and self-stacking `{T}.Dispatch` (`ActivityDispatch`), or `@derive(temporal.Activity)` on standalone `pub fn`s emitting `{T}.target()` + `{T}.Dispatch`. Use ONE canonical invocation API (`temporal.workflow.execute_activity(greet.target(), ...)` / `execute_activity(BillingActivities.charge, ...)` / `start_activity` returning `ActivityHandle<T>` with `.result()`, `.cancel()`, `.is_ready()`); keep `str` and manual `ActivityRef` strictly as polyglot escape hatches via `ActivityTarget`. Register workflows via `temporal.WorkflowRegistry.of([wf.registration()])` or `.register(wf.registration())`.
    - **ADR 0002 (Stateful Workflows & Read-Only `temporal.workflow.View`):** Unified `@derive(temporal.Workflow)` supporting both standalone `pub fn` workflows and stateful `pub service` workflows (`@Init`, `run`, `@Signal`, `@Query`, `@Update` with optional `validator`). User workflow `run`/mutating handlers declare **only** `needs { temporal.workflow.Workflow }`; `@Query` handlers and `@Update` validators declare at most `needs { temporal.workflow.View }` (compile-time read-only: `info`, `now`, `is_canceled`, `all_handlers_finished`), paired with runtime `in_read_only_callback` guards.

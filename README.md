@@ -1,6 +1,6 @@
 ![Temporal Blood SDK (Unofficial)](docs/assets/temporal-blood-sdk-banner.png)
 
-[![Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-dc1f3a?style=for-the-badge)](https://blood-lang.org)
+[![Blood 0.0.30](https://img.shields.io/badge/Blood-0.0.30-dc1f3a?style=for-the-badge)](https://blood-lang.org)
 [![GA Parity 115/115](https://img.shields.io/badge/GA_Parity-115%2F115-2ea44f?style=for-the-badge)](PARITY.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/mikeacjones/temporal-sdk-blood/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/mikeacjones/temporal-sdk-blood/actions/workflows/ci.yml)
 [![MIT License](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
@@ -75,7 +75,7 @@ Real OS/FFI lifecycle owners (`Client`, `Worker`, `RuntimeHandle`, `OtelTracer`,
 
 ### Installation
 
-Install **Blood `0.0.28`** (see [blood-lang.org](https://blood-lang.org)) and [Temporal CLI](https://docs.temporal.io/cli) for a local dev server:
+Install **Blood `0.0.30`** (see [blood-lang.org](https://blood-lang.org)) and [Temporal CLI](https://docs.temporal.io/cli) for a local dev server:
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh
@@ -89,7 +89,7 @@ Add `temporal`, `temporal.worker`, `temporal.core`, and `temporal.testing` to yo
 Package {
     name: "my_app"
     version: "0.1.0"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     entry: "my_app.main"
     caps: [.Clock, .Env, .Scheduler, .Stdio]
     deps: [
@@ -447,7 +447,7 @@ pub service Payments {
 
 ### Prerequisites
 
-- **Blood `0.0.28`** (pinned in `workspace.blood`; see [COMPATIBILITY.md](COMPATIBILITY.md)).
+- **Blood `0.0.30`** (pinned in `workspace.blood`; see [COMPATIBILITY.md](COMPATIBILITY.md)).
 - **Clang 16+** (Xcode Command Line Tools on macOS 15+ arm64; `clang` on Linux x86-64 / arm64).
 - **Temporal CLI** (`temporal server start-dev`) for live E2E, sample, and conformance suites.
 - **Java 17+ or Docker** for local TLA+ TLC model checking (`scripts/run-formal.sh`).
@@ -483,7 +483,7 @@ bash scripts/run-features.sh --json-report .artifacts/features/report.json
 
 | Path | Contents |
 |---|---|
-| `workspace.blood` | Blood workspace manifest and toolchain pin (`0.0.28`) |
+| `workspace.blood` | Blood workspace manifest and toolchain pin (`0.0.30`) |
 | `blood-lint.json` | Blood linter configuration (`{"lexicon": true}`) |
 | `pkg/temporal/` | Pure Blood SDK (`caps: []`, zero FFI): workflows, activities, Nexus contracts, clients, data/failure/header codecs, interceptors/metrics/tracing, retry policy, history translation, and `Core.Memory` |
 | `pkg/temporal.worker/` | Live Worker runtime (`caps: [.Scheduler]`, zero FFI): `linear struct Worker`, workflow/activity/Nexus pollers, sticky carriers, deadlock detection, and graceful shutdown |
@@ -494,7 +494,7 @@ bash scripts/run-features.sh --json-report .artifacts/features/report.json
 | `pkg/temporal.testing/` | Pure-Blood deterministic testing harness (`WorkflowEnvironment`, interactive `PendingActivity`, virtual-time retries, `Replayer`, `ServerEnvironment`) |
 | `pkg/temporal.integration/` | Live dev-server E2E test suite (`@tag("live-server", "core-ffi")`) |
 | `samples/` | `16` standalone runnable Blood sample projects (`scripts/run-samples.sh`) |
-| `tests/sample_harness/` | Native Blood `0.0.28` sample & cross-SDK history/replay harness |
+| `tests/sample_harness/` | Native Blood `0.0.30` sample & cross-SDK history/replay harness |
 | `tests/features_harness/` | Live + mandatory-replay `temporalio/features` conformance harness & Go tracing peer |
 | `formal/tla/` | TLA+ specifications verified with TLC 1.7.4 (`scripts/run-formal.sh`) |
 | `docs/` | Architecture docs, ADRs (`0001`–`0006`), research notes, and README banner asset |

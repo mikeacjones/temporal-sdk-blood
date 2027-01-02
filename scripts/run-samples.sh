@@ -468,7 +468,7 @@ prepare_pure_hermetic_stage() {
 Package {
     name: "samples.${sample_name}"
     version: "0.1.0"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: []
     test_caps: [.Scheduler]
     deps: [
