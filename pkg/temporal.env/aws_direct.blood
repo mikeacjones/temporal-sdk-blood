@@ -9,11 +9,24 @@ namespace temporal.env
 
 const REDACTED_TRANSPORT_PATH: str = "aws_secrets_manager"
 const REDACTED_TRANSPORT_DETAIL: str = "AWS Secrets Manager direct transport request failed"
+const REDACTED_CREDENTIALS_DETAIL: str = "AWS Secrets Manager credentials are missing or invalid"
+const REDACTED_CANCELLED_DETAIL: str = "AWS Secrets Manager direct transport request cancelled"
+const REDACTED_INVALID_DETAIL: str = "AWS Secrets Manager direct transport request configuration invalid"
 
 priv fn contains_control_chars(value: str) -> bool {
     let bytes: [u8] = value
     for b in bytes {
-        if b == 13u8 || b == 10u8 || b == 0u8 {
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_control_or_whitespace(value: str) -> bool {
+    let bytes: [u8] = value
+    for b in bytes {
+        if b <= 0x20u8 || b == 0x7fu8 {
             return true
         }
     }
@@ -23,7 +36,7 @@ priv fn contains_control_chars(value: str) -> bool {
 priv fn validate_secret_id(secret_id: str) -> str fails { temporal.EnvConfigError } {
     if contains_control_chars(secret_id) {
         fail temporal.EnvConfigError.InvalidConfig {
-            detail: "AWS Secrets Manager secret_id must not contain CR, LF, or NUL",
+            detail: "AWS Secrets Manager secret_id must not contain control characters",
         }
     }
     if secret_id.trim().is_empty() {
@@ -41,18 +54,70 @@ priv fn normalize_optional_selector(
     match raw {
         .None => .None,
         .Some(value) => {
-            if contains_control_chars(value) {
+            if value.contains("\r") || value.contains("\n") || value.contains("\0") {
                 fail temporal.EnvConfigError.InvalidConfig {
-                    detail: "AWS Secrets Manager ${field_label} must not contain CR, LF, or NUL",
+                    detail: "AWS Secrets Manager ${field_label} must not contain control characters",
                 }
             }
             let trimmed = value.trim()
             if trimmed.is_empty() {
                 .None
+            } else if contains_control_chars(trimmed) {
+                fail temporal.EnvConfigError.InvalidConfig {
+                    detail: "AWS Secrets Manager ${field_label} must not contain control characters",
+                }
             } else {
                 .Some(trimmed.clone())
             }
         },
+    }
+}
+
+priv fn normalize_credentials(
+    move credentials: temporal.AwsCredentials,
+) -> temporal.AwsCredentials fails { temporal.EnvConfigError } {
+    if credentials.access_key_id.is_empty() || contains_control_or_whitespace(credentials.access_key_id) {
+        fail temporal.EnvConfigError.InvalidConfig {
+            detail: REDACTED_CREDENTIALS_DETAIL,
+        }
+    }
+    if credentials.secret_access_key.is_empty() || contains_control_or_whitespace(credentials.secret_access_key) {
+        fail temporal.EnvConfigError.InvalidConfig {
+            detail: REDACTED_CREDENTIALS_DETAIL,
+        }
+    }
+    let session_token: Option<str> = match move credentials.session_token {
+        .None => .None,
+        .Some(tok) => {
+            if tok.is_empty() {
+                .None
+            } else if contains_control_or_whitespace(tok) {
+                fail temporal.EnvConfigError.InvalidConfig {
+                    detail: REDACTED_CREDENTIALS_DETAIL,
+                }
+            } else {
+                .Some(move tok)
+            }
+        },
+    }
+    let aws_region = normalize_optional_selector(credentials.aws_region, "aws_region")?
+    temporal.AwsCredentials {
+        access_key_id: move credentials.access_key_id,
+        secret_access_key: move credentials.secret_access_key,
+        session_token: move session_token,
+        aws_region: move aws_region,
+    }
+}
+
+priv fn map_core_secret_error(error: temporal.CoreError) -> temporal.EnvConfigError {
+    let detail = match error {
+        temporal.CoreError.Cancelled => REDACTED_CANCELLED_DETAIL,
+        temporal.CoreError.InvalidConfig { .. } => REDACTED_INVALID_DETAIL,
+        _ => REDACTED_TRANSPORT_DETAIL,
+    }
+    temporal.EnvConfigError.IoError {
+        path: REDACTED_TRANSPORT_PATH,
+        detail,
     }
 }
 
@@ -152,6 +217,64 @@ pub layer AwsSecretsManagerDirect: temporal.SecretResolver needs { temporal.Secr
             temporal.SecretsTransport.get_secret(normalized_request)?
         } catch {
             err => fail redact_transport_error(move err, request),
+        }
+    }
+}
+
+/// Host `temporal.SecretsTransport` layer that signs AWS Secrets Manager
+/// `GetSecretValue` requests in-process through `temporal.Core.get_secret`
+/// using credentials fetched fresh from `temporal.AwsCredentialsProvider` on
+/// every lookup.
+///
+/// Behavior:
+/// - Loads credentials on every `get_secret` call (no caching) so caller-owned
+///   providers can rotate temporary STS / IAM credentials transparently.
+/// - Applies region fallback in strict order: `request.aws_region` ->
+///   `credentials.aws_region` (e.g. `AWS_REGION` then `AWS_DEFAULT_REGION`) ->
+///   `EnvConfigError.InvalidConfig` before invoking `temporal.Core.get_secret`.
+/// - Sanitizes provider errors to fixed `EnvConfigError.InvalidConfig` messages
+///   and transport (`CoreError`) errors to fixed `EnvConfigError.IoError` messages
+///   so credentials, secret IDs, version selectors, and response bodies never leak.
+/// - Preserves returned secret bytes verbatim.
+pub layer AwsSignedTransport: temporal.SecretsTransport needs {
+    temporal.AwsCredentialsProvider,
+    temporal.Core,
+} {
+    fn get_secret(request: temporal.SecretRequest) -> Vec<u8> fails { temporal.EnvConfigError } {
+        let normalized_secret_id = validate_secret_id(request.secret_id)?
+        let request_region = normalize_optional_selector(request.aws_region, "aws_region")?
+        let normalized_version_id = normalize_optional_selector(request.version_id, "version_id")?
+        let normalized_version_stage = normalize_optional_selector(request.version_stage, "version_stage")?
+
+        let raw_credentials = try {
+            temporal.AwsCredentialsProvider.credentials()?
+        } catch {
+            _ => fail temporal.EnvConfigError.InvalidConfig {
+                detail: REDACTED_CREDENTIALS_DETAIL,
+            },
+        }
+        let credentials = normalize_credentials(move raw_credentials)?
+
+        let effective_region: str = match request_region {
+            .Some(value) => move value,
+            .None => match credentials.aws_region {
+                .Some(value) => value.clone(),
+                .None => fail temporal.EnvConfigError.InvalidConfig {
+                    detail: "missing AWS region for Secrets Manager request (set ext.aws_secrets_manager.region, AWS_REGION, or AWS_DEFAULT_REGION)",
+                },
+            },
+        }
+
+        let effective_request = temporal.SecretRequest {
+            secret_id: move normalized_secret_id,
+            aws_region: .Some(move effective_region),
+            version_id: move normalized_version_id,
+            version_stage: move normalized_version_stage,
+        }
+        try {
+            temporal.Core.get_secret(effective_request, credentials)?
+        } catch {
+            err => fail map_core_secret_error(err),
         }
     }
 }
