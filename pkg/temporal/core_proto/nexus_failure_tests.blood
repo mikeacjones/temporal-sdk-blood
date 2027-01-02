@@ -1,0 +1,242 @@
+/// Wire codec tests for `Request.capabilities.temporal_failure_responses` (`100.1`)
+/// and structured Nexus failure completion variants (`2 -> 1 -> 4`, legacy `2 -> 1 -> 3`,
+/// handler error `3`, ack cancel `4`, and thrown failure `5`).
+namespace temporal.proto
+
+priv fn nexus_wire_contains_seq(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        let matched = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_nested_nexus_failure() -> temporal.Failure {
+    let root = temporal.Failure.non_retryable("leaf-boom", "LeafErr")
+        .with_details([temporal.Payload.from_json("leaf-detail")])
+        .with_encoded_attributes(temporal.Payload.from_json("leaf-attr"))
+    temporal.Failure.application("outer-boom", "OuterErr")
+        .with_details([temporal.Payload.from_json("outer-detail")])
+        .with_encoded_attributes(temporal.Payload.from_json("outer-attr"))
+        .with_cause(move root)
+}
+
+test "nexus19 request capabilities wire tag omitted when false and exact when true" {
+    // Field 100, wire type 2 (length-delimited): (100 << 3) | 2 = 802 = [0xA2, 0x06].
+    let cap_tag_and_body: [u8] = [0xA2u8, 0x06u8, 0x02u8, 0x08u8, 0x01u8]
+
+    let req_default = NexusRequest {
+        header: Map.new(),
+        endpoint: "ep-1",
+        variant: .Some(.StartOperation(NexusStartOperationRequest {
+            service: "Billing",
+            operation: "charge",
+            request_id: "r-1",
+            callback_header: Map.new(),
+        })),
+    }
+    assert !req_default.temporal_failure_responses
+    let wire_default = encode_nexus_task(NexusTask {
+        endpoint: "ep-1",
+        variant: .Some(.Task(PollNexusTaskQueueResponse {
+            task_token: [1u8],
+            request: .Some(req_default.clone()),
+        })),
+    })
+    assert !nexus_wire_contains_seq(wire_default.view_of(), [0xA2u8, 0x06u8])
+    let dec_default = decode_nexus_task(wire_default.view_of())?
+    match move dec_default.variant {
+        .Some(.Task(poll)) => match move poll.request {
+            .Some(req) => assert !req.temporal_failure_responses,
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+
+    let req_capable = NexusRequest {
+        temporal_failure_responses: true,
+        ..req_default
+    }
+    let wire_capable = encode_nexus_task(NexusTask {
+        endpoint: "ep-1",
+        variant: .Some(.Task(PollNexusTaskQueueResponse {
+            task_token: [2u8],
+            request: .Some(req_capable),
+        })),
+    })
+    assert nexus_wire_contains_seq(wire_capable.view_of(), cap_tag_and_body)
+    let dec_capable = decode_nexus_task(wire_capable.view_of())?
+    match move dec_capable.variant {
+        .Some(.Task(poll)) => match move poll.request {
+            .Some(req) => assert req.temporal_failure_responses,
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "nexus19 request capabilities handles explicit false, unknown fields, and malformed wire types" {
+    // Request with explicit capabilities { temporal_failure_responses: false }.
+    let explicit_false_req = ProtoWriter.new()
+    let caps_false = ProtoWriter.new()
+    caps_false.write_tag(1, .Varint)
+    caps_false.write_bool(false)
+    write_submessage(mut explicit_false_req, 100, move caps_false)
+    let dec_false = decode_nexus_request_from_reader(
+        mut ProtoReader.new(explicit_false_req.finish().view_of()),
+    )?
+    assert !dec_false.temporal_failure_responses
+    // Re-encoding false omits field 100 completely.
+    let reencoded_false = encode_nexus_request(dec_false)
+    assert !nexus_wire_contains_seq(reencoded_false.view_of(), [0xA2u8, 0x06u8])
+
+    // Request with unknown nested fields before and after field 1 = true.
+    let unknown_req = ProtoWriter.new()
+    let caps_unknown = ProtoWriter.new()
+    caps_unknown.write_tag(9, .Varint)
+    caps_unknown.write_i32(42)
+    write_true_bool(mut caps_unknown, 1, true)
+    caps_unknown.write_string_field(10, "future-cap")
+    write_submessage(mut unknown_req, 100, move caps_unknown)
+    let dec_unknown = decode_nexus_request_from_reader(
+        mut ProtoReader.new(unknown_req.finish().view_of()),
+    )?
+    assert dec_unknown.temporal_failure_responses
+
+    // Merged duplicate field 100 where second submessage omits field 1 preserves true.
+    let merged_req = ProtoWriter.new()
+    let caps_first = ProtoWriter.new()
+    write_true_bool(mut caps_first, 1, true)
+    write_submessage(mut merged_req, 100, move caps_first)
+    let caps_second = ProtoWriter.new()
+    caps_second.write_string_field(2, "extra")
+    write_submessage(mut merged_req, 100, move caps_second)
+    let dec_merged = decode_nexus_request_from_reader(
+        mut ProtoReader.new(merged_req.finish().view_of()),
+    )?
+    assert dec_merged.temporal_failure_responses
+
+    // Malformed field 100 wire type (varint instead of length-delimited) fails PayloadError.
+    let bad_caps_wire = ProtoWriter.new()
+    bad_caps_wire.write_tag(100, .Varint)
+    bad_caps_wire.write_bool(true)
+    let bad_caps_failed = try {
+        let _ = decode_nexus_request_from_reader(
+            mut ProtoReader.new(bad_caps_wire.finish().view_of()),
+        )?
+        false
+    } catch {
+        temporal.PayloadError.InvalidProtobuf { .. } => true,
+        _ => ?,
+    }
+    assert bad_caps_failed
+
+    // Malformed nested field 1 wire type (length-delimited instead of varint) fails PayloadError.
+    let bad_flag_req = ProtoWriter.new()
+    let bad_caps_sub = ProtoWriter.new()
+    bad_caps_sub.write_string_field(1, "true")
+    write_submessage(mut bad_flag_req, 100, move bad_caps_sub)
+    let bad_flag_failed = try {
+        let _ = decode_nexus_request_from_reader(
+            mut ProtoReader.new(bad_flag_req.finish().view_of()),
+        )?
+        false
+    } catch {
+        temporal.PayloadError.InvalidProtobuf { .. } => true,
+        _ => ?,
+    }
+    assert bad_flag_failed
+}
+
+test "nexus19 completion distinguishes start failure 2-1-4, legacy 2-1-3, handler error 3, ack 4, and failure 5" {
+    let nested = make_nested_nexus_failure()
+
+    // StartOperationResponse.failure (2 -> 1 -> 4).
+    let start_fail = NexusTaskCompletion {
+        task_token: [10u8],
+        status: .Some(.Completed(.StartOperation(.Failure { failure: nested.clone() }))),
+    }
+    let start_fail_wire = encode_nexus_task_completion(start_fail)
+    assert decode_nexus_task_completion(start_fail_wire.view_of())? == start_fail
+
+    // Legacy StartOperationResponse.operation_error (2 -> 1 -> 3).
+    let legacy_err = NexusTaskCompletion {
+        task_token: [11u8],
+        status: .Some(.Completed(.StartOperation(.OperationError {
+            operation_state: "failed",
+            message: "legacy-msg",
+        }))),
+    }
+    let legacy_wire = encode_nexus_task_completion(legacy_err)
+    assert decode_nexus_task_completion(legacy_wire.view_of())? == legacy_err
+
+    // HandlerError (top-level 3).
+    let handler_err = NexusTaskCompletion {
+        task_token: [12u8],
+        status: .Some(.Error(temporal.nexus.HandlerError.bad_request("bad-req"))),
+    }
+    let handler_wire = encode_nexus_task_completion(handler_err)
+    assert decode_nexus_task_completion(handler_wire.view_of())? == handler_err
+
+    // AckCancel (top-level 4).
+    let ack = NexusTaskCompletion {
+        task_token: [13u8],
+        status: .Some(.AckCancel),
+    }
+    let ack_wire = encode_nexus_task_completion(ack)
+    assert decode_nexus_task_completion(ack_wire.view_of())? == ack
+
+    // Thrown Failure (top-level 5).
+    let task_fail = NexusTaskCompletion {
+        task_token: [14u8],
+        status: .Some(.Failure(nested)),
+    }
+    let task_fail_wire = encode_nexus_task_completion(task_fail)
+    assert decode_nexus_task_completion(task_fail_wire.view_of())? == task_fail
+
+    // Inspect outer field numbers to verify wire variants never collide.
+    let top_tag_start_fail = ProtoReader.new(start_fail_wire.view_of())
+    let _ = top_tag_start_fail.read_tag()? // token = 1
+    let _ = top_tag_start_fail.read_bytes()?
+    let (f_sf, _) = top_tag_start_fail.read_tag()?
+    assert f_sf == 2u32
+
+    let top_tag_legacy = ProtoReader.new(legacy_wire.view_of())
+    let _ = top_tag_legacy.read_tag()?
+    let _ = top_tag_legacy.read_bytes()?
+    let (f_leg, _) = top_tag_legacy.read_tag()?
+    assert f_leg == 2u32
+
+    let top_tag_handler = ProtoReader.new(handler_wire.view_of())
+    let _ = top_tag_handler.read_tag()?
+    let _ = top_tag_handler.read_bytes()?
+    let (f_h, _) = top_tag_handler.read_tag()?
+    assert f_h == 3u32
+
+    let top_tag_ack = ProtoReader.new(ack_wire.view_of())
+    let _ = top_tag_ack.read_tag()?
+    let _ = top_tag_ack.read_bytes()?
+    let (f_a, _) = top_tag_ack.read_tag()?
+    assert f_a == 4u32
+
+    let top_tag_fail = ProtoReader.new(task_fail_wire.view_of())
+    let _ = top_tag_fail.read_tag()?
+    let _ = top_tag_fail.read_bytes()?
+    let (f_tf, _) = top_tag_fail.read_tag()?
+    assert f_tf == 5u32
+}

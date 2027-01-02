@@ -1,0 +1,408 @@
+/// Live dev-server end-to-end tests for Issue #19 (PR-21):
+/// - Synchronous failed start preserving nested failure cause chain
+/// - Synchronous explicit cancellation outcome
+/// - Workflow-backed asynchronous failure propagation
+/// - Legacy HandlerError regression remaining distinct from operation results
+namespace temporal.integration
+
+@derive(temporal.Data, Eq, Show)
+priv struct Nexus19CallerInput {
+    pub endpoint: str
+    pub operation: str
+    pub backing_workflow_id: str = ""
+    pub payload: str
+}
+
+@derive(temporal.Data, Eq, Show)
+priv struct Nexus19ObservedError {
+    pub is_canceled: bool
+    pub chain_len: u64
+    pub root_error_type: str
+    pub root_message: str
+}
+
+@derive(temporal.Workflow)
+priv fn nexus19_failing_backing_wf(request: DeliveryRequest) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.millis(30))?
+    let root = temporal.Failure.non_retryable("async-leaf:${request.payload}", "AsyncLeafErr")
+    fail temporal.Failure.non_retryable("async-outer:${request.payload}", "AsyncOuterErr")
+        .with_cause(move root)
+}
+
+priv layer Nexus19FailureDispatch: temporal.nexus.Dispatch needs { temporal.nexus.Context } {
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        if service_name != "Nexus19FailureService" {
+            fail temporal.nexus.HandlerError.not_found("unknown service ${service_name}")
+        }
+        match operation_name {
+            "sync_fail" => {
+                let payload = temporal.nexus.decode_nexus_input<str>(input)?
+                let root = temporal.Failure.non_retryable("sync-leaf:${payload}", "SyncLeafErr")
+                let outer = temporal.Failure.non_retryable("sync-outer:${payload}", "SyncOuterErr")
+                    .with_cause(move root)
+                .OperationFailed { failure: move outer }
+            },
+            "sync_cancel" => {
+                let payload = temporal.nexus.decode_nexus_input<str>(input)?
+                .OperationCanceled {
+                    failure: temporal.Failure.canceled("sync-canceled:${payload}"),
+                }
+            },
+            "async_fail" => {
+                let request = temporal.nexus.decode_nexus_input<DeliveryRequest>(input)?
+                let outcome = temporal.nexus.start_workflow_run(
+                    nexus19_failing_backing_wf_workflow,
+                    request.clone(),
+                    temporal.StartWorkflowOptions.new(request.workflow_id, ""),
+                )?
+                temporal.nexus.encode_nexus_outcome(outcome)
+            },
+            "handler_error" => {
+                let payload = temporal.nexus.decode_nexus_input<str>(input)?
+                fail temporal.nexus.HandlerError.bad_request("legacy-handler-error:${payload}")
+            },
+            _ => fail temporal.nexus.HandlerError.not_found("unknown operation ${operation_name}"),
+        }
+    }
+
+    fn dispatch_cancel(
+        _service_name: str,
+        _operation_name: str,
+        _operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {}
+}
+
+priv layer Nexus19FailureHandler: temporal.worker.NexusHandler
+    needs {
+        temporal.Core,
+        temporal.ClientInterceptor,
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.ExternalStorageDriver,
+        std.Log,
+    }
+{
+    fn handle_start(
+        client: temporal.Client,
+        default_task_queue: str,
+        context: temporal.nexus.OperationContext,
+        canceled: Shared<std.sync.Atomic<bool>>,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        provide {
+            temporal.worker.LiveNexusContext(client, default_task_queue, context, canceled),
+            Nexus19FailureDispatch,
+        } {
+            temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
+        }
+    }
+
+    fn handle_cancel(
+        client: temporal.Client,
+        context: temporal.nexus.OperationContext,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let canceled = Shared.new_atomic(false)
+        defer Shared.release_atomic(move canceled)
+        provide {
+            temporal.worker.LiveNexusContext(client, context.task_queue, context, canceled),
+            Nexus19FailureDispatch,
+        } {
+            temporal.worker.dispatch_and_cancel_nexus_operation(client, context, operation_token)?
+        }
+    }
+}
+
+@derive(temporal.Workflow)
+priv fn nexus19_observe_caller(input: Nexus19CallerInput) -> Nexus19ObservedError
+    needs { temporal.workflow.Workflow }
+{
+    let client = temporal.workflow.create_nexus_client(input.endpoint)
+    let options = temporal.workflow.NexusOperationOptions {
+        schedule_to_close_timeout: std.time.seconds(30),
+    }
+    try {
+        let _ = match input.operation {
+            "sync_fail" => client.execute_operation<str, str, (str, str)>(
+                ("Nexus19FailureService", "sync_fail"),
+                input.payload.clone(),
+                options,
+            )?,
+            "sync_cancel" => client.execute_operation<str, str, (str, str)>(
+                ("Nexus19FailureService", "sync_cancel"),
+                input.payload.clone(),
+                options,
+            )?,
+            "async_fail" => client.execute_operation<DeliveryRequest, str, (str, str)>(
+                ("Nexus19FailureService", "async_fail"),
+                DeliveryRequest {
+                    workflow_id: input.backing_workflow_id.clone(),
+                    payload: input.payload.clone(),
+                },
+                options,
+            )?,
+            _ => client.execute_operation<str, str, (str, str)>(
+                ("Nexus19FailureService", "handler_error"),
+                input.payload.clone(),
+                options,
+            )?,
+        }
+        Nexus19ObservedError {
+            is_canceled: false,
+            chain_len: 0,
+            root_error_type: "",
+            root_message: "unexpected-success",
+        }
+    } catch {
+        temporal.Failure {
+            message,
+            source,
+            stack_trace,
+            encoded_attributes,
+            cause,
+            info,
+        } => {
+            let failure = temporal.Failure {
+                message: move message,
+                source: move source,
+                stack_trace: move stack_trace,
+                encoded_attributes: move encoded_attributes,
+                cause: move cause,
+                info: move info,
+            }
+            let root = failure.root_cause()
+            Nexus19ObservedError {
+                is_canceled: failure.is_canceled(),
+                chain_len: failure.chain_len(),
+                root_error_type: root.error_type(),
+                root_message: move root.message,
+            }
+        },
+    }
+}
+
+priv fn nexus19_workflow_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register(nexus19_failing_backing_wf.registration())
+        .register(nexus19_observe_caller.registration())
+}
+
+@inline
+priv fn run_nexus19_worker_case<T: temporal.Data>(
+    target_url: str,
+    task_queue: str,
+    endpoint_name: str,
+    action: (temporal.Client, str) -> T fails E,
+) -> T
+    needs {
+        temporal.WorkerEffects,
+        temporal.ActivityDispatch,
+        temporal.ClientInterceptor,
+        temporal.WorkflowInbound,
+    }
+    fails {
+        temporal.ClientError,
+        temporal.worker.Error,
+        E,
+    }
+{
+    provide {
+        temporal.worker.WorkflowHandler.Empty,
+        temporal.worker.ActivityHandler.FromDispatch,
+        Nexus19FailureHandler,
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+        defer {
+            let _ = try { temporal.Client.close(move client)? }
+        }
+
+        let endpoint = client.create_nexus_endpoint(
+            temporal.NexusEndpointSpec.worker(endpoint_name, "default", task_queue),
+        )?
+        let endpoint_id = endpoint.id.clone()
+        let endpoint_version = endpoint.version
+        let endpoint_deleted = false
+        defer {
+            if !endpoint_deleted {
+                let _ = try { client.delete_nexus_endpoint(endpoint_id, endpoint_version)? }
+            }
+        }
+
+        let ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+        let ready_tx = ready_ch.sink()
+        defer drain_shutdown_channel(move ready_ch)
+        defer std.sync.Sink.release(move ready_tx)
+
+        let worker_target = target_url.clone()
+        let worker_queue = task_queue.clone()
+        let worker_res: Result<(), temporal.worker.Error> = .Ok(())
+        let outcome = scope {
+            let worker_task = fork {
+                let res: Result<(), temporal.worker.Error> = match try {
+                    temporal.Client.connect(temporal.ClientConfig.from_target(worker_target))?
+                } {
+                    .Ok(worker_client) => {
+                        defer {
+                            let _ = try { temporal.Client.close(move worker_client)? }
+                        }
+                        match try {
+                            temporal.worker.Worker.new(
+                                worker_client,
+                                temporal.WorkerConfig {
+                                    task_queue: worker_queue.clone(),
+                                    enable_nexus: true,
+                                },
+                                nexus19_workflow_registry(),
+                            )?
+                        } {
+                            .Ok(worker) => {
+                                let shut = worker.shutdown_handle()
+                                match ready_tx.send(.Ok(move shut)) {
+                                    .Ok(()) => try temporal.worker.Worker.run_with_handlers(move worker),
+                                    .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                        if move item is .Ok(handle) {
+                                            temporal.worker.ShutdownHandle.release(move handle)
+                                        }
+                                        try temporal.worker.Worker.close(move worker)
+                                    },
+                                }
+                            },
+                            .Err(err) => {
+                                send_ready_error(ready_tx, err.clone())
+                                .Err(move err)
+                            },
+                        }
+                    },
+                    .Err(err) => {
+                        let wrapped = temporal.worker.Error.Client { error: move err }
+                        send_ready_error(ready_tx, wrapped.clone())
+                        .Err(move wrapped)
+                    },
+                }
+                move res
+            }
+
+            let shut = match try { ready_ch.recv()? } {
+                .Ok(.Ok(s)) => move s,
+                .Ok(.Err(err)) => {
+                    let _ = worker_task.join_ok()
+                    fail move err
+                },
+                .Err(_) => {
+                    let _ = worker_task.join_ok()
+                    fail temporal.worker.Error.Shutdown {
+                        detail: "worker task exited before reporting readiness",
+                    }
+                },
+            }
+            defer {
+                shut.shutdown()
+                temporal.worker.ShutdownHandle.release(move shut)
+                worker_res = worker_task.join_ok()
+            }
+            action(client, endpoint_name.clone())?
+        }
+        match move worker_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+
+        client.delete_nexus_endpoint(endpoint_id, endpoint_version)?
+        endpoint_deleted = true
+        move outcome
+    }
+}
+
+@tag("live-server", "core-ffi")
+test "nexus19 live failed start, cancel, async failure, and handler error regression" {
+    provide { std.sys.SystemEnv, temporal.core.Runtime } {
+        run_with_live_nexus_target { target_url =>
+            let unique = std.sync.next_unique_id()
+            let task_queue = "nexus19-live-tq-${unique}"
+            let endpoint_name = "nexus19-live-ep-${unique}"
+            let backing_wf_id = "nexus19-backing-${unique}"
+
+            run_nexus19_worker_case(target_url, task_queue.clone(), endpoint_name) { client, endpoint =>
+                // 1. Synchronous failed start preserves nested error info / cause on capable servers.
+                let h_sync_fail = client.start_typed_workflow(
+                    nexus19_observe_caller_workflow,
+                    Nexus19CallerInput {
+                        endpoint: endpoint.clone(),
+                        operation: "sync_fail",
+                        payload: "sf-1",
+                    },
+                    temporal.StartWorkflowOptions.new("nexus19-sf-${unique}", task_queue.clone())
+                        .with_execution_timeout(std.time.seconds(30)),
+                )?
+                let obs_sf = h_sync_fail.result(client)?
+                assert !obs_sf.is_canceled
+                assert obs_sf.chain_len >= 1
+                assert !obs_sf.root_message.is_empty()
+                let sf_events = h_sync_fail.fetch_history(client)?
+                assert event_ids_of_type(sf_events, EVENT_NEXUS_OPERATION_FAILED).len() == 1
+
+                // 2. Synchronous explicit cancellation.
+                let h_cancel = client.start_typed_workflow(
+                    nexus19_observe_caller_workflow,
+                    Nexus19CallerInput {
+                        endpoint: endpoint.clone(),
+                        operation: "sync_cancel",
+                        payload: "sc-1",
+                    },
+                    temporal.StartWorkflowOptions.new("nexus19-sc-${unique}", task_queue.clone())
+                        .with_execution_timeout(std.time.seconds(30)),
+                )?
+                let obs_sc = h_cancel.result(client)?
+                assert obs_sc.is_canceled
+                let sc_events = h_cancel.fetch_history(client)?
+                assert event_ids_of_type(sc_events, EVENT_NEXUS_OPERATION_CANCELED).len() == 1
+
+                // 3. Workflow-backed async failure.
+                let h_async = client.start_typed_workflow(
+                    nexus19_observe_caller_workflow,
+                    Nexus19CallerInput {
+                        endpoint: endpoint.clone(),
+                        operation: "async_fail",
+                        backing_workflow_id: backing_wf_id.clone(),
+                        payload: "af-1",
+                    },
+                    temporal.StartWorkflowOptions.new("nexus19-af-${unique}", task_queue.clone())
+                        .with_execution_timeout(std.time.seconds(30)),
+                )?
+                let obs_af = h_async.result(client)?
+                assert !obs_af.is_canceled
+                assert obs_af.root_error_type == "AsyncLeafErr"
+                assert obs_af.root_message == "async-leaf:af-1"
+                let af_events = h_async.fetch_history(client)?
+                assert event_ids_of_type(af_events, EVENT_NEXUS_OPERATION_STARTED).len() == 1
+                assert event_ids_of_type(af_events, EVENT_NEXUS_OPERATION_FAILED).len() == 1
+
+                // 4. Legacy HandlerError remains distinct from operation results.
+                let h_err = client.start_typed_workflow(
+                    nexus19_observe_caller_workflow,
+                    Nexus19CallerInput {
+                        endpoint: move endpoint,
+                        operation: "handler_error",
+                        payload: "he-1",
+                    },
+                    temporal.StartWorkflowOptions.new("nexus19-he-${unique}", task_queue.clone())
+                        .with_execution_timeout(std.time.seconds(30)),
+                )?
+                let obs_he = h_err.result(client)?
+                assert !obs_he.is_canceled
+                assert obs_he.root_message.contains("legacy-handler-error:he-1")
+            }?
+        }?
+    }
+}
