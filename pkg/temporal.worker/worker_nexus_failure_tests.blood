@@ -240,3 +240,389 @@ test "nexus_failure_confidentiality preserves successful failure conversion" {
         }
     }
 }
+
+priv layer OutcomeNexusHandler(
+    mode: str,
+): NexusHandler {
+    fn handle_start(
+        _client: temporal.Client,
+        _default_task_queue: str,
+        _context: temporal.nexus.OperationContext,
+        _canceled: Shared<std.sync.Atomic<bool>>,
+        _input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        match mode {
+            "op_failed_app" => .OperationFailed {
+                failure: sensitive_nexus_failure(),
+            },
+            "op_failed_timeout" => .OperationFailed {
+                failure: temporal.Failure.timeout("timed-out-inner", .StartToClose)
+                    .with_cause(sensitive_nexus_failure()),
+            },
+            "op_canceled_typed" => .OperationCanceled {
+                failure: temporal.Failure.canceled("cancel-outer")
+                    .with_details([temporal.Payload.from_json("cancel-detail")])
+                    .with_encoded_attributes(temporal.Payload.from_json("cancel-attr"))
+                    .with_cause(sensitive_nexus_failure()),
+            },
+            "op_canceled_app" => .OperationCanceled {
+                failure: sensitive_nexus_failure(),
+            },
+            "handler_error" => fail temporal.nexus.HandlerError.bad_request("legacy-bad-req"),
+            _ => fail sensitive_nexus_failure(),
+        }
+    }
+
+    fn handle_cancel(
+        _client: temporal.Client,
+        _context: temporal.nexus.OperationContext,
+        _operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        fail sensitive_nexus_failure()
+    }
+}
+
+priv fn wait_nexus_completions_count(
+    control: temporal.MemoryCoreControl,
+    worker_id: u64,
+    expected: u64,
+) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..2000 {
+        if control.nexus_completions(worker_id).len() >= expected {
+            return true
+        }
+        let _ = try { std.tasks.sleep(temporal.duration_from_ms(1))? }
+    }
+    false
+}
+
+test "nexus19 capability toggles StartOperationResponse.failure vs legacy OperationError and normalizes root info" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let context = temporal.nexus.OperationContext {
+        endpoint: "billing-ep",
+        namespace_name: "default",
+        task_queue: "q",
+        service: "Billing",
+        operation: "charge",
+        request_id: "r-19",
+        headers: Map.new(),
+        callback_url: "",
+        callback_headers: Map.new(),
+        links: [],
+    }
+    let out_ctx = context.serialization_context(false)
+
+    // 1. Legacy peer (temporal_failure_responses == false) gets OperationError (2 -> 1 -> 3).
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        OutcomeNexusHandler("op_failed_app"),
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_best_effort(move client)
+        let canceled = Shared.new_atomic(false)
+        defer Shared.release_atomic(move canceled)
+
+        let legacy_fail = build_start_completion(
+            client, "q", temporal.DataConverter.default(), [1u8], context, canceled, .None, false,
+        )
+        assert legacy_fail.status == .Some(.Completed(.StartOperation(.OperationError {
+            operation_state: "failed",
+            message: "SECRET_MESSAGE_71",
+        })))
+    }
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        OutcomeNexusHandler("op_canceled_typed"),
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_best_effort(move client)
+        let canceled = Shared.new_atomic(false)
+        defer Shared.release_atomic(move canceled)
+
+        let legacy_cancel = build_start_completion(
+            client, "q", temporal.DataConverter.default(), [2u8], context, canceled, .None, false,
+        )
+        assert legacy_cancel.status == .Some(.Completed(.StartOperation(.OperationError {
+            operation_state: "canceled",
+            message: "cancel-outer",
+        })))
+    }
+
+    // 2. Capable peer (temporal_failure_responses == true) gets StartOperationResponse.failure (2 -> 1 -> 4)
+    //    preserving nested cause tree, encoded attributes, and details.
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        OutcomeNexusHandler("op_failed_app"),
+    } {
+        provide { temporal.FailureConverter.WithEncodedAttributes } {
+            let client = temporal.Client.connect()?
+            defer close_client_best_effort(move client)
+            let converter = temporal.DataConverter.default()
+            let canceled = Shared.new_atomic(false)
+            defer Shared.release_atomic(move canceled)
+
+            let comp = build_start_completion(
+                client, "q", converter, [3u8], context, canceled, .None, true,
+            )
+            let expected = converter.encode_failure(out_ctx, sensitive_nexus_failure())?
+            assert comp.status == .Some(.Completed(.StartOperation(.Failure { failure: expected })))
+        }
+    }
+
+    // 3. Mismatched root infos normalize to Application / Canceled while preserving full original cause tree.
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        OutcomeNexusHandler("op_failed_timeout"),
+    } {
+        provide { temporal.FailureConverter.WithEncodedAttributes } {
+            let client = temporal.Client.connect()?
+            defer close_client_best_effort(move client)
+            let converter = temporal.DataConverter.default()
+            let canceled = Shared.new_atomic(false)
+            defer Shared.release_atomic(move canceled)
+
+            let comp = build_start_completion(
+                client, "q", converter, [4u8], context, canceled, .None, true,
+            )
+            let original = temporal.Failure.timeout("timed-out-inner", .StartToClose)
+                .with_cause(sensitive_nexus_failure())
+            let expected_norm = temporal.Failure.application("timed-out-inner", "NexusOperationFailed")
+                .with_cause(move original)
+            let expected = converter.encode_failure(out_ctx, expected_norm)?
+            assert comp.status == .Some(.Completed(.StartOperation(.Failure { failure: expected })))
+        }
+    }
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        OutcomeNexusHandler("op_canceled_app"),
+    } {
+        provide { temporal.FailureConverter.WithEncodedAttributes } {
+            let client = temporal.Client.connect()?
+            defer close_client_best_effort(move client)
+            let converter = temporal.DataConverter.default()
+            let canceled = Shared.new_atomic(false)
+            defer Shared.release_atomic(move canceled)
+
+            let comp = build_start_completion(
+                client, "q", converter, [5u8], context, canceled, .None, true,
+            )
+            let expected_norm = temporal.Failure.canceled("SECRET_MESSAGE_71")
+                .with_cause(sensitive_nexus_failure())
+            let expected = converter.encode_failure(out_ctx, expected_norm)?
+            assert comp.status == .Some(.Completed(.StartOperation(.Failure { failure: expected })))
+        }
+    }
+
+    // 4. Rejecting FailureConverter and oversized failure fail-closed with sanitized HandlerError.
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        OutcomeNexusHandler("op_failed_app"),
+    } {
+        provide { RejectNexusFailure } {
+            let client = temporal.Client.connect()?
+            defer close_client_best_effort(move client)
+            let canceled = Shared.new_atomic(false)
+            defer Shared.release_atomic(move canceled)
+
+            let comp = build_start_completion(
+                client, "q", temporal.DataConverter.default(), [6u8], context, canceled, .None, true,
+            )
+            assert_safe_nexus_failure(comp, [6u8])?
+        }
+    }
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        OutcomeNexusHandler("op_canceled_typed"),
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_best_effort(move client)
+        let tight = temporal.DataConverter.default().with_limits(
+            temporal.PayloadSizeLimits.default().with_warn_bytes(0).with_error_bytes(1),
+        )
+        let canceled = Shared.new_atomic(false)
+        defer Shared.release_atomic(move canceled)
+
+        let comp = build_start_completion(
+            client, "q", tight, [7u8], context, canceled, .None, true,
+        )
+        assert_safe_nexus_failure(comp, [7u8])?
+    }
+
+    // 5. HandlerError (field 3) and thrown Failure (field 5) remain distinct.
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        OutcomeNexusHandler("handler_error"),
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_best_effort(move client)
+        let canceled = Shared.new_atomic(false)
+        defer Shared.release_atomic(move canceled)
+
+        let comp = build_start_completion(
+            client, "q", temporal.DataConverter.default(), [8u8], context, canceled, .None, true,
+        )
+        assert comp.status == .Some(.Error(temporal.nexus.HandlerError.bad_request("legacy-bad-req")))
+    }
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        OutcomeNexusHandler("throw_failure"),
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_best_effort(move client)
+        let converter = temporal.DataConverter.default()
+        let canceled = Shared.new_atomic(false)
+        defer Shared.release_atomic(move canceled)
+
+        let comp = build_start_completion(
+            client, "q", converter, [9u8], context, canceled, .None, true,
+        )
+        let expected = converter.encode_failure(out_ctx, sensitive_nexus_failure())?
+        assert comp.status == .Some(.Failure(expected))
+    }
+}
+
+test "nexus19 poller forwards temporal_failure_responses capability from wire NexusTask" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        WorkflowHandler.Empty,
+        WorkerTestActivityHandler,
+        OutcomeNexusHandler("op_failed_app"),
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_best_effort(move client)
+        let worker = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "nexus19-tq",
+                enable_workflows: false,
+                enable_remote_activities: false,
+                enable_local_activities: false,
+                enable_nexus: true,
+            },
+        )?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+        defer ShutdownHandle.release(move shut)
+
+        let enq_res: Result<(), temporal.CoreError> = try {
+            // Task 1: capable peer (true) -> StartOperationResponse.failure (2 -> 1 -> 4).
+            control.enqueue_nexus_task(wid, temporal.proto.encode_nexus_task(temporal.proto.NexusTask {
+                endpoint: "billing-ep",
+                variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                    task_token: [21u8],
+                    request: .Some(temporal.proto.NexusRequest {
+                        header: Map.new(),
+                        endpoint: "billing-ep",
+                        temporal_failure_responses: true,
+                        variant: .Some(.StartOperation(temporal.proto.NexusStartOperationRequest {
+                            service: "Billing",
+                            operation: "charge",
+                            request_id: "r-cap",
+                            callback_header: Map.new(),
+                        })),
+                    }),
+                })),
+            }))?
+
+            // Task 2: legacy peer (false) -> StartOperationResponse.operation_error (2 -> 1 -> 3).
+            control.enqueue_nexus_task(wid, temporal.proto.encode_nexus_task(temporal.proto.NexusTask {
+                endpoint: "billing-ep",
+                variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                    task_token: [22u8],
+                    request: .Some(temporal.proto.NexusRequest {
+                        header: Map.new(),
+                        endpoint: "billing-ep",
+                        temporal_failure_responses: false,
+                        variant: .Some(.StartOperation(temporal.proto.NexusStartOperationRequest {
+                            service: "Billing",
+                            operation: "charge",
+                            request_id: "r-leg",
+                            callback_header: Map.new(),
+                        })),
+                    }),
+                })),
+            }))?
+        }
+        match move enq_res {
+            .Ok(()) => {},
+            .Err(err) => {
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+
+        let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+        match handoff.send((control.share(), shut.share())) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            },
+        }
+        defer {
+            std.sync.Channel.close_drain(move handoff) { move item =>
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            }
+        }
+
+        let (run_res, completions, reached): (Result<(), Error>, Vec<Vec<u8>>, bool) = scope {
+            let driver = fork {
+                let snap: Vec<Vec<u8>> = []
+                let ok = false
+                if try { handoff.recv()? } is .Ok((c, sh)) {
+                    defer temporal.MemoryCoreControl.release(move c)
+                    defer ShutdownHandle.release(move sh)
+                    ok = wait_nexus_completions_count(c, wid, 2)
+                    snap = c.nexus_completions(wid)
+                    sh.shutdown()
+                }
+                (move snap, ok)
+            }
+            let r = try { worker.run_with_handlers()? }
+            let (captured, ok) = driver.join_ok()
+            (move r, move captured, ok)
+        }
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+
+        assert reached
+        assert completions.len() == 2
+
+        let c0 = temporal.proto.decode_nexus_task_completion(completions[0].view_of())?
+        let c1 = temporal.proto.decode_nexus_task_completion(completions[1].view_of())?
+        assert c0.task_token == [21u8]
+        assert c0.status is .Some(.Completed(.StartOperation(.Failure { .. })))
+        assert c1.task_token == [22u8]
+        assert c1.status == .Some(.Completed(.StartOperation(.OperationError {
+            operation_state: "failed",
+            message: "SECRET_MESSAGE_71",
+        })))
+    }
+}
