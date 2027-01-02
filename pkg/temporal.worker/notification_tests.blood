@@ -1,0 +1,782 @@
+/// End-to-end Worker notification dispatch tests over `Core.Memory` using full
+/// recorded `NexusTask` wire payloads, Go v1.53.0 zlib fixture isolation, duplicate
+/// redelivery, error/failure routing, `CancelTask` vs `CancelOperation`, mixed
+/// notification + dynamic `Worker.from_options`, and `std.Tape` property fuzzing.
+namespace temporal.worker
+
+// Golden fixture bytes captured from Go SDK v1.53.0 + go.temporal.io/api@v1.64.4
+// (`OnCompleteRequest` with int 42 success, string "source" source_context, `binary/zlib` codec).
+priv fn worker_go_v153_success_42_source_zlib() -> Vec<u8> {
+    [
+        0x1au8, 0x4au8, 0x0au8, 0x17u8, 0x0au8, 0x08u8, 0x65u8, 0x6eu8, 0x63u8, 0x6fu8, 0x64u8, 0x69u8, 0x6eu8, 0x67u8, 0x12u8, 0x0bu8, 0x62u8, 0x69u8, 0x6eu8, 0x61u8, 0x72u8, 0x79u8, 0x2fu8, 0x7au8, 0x6cu8, 0x69u8, 0x62u8, 0x12u8, 0x2fu8, 0x78u8, 0x9cu8, 0x00u8, 0x22u8, 0x00u8, 0xddu8, 0xffu8, 0x0au8, 0x16u8, 0x0au8, 0x08u8, 0x65u8, 0x6eu8, 0x63u8, 0x6fu8, 0x64u8, 0x69u8, 0x6eu8, 0x67u8, 0x12u8, 0x0au8, 0x6au8, 0x73u8, 0x6fu8, 0x6eu8, 0x2fu8, 0x70u8, 0x6cu8, 0x61u8, 0x69u8, 0x6eu8, 0x12u8, 0x08u8, 0x22u8, 0x73u8, 0x6fu8, 0x75u8, 0x72u8, 0x63u8, 0x65u8, 0x22u8, 0x03u8, 0x00u8, 0xabu8, 0x8au8, 0x0au8, 0x82u8, 0x0au8, 0x44u8, 0x0au8, 0x17u8, 0x0au8, 0x08u8, 0x65u8, 0x6eu8, 0x63u8, 0x6fu8, 0x64u8, 0x69u8, 0x6eu8, 0x67u8, 0x12u8, 0x0bu8, 0x62u8, 0x69u8, 0x6eu8, 0x61u8, 0x72u8, 0x79u8, 0x2fu8, 0x7au8, 0x6cu8, 0x69u8, 0x62u8, 0x12u8, 0x29u8, 0x78u8, 0x9cu8, 0x00u8, 0x1cu8, 0x00u8, 0xe3u8, 0xffu8, 0x0au8, 0x16u8, 0x0au8, 0x08u8, 0x65u8, 0x6eu8, 0x63u8, 0x6fu8, 0x64u8, 0x69u8, 0x6eu8, 0x67u8, 0x12u8, 0x0au8, 0x6au8, 0x73u8, 0x6fu8, 0x6eu8, 0x2fu8, 0x70u8, 0x6cu8, 0x61u8, 0x69u8, 0x6eu8, 0x12u8, 0x02u8, 0x34u8, 0x32u8, 0x03u8, 0x00u8, 0x71u8, 0x0fu8, 0x08u8, 0x0du8,
+    ]
+}
+
+priv layer WorkerSystemEnvelopeRejectCodec(
+    calls: Shared<Mutex<Vec<str>>>,
+): temporal.PayloadCodec needs { temporal.PayloadCodec } {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        for p in payloads {
+            if p.metadata.get_view(temporal.proto.SYSTEM_PAYLOAD_META_KEY).is_some() {
+                fail temporal.PayloadError.CodecError {
+                    codec: "WorkerSystemEnvelopeRejectCodec",
+                    detail: "outer system payload must never pass through user PayloadCodec.encode",
+                }
+            }
+        }
+        Shared.with_mutex(calls) { mut list => list.push("encode") }
+        temporal.PayloadCodec.encode(context, move payloads)?
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        for p in payloads {
+            if p.metadata.get_view(temporal.proto.SYSTEM_PAYLOAD_META_KEY).is_some() {
+                fail temporal.PayloadError.CodecError {
+                    codec: "WorkerSystemEnvelopeRejectCodec",
+                    detail: "outer system payload must never pass through user PayloadCodec.decode",
+                }
+            }
+        }
+        Shared.with_mutex(calls) { mut list => list.push("decode") }
+        temporal.PayloadCodec.decode(context, move payloads)?
+    }
+}
+
+priv struct RecordedNotification {
+    pub request: temporal.nexus.OnCompleteRequest<i64, str>
+    pub endpoint: str
+    pub headers: Map<str, str>
+    pub links: Vec<temporal.nexus.Link>
+    pub request_id: str
+}
+
+@derive(temporal.NexusService)
+priv service WorkerNotifyService {
+    fn on_complete(
+        request: temporal.nexus.OnCompleteRequest<i64, str>,
+    ) -> temporal.nexus.OnCompleteResponse fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn ping() -> str
+
+    @temporal.NexusOperation(dynamic: true)
+    fn fallback(
+        operation: str,
+        input: temporal.PayloadValue,
+    ) -> str fails { temporal.nexus.HandlerError }
+}
+
+priv layer WorkerNotifyServiceLive(
+    events: Shared<Mutex<Vec<RecordedNotification>>>,
+    mode: Shared<Mutex<str>>,
+    dynamic_calls: Shared<Mutex<Vec<str>>>,
+): WorkerNotifyService needs { temporal.nexus.Context } {
+    fn on_complete(
+        request: temporal.nexus.OnCompleteRequest<i64, str>,
+    ) -> temporal.nexus.OnCompleteResponse fails { temporal.nexus.HandlerError, temporal.Failure } {
+        let current_mode = Shared.with_mutex(mode) { m => m.clone() }
+        match current_mode {
+            "retryable_handler_error" => {
+                fail temporal.nexus.HandlerError {
+                    error_type: .Unavailable,
+                    message: "transient backend outage",
+                    retry_behavior: .Retryable,
+                    stack_trace: "notify.blood:41",
+                }
+            },
+            "non_retryable_handler_error" => {
+                fail temporal.nexus.HandlerError.non_retryable(
+                    .Internal,
+                    "permanent handler reject",
+                )
+            },
+            "retryable_failure" => {
+                fail temporal.Failure.application("SECRET_RETRY_MSG", "TempErr")
+            },
+            "non_retryable_failure" => {
+                fail temporal.Failure.non_retryable("SECRET_PERM_MSG", "PermErr")
+            },
+            _ => {},
+        }
+        let ctx = temporal.nexus.Context.current()
+        Shared.with_mutex(events) { mut list =>
+            list.push(RecordedNotification {
+                request: request.clone(),
+                endpoint: ctx.endpoint.clone(),
+                headers: ctx.headers.clone(),
+                links: ctx.links.clone(),
+                request_id: ctx.request_id.clone(),
+            })
+        }
+        temporal.nexus.OnCompleteResponse {}
+    }
+
+    fn ping() -> str {
+        "pong"
+    }
+
+    fn fallback(
+        operation: str,
+        _input: temporal.PayloadValue,
+    ) -> str fails { temporal.nexus.HandlerError } {
+        Shared.with_mutex(dynamic_calls) { mut list => list.push(operation.clone()) }
+        "dyn:${operation}"
+    }
+}
+
+priv fn make_notify_task(
+    token: Vec<u8>,
+    service: str,
+    operation: str,
+    request_id: str,
+    endpoint: str,
+    headers: Map<str, str>,
+    links: Vec<temporal.nexus.Link>,
+    payload: Option<temporal.Payload>,
+) -> temporal.proto.NexusTask {
+    temporal.proto.NexusTask {
+        endpoint: endpoint.clone(),
+        variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+            task_token: token.clone(),
+            request: .Some(temporal.proto.NexusRequest {
+                endpoint: endpoint.clone(),
+                header: headers.clone(),
+                variant: .Some(.StartOperation(temporal.proto.NexusStartOperationRequest {
+                    service: service.clone(),
+                    operation: operation.clone(),
+                    request_id: request_id.clone(),
+                    payload: payload.clone(),
+                    links: links.clone(),
+                    callback: "",
+                    callback_header: Map.new(),
+                })),
+                temporal_failure_responses: false,
+            }),
+            poller_group_id: "",
+        })),
+        request_deadline: .None,
+    }
+}
+
+priv fn wait_for_nexus_completions_n(
+    control: view temporal.MemoryCoreControl,
+    worker_id: u64,
+    expected: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let tries: u64 = 0
+    while tries < 1_000 {
+        if control.nexus_completions(worker_id).len() >= expected {
+            return true
+        }
+        match try { std.tasks.sleep(temporal.duration_from_ms(5))? } {
+            .Ok(()) => {},
+            .Err(_) => return control.nexus_completions(worker_id).len() >= expected,
+        }
+        tries += 1
+    }
+    control.nexus_completions(worker_id).len() >= expected
+}
+
+priv fn enqueue_must_ok(
+    control: view temporal.MemoryCoreControl,
+    worker_id: u64,
+    task: temporal.proto.NexusTask,
+) {
+    match try { control.enqueue_nexus_task(worker_id, temporal.proto.encode_nexus_task(task))? } {
+        .Ok(()) => {},
+        .Err(_) => assert false,
+    }
+}
+
+priv fn decode_completion_at(
+    completions: Vec<Vec<u8>>,
+    idx: u64,
+) -> temporal.proto.NexusTaskCompletion fails { temporal.PayloadError } {
+    temporal.proto.decode_nexus_task_completion(completions[idx].view_of())?
+}
+
+priv fn run_notify_worker_and_wait<H: temporal.ActivityChain + std.Shareable>(
+    move worker: RegisteredWorker<H>,
+    control: view temporal.MemoryCoreControl,
+    expected: u64,
+) -> Vec<Vec<u8>>
+    needs {
+        WorkerEffects,
+        temporal.ScopedActivityContext,
+        temporal.ScopedNexusContext,
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.ClientInterceptor,
+    }
+    fails { Error }
+{
+    let id = worker.core_worker_id()
+    let shutdown = std.sync.Mutex.new(worker.shutdown_handle())
+    defer ShutdownHandle.release(std.sync.Mutex.into_inner(move shutdown))
+    let state = control.share_state()
+    defer temporal.release_memory_core_state(move state)
+    scope {
+        let driver = fork {
+            let observer = temporal.MemoryCoreControl.from_state(state.share())
+            defer temporal.MemoryCoreControl.release(move observer)
+            defer shutdown.with { mut signal => signal.shutdown() }
+            let _ = wait_for_nexus_completions_n(observer, id, expected)
+            observer.nexus_completions(id)
+        }
+        let run = try worker.run()
+        let snapshot = driver.join_ok()
+        run?
+        move snapshot
+    }
+}
+
+test "Worker dispatches recorded Nexus notification tasks over Core.Memory with codec isolation" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let events = Shared.new_mutex<Vec<RecordedNotification>>([])
+    defer Shared.release_mutex(move events)
+    let mode = Shared.new_mutex<str>("ok")
+    defer Shared.release_mutex(move mode)
+    let dynamic_calls = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move dynamic_calls)
+    let codec_calls = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move codec_calls)
+
+    let link = temporal.nexus.Link {
+        url: "temporal:///namespaces/default/workflows/src-wf/src-run/history",
+        link_type: temporal.proto.COMMON_LINK_TYPE_WORKFLOW_EVENT,
+    }
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-trace-id", "tr-42")
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.PayloadCodec.Zlib(temporal.CompressionConfig.default()),
+        temporal.FailureConverter.Default,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        provide {
+            WorkerSystemEnvelopeRejectCodec(codec_calls),
+            temporal.ClientInterceptor.Identity,
+            temporal.WorkflowInbound.Identity,
+            temporal.ScopedActivityContext.None,
+            temporal.ScopedNexusContext.None,
+            temporal.nexus.Dispatch.Empty,
+            temporal.ActivityDispatch.Empty,
+            NexusContext,
+            WorkerNotifyServiceLive(events, mode, dynamic_calls),
+            WorkerNotifyService.NexusDispatch,
+        } {
+            let client = temporal.Client.connect()?
+            defer {
+                match try { temporal.Client.close(move client)? } {
+                    .Ok(()) | .Err(_) => {},
+                }
+            }
+            let opts = temporal.WorkerOptions.new("notify-tq")
+                .register_nexus_service(WorkerNotifyService.registration())
+            let worker = Worker.from_options(client, move opts)?
+            let wid = worker.core_worker_id()
+
+            // 1. Go v1.53.0 zlib fixture with Link + headers + endpoint.
+            let go_payload = temporal.proto.wrap_on_complete_request_payload(
+                worker_go_v153_success_42_source_zlib(),
+            )
+            enqueue_must_ok(
+                control,
+                wid,
+                make_notify_task(
+                    [1u8],
+                    "WorkerNotifyService",
+                    "on_complete",
+                    "req-1",
+                    "notify-ep",
+                    headers,
+                    [link.clone()],
+                    .Some(go_payload.clone()),
+                ),
+            )
+
+            // 2. Duplicate redelivery of same notification must be acknowledged cleanly too.
+            enqueue_must_ok(
+                control,
+                wid,
+                make_notify_task(
+                    [2u8],
+                    "WorkerNotifyService",
+                    "on_complete",
+                    "req-1",
+                    "notify-ep",
+                    headers,
+                    [link.clone()],
+                    .Some(go_payload),
+                ),
+            )
+
+            // 3. Rejected async failure with absent source_context.
+            let dc = temporal.DataConverter.default()
+            let fail_ctx = temporal.SerializationContext.Nexus {
+                endpoint: "notify-ep",
+                service: "WorkerNotifyService",
+                operation: "on_complete",
+                is_input: false,
+            }
+            let src_ctx = temporal.SerializationContext.Nexus {
+                endpoint: "notify-ep",
+                service: "WorkerNotifyService",
+                operation: "on_complete",
+                is_input: true,
+            }
+            let fail_env = match try {
+                temporal.nexus.OnCompleteRequest.encode<i64, str>(
+                    dc,
+                    fail_ctx,
+                    src_ctx,
+                    temporal.nexus.OnCompleteRequest {
+                        result: .Failure(temporal.Failure.application("async failed", "AsyncErr")),
+                        source_context: .None,
+                    },
+                )?
+            } {
+                .Ok(p) => move p,
+                .Err(_) => {
+                    let _ = try { worker.close()? }
+                    assert false
+                    return
+                },
+            }
+            enqueue_must_ok(
+                control,
+                wid,
+                make_notify_task(
+                    [3u8],
+                    "WorkerNotifyService",
+                    "on_complete",
+                    "req-fail",
+                    "notify-ep",
+                    Map.new(),
+                    [link.clone()],
+                    .Some(fail_env),
+                ),
+            )
+
+            // 4. Missing payload -> BAD_REQUEST without calling handler.
+            enqueue_must_ok(
+                control,
+                wid,
+                make_notify_task(
+                    [4u8],
+                    "WorkerNotifyService",
+                    "on_complete",
+                    "req-missing",
+                    "notify-ep",
+                    Map.new(),
+                    [],
+                    .None,
+                ),
+            )
+
+            // 5. Mismatched envelope (ordinary non-system payload) -> BAD_REQUEST.
+            enqueue_must_ok(
+                control,
+                wid,
+                make_notify_task(
+                    [5u8],
+                    "WorkerNotifyService",
+                    "on_complete",
+                    "req-bad-env",
+                    "notify-ep",
+                    Map.new(),
+                    [],
+                    .Some(temporal.Payload.from_json(7i64)),
+                ),
+            )
+
+            // 6. CancelTask (field 2) -> AckCancel.
+            enqueue_must_ok(
+                control,
+                wid,
+                temporal.proto.NexusTask {
+                    endpoint: "notify-ep",
+                    variant: .Some(.CancelTask(temporal.proto.CancelNexusTask {
+                        task_token: [6u8],
+                        reason: .TimedOut,
+                    })),
+                    request_deadline: .None,
+                },
+            )
+
+            // 7. CancelOperation (field 4) on notification route -> BAD_REQUEST.
+            enqueue_must_ok(
+                control,
+                wid,
+                temporal.proto.NexusTask {
+                    endpoint: "notify-ep",
+                    variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                        task_token: [7u8],
+                        request: .Some(temporal.proto.NexusRequest {
+                            endpoint: "notify-ep",
+                            header: Map.new(),
+                            variant: .Some(.CancelOperation(temporal.proto.NexusCancelOperationRequest {
+                                service: "WorkerNotifyService",
+                                operation: "on_complete",
+                                operation_id: "",
+                                operation_token: "tok-1",
+                            })),
+                            temporal_failure_responses: false,
+                        }),
+                        poller_group_id: "",
+                    })),
+                    request_deadline: .None,
+                },
+            )
+
+            // 8. Dynamic fallback route on the same mixed service still works.
+            enqueue_must_ok(
+                control,
+                wid,
+                make_notify_task(
+                    [8u8],
+                    "WorkerNotifyService",
+                    "custom_dyn",
+                    "req-dyn",
+                    "notify-ep",
+                    Map.new(),
+                    [],
+                    .None,
+                ),
+            )
+
+            let completions = run_notify_worker_and_wait(move worker, control, 8)?
+            assert completions.len() == 8
+
+            let c1 = decode_completion_at(completions, 0)?
+            let .Some(.Completed(.StartOperation(.SyncSuccess { payload: .Some(ack1), .. }))) = c1.status else {
+                assert false
+                return
+            }
+            assert temporal.nexus.OnCompleteResponse.from_payload(ack1)? == temporal.nexus.OnCompleteResponse {}
+
+            let c2 = decode_completion_at(completions, 1)?
+            assert c2.status is .Some(.Completed(.StartOperation(.SyncSuccess { .. })))
+
+            let c3 = decode_completion_at(completions, 2)?
+            assert c3.status is .Some(.Completed(.StartOperation(.SyncSuccess { .. })))
+
+            let c4 = decode_completion_at(completions, 3)?
+            assert c4.status is .Some(.Error(temporal.nexus.HandlerError { error_type: .BadRequest, .. }))
+
+            let c5 = decode_completion_at(completions, 4)?
+            assert c5.status is .Some(.Error(temporal.nexus.HandlerError { error_type: .BadRequest, .. }))
+
+            let c6 = decode_completion_at(completions, 5)?
+            assert c6.task_token == [6u8]
+            assert c6.status is .Some(.AckCancel)
+
+            let c7 = decode_completion_at(completions, 6)?
+            assert c7.status is .Some(.Error(temporal.nexus.HandlerError { error_type: .BadRequest, .. }))
+
+            let c8 = decode_completion_at(completions, 7)?
+            assert c8.status is .Some(.Completed(.StartOperation(.SyncSuccess { .. })))
+        }
+    }
+
+    let seen = Shared.with_mutex(events) { list => list.len() }
+    assert seen == 3
+    let first_link = Shared.with_mutex(events) { list => list[0].links.clone() }
+    assert first_link == [link]
+    let first_endpoint = Shared.with_mutex(events) { list => list[0].endpoint.clone() }
+    assert first_endpoint == "notify-ep"
+    let first_trace = Shared.with_mutex(events) { list => list[0].headers.get_cloned("x-trace-id") }
+    assert first_trace == .Some("tr-42")
+    assert Shared.with_mutex(dynamic_calls) { list => list.clone() } == ["custom_dyn"]
+    assert !Shared.with_mutex(codec_calls) { list => list.clone() }.is_empty()
+}
+
+test "Worker never acknowledges HandlerError or temporal.Failure and preserves retryability" {
+    let modes: Vec<str> = [
+        "retryable_handler_error",
+        "non_retryable_handler_error",
+        "retryable_failure",
+        "non_retryable_failure",
+    ]
+    for case_idx in 0..modes.len() {
+        let control = temporal.MemoryCoreControl.new()
+        defer temporal.MemoryCoreControl.release(move control)
+        let events = Shared.new_mutex<Vec<RecordedNotification>>([])
+        defer Shared.release_mutex(move events)
+        let mode = Shared.new_mutex<str>(modes[case_idx].clone())
+        defer Shared.release_mutex(move mode)
+        let dynamic_calls = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move dynamic_calls)
+
+        provide {
+            temporal.Core.MemoryShared(control.share_state()),
+            temporal.DataServices,
+            temporal.PayloadCodec.Zlib(temporal.CompressionConfig.default()),
+            temporal.ScopedActivityContext.None,
+            temporal.ScopedNexusContext.None,
+            std.tasks.PoolTasks,
+            temporal.nexus.Dispatch.Empty,
+            temporal.ActivityDispatch.Empty,
+            NexusContext,
+            WorkerNotifyServiceLive(events, mode, dynamic_calls),
+            WorkerNotifyService.NexusDispatch,
+        } {
+            let client = temporal.Client.connect()?
+            defer {
+                match try { temporal.Client.close(move client)? } {
+                    .Ok(()) | .Err(_) => {},
+                }
+            }
+            let opts = temporal.WorkerOptions.new("notify-err-tq")
+                .register_nexus_service(WorkerNotifyService.registration())
+            let worker = Worker.from_options(client, move opts)?
+            let wid = worker.core_worker_id()
+
+            let payload = temporal.proto.wrap_on_complete_request_payload(
+                worker_go_v153_success_42_source_zlib(),
+            )
+            enqueue_must_ok(
+                control,
+                wid,
+                make_notify_task(
+                    [9u8],
+                    "WorkerNotifyService",
+                    "on_complete",
+                    "req-err",
+                    "notify-ep",
+                    Map.new(),
+                    [],
+                    .Some(payload),
+                ),
+            )
+
+            let completions = run_notify_worker_and_wait(move worker, control, 1)?
+            assert completions.len() == 1
+
+            let completion = decode_completion_at(completions, 0)?
+            let .Some(.Error(err)) = completion.status else {
+                assert false
+                return
+            }
+            match case_idx {
+                0 => {
+                    assert err.error_type == .Unavailable
+                    assert err.retry_behavior == .Retryable
+                    assert err.message == "transient backend outage"
+                    assert err.stack_trace == "notify.blood:41"
+                },
+                1 => {
+                    assert err.error_type == .Internal
+                    assert err.retry_behavior == .NonRetryable
+                    assert err.message == "permanent handler reject"
+                },
+                2 => {
+                    assert err.error_type == .Internal
+                    assert err.retry_behavior == .Retryable
+                    assert err.message == "notification handler failed"
+                },
+                _ => {
+                    assert err.error_type == .Internal
+                    assert err.retry_behavior == .NonRetryable
+                    assert err.message == "notification handler failed"
+                },
+            }
+        }
+    }
+}
+
+@tag("property")
+test "Worker notification dispatch handles random retries, duplicates, cancels, and bad envelopes" (_seed: u64, mut random: std.Tape) {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let events = Shared.new_mutex<Vec<RecordedNotification>>([])
+    defer Shared.release_mutex(move events)
+    let mode = Shared.new_mutex<str>("ok")
+    defer Shared.release_mutex(move mode)
+    let dynamic_calls = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move dynamic_calls)
+
+    let kind = random.pick(6)
+    let canceled = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move canceled)
+
+    let reg = temporal.NexusRegistry.new()
+        .register(WorkerNotifyService.registration())
+    reg.validate()?
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.nexus.Context.Empty,
+        temporal.nexus.Dispatch.Empty,
+        temporal.ActivityDispatch.Empty,
+        WorkerNotifyServiceLive(events, mode, dynamic_calls),
+        WorkerNotifyService.NexusDispatch,
+        temporal.NexusRegistry.Dispatch(move reg),
+        NexusHandler.FromDispatch,
+    } {
+        let client = temporal.Client.connect()?
+        defer {
+            match try { temporal.Client.close(move client)? } {
+                .Ok(()) | .Err(_) => {},
+            }
+        }
+        let dc = temporal.DataConverter.default()
+        let res_ctx = temporal.SerializationContext.Nexus {
+            endpoint: "prop-ep",
+            service: "WorkerNotifyService",
+            operation: "on_complete",
+            is_input: false,
+        }
+        let src_ctx = temporal.SerializationContext.Nexus {
+            endpoint: "prop-ep",
+            service: "WorkerNotifyService",
+            operation: "on_complete",
+            is_input: true,
+        }
+        let context = temporal.nexus.OperationContext {
+            endpoint: "prop-ep",
+            namespace_name: "default",
+            task_queue: "notify-prop-tq",
+            service: "WorkerNotifyService",
+            operation: "on_complete",
+            request_id: "r",
+            headers: Map.new(),
+            callback_url: "",
+            callback_headers: Map.new(),
+            links: [],
+        }
+
+        let comp: temporal.proto.NexusTaskCompletion = match kind {
+            0 => {
+                // Success + duplicate redelivery acknowledged identically.
+                let env = temporal.nexus.OnCompleteRequest.encode<i64, str>(
+                    dc,
+                    res_ctx,
+                    src_ctx,
+                    temporal.nexus.OnCompleteRequest {
+                        result: .Success(random.pick_any().to_i64()),
+                        source_context: .Some("dup"),
+                    },
+                )?
+                let first = build_start_completion(
+                    client,
+                    "notify-prop-tq",
+                    dc,
+                    [1u8],
+                    context,
+                    canceled,
+                    .Some(env.clone()),
+                )
+                assert first.status is .Some(.Completed(.StartOperation(.SyncSuccess { .. })))
+                build_start_completion(
+                    client,
+                    "notify-prop-tq",
+                    dc,
+                    [1u8],
+                    context,
+                    canceled,
+                    .Some(env),
+                )
+            },
+            1 => {
+                // Rejected async failure still acknowledged cleanly.
+                let env = temporal.nexus.OnCompleteRequest.encode<i64, str>(
+                    dc,
+                    res_ctx,
+                    src_ctx,
+                    temporal.nexus.OnCompleteRequest {
+                        result: .Failure(temporal.Failure.application("rejected", "PropErr")),
+                        source_context: .None,
+                    },
+                )?
+                build_start_completion(
+                    client,
+                    "notify-prop-tq",
+                    dc,
+                    [2u8],
+                    context,
+                    canceled,
+                    .Some(env),
+                )
+            },
+            2 => {
+                // Mismatched non-system payload rejected with BAD_REQUEST.
+                build_start_completion(
+                    client,
+                    "notify-prop-tq",
+                    dc,
+                    [3u8],
+                    context,
+                    canceled,
+                    .Some(temporal.Payload.from_json("bad")),
+                )
+            },
+            3 => {
+                // CancelOperation on notification route rejected with BAD_REQUEST.
+                build_cancel_completion(client, dc, [4u8], context, "tok-1")
+            },
+            4 => {
+                // Retryable HandlerError never acknowledged.
+                Shared.with_mutex(mode) { mut m => m = "retryable_handler_error" }
+                let env = temporal.nexus.OnCompleteRequest.encode<i64, str>(
+                    dc,
+                    res_ctx,
+                    src_ctx,
+                    temporal.nexus.OnCompleteRequest {
+                        result: .Success(1i64),
+                        source_context: .None,
+                    },
+                )?
+                build_start_completion(
+                    client,
+                    "notify-prop-tq",
+                    dc,
+                    [5u8],
+                    context,
+                    canceled,
+                    .Some(env),
+                )
+            },
+            _ => {
+                // Non-retryable Failure never acknowledged and never leaks secret message.
+                Shared.with_mutex(mode) { mut m => m = "non_retryable_failure" }
+                let env = temporal.nexus.OnCompleteRequest.encode<i64, str>(
+                    dc,
+                    res_ctx,
+                    src_ctx,
+                    temporal.nexus.OnCompleteRequest {
+                        result: .Success(1i64),
+                        source_context: .None,
+                    },
+                )?
+                build_start_completion(
+                    client,
+                    "notify-prop-tq",
+                    dc,
+                    [6u8],
+                    context,
+                    canceled,
+                    .Some(env),
+                )
+            },
+        }
+        match kind {
+            0 | 1 => assert comp.status is .Some(.Completed(.StartOperation(.SyncSuccess { .. }))),
+            2 | 3 => assert comp.status is .Some(.Error(temporal.nexus.HandlerError { error_type: .BadRequest, .. })),
+            4 => assert comp.status is .Some(.Error(temporal.nexus.HandlerError { error_type: .Unavailable, retry_behavior: .Retryable, .. })),
+            _ => assert comp.status is .Some(.Error(temporal.nexus.HandlerError { error_type: .Internal, retry_behavior: .NonRetryable, message: "notification handler failed", .. })),
+        }
+    }
+}
