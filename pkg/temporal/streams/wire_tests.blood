@@ -1,0 +1,558 @@
+/// Unit and property tests for Workflow Streams wire types, reserved names,
+/// large offsets, custom converters, single outer codec/storage pass, and malformed input.
+namespace temporal
+
+priv const STREAM_TEST_CUSTOM_ENCODING: str = "x-test/stream-custom"
+
+@derive(Copy)
+priv struct CountingCodecState {
+    pub encode_calls: u64
+    pub decode_calls: u64
+}
+
+priv layer CountingXorCodec(state: Shared<Mutex<CountingCodecState>>): PayloadCodec needs { PayloadCodec } {
+    fn encode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        state.with_mutex { s => s.encode_calls += 1 }
+        let inner = PayloadCodec.encode(context, move payloads)?
+        let out: Vec<Payload> = Vec.with_capacity(inner.len())
+        for payload in move inner {
+            let wire = temporal.proto.encode_payload(payload)
+            let masked: Vec<u8> = Vec.with_capacity(wire.len())
+            for b in wire {
+                masked.push(b ^ 0x5Au8)
+            }
+            let metadata: Map<str, Vec<u8>> = Map.new()
+            metadata.insert("encoding", std.bytes.of_str("binary/stream-test-xor"))
+            out.push(Payload { metadata: move metadata, data: move masked })
+        }
+        move out
+    }
+
+    fn decode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        state.with_mutex { s => s.decode_calls += 1 }
+        let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let is_xor = match payload.metadata.get_view("encoding") {
+                .Some(raw) => std.bytes.eq(raw.view_of(), "binary/stream-test-xor"),
+                .None => false,
+            }
+            if !is_xor {
+                out.push(move payload)
+                continue
+            }
+            let unmasked: Vec<u8> = Vec.with_capacity(payload.data.len())
+            for b in payload.data {
+                unmasked.push(b ^ 0x5Au8)
+            }
+            out.push(temporal.proto.decode_payload(unmasked.view_of())?)
+        }
+        PayloadCodec.decode(context, move out)?
+    }
+}
+
+priv layer StreamMetaConverter: PayloadConverter needs { PayloadConverter } {
+    fn to_payload(
+        context: SerializationContext,
+        move value: PayloadValue,
+    ) -> Payload fails { PayloadError } {
+        match move value {
+            .Custom { encoding, metadata, data } if encoding == STREAM_TEST_CUSTOM_ENCODING => {
+                let meta = move metadata
+                meta.insert("encoding", std.bytes.of_str(STREAM_TEST_CUSTOM_ENCODING))
+                meta.insert("x-stream-meta", std.bytes.of_str("preserved"))
+                Payload { metadata: move meta, data: move data }
+            },
+            other => PayloadConverter.to_payload(context, move other)?,
+        }
+    }
+
+    fn from_payload(
+        context: SerializationContext,
+        payload: Payload,
+    ) -> PayloadValue fails { PayloadError } {
+        if (payload.encoding()? ?? "") == STREAM_TEST_CUSTOM_ENCODING {
+            return PayloadValue.custom(
+                STREAM_TEST_CUSTOM_ENCODING,
+                payload.metadata.clone(),
+                payload.data.clone(),
+            )
+        }
+        PayloadConverter.from_payload(context, payload)?
+    }
+}
+
+priv fn stream_test_json_text(payload: Payload) -> str fails { PayloadError } {
+    let enc = payload.encoding()? ?? ""
+    if enc != "json/plain" {
+        fail PayloadError.UnsupportedEncoding { encoding: move enc }
+    }
+    try { std.text.from_utf8_slice(payload.data.view_of())? } catch {
+        std.Malformed { .. } => fail PayloadError.InvalidUtf8,
+    }
+}
+
+priv fn stream_expect_payload_err<T>(result: Result<T, PayloadError>) -> bool {
+    result is .Err(_)
+}
+
+priv fn stream_draw_bytes(mut random: std.Tape, max_len: u64) -> Vec<u8> {
+    let len = random.pick(max_len + 1)
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(random.pick(256).to_u8())
+    }
+    move out
+}
+
+priv fn stream_draw_ascii(mut random: std.Tape, max_len: u64) -> str {
+    let len = random.pick(max_len + 1)
+    let bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        bytes.push_byte('a' + random.pick(26).to_u8())
+    }
+    std.bytes.Bytes.into_str(move bytes) ?? ""
+}
+
+test "workflow streams reserved names and public topic/item constructors" {
+    assert STREAM_PUBLISH_SIGNAL == "__temporal_workflow_stream_publish"
+    assert STREAM_POLL_UPDATE == "__temporal_workflow_stream_poll"
+    assert STREAM_OFFSET_QUERY == "__temporal_workflow_stream_offset"
+
+    let topic = StreamTopic.new<str>("orders.created")
+    assert topic.name == "orders.created"
+
+    let item = StreamItem<i64> { topic: topic.name.clone(), data: 99, offset: 7 }
+    assert item.topic == "orders.created"
+    assert item.data == 99
+    assert item.offset == 7
+}
+
+test "workflow streams snake_case keys, empty topics, filtered pages, and more_ready" {
+    let converter = DataConverter.default()
+    let ctx = SerializationContext.Unspecified
+
+    provide { DataServices } {
+        let publish = PublishInput {
+            items: [PublishEntry { topic: "alpha", data: encode_stream_data<str>(ctx, "one")? }],
+            publisher_id: "pub-alpha",
+            sequence: 1,
+        }
+        let pub_text = stream_test_json_text(converter.to_payload(ctx, publish)?)?
+        assert pub_text.contains("\"items\"")
+        assert pub_text.contains("\"publisher_id\"")
+        assert pub_text.contains("\"sequence\"")
+        assert !pub_text.contains("\"offset\"")
+
+        // Empty topic selection [] encodes canonically as [].
+        let poll_empty_topics = PollInput { topics: [], from_offset: 0 }
+        let poll_text = stream_test_json_text(converter.to_payload(ctx, poll_empty_topics.clone())?)?
+        assert poll_text == "{\"topics\":[],\"from_offset\":0}"
+        assert converter.from_payload<PollInput>(ctx, Payload.json_raw(poll_text))?
+            == poll_empty_topics
+
+        // Empty poll result with more_ready = false.
+        let empty_res = PollResult { items: [], next_offset: 12, more_ready: false }
+        let empty_res_text = stream_test_json_text(converter.to_payload(ctx, empty_res.clone())?)?
+        assert empty_res_text == "{\"items\":[],\"next_offset\":12,\"more_ready\":false}"
+        assert converter.from_payload<PollResult>(ctx, Payload.json_raw(empty_res_text))?
+            == empty_res
+
+        // Filtered page where next_offset advances past returned items and more_ready = true.
+        let filtered_res = PollResult {
+            items: [
+                WireItem {
+                    topic: "alpha",
+                    data: encode_stream_data<i64>(ctx, 101)?,
+                    offset: 4,
+                },
+            ],
+            next_offset: 10,
+            more_ready: true,
+        }
+        let filtered_text = stream_test_json_text(converter.to_payload(ctx, filtered_res.clone())?)?
+        assert filtered_text.contains("\"next_offset\":10")
+        assert filtered_text.contains("\"more_ready\":true")
+        assert converter.from_payload<PollResult>(ctx, Payload.json_raw(filtered_text))?
+            == filtered_res
+    }
+}
+
+test "workflow streams preserve exact i64 precision above 2^53 up to std.i64.MAX" {
+    let converter = DataConverter.default()
+    let ctx = SerializationContext.Unspecified
+    let above_f64: i64 = 9_007_199_254_740_993
+    let max_i64: i64 = std.i64.MAX
+
+    provide { DataServices } {
+        let publish = PublishInput {
+            items: [PublishEntry { topic: "big", data: encode_stream_data<i64>(ctx, max_i64)? }],
+            publisher_id: "pub-max",
+            sequence: above_f64,
+        }
+        let pub_wire = converter.to_payload(ctx, publish.clone())?
+        assert converter.from_payload<PublishInput>(ctx, move pub_wire)? == publish
+
+        let poll = PollInput { topics: ["big"], from_offset: above_f64 }
+        let poll_wire = converter.to_payload(ctx, poll.clone())?
+        assert converter.from_payload<PollInput>(ctx, move poll_wire)? == poll
+
+        let res = PollResult {
+            items: [
+                WireItem {
+                    topic: "big",
+                    data: encode_stream_data<i64>(ctx, above_f64)?,
+                    offset: above_f64,
+                },
+                WireItem {
+                    topic: "big",
+                    data: encode_stream_data<i64>(ctx, max_i64)?,
+                    offset: max_i64,
+                },
+            ],
+            next_offset: max_i64,
+            more_ready: false,
+        }
+        let res_wire = converter.to_payload(ctx, res.clone())?
+        let res_text = stream_test_json_text(res_wire)?
+        assert res_text.contains("9007199254740993")
+        assert res_text.contains("9223372036854775807")
+        assert converter.from_payload<PollResult>(ctx, move res_wire)? == res
+
+        let seqs: Map<str, i64> = Map.new()
+        seqs.insert("p-max", max_i64)
+        seqs.insert("p-53", above_f64)
+        let seen: Map<str, f64> = Map.new()
+        seen.insert("p-max", 1700000000.25)
+        let state = WorkflowStreamState {
+            log: [WireItem { topic: "big", data: "", offset: max_i64 }],
+            base_offset: above_f64,
+            publisher_sequences: move seqs,
+            publisher_last_seen: move seen,
+        }
+        let state_wire = converter.to_payload(ctx, state.clone())?
+        let state_decoded = converter.from_payload<WorkflowStreamState>(ctx, move state_wire)?
+        assert state_decoded.base_offset == above_f64
+        assert state_decoded.publisher_sequences.get_cloned("p-max") == .Some(max_i64)
+        assert state_decoded.publisher_sequences.get_cloned("p-53") == .Some(above_f64)
+        assert state_decoded.log[0].offset == max_i64
+
+        // Bare offset query payload.
+        let q_wire = converter.to_payload<i64>(ctx, max_i64)?
+        assert stream_test_json_text(q_wire)? == "9223372036854775807"
+        assert converter.from_payload<i64>(ctx, move q_wire)? == max_i64
+    }
+}
+
+test "workflow streams inner payload encodings, metadata, raw Payload, and Vec<u8>" {
+    let ctx = SerializationContext.Unspecified
+
+    provide { PayloadConverter.Default, StreamMetaConverter } {
+        // std.bytes.Bytes -> binary/plain
+        let raw = std.bytes.Bytes.from_vec([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+        let b64_bytes = encode_stream_data<std.bytes.Bytes>(ctx, raw.clone())?
+        let p_bytes = decode_stream_payload(b64_bytes)?
+        assert p_bytes.encoding()? == .Some("binary/plain")
+        assert std.bytes.eq(
+            decode_stream_data<std.bytes.Bytes>(ctx, b64_bytes)?.view_of(),
+            raw.view_of(),
+        )
+
+        // Empty Bytes -> binary/plain with empty data
+        let empty = std.bytes.Bytes.new()
+        let b64_empty = encode_stream_data<std.bytes.Bytes>(ctx, empty.clone())?
+        assert std.bytes.eq(
+            decode_stream_data<std.bytes.Bytes>(ctx, b64_empty)?.view_of(),
+            empty.view_of(),
+        )
+
+        // Option<str>.None -> binary/null
+        let b64_none = encode_stream_data<Option<str>>(ctx, .None)?
+        let p_none = decode_stream_payload(b64_none)?
+        assert p_none.encoding()? == .Some("binary/null")
+        assert decode_stream_data<Option<str>>(ctx, b64_none)? == .None
+
+        // Vec<u8> uses JSON array under existing Data impl.
+        let vec_u8: Vec<u8> = [1u8, 2u8, 3u8]
+        let b64_vec = encode_stream_data<Vec<u8>>(ctx, vec_u8.clone())?
+        let p_vec = decode_stream_payload(b64_vec)?
+        assert p_vec.encoding()? == .Some("json/plain")
+        assert decode_stream_data<Vec<u8>>(ctx, b64_vec)? == vec_u8
+
+        // Raw Payload bypasses converter on encode and decode.
+        let custom_meta: Map<str, Vec<u8>> = Map.new()
+        custom_meta.insert("encoding", std.bytes.of_str("x-raw/opaque"))
+        custom_meta.insert("x-origin", std.bytes.of_str("foreign-sdk"))
+        let raw_payload = Payload { metadata: move custom_meta, data: [9u8, 8u8, 7u8] }
+        let b64_raw = encode_stream_data<Payload>(ctx, raw_payload.clone())?
+        assert decode_stream_data<Payload>(ctx, b64_raw)? == raw_payload
+
+        // Custom PayloadConverter metadata round-trip.
+        let custom_val = PayloadValue.custom(
+            STREAM_TEST_CUSTOM_ENCODING,
+            Map.new(),
+            std.bytes.of_str("hello-meta"),
+        )
+        let b64_custom = encode_stream_data<PayloadValue>(ctx, custom_val)?
+        let decoded_payload = decode_stream_payload(b64_custom)?
+        assert decoded_payload.encoding()? == .Some(STREAM_TEST_CUSTOM_ENCODING)
+        assert decoded_payload.metadata.get_cloned("x-stream-meta")
+            == .Some(std.bytes.of_str("preserved"))
+        let round_trip_val = decode_stream_data<PayloadValue>(ctx, b64_custom)?
+        let .Custom { encoding, metadata, data } = round_trip_val else {
+            assert false
+            return
+        }
+        assert encoding == STREAM_TEST_CUSTOM_ENCODING
+        assert metadata.get_cloned("x-stream-meta") == .Some(std.bytes.of_str("preserved"))
+        assert data == std.bytes.of_str("hello-meta")
+
+        // Unsupported encoding fails when decoded into a typed value.
+        let unknown_b64 = encode_stream_payload(Payload {
+            metadata: Map.new(),
+            data: [1u8],
+        })
+        let unsupported = match try decode_stream_data<str>(ctx, unknown_b64) {
+            .Err(PayloadError.UnsupportedEncoding { .. }) => true,
+            _ => false,
+        }
+        assert unsupported
+    }
+}
+
+test "workflow streams reject invalid base64, truncated protobuf, malformed JSON, and wrong types" {
+    let converter = DataConverter.default()
+    let ctx = SerializationContext.Unspecified
+
+    // Empty base64 decodes to an empty protobuf Payload.
+    let empty_payload = decode_stream_payload("")?
+    assert empty_payload.metadata.is_empty()
+    assert empty_payload.data.is_empty()
+
+    // Invalid base64 alphabet (URL-safe '-'/'_', whitespace, symbols).
+    assert stream_expect_payload_err(try decode_stream_payload("ab-d"))
+    assert stream_expect_payload_err(try decode_stream_payload("ab_d"))
+    assert stream_expect_payload_err(try decode_stream_payload("abc!"))
+    assert stream_expect_payload_err(try decode_stream_payload("ab cd"))
+
+    // Invalid base64 padding.
+    assert stream_expect_payload_err(try decode_stream_payload("abc"))
+    assert stream_expect_payload_err(try decode_stream_payload("ab="))
+    assert stream_expect_payload_err(try decode_stream_payload("==="))
+
+    // Truncated protobuf inside valid base64 (tag 0x12 len 10, zero body bytes).
+    let truncated_b64 = std.enc.base64_str([0x12u8, 0x0Au8], .Standard)
+    assert stream_expect_payload_err(try decode_stream_payload(truncated_b64))
+
+    provide { DataServices } {
+        // Malformed JSON and wrong field types.
+        assert stream_expect_payload_err(
+            try converter.from_payload<PublishInput>(ctx, Payload.json_raw("{bad")),
+        )
+        assert stream_expect_payload_err(
+            try converter.from_payload<PublishInput>(
+                ctx,
+                Payload.json_raw("{\"items\":\"not-array\",\"publisher_id\":\"p\",\"sequence\":1}"),
+            ),
+        )
+        assert stream_expect_payload_err(
+            try converter.from_payload<PublishInput>(
+                ctx,
+                Payload.json_raw("{\"items\":[],\"publisher_id\":123,\"sequence\":1}"),
+            ),
+        )
+        assert stream_expect_payload_err(
+            try converter.from_payload<PublishInput>(
+                ctx,
+                Payload.json_raw("{\"items\":[],\"publisher_id\":\"p\",\"sequence\":1.5}"),
+            ),
+        )
+        assert stream_expect_payload_err(
+            try converter.from_payload<PollInput>(
+                ctx,
+                Payload.json_raw("{\"topics\":[1],\"from_offset\":0}"),
+            ),
+        )
+        assert stream_expect_payload_err(
+            try converter.from_payload<PollResult>(
+                ctx,
+                Payload.json_raw("{\"items\":[],\"next_offset\":0,\"more_ready\":\"yes\"}"),
+            ),
+        )
+        assert stream_expect_payload_err(
+            try converter.from_payload<WorkflowStreamState>(
+                ctx,
+                Payload.json_raw("{\"log\":[],\"base_offset\":0,\"publisher_sequences\":[],\"publisher_last_seen\":{}}"),
+            ),
+        )
+        assert stream_expect_payload_err(
+            try converter.from_payload<WorkflowStreamState>(
+                ctx,
+                Payload.json_raw("{\"log\":[],\"base_offset\":0,\"publisher_sequences\":{\"a\":1.2},\"publisher_last_seen\":{}}"),
+            ),
+        )
+        assert stream_expect_payload_err(
+            try converter.from_payload<WorkflowStreamState>(
+                ctx,
+                Payload.json_raw("{\"log\":[],\"base_offset\":0,\"publisher_sequences\":{},\"publisher_last_seen\":{\"a\":\"now\"}}"),
+            ),
+        )
+    }
+}
+
+test "workflow streams run codec and external storage exactly once on the outer envelope" {
+    let codec_state = Shared.new_mutex(CountingCodecState { encode_calls: 0, decode_calls: 0 })
+    defer Shared.release_mutex(move codec_state)
+    let store = MemoryExternalStore.with_name("stream-outer-store")
+    defer MemoryExternalStore.release(move store)
+
+    let converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default().with_payload_size_threshold(1),
+    )
+    let ctx = SerializationContext.Workflow {
+        namespace_name: "default",
+        workflow_id: "stream-single-pass",
+        workflow_type: "StreamWorkflow",
+    }
+
+    provide { DataServices } {
+        provide {
+            CountingXorCodec(codec_state),
+            ExternalStorageDriver.MemoryShared(store.share_state()),
+        } {
+            // Encoding 3 inner items must invoke neither codec nor external storage.
+            let entries: Vec<PublishEntry> = [
+                PublishEntry { topic: "t", data: encode_stream_data<str>(ctx, "alpha")? },
+                PublishEntry { topic: "t", data: encode_stream_data<str>(ctx, "beta")? },
+                PublishEntry {
+                    topic: "t",
+                    data: encode_stream_data<std.bytes.Bytes>(
+                        ctx,
+                        std.bytes.Bytes.from_vec([1u8, 2u8, 3u8, 4u8]),
+                    )?,
+                },
+            ]
+            assert codec_state.with_mutex { s => s.encode_calls } == 0
+            assert codec_state.with_mutex { s => s.decode_calls } == 0
+            assert store.store_calls() == 0
+            assert store.retrieve_calls() == 0
+
+            let envelope = PublishInput {
+                items: move entries,
+                publisher_id: "pub-1",
+                sequence: 1,
+            }
+            let wire = converter.to_payload(ctx, envelope.clone())?
+            assert is_plain_external_storage_reference(wire)
+            assert codec_state.with_mutex { s => s.encode_calls } == 1
+            assert codec_state.with_mutex { s => s.decode_calls } == 0
+            assert store.store_calls() == 1
+            assert store.retrieve_calls() == 0
+
+            let decoded = converter.from_payload<PublishInput>(ctx, move wire)?
+            assert decoded == envelope
+            assert codec_state.with_mutex { s => s.encode_calls } == 1
+            assert codec_state.with_mutex { s => s.decode_calls } == 1
+            assert store.store_calls() == 1
+            assert store.retrieve_calls() == 1
+
+            // Decoding all 3 inner items must invoke neither codec nor external storage again.
+            assert decode_stream_data<str>(ctx, decoded.items[0].data)? == "alpha"
+            assert decode_stream_data<str>(ctx, decoded.items[1].data)? == "beta"
+            assert std.bytes.eq(
+                decode_stream_data<std.bytes.Bytes>(ctx, decoded.items[2].data)?.view_of(),
+                [1u8, 2u8, 3u8, 4u8],
+            )
+            assert codec_state.with_mutex { s => s.encode_calls } == 1
+            assert codec_state.with_mutex { s => s.decode_calls } == 1
+            assert store.store_calls() == 1
+            assert store.retrieve_calls() == 1
+        }
+    }
+}
+
+@tag("property")
+test "workflow streams property: arbitrary payloads round-trip through stream item wire" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let _ = seed
+    let ctx = SerializationContext.Unspecified
+    provide { PayloadConverter.Default } {
+        let kind = random.pick(4)
+        match kind {
+            0 => {
+                let text = stream_draw_ascii(mut random, 32)
+                let encoded = encode_stream_data<str>(ctx, text.clone())?
+                assert decode_stream_data<str>(ctx, encoded)? == text
+            },
+            1 => {
+                let raw = std.bytes.Bytes.from_vec(stream_draw_bytes(mut random, 40))
+                let encoded = encode_stream_data<std.bytes.Bytes>(ctx, raw.clone())?
+                assert std.bytes.eq(
+                    decode_stream_data<std.bytes.Bytes>(ctx, encoded)?.view_of(),
+                    raw.view_of(),
+                )
+            },
+            2 => {
+                let val = random.pick_any().cast_signed()
+                let encoded = encode_stream_data<i64>(ctx, val)?
+                assert decode_stream_data<i64>(ctx, encoded)? == val
+            },
+            _ => {
+                let meta: Map<str, Vec<u8>> = Map.new()
+                meta.insert("encoding", std.bytes.of_str("x-prop/raw"))
+                let key = stream_draw_ascii(mut random, 8)
+                if !key.is_empty() && key != "encoding" {
+                    meta.insert(move key, stream_draw_bytes(mut random, 12))
+                }
+                let payload = Payload { metadata: move meta, data: stream_draw_bytes(mut random, 32) }
+                let encoded = encode_stream_data<Payload>(ctx, payload.clone())?
+                assert decode_stream_data<Payload>(ctx, encoded)? == payload
+            },
+        }
+    }
+}
+
+@tag("property")
+test "workflow streams property: malformed wire never panics decoders" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let _ = seed
+    let raw = stream_draw_bytes(mut random, 48)
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => stream_draw_ascii(mut random, 24),
+    }
+
+    let ok_payload = match try decode_stream_payload(text) {
+        .Ok(_) | .Err(_) => true,
+    }
+    assert ok_payload
+
+    let converter = DataConverter.default()
+    let ctx = SerializationContext.Unspecified
+    provide { DataServices } {
+        let ok_pub = match try converter.from_payload<PublishInput>(ctx, Payload.json_raw(text)) {
+            .Ok(_) | .Err(_) => true,
+        }
+        let ok_poll = match try converter.from_payload<PollInput>(ctx, Payload.json_raw(text)) {
+            .Ok(_) | .Err(_) => true,
+        }
+        let ok_res = match try converter.from_payload<PollResult>(ctx, Payload.json_raw(text)) {
+            .Ok(_) | .Err(_) => true,
+        }
+        let ok_state = match try converter.from_payload<WorkflowStreamState>(
+            ctx,
+            Payload.json_raw(text),
+        ) {
+            .Ok(_) | .Err(_) => true,
+        }
+        assert ok_pub && ok_poll && ok_res && ok_state
+    }
+}
