@@ -1,0 +1,327 @@
+/// Hermetic tests for `pkg/temporal.env/lambda_config.blood`:
+/// config precedence, deadline conversion, worker identity formatting, secret redaction,
+/// and `127.0.0.1:0` loopback fake AWS Lambda Runtime API HTTP/1.1 tests.
+namespace temporal.env
+
+priv fn make_env_map(pairs: [(str, str)]) -> Map<str, str> {
+    let env: Map<str, str> = Map.new()
+    for (k, v) in pairs {
+        env.insert(k.clone(), v.clone())
+    }
+    move env
+}
+
+priv fn make_files_map(pairs: [(str, str)]) -> Map<str, Vec<u8>> {
+    let files: Map<str, Vec<u8>> = Map.new()
+    for (k, v) in pairs {
+        files.insert(k.clone(), std.bytes.of_str(v))
+    }
+    move files
+}
+
+test "lambda config precedence prefers TEMPORAL_CONFIG_FILE over LAMBDA_TASK_ROOT over cwd" {
+    let files = make_files_map([
+        ("/explicit/temporal.toml", "[profile.default]\naddress = \"explicit.example:7233\"\nnamespace = \"ns-explicit\"\n"),
+        ("/var/task/temporal.toml", "[profile.default]\naddress = \"taskroot.example:7233\"\nnamespace = \"ns-taskroot\"\n"),
+        ("temporal.toml", "[profile.default]\naddress = \"cwd.example:7233\"\nnamespace = \"ns-cwd\"\n"),
+    ])
+
+    // 1. TEMPORAL_CONFIG_FILE wins over LAMBDA_TASK_ROOT and ./temporal.toml.
+    let env1 = make_env_map([
+        ("TEMPORAL_CONFIG_FILE", "/explicit/temporal.toml"),
+        ("LAMBDA_TASK_ROOT", "/var/task"),
+        ("TEMPORAL_TASK_QUEUE", "orders-tq"),
+        ("TEMPORAL_DEPLOYMENT_NAME", "orders-dep"),
+        ("TEMPORAL_BUILD_ID", "b-1"),
+    ])
+    provide { temporal.EnvConfigHost.Memory(env1, files.clone()), temporal.SecretResolver.None } {
+        let cfg = load_lambda_config()?
+        assert cfg.client_config.target_url == "explicit.example:7233"
+        assert cfg.client_config.namespace_name == "ns-explicit"
+        assert cfg.target.namespace_name == "ns-explicit"
+        assert cfg.target.task_queue == "orders-tq"
+        assert cfg.deployment.version.deployment_name == "orders-dep"
+        assert cfg.deployment.version.build_id == "b-1"
+        assert cfg.deployment.default_versioning_behavior == .AutoUpgrade
+    }
+
+    // 2. $LAMBDA_TASK_ROOT/temporal.toml wins over ./temporal.toml.
+    let env2 = make_env_map([
+        ("LAMBDA_TASK_ROOT", "/var/task"),
+        ("TEMPORAL_TASK_QUEUE", "orders-tq"),
+        ("TEMPORAL_DEPLOYMENT_NAME", "orders-dep"),
+        ("TEMPORAL_BUILD_ID", "b-2"),
+        ("TEMPORAL_VERSIONING_BEHAVIOR", "pinned"),
+    ])
+    provide { temporal.EnvConfigHost.Memory(env2, files.clone()), temporal.SecretResolver.None } {
+        let cfg = load_lambda_config()?
+        assert cfg.client_config.target_url == "taskroot.example:7233"
+        assert cfg.client_config.namespace_name == "ns-taskroot"
+        assert cfg.deployment.default_versioning_behavior == .Pinned
+    }
+
+    // 3. ./temporal.toml is used when neither TEMPORAL_CONFIG_FILE nor task-root file exists.
+    let env3 = make_env_map([
+        ("LAMBDA_TASK_ROOT", "/missing/root"),
+        ("TEMPORAL_TASK_QUEUE", "orders-tq"),
+        ("TEMPORAL_DEPLOYMENT_NAME", "orders-dep"),
+        ("TEMPORAL_BUILD_ID", "b-3"),
+    ])
+    provide { temporal.EnvConfigHost.Memory(env3, files.clone()), temporal.SecretResolver.None } {
+        let cfg = load_lambda_config()?
+        assert cfg.client_config.target_url == "cwd.example:7233"
+        assert cfg.client_config.namespace_name == "ns-cwd"
+    }
+
+    // 4. Env-only mode succeeds when no TOML file exists.
+    let env4 = make_env_map([
+        ("TEMPORAL_ADDRESS", "envonly.example:7233"),
+        ("TEMPORAL_NAMESPACE", "ns-env"),
+        ("TEMPORAL_TASK_QUEUE", "orders-tq"),
+        ("TEMPORAL_DEPLOYMENT_NAME", "orders-dep"),
+        ("TEMPORAL_BUILD_ID", "b-4"),
+    ])
+    let empty_files: Map<str, Vec<u8>> = Map.new()
+    provide { temporal.EnvConfigHost.Memory(env4, empty_files), temporal.SecretResolver.None } {
+        let cfg = load_lambda_config()?
+        assert cfg.client_config.target_url == "envonly.example:7233"
+        assert cfg.client_config.namespace_name == "ns-env"
+        let target = load_lambda_target()?
+        assert target.namespace_name == "ns-env"
+        assert target.task_queue == "orders-tq"
+    }
+}
+
+test "compute_remaining_from_deadline_ms handles valid expired malformed and overflow inputs" {
+    let wall = std.time.Timestamp { ns: 1_700_000_000_000_000_000 }
+    let ok_dur = compute_remaining_from_deadline_ms("1700000030000", wall)?
+    assert ok_dur == std.time.seconds(30)
+
+    let expired = try { compute_remaining_from_deadline_ms("1699999999000", wall)? }
+    assert expired is .Err(temporal.EnvConfigError.InvalidConfig { .. })
+
+    let equal = try { compute_remaining_from_deadline_ms("1700000000000", wall)? }
+    assert equal is .Err(temporal.EnvConfigError.InvalidConfig { .. })
+
+    let bad = try { compute_remaining_from_deadline_ms("not-a-number", wall)? }
+    assert bad is .Err(temporal.EnvConfigError.InvalidConfig { .. })
+
+    let overflow = try { compute_remaining_from_deadline_ms("9223372036854775", wall)? }
+    assert overflow is .Err(temporal.EnvConfigError.InvalidConfig { .. })
+}
+
+test "lambda_worker_identity and sanitize_lambda_error_message prevent control chars and secret leaks" {
+    let id = lambda_worker_identity(
+        .Some("orders:fn\r\n"),
+        .Some("42"),
+        .Some("2027/01/02/[$$LATEST]abc"),
+        "req-123",
+    )
+    assert id == "aws-lambda:orders_fn:42:2027/01/02/[$$LATEST]abc:req-123"
+    assert !id.contains("\r")
+    assert !id.contains("\n")
+
+    let redacted_key = sanitize_lambda_error_message("failed with api_key=super-secret-value")
+    assert redacted_key.contains("redacted")
+    assert !redacted_key.contains("super-secret-value")
+
+    let redacted_bearer = sanitize_lambda_error_message("Authorization: Bearer eyJhbGciOi...")
+    assert redacted_bearer.contains("redacted")
+    assert !redacted_bearer.contains("eyJhbGciOi")
+
+    let cleaned = sanitize_lambda_error_message("worker\r\ndrain\tfailed")
+    assert cleaned == "worker drain failed"
+}
+
+priv struct FakeRuntimeState {
+    next_calls: u64 = 0
+    response_paths: Vec<str> = []
+    error_paths: Vec<str> = []
+    error_bodies: Vec<str> = []
+    events: Vec<str> = []
+}
+
+priv fn serve_fake_lambda_api_once(
+    move listener: std.os.Fd,
+    state: Shared<Mutex<FakeRuntimeState>>,
+    deadline_ms: str,
+) needs { std.sys.Net } {
+    defer close_fd_quiet(move listener)
+    for _ in 0..4 {
+        let conn = match try { std.sys.Net.accept(listener)? } {
+            .Ok(c) => move c,
+            .Err(_) => return,
+        }
+        defer close_fd_quiet(move conn)
+        let buf = std.bytes.Bytes.new()
+        let split_opt: Option<u64> = .None
+        loop {
+            split_opt = find_crlf_crlf(buf.view_of())
+            if split_opt.is_some() {
+                break
+            }
+            match try { std.sys.Net.recv_upto(conn, mut buf, 16_384)? } {
+                .Ok(0) => break,
+                .Ok(_) => {},
+                .Err(_) => return,
+            }
+        }
+        let .Some(split_idx) = split_opt else {
+            return
+        }
+        let head = match try std.text.from_utf8_slice(buf.view_of()[0..split_idx]) {
+            .Ok(s) => move s,
+            .Err(_) => return,
+        }
+        let lines = head.split("\r\n")
+        if lines.is_empty() {
+            return
+        }
+        let parts = lines[0].split(" ")
+        if parts.len() < 2 {
+            return
+        }
+        let method = parts[0]
+        let path = parts[1]
+
+        let expected_len: u64 = 0
+        for i in 1..lines.len() {
+            let line = lines[i]
+            if (try line.find(":")) is .Ok(colon) {
+                let h_name = std.text.ascii_lower_str(line[0..colon].trim())
+                if h_name == "content-length" {
+                    let parsed: Option<u64> = try std.num.parse_u64(line[colon + 1..line.len()].trim())
+                    if parsed is .Some(n) {
+                        expected_len = n
+                    }
+                }
+            }
+        }
+        let body_offset = split_idx + 4
+        while buf.view_of().len() - body_offset < expected_len {
+            match try { std.sys.Net.recv_upto(conn, mut buf, 16_384)? } {
+                .Ok(0) => break,
+                .Ok(_) => {},
+                .Err(_) => break,
+            }
+        }
+        let body_text = match try std.text.from_utf8_slice(buf.view_of()[body_offset..buf.view_of().len()]) {
+            .Ok(s) => move s,
+            .Err(_) => "",
+        }
+
+        if method == "GET" && path == "/2018-06-01/runtime/invocation/next" {
+            let call_idx = Shared.with_mutex(state) { mut s =>
+                let idx = s.next_calls
+                s.next_calls += 1
+                s.events.push("next:${idx}")
+                idx
+            }
+            if call_idx == 0 {
+                // Fragmented mixed-case headers + ignored arbitrary JSON event body.
+                let part1 = "HTTP/1.1 200 OK\r\nlambda-runtime-aws-request-id: req-1\r\n"
+                let part2 = "LaMbDa-RuNtImE-DeAdLiNe-Ms: ${deadline_ms}\r\nContent-Length: 29\r\nConnection: close\r\n\r\n{\"ignored\":\"not-a-task-body\"}"
+                let _ = try { std.sys.Net.send(conn, part1)? }
+                let _ = try { std.sys.Net.send(conn, part2)? }
+            } else {
+                // Chunked empty body on second invocation.
+                let resp = "HTTP/1.1 200 OK\r\nLAMBDA-RUNTIME-AWS-REQUEST-ID: req-2\r\nlambda-runtime-deadline-ms: ${deadline_ms}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                let _ = try { std.sys.Net.send(conn, resp)? }
+            }
+        } else if method == "POST" && path.ends_with("/response") {
+            Shared.with_mutex(state) { mut s =>
+                s.response_paths.push(path.clone())
+                s.events.push("response:${path}")
+            }
+            let _ = try { std.sys.Net.send(conn, "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")? }
+        } else if method == "POST" && path.ends_with("/error") {
+            Shared.with_mutex(state) { mut s =>
+                s.error_paths.push(path.clone())
+                s.error_bodies.push(body_text.clone())
+                s.events.push("error:${path}")
+            }
+            let _ = try { std.sys.Net.send(conn, "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")? }
+            return
+        } else {
+            let _ = try { std.sys.Net.send(conn, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")? }
+        }
+    }
+}
+
+test "LambdaRuntimeTransport.Http ignores body parses case-insensitive headers and retires only after /error POST" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions {},
+        )?
+        let port = match try { std.sys.Net.local_port(listener)? } {
+            .Ok(p) => p,
+            .Err(err) => {
+                close_fd_quiet(move listener)
+                fail move err
+            },
+        }
+        let endpoint = "http://127.0.0.1:${port}"
+        let future_ms = (std.sys.Clock.wall().ns / 1_000_000) + 30_000
+        let deadline_ms = "${future_ms}"
+
+        let fd_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer close_listener_channel(move fd_ch)
+        match fd_ch.send(move listener) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                close_fd_quiet(move item)
+                assert false
+            },
+        }
+
+        let srv_state = Shared.new_mutex(FakeRuntimeState {})
+        defer Shared.release_mutex(move srv_state)
+
+        let outcome: LambdaLoopOutcome = scope {
+            let server_task = fork {
+                let st_for_srv = srv_state.share()
+                defer Shared.release_mutex(move st_for_srv)
+                if try { fd_ch.recv()? } is .Ok(srv_fd) {
+                    serve_fake_lambda_api_once(move srv_fd, st_for_srv, deadline_ms)
+                }
+            }
+
+            let loop_out = provide { LambdaRuntimeTransport.Http(endpoint) } {
+                run_lambda_runtime_loop(.Some(5)) { inv, remaining =>
+                    assert remaining.ns > 0
+                    if inv.request_id == "req-1" {
+                        .Ok
+                    } else {
+                        .FatalError {
+                            error_type: "DrainOverrun",
+                            message: "failed with api_key=leak-me",
+                        }
+                    }
+                }
+            }
+            server_task.join_ok()
+            move loop_out
+        }
+
+        assert outcome.completed_count == 1
+        assert outcome.error_count == 1
+        assert outcome.retired
+
+        Shared.with_mutex(srv_state) { mut s =>
+            // Exactly two /next calls: never polls /next again after fatal /error!
+            assert s.next_calls == 2
+            assert s.response_paths == ["/2018-06-01/runtime/invocation/req-1/response"]
+            assert s.error_paths == ["/2018-06-01/runtime/invocation/req-2/error"]
+            assert s.error_bodies.len() == 1
+            assert !s.error_bodies[0].contains("leak-me")
+            assert s.error_bodies[0].contains("redacted")
+            assert s.events == [
+                "next:0",
+                "response:/2018-06-01/runtime/invocation/req-1/response",
+                "next:1",
+                "error:/2018-06-01/runtime/invocation/req-2/error",
+            ]
+        }
+    }
+}

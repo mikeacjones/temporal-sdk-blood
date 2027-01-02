@@ -1,0 +1,467 @@
+/// Invocation-scoped AWS Lambda worker runner (`caps: [.Scheduler]`, zero FFI, zero `.Clock`).
+///
+/// Mirrors `temporalio/sdk-rust`'s `contrib/aws-lambda-worker`:
+/// - Captures monotonic invocation start once and computes preliminary deadlines before setup.
+/// - Charges setup time against the original invocation budget, then recomputes deadlines
+///   with the worker's post-plugin `graceful_shutdown_period`.
+/// - Requests graceful shutdown via [[ShutdownHandle.shutdown]] at `shutdown_at`, letting
+///   `Worker.run` own Core initiation, poller drain, and finalization.
+/// - Marks [[LambdaRunnerState]] permanently unhealthy on worker failure or drain overrun
+///   while preserving warm reuse on setup failure/timeout or concurrent rejection.
+/// - Runs bounded cleanup hooks at most once (concurrently on drain overrun) and closes
+///   every started client and unstarted worker exactly once.
+namespace temporal.worker
+
+/// Host or virtual-clock lifecycle hooks for a single AWS Lambda worker invocation.
+///
+/// Keeping clock, wait, client/worker construction, and cleanup behind this service
+/// lets `temporal.worker` remain strictly `caps: [.Scheduler]` (zero `.Clock`, zero FFI)
+/// while enabling deterministic virtual-clock tests.
+pub service LambdaApplication {
+    /// Return monotonic time in nanoseconds.
+    fn now_ns() -> i64
+
+    /// Wait up to `duration`, returning `true` if woken early via `wake` or `false` on timeout.
+    fn wait(duration: std.time.Duration, wake: std.sync.Channel<()>) -> bool
+
+    /// Construct a fresh `(Client, Worker)` using the remaining invocation time at construction.
+    fn setup(
+        invocation_deadline: std.time.Timestamp,
+        budget: temporal.LambdaBudget,
+    ) -> (temporal.Client, Worker) fails { Error }
+
+    /// Run the constructed worker until shutdown or fatal error (owns Core drain/finalization).
+    fn run(move worker: Worker) fails { Error }
+
+    /// Request graceful shutdown of the running worker via its shareable [[ShutdownHandle]].
+    fn shutdown(handle: ShutdownHandle)
+
+    /// Close an unstarted worker (invoked only if [[LambdaApplication.run]] was never entered).
+    fn close_worker(move worker: Worker) fails { Error }
+
+    /// Close the invocation's client exactly once after worker run or close finishes.
+    fn close_client(move client: temporal.Client) fails { Error }
+
+    /// Run optional cleanup hooks bounded by the remaining shared hook budget.
+    fn cleanup(remaining: std.time.Duration) fails { Error }
+}
+
+priv struct LambdaRunnerInner {
+    healthy: bool = true
+    in_flight: bool = false
+    retirement_reason: str = ""
+    invocation_count: u64 = 0
+}
+
+/// Thread-safe single-flight and irreversible retirement state shared across invocations
+/// on a single Lambda execution environment.
+pub linear struct LambdaRunnerState {
+    priv inner: Shared<Mutex<LambdaRunnerInner>>
+}
+
+/// Create a new healthy, idle [[LambdaRunnerState]].
+pub fn LambdaRunnerState.new() -> LambdaRunnerState {
+    LambdaRunnerState {
+        inner: Shared.new_mutex(LambdaRunnerInner {}),
+    }
+}
+
+/// Share this [[LambdaRunnerState]] across tasks or runtime loop iterations.
+pub fn LambdaRunnerState.share(state: LambdaRunnerState) -> LambdaRunnerState {
+    LambdaRunnerState {
+        inner: state.inner.share(),
+    }
+}
+
+/// Release a [[LambdaRunnerState]] reference cleanly.
+pub fn LambdaRunnerState.release(move state: LambdaRunnerState) {
+    let LambdaRunnerState { inner } = move state
+    Shared.release_mutex(move inner)
+}
+
+/// Return whether this runner is still eligible for warm invocation reuse.
+pub fn LambdaRunnerState.is_healthy(state: LambdaRunnerState) -> bool {
+    Shared.with_mutex(state.inner) { mut st => st.healthy }
+}
+
+/// Return whether an invocation is currently active on this runner.
+pub fn LambdaRunnerState.is_in_flight(state: LambdaRunnerState) -> bool {
+    Shared.with_mutex(state.inner) { mut st => st.in_flight }
+}
+
+/// Return the number of accepted invocations attempted on this runner.
+pub fn LambdaRunnerState.invocation_count(state: LambdaRunnerState) -> u64 {
+    Shared.with_mutex(state.inner) { mut st => st.invocation_count }
+}
+
+/// Return the recorded retirement reason once unhealthy, or `.None` while healthy.
+pub fn LambdaRunnerState.retirement_reason(state: LambdaRunnerState) -> Option<str> {
+    Shared.with_mutex(state.inner) { mut st =>
+        if st.healthy {
+            .None
+        } else {
+            .Some(st.retirement_reason.clone())
+        }
+    }
+}
+
+/// Permanently mark this runner unhealthy (idempotent; preserves the first reason).
+pub fn LambdaRunnerState.mark_unhealthy(state: LambdaRunnerState, reason: str) {
+    Shared.with_mutex(state.inner) { mut st =>
+        if st.healthy {
+            st.healthy = false
+            st.retirement_reason = reason.clone()
+        }
+    }
+}
+
+priv fn try_enter_invocation(state: LambdaRunnerState) fails { Error } {
+    let reject_detail: Option<str> = Shared.with_mutex(state.inner) { mut st =>
+        if !st.healthy {
+            .Some("lambda runner retired: ${st.retirement_reason}")
+        } else if st.in_flight {
+            .Some("concurrent lambda invocation rejected (runner is single-flight)")
+        } else {
+            st.in_flight = true
+            st.invocation_count += 1
+            .None
+        }
+    }
+    if reject_detail is .Some(detail) {
+        fail Error.Shutdown { detail: move detail }
+    }
+}
+
+priv fn exit_invocation(state: LambdaRunnerState) {
+    Shared.with_mutex(state.inner) { mut st =>
+        st.in_flight = false
+    }
+}
+
+priv fn remaining_until_ns(target_ns: i64) -> std.time.Duration needs { LambdaApplication } {
+    let now_ns = LambdaApplication.now_ns()
+    if target_ns <= now_ns {
+        return temporal.ZERO_DURATION
+    }
+    let delta_ns = try { std.i64.checked_sub(target_ns, now_ns)? } catch {
+        std.Overflow => std.i64.MAX,
+    }
+    if delta_ns <= 0 {
+        temporal.ZERO_DURATION
+    } else {
+        std.time.Duration { ns: delta_ns }
+    }
+}
+
+priv fn compute_cleanup_budget(
+    hook_buffer: std.time.Duration,
+    response_deadline: std.time.Timestamp,
+) -> std.time.Duration needs { LambdaApplication } {
+    let left = remaining_until_ns(response_deadline.ns)
+    if hook_buffer.ns <= 0 || left.ns <= 0 {
+        temporal.ZERO_DURATION
+    } else if hook_buffer.ns < left.ns {
+        hook_buffer
+    } else {
+        left
+    }
+}
+
+priv fn run_bounded_cleanup_once(
+    claimed: Shared<std.sync.Atomic<bool>>,
+    hook_buffer: std.time.Duration,
+    response_deadline: std.time.Timestamp,
+    cleanup_err_ch: std.sync.Channel<Error>,
+) needs { LambdaApplication, std.Log } {
+    let should_run = Shared.with(claimed) { flag =>
+        !flag.swap(true, .SeqCst)
+    }
+    if !should_run {
+        return
+    }
+    let allowed = compute_cleanup_budget(hook_buffer, response_deadline)
+    if allowed.ns <= 0 {
+        std.Log.warn("lambda cleanup hook budget exhausted before cleanup started")
+    }
+    let res = try { LambdaApplication.cleanup(allowed)? }
+    let after_ns = LambdaApplication.now_ns()
+    if after_ns > response_deadline.ns {
+        let overrun_ms = (after_ns - response_deadline.ns) / 1_000_000
+        std.Log.warn("lambda cleanup hook overran response deadline by ${overrun_ms}ms")
+    }
+    if res is .Err(err) {
+        std.Log.warn("lambda cleanup hook failed")
+        match cleanup_err_ch.try_send(move err) {
+            .Ok(()) | .Err(.Full { .. }) | .Err(.Closed { .. }) => {},
+        }
+    }
+}
+
+priv fn drain_optional_error(ch: std.sync.Channel<Error>) -> Option<Error> {
+    match ch.try_recv() {
+        .Ok(err) => .Some(move err),
+        .Err(_) => .None,
+    }
+}
+
+priv fn run_setup_cleanup_and_close_client(
+    move client: temporal.Client,
+    claimed: Shared<std.sync.Atomic<bool>>,
+    hook_buffer: std.time.Duration,
+    response_deadline: std.time.Timestamp,
+    cleanup_err_ch: std.sync.Channel<Error>,
+) -> Option<Error> needs { LambdaApplication, std.Log } {
+    run_bounded_cleanup_once(claimed, hook_buffer, response_deadline, cleanup_err_ch)
+    let cleanup_err = drain_optional_error(cleanup_err_ch)
+    let close_res = try { LambdaApplication.close_client(move client)? }
+    match move close_res {
+        .Ok(()) => move cleanup_err,
+        .Err(close_err) => {
+            std.Log.warn("lambda client close failed after setup abort")
+            match move cleanup_err {
+                .Some(first) => .Some(move first),
+                .None => .Some(move close_err),
+            }
+        },
+    }
+}
+
+priv fn run_setup_with_budget(
+    start: std.time.Timestamp,
+    remaining: std.time.Duration,
+    prelim: temporal.LambdaDeadlines,
+    budget: temporal.LambdaBudget,
+) -> (temporal.Client, Worker, temporal.LambdaDeadlines)
+    needs { LambdaApplication, std.Log }
+    fails { Error }
+{
+    let claimed = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move claimed)
+    let cleanup_err_ch = std.sync.Channel.new<Error>(1)
+    defer std.sync.Channel.release(move cleanup_err_ch)
+
+    let setup_res = try {
+        LambdaApplication.setup(prelim.invocation_deadline, budget)?
+    }
+    let (client, worker) = match move setup_res {
+        .Ok((c, w)) => (move c, move w),
+        .Err(setup_err) => {
+            run_bounded_cleanup_once(
+                claimed,
+                budget.shutdown_hook_buffer,
+                prelim.response_deadline,
+                cleanup_err_ch,
+            )
+            // Setup failure leaves the runner healthy for subsequent warm invocations.
+            fail move setup_err
+        },
+    }
+
+    let now_after_setup = LambdaApplication.now_ns()
+    let graceful = worker.config().graceful_shutdown_period
+
+    let deadlines_res = try {
+        temporal.LambdaBudget.deadlines(budget, start, remaining, graceful)?
+    }
+    let deadlines = match move deadlines_res {
+        .Ok(d) => d,
+        .Err(core_err) => {
+            let close_worker_res = try { LambdaApplication.close_worker(move worker)? }
+            if close_worker_res is .Err(_) {
+                std.Log.warn("lambda unstarted worker close failed after deadline rejection")
+            }
+            let _ = run_setup_cleanup_and_close_client(
+                move client,
+                claimed,
+                budget.shutdown_hook_buffer,
+                prelim.response_deadline,
+                cleanup_err_ch,
+            )
+            fail map_core_error(move core_err)
+        },
+    }
+
+    if now_after_setup >= deadlines.shutdown_at.ns {
+        let close_worker_res = try { LambdaApplication.close_worker(move worker)? }
+        if close_worker_res is .Err(_) {
+            std.Log.warn("lambda unstarted worker close failed after setup budget exhaustion")
+        }
+        let _ = run_setup_cleanup_and_close_client(
+            move client,
+            claimed,
+            budget.shutdown_hook_buffer,
+            deadlines.response_deadline,
+            cleanup_err_ch,
+        )
+        fail Error.Shutdown {
+            detail: "lambda setup exceeded shutdown deadline before worker polling started",
+        }
+    }
+
+    (move client, move worker, deadlines)
+}
+
+/// Run a single AWS Lambda invocation using a fresh ephemeral [[LambdaRunnerState]].
+///
+/// See [[run_lambda_invocation_with_state]] for single-flight enforcement and
+/// irreversible warm-reuse retirement semantics across invocations.
+pub fn run_lambda_invocation(
+    remaining: std.time.Duration,
+    budget: temporal.LambdaBudget,
+) needs { LambdaApplication, std.tasks.Tasks, std.Log } fails { Error } {
+    let state = LambdaRunnerState.new()
+    defer LambdaRunnerState.release(move state)
+    run_lambda_invocation_with_state(state, remaining, budget)?
+}
+
+/// Run a single AWS Lambda invocation guarded by shared [[LambdaRunnerState]].
+///
+/// Guarantees:
+/// - Rejects concurrent invocations without retiring the runner.
+/// - Rejects all invocations once permanently retired due to worker failure or drain overrun.
+/// - Computes preliminary deadlines from monotonic `start`, charges setup time against the
+///   original invocation budget, and recomputes deadlines with post-plugin `graceful_shutdown_period`.
+/// - Requests graceful shutdown at `shutdown_at`; `Worker.run` owns Core drain and finalization.
+/// - On drain overrun at `drain_deadline`, permanently retires the runner and runs bounded
+///   cleanup concurrently while finalization continues.
+/// - Runs cleanup hooks at most once and closes every started client and unstarted worker once.
+pub fn run_lambda_invocation_with_state(
+    state: LambdaRunnerState,
+    remaining: std.time.Duration,
+    budget: temporal.LambdaBudget,
+) needs { LambdaApplication, std.tasks.Tasks, std.Log } fails { Error } {
+    try_enter_invocation(state)?
+    defer exit_invocation(state)
+
+    let start = std.time.Timestamp { ns: LambdaApplication.now_ns() }
+    let prelim = match try {
+        temporal.LambdaBudget.deadlines(budget, start, remaining, temporal.ZERO_DURATION)?
+    } {
+        .Ok(d) => d,
+        .Err(core_err) => fail map_core_error(move core_err),
+    }
+
+    let (client, worker, deadlines) = run_setup_with_budget(start, remaining, prelim, budget)?
+
+    let shut_handle = worker.shutdown_handle()
+    let wd_shut_ch = std.sync.Channel.new<ShutdownHandle>(1)
+    defer {
+        std.sync.Channel.close_drain(move wd_shut_ch) { move sh =>
+            ShutdownHandle.release(move sh)
+        }
+    }
+    match wd_shut_ch.send(move shut_handle) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+    }
+
+    let done_ch = std.sync.Channel.new<()>(1)
+    let done_tx = done_ch.sink()
+    defer std.sync.Channel.release(move done_ch)
+    defer std.sync.Sink.release(move done_tx)
+
+    let cleanup_claimed = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move cleanup_claimed)
+    let overrun_flag = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move overrun_flag)
+    let cleanup_err_ch = std.sync.Channel.new<Error>(1)
+    defer std.sync.Channel.release(move cleanup_err_ch)
+
+    let wd_state = state.share()
+    let wd_state_ch = std.sync.Channel.new<LambdaRunnerState>(1)
+    defer {
+        std.sync.Channel.close_drain(move wd_state_ch) { move st =>
+            LambdaRunnerState.release(move st)
+        }
+    }
+    match wd_state_ch.send(move wd_state) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => LambdaRunnerState.release(move item),
+    }
+
+    let run_res: Result<(), Error> = scope {
+        let watchdog = fork {
+            let wd_claimed = cleanup_claimed.share()
+            defer Shared.release_atomic(move wd_claimed)
+            let wd_overrun = overrun_flag.share()
+            defer Shared.release_atomic(move wd_overrun)
+            if try { wd_shut_ch.recv()? } is .Ok(wd_shut) {
+                defer ShutdownHandle.release(move wd_shut)
+                let wait_shut = remaining_until_ns(deadlines.shutdown_at.ns)
+                let early_done = LambdaApplication.wait(wait_shut, done_ch)
+                if !early_done {
+                    LambdaApplication.shutdown(wd_shut)
+                    let wait_drain = remaining_until_ns(deadlines.drain_deadline.ns)
+                    let drained_in_time = LambdaApplication.wait(wait_drain, done_ch)
+                    if !drained_in_time {
+                        Shared.with(wd_overrun) { fl => fl.store(true, .SeqCst) }
+                        if try { wd_state_ch.recv()? } is .Ok(st) {
+                            st.mark_unhealthy("worker drain exceeded drain_deadline")
+                            LambdaRunnerState.release(move st)
+                        }
+                        std.Log.warn("lambda worker drain exceeded drain_deadline; retiring runner and starting bounded cleanup")
+                        run_bounded_cleanup_once(
+                            wd_claimed,
+                            budget.shutdown_hook_buffer,
+                            deadlines.response_deadline,
+                            cleanup_err_ch,
+                        )
+                    }
+                }
+            }
+        }
+
+        let r = try { LambdaApplication.run(move worker)? }
+        std.sync.Sink.close(done_tx)
+        watchdog.join_ok()
+        move r
+    }
+
+    let did_overrun = Shared.with(overrun_flag) { fl => fl.load(.SeqCst) }
+    if run_res is .Err(_) {
+        state.mark_unhealthy("worker execution failed")
+    }
+    if did_overrun {
+        state.mark_unhealthy("worker drain exceeded drain_deadline")
+    }
+
+    run_bounded_cleanup_once(
+        cleanup_claimed,
+        budget.shutdown_hook_buffer,
+        deadlines.response_deadline,
+        cleanup_err_ch,
+    )
+    let cleanup_err = drain_optional_error(cleanup_err_ch)
+    let close_client_res = try { LambdaApplication.close_client(move client)? }
+
+    match move run_res {
+        .Err(primary) => {
+            if close_client_res is .Err(_) {
+                std.Log.warn("lambda client close failed after worker error")
+            }
+            fail move primary
+        },
+        .Ok(()) => {},
+    }
+
+    if did_overrun {
+        if close_client_res is .Err(_) {
+            std.Log.warn("lambda client close failed after drain overrun")
+        }
+        fail Error.Shutdown {
+            detail: "lambda worker drain exceeded drain_deadline; runner permanently retired",
+        }
+    }
+
+    if cleanup_err is .Some(err) {
+        if close_client_res is .Err(_) {
+            std.Log.warn("lambda client close failed after cleanup error")
+        }
+        fail move err
+    }
+
+    match move close_client_res {
+        .Ok(()) => {},
+        .Err(err) => fail move err,
+    }
+}
