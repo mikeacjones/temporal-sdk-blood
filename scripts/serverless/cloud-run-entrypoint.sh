@@ -141,6 +141,7 @@ run_check() {
 
 run_build_only() {
   local output_path="$1"
+  local build_mode="${2:-}"
   if [[ -z "${output_path}" ]]; then
     echo "error: --build-only requires an output binary path" >&2
     exit 2
@@ -155,7 +156,11 @@ run_build_only() {
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/temporal-cloud-run-build.XXXXXX")"
   trap "rm -rf '${tmp_dir}'" EXIT
   stage_workspace "${tmp_dir}"
-  (cd "${tmp_dir}" && "${BLOOD}" build --release app -o "${abs_out}")
+  if [[ "${build_mode}" == "--debug" || "${CLOUD_RUN_BUILD_DEBUG:-0}" == "1" ]]; then
+    (cd "${tmp_dir}" && "${BLOOD}" build app -o "${abs_out}")
+  else
+    (cd "${tmp_dir}" && "${BLOOD}" build --release app -o "${abs_out}")
+  fi
   echo "ok: built ${abs_out}"
 }
 
@@ -194,7 +199,7 @@ case "${1:---run}" in
       usage >&2
       exit 2
     fi
-    run_build_only "$2"
+    run_build_only "$2" "${3:-}"
     ;;
   --run)
     shift || true
