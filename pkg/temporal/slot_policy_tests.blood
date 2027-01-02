@@ -1,0 +1,705 @@
+/// Unit and property tests for worker-scoped slot policy binding (`SlotPolicyKey`,
+/// `SlotPolicyManifest`), bounded async-reserve backoff (`SlotReserveBackoff`),
+/// permit-conservation state machine (`SlotPolicyModel`), and routed
+/// `MemorySlotSupplier` (`SlotSupplierHandler.Memory`).
+namespace temporal
+
+priv fn expect_slot_policy_invalid_config(result: Result<(), CoreError>) fails { CoreError } {
+    match result {
+        .Err(CoreError.InvalidConfig { detail }) => assert !detail.is_empty(),
+        .Err(other) => fail other.clone(),
+        .Ok(()) => assert false,
+    }
+}
+
+priv fn make_reserve_ctx(name: str, kind: SlotKind) -> SlotReserveContext {
+    SlotReserveContext {
+        slot_kind: kind,
+        task_queue: "policy-tq",
+        worker_identity: "w-policy",
+        worker_build_id: "b1",
+        is_sticky: false,
+        supplier_name: name.clone(),
+    }
+}
+
+priv fn make_slot_info(kind: SlotKind, label: str) -> SlotInfo {
+    match kind {
+        .Workflow => .Workflow { workflow_type: label.clone(), is_sticky: false },
+        .Activity => .Activity { activity_type: label.clone() },
+        .LocalActivity => .LocalActivity { activity_type: label.clone() },
+        .Nexus => .Nexus { service: "svc", operation: label.clone() },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pre-poll binding manifest validation
+// ---------------------------------------------------------------------------
+
+test "SlotPolicyManifest.validate_bindings rejects missing, duplicate, and unknown bindings" {
+    let wf = SlotPolicyKey.new("shared", .Workflow)
+    let act = SlotPolicyKey.new("shared", .Activity)
+    let la = SlotPolicyKey.new("shared", .LocalActivity)
+    let nx = SlotPolicyKey.new("shared", .Nexus)
+
+    let tuner = WorkerTuner.composite(
+        SlotSupplier.custom(CustomSlotSupplier.new("shared", 0).with_handler()),
+        SlotSupplier.custom(CustomSlotSupplier.new("shared", 2).with_handler()),
+        SlotSupplier.custom(CustomSlotSupplier.new("shared", 3).with_handler()),
+        SlotSupplier.custom(CustomSlotSupplier.new("shared", 4).with_handler()),
+    )
+    let manifest = SlotPolicyManifest.from_tuner(tuner)
+    assert manifest.bindings == [wf.clone(), act.clone(), la.clone(), nx.clone()]
+
+    // Exact match in different order passes.
+    SlotPolicyManifest.validate_bindings(manifest, [nx.clone(), wf.clone(), la.clone(), act.clone()])?
+
+    // Missing binding rejected.
+    expect_slot_policy_invalid_config(try SlotPolicyManifest.validate_bindings(
+        manifest,
+        [wf.clone(), act.clone(), la.clone()],
+    ))?
+
+    // Unknown extra binding rejected when reject_extra is true, allowed when false.
+    let extra = SlotPolicyKey.new("other", .Activity)
+    expect_slot_policy_invalid_config(try SlotPolicyManifest.validate_bindings(
+        manifest,
+        [wf.clone(), act.clone(), la.clone(), nx.clone(), extra.clone()],
+        true,
+    ))?
+    SlotPolicyManifest.validate_bindings(
+        manifest,
+        [wf.clone(), act.clone(), la.clone(), nx.clone(), extra.clone()],
+        false,
+    )?
+
+    // Duplicate required binding rejected.
+    let dup_manifest = SlotPolicyManifest { bindings: [wf.clone(), wf.clone()] }
+    expect_slot_policy_invalid_config(try SlotPolicyManifest.validate_bindings(
+        dup_manifest,
+        [wf.clone()],
+    ))?
+
+    // Duplicate available binding rejected.
+    expect_slot_policy_invalid_config(try SlotPolicyManifest.validate_bindings(
+        SlotPolicyManifest { bindings: [wf.clone()] },
+        [wf.clone(), wf.clone()],
+    ))?
+}
+
+// ---------------------------------------------------------------------------
+// 2. Same supplier_name across all 4 SlotKinds & availability distinction
+// ---------------------------------------------------------------------------
+
+test "routed MemorySlotSupplier isolates identical supplier_name across all four SlotKinds" {
+    let supplier = MemorySlotSupplier.new_routed()
+    defer MemorySlotSupplier.release(move supplier)
+
+    supplier.add_route("shared", .Workflow, 1, true, 1)
+    supplier.add_route("shared", .Activity, 2, true, 1)
+    supplier.add_route("shared", .LocalActivity, 1, false, 1)
+    supplier.add_route("shared", .Nexus, 3, true, 10)
+    // Duplicate add_route is idempotent and does not duplicate bound_keys.
+    supplier.add_route("shared", .Workflow, 99, false, 50)
+
+    assert supplier.bound_keys() == [
+        SlotPolicyKey.new("shared", .Workflow),
+        SlotPolicyKey.new("shared", .Activity),
+        SlotPolicyKey.new("shared", .LocalActivity),
+        SlotPolicyKey.new("shared", .Nexus),
+    ]
+
+    provide { SlotSupplierHandler.Memory(supplier) } {
+        // Unscoped available_slots returns .None in routed mode.
+        assert SlotSupplierHandler.available_slots() == .None
+        // Unknown route returns .None, distinct from exhausted .Some(0).
+        assert SlotSupplierHandler.available_slots_for("missing", .Workflow) == .None
+        assert SlotSupplierHandler.available_slots_for("shared", .Workflow) == .Some(1)
+        assert SlotSupplierHandler.available_slots_for("shared", .Activity) == .Some(2)
+        // Route with report_available_slots == false returns .None.
+        assert SlotSupplierHandler.available_slots_for("shared", .LocalActivity) == .None
+        assert SlotSupplierHandler.available_slots_for("shared", .Nexus) == .Some(3)
+
+        // Reserve workflow (exhausts it to .Some(0)) and activity (still .Some(1)).
+        let .Some(wf_p) = SlotSupplierHandler.try_reserve(make_reserve_ctx("shared", .Workflow)) else {
+            assert false
+            return
+        }
+        let .Some(act_p1) = SlotSupplierHandler.try_reserve(make_reserve_ctx("shared", .Activity)) else {
+            assert false
+            return
+        }
+        let .Some(act_p2) = SlotSupplierHandler.try_reserve(make_reserve_ctx("shared", .Activity)) else {
+            assert false
+            return
+        }
+        let .Some(la_p) = SlotSupplierHandler.try_reserve(make_reserve_ctx("shared", .LocalActivity)) else {
+            assert false
+            return
+        }
+        let .Some(nx_p) = SlotSupplierHandler.try_reserve(make_reserve_ctx("shared", .Nexus)) else {
+            assert false
+            return
+        }
+        // Same permit ID 1 is valid across distinct SlotKinds.
+        assert wf_p == 1 && act_p1 == 1 && la_p == 1 && act_p2 == 2 && nx_p == 10
+        assert SlotSupplierHandler.available_slots_for("shared", .Workflow) == .Some(0)
+        assert SlotSupplierHandler.available_slots_for("shared", .Activity) == .Some(0)
+        assert SlotSupplierHandler.available_slots_for("shared", .Nexus) == .Some(2)
+        assert SlotSupplierHandler.try_reserve(make_reserve_ctx("shared", .Workflow)) == .None
+
+        // Mark used once; duplicate mark ignored; unknown mark ignored.
+        let wf_mark = SlotMarkUsedContext {
+            slot_info: make_slot_info(.Workflow, "Order"),
+            slot_permit: wf_p,
+            supplier_name: "shared",
+        }
+        assert wf_mark.effective_slot_kind() == .Workflow
+        SlotSupplierHandler.mark_used(wf_mark)
+        SlotSupplierHandler.mark_used(wf_mark)
+        SlotSupplierHandler.mark_used(SlotMarkUsedContext {
+            slot_info: make_slot_info(.Workflow, "Ghost"),
+            slot_permit: 999,
+            supplier_name: "shared",
+        })
+
+        // Release unused activity permit with slot_info: .None routed by (supplier_name, slot_kind).
+        let rel_unused = SlotReleaseContext {
+            slot_info: .None,
+            slot_permit: act_p1,
+            supplier_name: "shared",
+            slot_kind: .Some(.Activity),
+        }
+        assert rel_unused.effective_slot_kind() == .Some(.Activity)
+        SlotSupplierHandler.release(rel_unused)
+        // Duplicate release ignored.
+        SlotSupplierHandler.release(rel_unused)
+        assert SlotSupplierHandler.available_slots_for("shared", .Activity) == .Some(1)
+        // Workflow permit 1 was NOT affected by releasing activity permit 1.
+        assert SlotSupplierHandler.available_slots_for("shared", .Workflow) == .Some(0)
+
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_info: .Some(make_slot_info(.Workflow, "Order")),
+            slot_permit: wf_p,
+            supplier_name: "shared",
+        })
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_info: .None,
+            slot_permit: act_p2,
+            supplier_name: "shared",
+            slot_kind: .Some(.Activity),
+        })
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_info: .None,
+            slot_permit: la_p,
+            supplier_name: "shared",
+            slot_kind: .Some(.LocalActivity),
+        })
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_info: .None,
+            slot_permit: nx_p,
+            supplier_name: "shared",
+            slot_kind: .Some(.Nexus),
+        })
+        assert SlotSupplierHandler.available_slots_for("shared", .Workflow) == .Some(1)
+        assert SlotSupplierHandler.available_slots_for("shared", .Activity) == .Some(2)
+        assert SlotSupplierHandler.available_slots_for("shared", .Nexus) == .Some(3)
+    }
+
+    let .Some(wf_snap) = supplier.snapshot_for("shared", .Workflow) else {
+        assert false
+        return
+    }
+    assert wf_snap.max_slots == 1
+    assert wf_snap.active_permits == 0
+    assert wf_snap.reserved_total == 1
+    assert wf_snap.marked_used.len() == 1
+    assert wf_snap.released.len() == 1
+    assert supplier.snapshot_for("unknown", .Workflow) == .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. u64.MAX -> 1 wraparound skipping active permit 1 (never issues 0)
+// ---------------------------------------------------------------------------
+
+test "MemorySlotSupplier wraps u64.MAX to 1, skips active permits, and never issues 0" {
+    let supplier = MemorySlotSupplier.new_routed()
+    defer MemorySlotSupplier.release(move supplier)
+
+    supplier.add_route("wrap", .Activity, 3, true, std.u64.MAX - 1)
+    provide { SlotSupplierHandler.Memory(supplier) } {
+        let ctx = make_reserve_ctx("wrap", .Activity)
+        let .Some(p1) = SlotSupplierHandler.try_reserve(ctx) else { assert false; return }
+        let .Some(p2) = SlotSupplierHandler.try_reserve(ctx) else { assert false; return }
+        let .Some(p3) = SlotSupplierHandler.try_reserve(ctx) else { assert false; return }
+        assert p1 == std.u64.MAX - 1
+        assert p2 == std.u64.MAX
+        assert p3 == 1
+        assert SlotSupplierHandler.available_slots_for("wrap", .Activity) == .Some(0)
+
+        // Release p1 and p2 while p3 (permit 1) stays active.
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_permit: p1,
+            supplier_name: "wrap",
+            slot_kind: .Some(.Activity),
+        })
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_permit: p2,
+            supplier_name: "wrap",
+            slot_kind: .Some(.Activity),
+        })
+        // Force a second route that starts at u64.MAX while permit 1 is already active.
+        supplier.add_route("skip-one", .Workflow, 3, true, 1)
+        let wf_ctx = make_reserve_ctx("skip-one", .Workflow)
+        let .Some(hold_one) = SlotSupplierHandler.try_reserve(wf_ctx) else { assert false; return }
+        assert hold_one == 1
+        let .Some(w2) = SlotSupplierHandler.try_reserve(wf_ctx) else { assert false; return }
+        assert w2 == 2
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_permit: w2,
+            supplier_name: "skip-one",
+            slot_kind: .Some(.Workflow),
+        })
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_permit: hold_one,
+            supplier_name: "skip-one",
+            slot_kind: .Some(.Workflow),
+        })
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_permit: p3,
+            supplier_name: "wrap",
+            slot_kind: .Some(.Activity),
+        })
+    }
+
+    // Wrap starting directly at u64.MAX -> 1 -> skips active 1 -> allocates 2.
+    let model_supplier = MemorySlotSupplier.new_routed()
+    defer MemorySlotSupplier.release(move model_supplier)
+    model_supplier.add_route("edge", .Nexus, 2, true, std.u64.MAX)
+    provide { SlotSupplierHandler.Memory(model_supplier) } {
+        let nx_ctx = make_reserve_ctx("edge", .Nexus)
+        let .Some(a) = SlotSupplierHandler.try_reserve(nx_ctx) else { assert false; return }
+        let .Some(b) = SlotSupplierHandler.try_reserve(nx_ctx) else { assert false; return }
+        assert a == std.u64.MAX && b == 1
+        // Release u64.MAX so capacity opens, keep 1 active; next wraps back to 2 (skipping 1).
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_permit: a,
+            supplier_name: "edge",
+            slot_kind: .Some(.Nexus),
+        })
+        let .Some(c) = SlotSupplierHandler.try_reserve(nx_ctx) else { assert false; return }
+        assert c == 2 && c != 0
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_permit: b,
+            supplier_name: "edge",
+            slot_kind: .Some(.Nexus),
+        })
+        SlotSupplierHandler.release(SlotReleaseContext {
+            slot_permit: c,
+            supplier_name: "edge",
+            slot_kind: .Some(.Nexus),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Async-reserve backoff, cancel-before-grant, cancel-racing-grant & errors
+// ---------------------------------------------------------------------------
+
+test "SlotReserveBackoff scales exponentially, caps safely, and validates bounds" {
+    let backoff = SlotReserveBackoff {}
+    SlotReserveBackoff.validate(backoff)?
+    assert backoff.delay_for_attempt(0) == std.time.millis(10)
+    assert backoff.delay_for_attempt(1) == std.time.millis(20)
+    assert backoff.delay_for_attempt(2) == std.time.millis(40)
+    assert backoff.delay_for_attempt(3) == std.time.millis(80)
+    assert backoff.delay_for_attempt(4) == std.time.millis(160)
+    assert backoff.delay_for_attempt(5) == std.time.millis(250)
+    assert backoff.delay_for_attempt(50) == std.time.millis(250)
+
+    // Overflow safety near std.i64.MAX ns.
+    let huge = SlotReserveBackoff {
+        initial: std.time.Duration { ns: std.i64.MAX / 3 },
+        maximum: std.time.Duration { ns: std.i64.MAX },
+    }
+    SlotReserveBackoff.validate(huge)?
+    assert huge.delay_for_attempt(1) == std.time.Duration { ns: std.i64.MAX / 3 * 2 }
+    assert huge.delay_for_attempt(2) == std.time.Duration { ns: std.i64.MAX }
+    assert huge.delay_for_attempt(100) == std.time.Duration { ns: std.i64.MAX }
+
+    // Invalid bounds rejected.
+    expect_slot_policy_invalid_config(try SlotReserveBackoff.validate(SlotReserveBackoff {
+        initial: std.time.millis(-1),
+        maximum: std.time.millis(10),
+    }))?
+    expect_slot_policy_invalid_config(try SlotReserveBackoff.validate(SlotReserveBackoff {
+        initial: std.time.millis(1),
+        maximum: std.time.millis(-1),
+    }))?
+    expect_slot_policy_invalid_config(try SlotReserveBackoff.validate(SlotReserveBackoff {
+        initial: std.time.millis(50),
+        maximum: std.time.millis(10),
+    }))?
+}
+
+test "SlotPolicyModel enforces backoff, notification retry, cancels, zero/duplicate permits, and conservation" {
+    let model = SlotPolicyModel.new()
+    let wf_key = SlotPolicyKey.new("pool", .Workflow)
+    let act_key = SlotPolicyKey.new("pool", .Activity)
+    model.bind_manifest(SlotPolicyManifest { bindings: [wf_key.clone(), act_key.clone()] })
+
+    // Immediate grant succeeds without entering pending.
+    let wf_ctx = make_reserve_ctx("pool", .Workflow)
+    assert model.begin_async_reserve(1, wf_ctx, .Some(1)) == .Granted { permit: 1 }
+    assert model.pending_count() == 0
+
+    // Same permit ID 1 on a different route (.Activity) is valid!
+    assert model.try_grant(act_key, .Some(1)) == .Some(1)
+
+    // Zero permit rejected; duplicate live permit on same route rejected without touching original.
+    assert model.try_grant(wf_key, .Some(0)) == .None
+    assert model.try_grant(wf_key, .Some(1)) == .None
+
+    // Pending async reserve retries with bounded backoff, then succeeds via notification.
+    assert model.begin_async_reserve(2, wf_ctx, .None) == .Wait {
+        delay: std.time.millis(10),
+        attempt: 0,
+    }
+    assert model.poll_async_reserve(2, .Some(0), false) == .Wait {
+        delay: std.time.millis(20),
+        attempt: 1,
+    }
+    assert model.poll_async_reserve(2, .Some(2)) == .Granted { permit: 2 }
+    assert !model.has_pending(2)
+
+    // Cancel before grant removes pending without consuming capacity.
+    assert model.begin_async_reserve(3, wf_ctx, .None) == .Wait {
+        delay: std.time.millis(10),
+        attempt: 0,
+    }
+    assert model.cancel_async_reserve(3) == .Canceled { returned_permit: .None }
+    assert !model.has_pending(3)
+
+    // Cancel racing fresh grant returns unused permit once and releases it immediately.
+    assert model.begin_async_reserve(4, wf_ctx, .None) == .Wait {
+        delay: std.time.millis(10),
+        attempt: 0,
+    }
+    assert model.poll_async_reserve(4, .Some(3), true) == .Canceled { returned_permit: .Some(3) }
+
+    // Cancel racing duplicate live permit does NOT release the existing live permit 1.
+    assert model.begin_async_reserve(5, wf_ctx, .None) == .Wait {
+        delay: std.time.millis(10),
+        attempt: 0,
+    }
+    assert model.poll_async_reserve(5, .Some(1), true) == .Canceled { returned_permit: .None }
+
+    // mark_used accepts once; duplicate/unknown ignored.
+    let mark = SlotMarkUsedContext {
+        slot_info: make_slot_info(.Workflow, "wf"),
+        slot_permit: 1,
+        supplier_name: "pool",
+    }
+    assert model.mark_used(mark)
+    assert !model.mark_used(mark)
+    assert !model.mark_used(SlotMarkUsedContext {
+        slot_info: make_slot_info(.Workflow, "wf"),
+        slot_permit: 99,
+        supplier_name: "pool",
+    })
+
+    // Unrouted release (slot_info: .None and slot_kind: .None) ignored safely.
+    assert !model.release(SlotReleaseContext {
+        slot_info: .None,
+        slot_permit: 1,
+        supplier_name: "pool",
+        slot_kind: .None,
+    })
+
+    // Release both used (1) and unused (2) permits, then verify duplicate release ignored.
+    assert model.release(SlotReleaseContext {
+        slot_info: .Some(make_slot_info(.Workflow, "wf")),
+        slot_permit: 1,
+        supplier_name: "pool",
+    })
+    assert !model.release(SlotReleaseContext {
+        slot_info: .None,
+        slot_permit: 1,
+        supplier_name: "pool",
+        slot_kind: .Some(.Workflow),
+    })
+    assert model.release(SlotReleaseContext {
+        slot_info: .None,
+        slot_permit: 2,
+        supplier_name: "pool",
+        slot_kind: .Some(.Workflow),
+    })
+    assert model.release(SlotReleaseContext {
+        slot_info: .None,
+        slot_permit: 1,
+        supplier_name: "pool",
+        slot_kind: .Some(.Activity),
+    })
+
+    let snap = model.snapshot()
+    assert snap.live_reserved == 0
+    assert snap.live_used == 0
+    assert snap.pending_requests == 0
+    assert snap.reserved_total == 4
+    assert snap.released_total == 4
+    assert snap.marked_used_total == 1
+    assert snap.canceled_before_grant == 2
+    assert snap.canceled_after_grant == 1
+    assert snap.zero_permits_rejected == 2
+    assert snap.duplicate_permits_rejected == 2
+    assert snap.unknown_marks_ignored == 2
+    assert snap.unknown_or_duplicate_releases_ignored == 1
+    assert snap.unrouted_releases_ignored == 1
+}
+
+// ---------------------------------------------------------------------------
+// 5. Property test against an independent reference model across all 4 kinds
+// ---------------------------------------------------------------------------
+
+priv fn kind_at(idx: u64) -> SlotKind {
+    match idx {
+        0 => .Workflow,
+        1 => .Activity,
+        2 => .LocalActivity,
+        _ => .Nexus,
+    }
+}
+
+@tag("property")
+test "property: SlotPolicyModel conserves permits across colliding routes, near-u64.MAX ids, cancels, marks, and releases" (_seed: u64, mut random: std.Tape) {
+    let model = SlotPolicyModel.new()
+    let supplier_names: Vec<str> = ["alpha", "beta"]
+    let routes: Vec<SlotPolicyKey> = []
+    for name in supplier_names {
+        for k in 0..4 {
+            let key = SlotPolicyKey.new(name, kind_at(k))
+            model.register_route(key)
+            routes.push(move key)
+        }
+    }
+
+    // Independent reference state: route_index -> live reserved set, live used set, counters.
+    let ref_reserved: Vec<Set<u64>> = []
+    let ref_used: Vec<Set<u64>> = []
+    for _ in 0..routes.len() {
+        ref_reserved.push(Set.new())
+        ref_used.push(Set.new())
+    }
+    let ref_pending: Map<u64, u64> = Map.new()
+    let ref_reserved_total: u64 = 0
+    let ref_released_total: u64 = 0
+    let ref_marked_total: u64 = 0
+    let ref_zero_rejected: u64 = 0
+    let ref_dup_rejected: u64 = 0
+    let ref_cancel_before: u64 = 0
+    let ref_cancel_after: u64 = 0
+    let next_req_id: u64 = 1
+
+    let steps = random.pick(40) + 15
+    for _ in 0..steps {
+        let r_idx = random.pick(routes.len())
+        let key = routes[r_idx].clone()
+        // Mix small colliding IDs (1..4), zero (0), and near-u64.MAX IDs.
+        let id_pick = random.pick(7)
+        let permit_id: u64 = match id_pick {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => std.u64.MAX - 1,
+            5 => std.u64.MAX,
+            _ => 4,
+        }
+        let op = random.pick(6)
+        match op {
+            0 => {
+                // Direct try_grant
+                let got = model.try_grant(key, .Some(permit_id))
+                if permit_id == 0 {
+                    assert got == .None
+                    ref_zero_rejected += 1
+                } else if ref_reserved[r_idx].contains(permit_id) || ref_used[r_idx].contains(permit_id) {
+                    assert got == .None
+                    ref_dup_rejected += 1
+                } else {
+                    assert got == .Some(permit_id)
+                    let _ = ref_reserved[r_idx].insert(permit_id)
+                    ref_reserved_total += 1
+                }
+            },
+            1 => {
+                // Begin async reserve (immediate miss -> pending, or immediate grant)
+                let req_id = next_req_id
+                next_req_id += 1
+                let immediate: Option<u64> = if random.pick(2) == 0 { .None } else { .Some(permit_id) }
+                let step = model.begin_async_reserve(req_id, make_reserve_ctx(key.supplier_name, key.slot_kind), immediate)
+                match immediate {
+                    .None => {
+                        assert step is .Wait { .. }
+                        ref_pending.insert(req_id, r_idx)
+                    },
+                    .Some(0) => {
+                        assert step is .Wait { .. }
+                        ref_zero_rejected += 1
+                        ref_pending.insert(req_id, r_idx)
+                    },
+                    .Some(p) => {
+                        if ref_reserved[r_idx].contains(p) || ref_used[r_idx].contains(p) {
+                            assert step is .Wait { .. }
+                            ref_dup_rejected += 1
+                            ref_pending.insert(req_id, r_idx)
+                        } else {
+                            assert step == .Granted { permit: p }
+                            let _ = ref_reserved[r_idx].insert(p)
+                            ref_reserved_total += 1
+                        }
+                    },
+                }
+            },
+            2 => {
+                // Poll or cancel an existing pending request (including cancel-racing-grant).
+                if !ref_pending.is_empty() {
+                    let pending_keys = ref_pending.keys()
+                    let req_id = pending_keys[random.pick(pending_keys.len())]
+                    let .Some(pr_idx) = ref_pending.get_cloned(req_id) else {
+                        assert false
+                        return
+                    }
+                    let canceled = random.pick(2) == 0
+                    let attempt: Option<u64> = if random.pick(3) == 0 { .None } else { .Some(permit_id) }
+                    let step = model.poll_async_reserve(req_id, attempt, canceled)
+                    if canceled {
+                        let _ = ref_pending.remove(req_id)
+                        match attempt {
+                            .Some(0) => {
+                                assert step == .Canceled { returned_permit: .None }
+                                ref_zero_rejected += 1
+                                ref_cancel_before += 1
+                            },
+                            .Some(p) => {
+                                if ref_reserved[pr_idx].contains(p) || ref_used[pr_idx].contains(p) {
+                                    assert step == .Canceled { returned_permit: .None }
+                                    ref_dup_rejected += 1
+                                    ref_cancel_before += 1
+                                } else {
+                                    assert step == .Canceled { returned_permit: .Some(p) }
+                                    ref_reserved_total += 1
+                                    ref_released_total += 1
+                                    ref_cancel_after += 1
+                                }
+                            },
+                            .None => {
+                                assert step == .Canceled { returned_permit: .None }
+                                ref_cancel_before += 1
+                            },
+                        }
+                    } else {
+                        match attempt {
+                            .Some(0) => {
+                                assert step is .Wait { .. }
+                                ref_zero_rejected += 1
+                            },
+                            .Some(p) => {
+                                if ref_reserved[pr_idx].contains(p) || ref_used[pr_idx].contains(p) {
+                                    assert step is .Wait { .. }
+                                    ref_dup_rejected += 1
+                                } else {
+                                    assert step == .Granted { permit: p }
+                                    let _ = ref_pending.remove(req_id)
+                                    let _ = ref_reserved[pr_idx].insert(p)
+                                    ref_reserved_total += 1
+                                }
+                            },
+                            .None => assert step is .Wait { .. },
+                        }
+                    }
+                }
+            },
+            3 => {
+                // mark_used
+                let accepted = model.mark_used(SlotMarkUsedContext {
+                    slot_info: make_slot_info(key.slot_kind, "op"),
+                    slot_permit: permit_id,
+                    supplier_name: key.supplier_name.clone(),
+                })
+                if ref_reserved[r_idx].remove(permit_id) {
+                    assert accepted
+                    let _ = ref_used[r_idx].insert(permit_id)
+                    ref_marked_total += 1
+                } else {
+                    assert !accepted
+                }
+            },
+            _ => {
+                // release (mix slot_info: .None with explicit slot_kind vs slot_info: .Some)
+                let use_none_info = random.pick(2) == 0
+                let rel_ctx = if use_none_info {
+                    SlotReleaseContext {
+                        slot_info: .None,
+                        slot_permit: permit_id,
+                        supplier_name: key.supplier_name.clone(),
+                        slot_kind: .Some(key.slot_kind),
+                    }
+                } else {
+                    SlotReleaseContext {
+                        slot_info: .Some(make_slot_info(key.slot_kind, "op")),
+                        slot_permit: permit_id,
+                        supplier_name: key.supplier_name.clone(),
+                    }
+                }
+                let accepted = model.release(rel_ctx)
+                let was_res = ref_reserved[r_idx].remove(permit_id)
+                let was_used = ref_used[r_idx].remove(permit_id)
+                if was_res || was_used {
+                    assert accepted
+                    ref_released_total += 1
+                } else {
+                    assert !accepted
+                }
+            },
+        }
+    }
+
+    // Drain all pending requests and live permits to 0.
+    for req_id in ref_pending.keys() {
+        assert model.cancel_async_reserve(req_id) == .Canceled { returned_permit: .None }
+        ref_cancel_before += 1
+    }
+    for r_idx in 0..routes.len() {
+        let key = routes[r_idx].clone()
+        for p in ref_reserved[r_idx].items() {
+            assert model.release(SlotReleaseContext {
+                slot_info: .None,
+                slot_permit: p,
+                supplier_name: key.supplier_name.clone(),
+                slot_kind: .Some(key.slot_kind),
+            })
+            ref_released_total += 1
+        }
+        for p in ref_used[r_idx].items() {
+            assert model.release(SlotReleaseContext {
+                slot_info: .Some(make_slot_info(key.slot_kind, "drain")),
+                slot_permit: p,
+                supplier_name: key.supplier_name.clone(),
+            })
+            ref_released_total += 1
+        }
+    }
+
+    let snap = model.snapshot()
+    assert snap.live_reserved == 0
+    assert snap.live_used == 0
+    assert snap.pending_requests == 0
+    assert snap.reserved_total == ref_reserved_total
+    assert snap.released_total == ref_released_total
+    assert snap.marked_used_total == ref_marked_total
+    assert snap.zero_permits_rejected == ref_zero_rejected
+    assert snap.duplicate_permits_rejected == ref_dup_rejected
+    assert snap.canceled_before_grant == ref_cancel_before
+    assert snap.canceled_after_grant == ref_cancel_after
+}

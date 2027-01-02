@@ -1,0 +1,914 @@
+/// Pure-Blood (`caps: []`) worker-scoped slot policy binding, routing manifest,
+/// bounded async-reserve backoff, deterministic permit-conservation model, and
+/// single/routed [[MemorySlotSupplier]] backing `SlotSupplierHandler.Memory`.
+namespace temporal
+
+// ---------------------------------------------------------------------------
+// 1. Routing key & worker-scoped binding manifest
+// ---------------------------------------------------------------------------
+
+/// Worker-scoped routing key uniquely identifying a custom slot supplier binding
+/// across all four [[SlotKind]] categories.
+@derive(Eq, Hash, Show)
+pub struct SlotPolicyKey {
+    pub supplier_name: str
+    pub slot_kind: SlotKind
+}
+
+/// Construct a [[SlotPolicyKey]] for `(supplier_name, slot_kind)`.
+pub fn SlotPolicyKey.new(supplier_name: str, slot_kind: SlotKind) -> SlotPolicyKey {
+    SlotPolicyKey { supplier_name: supplier_name.clone(), slot_kind }
+}
+
+/// Ordered manifest of handler-bound custom slot supplier routes declared by a
+/// [[WorkerTuner]].
+@derive(Eq, Show)
+pub struct SlotPolicyManifest {
+    pub bindings: Vec<SlotPolicyKey>
+}
+
+priv fn push_handler_binding(
+    mut bindings: Vec<SlotPolicyKey>,
+    supplier: SlotSupplier,
+    slot_kind: SlotKind,
+) {
+    if supplier is .Custom { supplier: custom } && custom.use_handler {
+        bindings.push(SlotPolicyKey {
+            supplier_name: custom.name.clone(),
+            slot_kind,
+        })
+    }
+}
+
+priv fn build_slot_policy_manifest(tuner: WorkerTuner) -> SlotPolicyManifest {
+    let bindings: Vec<SlotPolicyKey> = []
+    push_handler_binding(mut bindings, tuner.workflow_slot_supplier, .Workflow)
+    push_handler_binding(mut bindings, tuner.activity_slot_supplier, .Activity)
+    push_handler_binding(mut bindings, tuner.local_activity_slot_supplier, .LocalActivity)
+    push_handler_binding(mut bindings, tuner.nexus_task_slot_supplier, .Nexus)
+    SlotPolicyManifest { bindings: move bindings }
+}
+
+/// Extract all handler-bound (`use_handler == true`) custom slot supplier routes
+/// from `tuner`, checking all four tuner fields explicitly.
+pub fn SlotPolicyManifest.from_tuner(tuner: WorkerTuner) -> SlotPolicyManifest {
+    build_slot_policy_manifest(tuner)
+}
+
+/// Return the [[SlotPolicyManifest]] describing handler-bound custom suppliers on `tuner`.
+pub fn WorkerTuner.slot_policy_manifest(tuner: WorkerTuner) -> SlotPolicyManifest {
+    build_slot_policy_manifest(tuner)
+}
+
+/// Return whether `tuner` declares at least one handler-bound custom slot supplier.
+pub fn WorkerTuner.has_handler_bound_suppliers(tuner: WorkerTuner) -> bool {
+    !build_slot_policy_manifest(tuner).bindings.is_empty()
+}
+
+/// Validate that `manifest.bindings` matches `available` before polling begins.
+///
+/// Rejects duplicate required bindings, duplicate available bindings, missing
+/// required bindings, and (when `reject_extra` is `true`) unknown extra bindings
+/// with `CoreError.InvalidConfig`.
+pub fn SlotPolicyManifest.validate_bindings(
+    manifest: SlotPolicyManifest,
+    available: [SlotPolicyKey],
+    reject_extra: bool = true,
+) fails { CoreError } {
+    let required: Set<SlotPolicyKey> = Set.new()
+    for key in manifest.bindings {
+        if !required.insert(key.clone()) {
+            fail CoreError.InvalidConfig {
+                detail: "duplicate slot policy binding required for (${key.supplier_name}, ${key.slot_kind})",
+            }
+        }
+    }
+
+    let provided: Set<SlotPolicyKey> = Set.new()
+    for key in available {
+        if !provided.insert(key.clone()) {
+            fail CoreError.InvalidConfig {
+                detail: "duplicate slot policy binding provided for (${key.supplier_name}, ${key.slot_kind})",
+            }
+        }
+    }
+
+    for key in manifest.bindings {
+        if !provided.contains(key) {
+            fail CoreError.InvalidConfig {
+                detail: "missing slot policy binding for (${key.supplier_name}, ${key.slot_kind})",
+            }
+        }
+    }
+
+    if reject_extra {
+        for key in available {
+            if !required.contains(key) {
+                fail CoreError.InvalidConfig {
+                    detail: "unknown extra slot policy binding for (${key.supplier_name}, ${key.slot_kind})",
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Bounded async-reserve backoff & pure deterministic state machine
+// ---------------------------------------------------------------------------
+
+/// Bounded exponential backoff schedule used between failed async `try_reserve`
+/// attempts when no slot-release notification arrives (`10ms -> 250ms` default).
+@derive(Copy, Eq, Show)
+pub struct SlotReserveBackoff {
+    pub initial: std.time.Duration = std.time.millis(10)
+    pub maximum: std.time.Duration = std.time.millis(250)
+}
+
+/// Validate that `backoff` bounds are non-negative and `initial <= maximum`.
+pub fn SlotReserveBackoff.validate(backoff: SlotReserveBackoff) fails { CoreError } {
+    if duration_is_negative(backoff.initial) {
+        fail CoreError.InvalidConfig {
+            detail: "slot reserve backoff initial delay must not be negative",
+        }
+    }
+    if duration_is_negative(backoff.maximum) {
+        fail CoreError.InvalidConfig {
+            detail: "slot reserve backoff maximum delay must not be negative",
+        }
+    }
+    if backoff.initial.ns > backoff.maximum.ns {
+        fail CoreError.InvalidConfig {
+            detail: "slot reserve backoff initial delay must be <= maximum delay",
+        }
+    }
+}
+
+/// Compute the overflow-safe bounded exponential delay for zero-based retry `attempt`.
+pub fn SlotReserveBackoff.delay_for_attempt(
+    backoff: SlotReserveBackoff,
+    attempt: u64,
+) -> std.time.Duration {
+    let max_ns = if backoff.maximum.ns <= 0 { 0 } else { backoff.maximum.ns }
+    let initial_ns = if backoff.initial.ns <= 0 { 0 } else { backoff.initial.ns }
+    let current = if initial_ns > max_ns { max_ns } else { initial_ns }
+    if current == 0 || current >= max_ns {
+        return std.time.Duration { ns: current }
+    }
+    let step: u64 = 0
+    while step < attempt && current < max_ns {
+        if current > max_ns / 2 {
+            current = max_ns
+            break
+        }
+        current = current * 2
+        step += 1
+    }
+    std.time.Duration { ns: current }
+}
+
+/// Result of a single non-blocking step of the async slot reservation state machine.
+@derive(Copy, Eq, Show)
+pub enum AsyncReserveStep {
+    Granted { permit: u64 },
+    Wait { delay: std.time.Duration, attempt: u64 },
+    Canceled { returned_permit: Option<u64> },
+}
+
+@derive(Copy, Eq, Show)
+priv enum PermitState {
+    Reserved,
+    Used,
+}
+
+priv struct RoutePolicyState {
+    permits: Map<u64, PermitState>
+    reserved_total: u64
+    marked_used_total: u64
+    released_total: u64
+    canceled_before_grant: u64
+    canceled_after_grant: u64
+    zero_permits_rejected: u64
+    duplicate_permits_rejected: u64
+}
+
+priv fn new_route_policy_state() -> RoutePolicyState {
+    RoutePolicyState {
+        permits: Map.new(),
+        reserved_total: 0,
+        marked_used_total: 0,
+        released_total: 0,
+        canceled_before_grant: 0,
+        canceled_after_grant: 0,
+        zero_permits_rejected: 0,
+        duplicate_permits_rejected: 0,
+    }
+}
+
+priv struct PendingReserveRequest {
+    key: SlotPolicyKey
+    attempts: u64
+    context: SlotReserveContext
+}
+
+/// Per-route permit-conservation counters snapshot from [[SlotPolicyModel]].
+@derive(Eq, Show)
+pub struct RoutePolicySnapshot {
+    pub key: SlotPolicyKey
+    pub live_reserved: u64
+    pub live_used: u64
+    pub pending_requests: u64
+    pub reserved_total: u64
+    pub marked_used_total: u64
+    pub released_total: u64
+    pub canceled_before_grant: u64
+    pub canceled_after_grant: u64
+    pub zero_permits_rejected: u64
+    pub duplicate_permits_rejected: u64
+}
+
+/// Aggregate permit-conservation counters snapshot from [[SlotPolicyModel]].
+@derive(Eq, Show)
+pub struct SlotPolicyModelSnapshot {
+    pub routes: Vec<RoutePolicySnapshot>
+    pub live_reserved: u64
+    pub live_used: u64
+    pub pending_requests: u64
+    pub reserved_total: u64
+    pub marked_used_total: u64
+    pub released_total: u64
+    pub canceled_before_grant: u64
+    pub canceled_after_grant: u64
+    pub zero_permits_rejected: u64
+    pub duplicate_permits_rejected: u64
+    pub unknown_marks_ignored: u64
+    pub unknown_or_duplicate_releases_ignored: u64
+    pub unrouted_releases_ignored: u64
+}
+
+/// Pure deterministic state machine enforcing worker-scoped slot permit conservation
+/// and bounded async-reserve backoff without sleeping, spinning, or scheduler deps.
+pub struct SlotPolicyModel {
+    pub backoff: SlotReserveBackoff
+    priv routes: Map<SlotPolicyKey, RoutePolicyState>
+    priv route_order: Vec<SlotPolicyKey>
+    priv pending: Map<u64, PendingReserveRequest>
+    priv unknown_marks_ignored: u64
+    priv unknown_or_duplicate_releases_ignored: u64
+    priv unrouted_releases_ignored: u64
+}
+
+/// Create an empty [[SlotPolicyModel]] using `backoff`.
+pub fn SlotPolicyModel.new(
+    backoff: SlotReserveBackoff = SlotReserveBackoff {},
+) -> SlotPolicyModel {
+    SlotPolicyModel {
+        backoff,
+        routes: Map.new(),
+        route_order: [],
+        pending: Map.new(),
+        unknown_marks_ignored: 0,
+        unknown_or_duplicate_releases_ignored: 0,
+        unrouted_releases_ignored: 0,
+    }
+}
+
+priv fn ensure_policy_route(mut model: SlotPolicyModel, key: SlotPolicyKey) {
+    if !model.routes.contains(key) {
+        model.routes.insert(key.clone(), new_route_policy_state())
+        model.route_order.push(key.clone())
+    }
+}
+
+/// Pre-register `key` in `model` (idempotent).
+pub fn SlotPolicyModel.register_route(mut model: SlotPolicyModel, key: SlotPolicyKey) {
+    ensure_policy_route(mut model, key)
+}
+
+/// Pre-register every binding in `manifest` in `model` (idempotent).
+pub fn SlotPolicyModel.bind_manifest(mut model: SlotPolicyModel, manifest: SlotPolicyManifest) {
+    for key in manifest.bindings {
+        ensure_policy_route(mut model, key)
+    }
+}
+
+/// Attempt to record a grant result `maybe_permit` for route `key`.
+///
+/// Rejects `.None`, `.Some(0)` (incrementing `zero_permits_rejected`), and duplicate
+/// live permit IDs on the same route (incrementing `duplicate_permits_rejected`
+/// without altering or releasing the existing permit). The same permit ID on a
+/// different `(supplier_name, slot_kind)` route is independent and valid.
+pub fn SlotPolicyModel.try_grant(
+    mut model: SlotPolicyModel,
+    key: SlotPolicyKey,
+    maybe_permit: Option<u64>,
+) -> Option<u64> {
+    ensure_policy_route(mut model, key)
+    let .Some(idx) = model.routes.index_of_opt(key) else {
+        return .None
+    }
+    let result: Option<u64> = .None
+    model.routes.with_value_mut(idx) { mut route =>
+        match maybe_permit {
+            .None => {
+                result = .None
+            },
+            .Some(0) => {
+                route.zero_permits_rejected = std.u64.saturating_add(route.zero_permits_rejected, 1)
+                result = .None
+            },
+            .Some(permit) => {
+                if route.permits.contains(permit) {
+                    route.duplicate_permits_rejected = std.u64.saturating_add(route.duplicate_permits_rejected, 1)
+                    result = .None
+                } else {
+                    route.permits.insert(permit, .Reserved)
+                    route.reserved_total = std.u64.saturating_add(route.reserved_total, 1)
+                    result = .Some(permit)
+                }
+            },
+        }
+    }
+    result
+}
+
+/// Transition an existing reserved permit on its route from `Reserved` to `Used`.
+/// Unknown permits, unknown routes, and duplicate marks are ignored safely.
+pub fn SlotPolicyModel.mark_used(
+    mut model: SlotPolicyModel,
+    context: SlotMarkUsedContext,
+) -> bool {
+    let key = SlotPolicyKey {
+        supplier_name: context.supplier_name.clone(),
+        slot_kind: context.effective_slot_kind(),
+    }
+    let .Some(idx) = model.routes.index_of_opt(key) else {
+        model.unknown_marks_ignored = std.u64.saturating_add(model.unknown_marks_ignored, 1)
+        return false
+    }
+    let accepted = false
+    model.routes.with_value_mut(idx) { mut route =>
+        if route.permits.index_of_opt(context.slot_permit) is .Some(permit_idx) {
+            let current: PermitState = .Used
+            route.permits.with_value_mut(permit_idx) { st => current = st }
+            if current == .Reserved {
+                route.permits.with_value_mut(permit_idx) { mut st => st = .Used }
+                route.marked_used_total = std.u64.saturating_add(route.marked_used_total, 1)
+                accepted = true
+            }
+        }
+    }
+    if !accepted {
+        model.unknown_marks_ignored = std.u64.saturating_add(model.unknown_marks_ignored, 1)
+    }
+    accepted
+}
+
+/// Release either a reserved (unused) or used permit routed by `(supplier_name, effective_slot_kind)`.
+/// Unknown, unrouted, and duplicate releases are ignored without underflow.
+pub fn SlotPolicyModel.release(
+    mut model: SlotPolicyModel,
+    context: SlotReleaseContext,
+) -> bool {
+    let .Some(slot_kind) = context.effective_slot_kind() else {
+        model.unrouted_releases_ignored = std.u64.saturating_add(model.unrouted_releases_ignored, 1)
+        return false
+    }
+    let key = SlotPolicyKey {
+        supplier_name: context.supplier_name.clone(),
+        slot_kind,
+    }
+    let .Some(idx) = model.routes.index_of_opt(key) else {
+        model.unknown_or_duplicate_releases_ignored = std.u64.saturating_add(
+            model.unknown_or_duplicate_releases_ignored,
+            1,
+        )
+        return false
+    }
+    let accepted = false
+    model.routes.with_value_mut(idx) { mut route =>
+        if route.permits.remove(context.slot_permit) is .Some(_) {
+            route.released_total = std.u64.saturating_add(route.released_total, 1)
+            accepted = true
+        }
+    }
+    if !accepted {
+        model.unknown_or_duplicate_releases_ignored = std.u64.saturating_add(
+            model.unknown_or_duplicate_releases_ignored,
+            1,
+        )
+    }
+    accepted
+}
+
+/// Start an async reservation with one immediate `try_reserve` outcome.
+/// Returns `.Granted` on immediate success or `.Wait` with the initial backoff delay.
+pub fn SlotPolicyModel.begin_async_reserve(
+    mut model: SlotPolicyModel,
+    request_id: u64,
+    context: SlotReserveContext,
+    immediate_attempt: Option<u64>,
+) -> AsyncReserveStep {
+    let key = SlotPolicyKey {
+        supplier_name: context.supplier_name.clone(),
+        slot_kind: context.slot_kind,
+    }
+    if model.try_grant(key, immediate_attempt) is .Some(permit) {
+        return .Granted { permit }
+    }
+    model.pending.insert(request_id, PendingReserveRequest {
+        key,
+        attempts: 1,
+        context: context.clone(),
+    })
+    .Wait {
+        delay: model.backoff.delay_for_attempt(0),
+        attempt: 0,
+    }
+}
+
+priv fn increment_route_cancel_before(mut model: SlotPolicyModel, key: SlotPolicyKey) {
+    if model.routes.index_of_opt(key) is .Some(idx) {
+        model.routes.with_value_mut(idx) { mut route =>
+            route.canceled_before_grant = std.u64.saturating_add(route.canceled_before_grant, 1)
+        }
+    }
+}
+
+priv fn increment_route_cancel_after(mut model: SlotPolicyModel, key: SlotPolicyKey) {
+    if model.routes.index_of_opt(key) is .Some(idx) {
+        model.routes.with_value_mut(idx) { mut route =>
+            route.canceled_after_grant = std.u64.saturating_add(route.canceled_after_grant, 1)
+        }
+    }
+}
+
+/// Advance a pending async reservation with a retry outcome or cancellation signal.
+///
+/// When `canceled` is `true` and `attempt_result` simultaneously grants a valid
+/// non-duplicate permit (cancel racing grant), the unused permit is returned once
+/// via `.Canceled { returned_permit: .Some(permit) }` and immediately released from
+/// live tracking so capacity is conserved.
+pub fn SlotPolicyModel.poll_async_reserve(
+    mut model: SlotPolicyModel,
+    request_id: u64,
+    attempt_result: Option<u64> = .None,
+    canceled: bool = false,
+) -> AsyncReserveStep {
+    let .Some(req) = model.pending.remove(request_id) else {
+        return .Canceled { returned_permit: .None }
+    }
+    if canceled {
+        if model.try_grant(req.key, attempt_result) is .Some(permit) {
+            let release_ctx = SlotReleaseContext {
+                slot_info: .None,
+                slot_permit: permit,
+                supplier_name: req.key.supplier_name.clone(),
+                slot_kind: .Some(req.key.slot_kind),
+            }
+            let _ = model.release(release_ctx)
+            increment_route_cancel_after(mut model, req.key)
+            return .Canceled { returned_permit: .Some(permit) }
+        }
+        increment_route_cancel_before(mut model, req.key)
+        return .Canceled { returned_permit: .None }
+    }
+    if model.try_grant(req.key, attempt_result) is .Some(permit) {
+        return .Granted { permit }
+    }
+    let wait_attempt = req.attempts
+    let updated_req = PendingReserveRequest {
+        key: req.key,
+        attempts: std.u64.saturating_add(req.attempts, 1),
+        context: req.context,
+    }
+    model.pending.insert(request_id, move updated_req)
+    .Wait {
+        delay: model.backoff.delay_for_attempt(wait_attempt),
+        attempt: wait_attempt,
+    }
+}
+
+/// Cancel a pending async reservation before any grant completes.
+pub fn SlotPolicyModel.cancel_async_reserve(
+    mut model: SlotPolicyModel,
+    request_id: u64,
+) -> AsyncReserveStep {
+    let .Some(req) = model.pending.remove(request_id) else {
+        return .Canceled { returned_permit: .None }
+    }
+    increment_route_cancel_before(mut model, req.key)
+    .Canceled { returned_permit: .None }
+}
+
+/// Begin an async reservation by performing one immediate `SlotSupplierHandler.try_reserve`.
+pub fn SlotPolicyModel.begin_via_handler(
+    mut model: SlotPolicyModel,
+    request_id: u64,
+    context: SlotReserveContext,
+) -> AsyncReserveStep needs { SlotSupplierHandler } {
+    let attempt = SlotSupplierHandler.try_reserve(context)
+    model.begin_async_reserve(request_id, context, attempt)
+}
+
+/// Advance a pending async reservation via `SlotSupplierHandler`.
+pub fn SlotPolicyModel.poll_via_handler(
+    mut model: SlotPolicyModel,
+    request_id: u64,
+    canceled: bool,
+) -> AsyncReserveStep needs { SlotSupplierHandler } {
+    let .Some(req_view) = model.pending.get_view(request_id) else {
+        return .Canceled { returned_permit: .None }
+    }
+    if canceled {
+        return model.cancel_async_reserve(request_id)
+    }
+    let context = req_view.context.clone()
+    let attempt = SlotSupplierHandler.try_reserve(context)
+    model.poll_async_reserve(request_id, attempt, false)
+}
+
+/// Return whether `request_id` is currently pending.
+pub fn SlotPolicyModel.has_pending(model: SlotPolicyModel, request_id: u64) -> bool {
+    model.pending.contains(request_id)
+}
+
+/// Return the number of pending async reservation requests.
+pub fn SlotPolicyModel.pending_count(model: SlotPolicyModel) -> u64 {
+    model.pending.len()
+}
+
+priv fn count_pending_for_route(model: SlotPolicyModel, key: SlotPolicyKey) -> u64 {
+    let count: u64 = 0
+    for req in model.pending.values_view() {
+        if req.key == key {
+            count = std.u64.saturating_add(count, 1)
+        }
+    }
+    count
+}
+
+priv fn build_route_snapshot(
+    key: SlotPolicyKey,
+    route: view RoutePolicyState,
+    pending_requests: u64,
+) -> RoutePolicySnapshot {
+    let live_reserved: u64 = 0
+    let live_used: u64 = 0
+    for st in route.permits.values_view() {
+        match st {
+            .Reserved => live_reserved = std.u64.saturating_add(live_reserved, 1),
+            .Used => live_used = std.u64.saturating_add(live_used, 1),
+        }
+    }
+    RoutePolicySnapshot {
+        key: key.clone(),
+        live_reserved,
+        live_used,
+        pending_requests,
+        reserved_total: route.reserved_total,
+        marked_used_total: route.marked_used_total,
+        released_total: route.released_total,
+        canceled_before_grant: route.canceled_before_grant,
+        canceled_after_grant: route.canceled_after_grant,
+        zero_permits_rejected: route.zero_permits_rejected,
+        duplicate_permits_rejected: route.duplicate_permits_rejected,
+    }
+}
+
+/// Return the snapshot for a single route `key`, or `.None` if unregistered.
+pub fn SlotPolicyModel.route_snapshot(
+    model: SlotPolicyModel,
+    key: SlotPolicyKey,
+) -> Option<RoutePolicySnapshot> {
+    let .Some(route) = model.routes.get_view(key) else {
+        return .None
+    }
+    .Some(build_route_snapshot(key, route, count_pending_for_route(model, key)))
+}
+
+/// Return an aggregate snapshot across all routes in deterministic registration order.
+pub fn SlotPolicyModel.snapshot(model: SlotPolicyModel) -> SlotPolicyModelSnapshot {
+    let routes: Vec<RoutePolicySnapshot> = []
+    let live_reserved: u64 = 0
+    let live_used: u64 = 0
+    let reserved_total: u64 = 0
+    let marked_used_total: u64 = 0
+    let released_total: u64 = 0
+    let canceled_before_grant: u64 = 0
+    let canceled_after_grant: u64 = 0
+    let zero_permits_rejected: u64 = 0
+    let duplicate_permits_rejected: u64 = 0
+
+    for key in model.route_order {
+        if model.routes.get_view(key) is .Some(route) {
+            let snap = build_route_snapshot(key, route, count_pending_for_route(model, key))
+            live_reserved = std.u64.saturating_add(live_reserved, snap.live_reserved)
+            live_used = std.u64.saturating_add(live_used, snap.live_used)
+            reserved_total = std.u64.saturating_add(reserved_total, snap.reserved_total)
+            marked_used_total = std.u64.saturating_add(marked_used_total, snap.marked_used_total)
+            released_total = std.u64.saturating_add(released_total, snap.released_total)
+            canceled_before_grant = std.u64.saturating_add(canceled_before_grant, snap.canceled_before_grant)
+            canceled_after_grant = std.u64.saturating_add(canceled_after_grant, snap.canceled_after_grant)
+            zero_permits_rejected = std.u64.saturating_add(zero_permits_rejected, snap.zero_permits_rejected)
+            duplicate_permits_rejected = std.u64.saturating_add(duplicate_permits_rejected, snap.duplicate_permits_rejected)
+            routes.push(move snap)
+        }
+    }
+
+    SlotPolicyModelSnapshot {
+        routes: move routes,
+        live_reserved,
+        live_used,
+        pending_requests: model.pending.len(),
+        reserved_total,
+        marked_used_total,
+        released_total,
+        canceled_before_grant,
+        canceled_after_grant,
+        zero_permits_rejected,
+        duplicate_permits_rejected,
+        unknown_marks_ignored: model.unknown_marks_ignored,
+        unknown_or_duplicate_releases_ignored: model.unknown_or_duplicate_releases_ignored,
+        unrouted_releases_ignored: model.unrouted_releases_ignored,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. MemorySlotSupplier (legacy single-pool & routed multi-supplier modes)
+// ---------------------------------------------------------------------------
+
+/// Recorded lifecycle snapshot of a [[MemorySlotSupplier]] pool.
+@derive(Eq, Show)
+pub struct MemorySlotSupplierSnapshot {
+    pub max_slots: u64
+    pub active_permits: u64
+    pub reserved_total: u64
+    pub marked_used: Vec<SlotMarkUsedContext>
+    pub released: Vec<SlotReleaseContext>
+}
+
+priv struct MemorySlotPool {
+    max_slots: u64
+    report_available_slots: bool
+    next_permit_id: u64
+    active: Set<u64>
+    used: Set<u64>
+    reserved_total: u64
+    marked_used: Vec<SlotMarkUsedContext>
+    released: Vec<SlotReleaseContext>
+}
+
+priv fn new_memory_slot_pool(
+    max_slots: u64,
+    report_available_slots: bool,
+    start_permit_id: u64,
+) -> MemorySlotPool {
+    let initial_permit = if start_permit_id == 0 { 1 } else { start_permit_id }
+    MemorySlotPool {
+        max_slots,
+        report_available_slots,
+        next_permit_id: initial_permit,
+        active: Set.new(),
+        used: Set.new(),
+        reserved_total: 0,
+        marked_used: [],
+        released: [],
+    }
+}
+
+priv fn pool_snapshot(pool: view MemorySlotPool) -> MemorySlotSupplierSnapshot {
+    MemorySlotSupplierSnapshot {
+        max_slots: pool.max_slots,
+        active_permits: pool.active.len(),
+        reserved_total: pool.reserved_total,
+        marked_used: pool.marked_used.clone(),
+        released: pool.released.clone(),
+    }
+}
+
+priv fn pool_try_reserve(mut pool: MemorySlotPool) -> Option<u64> {
+    if pool.active.len() >= pool.max_slots {
+        return .None
+    }
+    let max_attempts = std.u64.saturating_add(pool.active.len(), 1)
+    let candidate = if pool.next_permit_id == 0 { 1 } else { pool.next_permit_id }
+    let tries: u64 = 0
+    while tries < max_attempts {
+        if !pool.active.contains(candidate) && pool.active.insert(candidate) {
+            pool.next_permit_id = if candidate == std.u64.MAX { 1 } else { candidate + 1 }
+            pool.reserved_total = std.u64.saturating_add(pool.reserved_total, 1)
+            return .Some(candidate)
+        }
+        candidate = if candidate == std.u64.MAX { 1 } else { candidate + 1 }
+        tries += 1
+    }
+    .None
+}
+
+priv fn pool_mark_used(mut pool: MemorySlotPool, context: SlotMarkUsedContext) {
+    if pool.active.contains(context.slot_permit) && pool.used.insert(context.slot_permit) {
+        pool.marked_used.push(context.clone())
+    }
+}
+
+priv fn pool_release(mut pool: MemorySlotPool, context: SlotReleaseContext) {
+    if pool.active.remove(context.slot_permit) {
+        let _ = pool.used.remove(context.slot_permit)
+        pool.released.push(context.clone())
+    }
+}
+
+priv fn pool_available_slots(pool: view MemorySlotPool) -> Option<u64> {
+    if !pool.report_available_slots {
+        return .None
+    }
+    .Some(std.u64.saturating_sub(pool.max_slots, pool.active.len()))
+}
+
+priv struct MemorySlotSupplierState {
+    routed: bool
+    default_pool: MemorySlotPool
+    routes: Map<SlotPolicyKey, MemorySlotPool>
+    route_order: Vec<SlotPolicyKey>
+}
+
+/// Thread-safe pure-Blood custom slot supplier state backing `SlotSupplierHandler.Memory`
+/// in either legacy single-pool mode (`new`) or worker-scoped routed mode (`new_routed`).
+pub linear struct MemorySlotSupplier {
+    priv state: Shared<Mutex<MemorySlotSupplierState>>
+}
+
+/// Create a fresh single-pool [[MemorySlotSupplier]] with capacity `max_slots`.
+pub fn MemorySlotSupplier.new(
+    max_slots: u64,
+    report_available_slots: bool = true,
+) -> MemorySlotSupplier {
+    MemorySlotSupplier {
+        state: Shared.new_mutex(MemorySlotSupplierState {
+            routed: false,
+            default_pool: new_memory_slot_pool(max_slots, report_available_slots, 1),
+            routes: Map.new(),
+            route_order: [],
+        }),
+    }
+}
+
+/// Create a fresh routed multi-supplier [[MemorySlotSupplier]].
+/// Register routes with [[MemorySlotSupplier.add_route]].
+pub fn MemorySlotSupplier.new_routed() -> MemorySlotSupplier {
+    MemorySlotSupplier {
+        state: Shared.new_mutex(MemorySlotSupplierState {
+            routed: true,
+            default_pool: new_memory_slot_pool(0, false, 1),
+            routes: Map.new(),
+            route_order: [],
+        }),
+    }
+}
+
+/// Register an isolated route pool keyed by `(name, kind)`.
+/// Permit IDs start at `start_permit_id` (`0` is normalized to `1`).
+/// Idempotent: if `(name, kind)` is already registered, the existing pool is preserved.
+pub fn MemorySlotSupplier.add_route(
+    supplier: view MemorySlotSupplier,
+    name: str,
+    kind: SlotKind,
+    max_slots: u64,
+    report_available_slots: bool = true,
+    start_permit_id: u64 = 1,
+) {
+    let key = SlotPolicyKey { supplier_name: name.clone(), slot_kind: kind }
+    Shared.with_mutex(supplier.state) { mut st =>
+        if !st.routes.contains(key) {
+            st.routes.insert(
+                key.clone(),
+                new_memory_slot_pool(max_slots, report_available_slots, start_permit_id),
+            )
+            st.route_order.push(move key)
+        }
+    }
+}
+
+/// Return all registered route keys in deterministic insertion order.
+pub fn MemorySlotSupplier.bound_keys(supplier: view MemorySlotSupplier) -> Vec<SlotPolicyKey> {
+    Shared.with_mutex(supplier.state) { st =>
+        st.route_order.clone()
+    }
+}
+
+/// Release a linear [[MemorySlotSupplier]] handle.
+pub fn MemorySlotSupplier.release(move supplier: MemorySlotSupplier) {
+    let MemorySlotSupplier { state } = move supplier
+    Shared.release_mutex(move state)
+}
+
+/// Return a snapshot of recorded slot reservations, marks, and releases for the
+/// single-pool mode.
+pub fn MemorySlotSupplier.snapshot(
+    supplier: view MemorySlotSupplier,
+) -> MemorySlotSupplierSnapshot {
+    Shared.with_mutex(supplier.state) { st =>
+        pool_snapshot(st.default_pool)
+    }
+}
+
+/// Return a snapshot for the registered route `(name, kind)`, or `.None` if unknown.
+pub fn MemorySlotSupplier.snapshot_for(
+    supplier: view MemorySlotSupplier,
+    name: str,
+    kind: SlotKind,
+) -> Option<MemorySlotSupplierSnapshot> {
+    let key = SlotPolicyKey { supplier_name: name.clone(), slot_kind: kind }
+    Shared.with_mutex(supplier.state) { st =>
+        match st.routes.get_view(key) {
+            .Some(pool) => .Some(pool_snapshot(pool)),
+            .None => .None,
+        }
+    }
+}
+
+/// Deterministic in-memory [[SlotSupplierHandler]] layer backed by [[MemorySlotSupplier]].
+pub layer SlotSupplierHandler.Memory(
+    supplier: view MemorySlotSupplier,
+): SlotSupplierHandler {
+    fn try_reserve(context: SlotReserveContext) -> Option<u64> {
+        Shared.with_mutex(supplier.state) { mut st =>
+            if !st.routed {
+                return pool_try_reserve(mut st.default_pool)
+            }
+            let key = SlotPolicyKey {
+                supplier_name: context.supplier_name.clone(),
+                slot_kind: context.slot_kind,
+            }
+            let .Some(idx) = st.routes.index_of_opt(key) else {
+                return .None
+            }
+            let permit: Option<u64> = .None
+            st.routes.with_value_mut(idx) { mut pool =>
+                permit = pool_try_reserve(mut pool)
+            }
+            permit
+        }
+    }
+
+    fn mark_used(context: SlotMarkUsedContext) {
+        Shared.with_mutex(supplier.state) { mut st =>
+            if !st.routed {
+                pool_mark_used(mut st.default_pool, context)
+                return
+            }
+            let key = SlotPolicyKey {
+                supplier_name: context.supplier_name.clone(),
+                slot_kind: context.effective_slot_kind(),
+            }
+            if st.routes.index_of_opt(key) is .Some(idx) {
+                st.routes.with_value_mut(idx) { mut pool =>
+                    pool_mark_used(mut pool, context.clone())
+                }
+            }
+        }
+    }
+
+    fn release(context: SlotReleaseContext) {
+        Shared.with_mutex(supplier.state) { mut st =>
+            if !st.routed {
+                pool_release(mut st.default_pool, context)
+                return
+            }
+            let .Some(kind) = context.effective_slot_kind() else {
+                return
+            }
+            let key = SlotPolicyKey {
+                supplier_name: context.supplier_name.clone(),
+                slot_kind: kind,
+            }
+            if st.routes.index_of_opt(key) is .Some(idx) {
+                st.routes.with_value_mut(idx) { mut pool =>
+                    pool_release(mut pool, context.clone())
+                }
+            }
+        }
+    }
+
+    fn available_slots() -> Option<u64> {
+        Shared.with_mutex(supplier.state) { st =>
+            if st.routed {
+                return .None
+            }
+            pool_available_slots(st.default_pool)
+        }
+    }
+
+    fn available_slots_for(name: str, kind: SlotKind) -> Option<u64> {
+        Shared.with_mutex(supplier.state) { st =>
+            if !st.routed {
+                return pool_available_slots(st.default_pool)
+            }
+            let key = SlotPolicyKey { supplier_name: name.clone(), slot_kind: kind }
+            match st.routes.get_view(key) {
+                .Some(pool) => pool_available_slots(pool),
+                .None => .None,
+            }
+        }
+    }
+}
