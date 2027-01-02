@@ -204,3 +204,142 @@ test "nexus39_worker_rejects_foreign_kind_cancel_and_guards_duplicate_or_ambiguo
     assert control.allocated_client_count() == 0
     assert control.allocated_runtime_count() == 0
 }
+
+test "nexus34_live_nexus_context_update_with_start_canceled_and_zero_cancel_rpcs" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+    } {
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.from_target("127.0.0.1:7233").with_namespace("orders-ns"),
+        )?
+        defer {
+            let _ = try temporal.Client.close(move client)
+        }
+        let server_link_url = temporal.proto.format_workflow_event_link_url(
+            "orders-ns",
+            "wf-live-1",
+            "run-live-1",
+            .Some("eventID=12&referenceType=EventReference"),
+        )
+        let checked_links = temporal.proto.checked_common_links([
+            temporal.nexus.Link {
+                link_type: temporal.proto.COMMON_LINK_TYPE_WORKFLOW_EVENT,
+                url: server_link_url,
+            },
+        ])?
+        let server_common_link = checked_links[0].clone()
+        let start_ctx = temporal.nexus.OperationContext {
+            endpoint: "orders-ep",
+            namespace_name: "orders-ns",
+            task_queue: "orders-tq",
+            service: "Orders",
+            operation: "apply",
+            request_id: "live-req-1",
+            headers: Map.new(),
+            callback_url: "https://nexus.example/cb",
+            callback_headers: Map.new(),
+            links: [],
+        }
+
+        // 1. Canceled flag aborts before issuing any RPC.
+        let canceled_flag = Shared.new_atomic(true)
+        defer Shared.release_atomic(move canceled_flag)
+        let wf_ref = temporal.WorkflowRef.new<str, str>("OrderWorkflow")
+        let upd_ref = temporal.UpdateRef.new<str, str>("apply")
+        let canceled_ok = try {
+            provide { LiveNexusContext(client, "orders-tq", start_ctx, canceled_flag) } {
+                let _ = temporal.nexus.start_update_operation("wf-live-1", upd_ref, "in")?
+                false
+            }
+        } catch {
+            temporal.Failure { info: .Canceled { .. }, .. } => true,
+            _ => ?,
+        }
+        assert canceled_ok
+        assert control.recorded_rpc_calls().is_empty()
+
+        // 2. Update-with-Start uses default_task_queue fallback and returns actionable token.
+        control.script_rpc_response(
+            .Workflow,
+            "ExecuteMultiOperation",
+            temporal.proto.encode_execute_multi_operation_response(
+                temporal.proto.ExecuteMultiOperationResponse {
+                    responses: [
+                        .StartWorkflow {
+                            response: temporal.proto.StartWorkflowExecutionResponse {
+                                run_id: "run-live-1",
+                            },
+                        },
+                        .UpdateWorkflow {
+                            response: temporal.proto.UpdateWorkflowExecutionResponse {
+                                update_ref: .Some(temporal.proto.ProtoUpdateRef {
+                                    update_id: "live-req-1",
+                                }),
+                                stage: .Accepted,
+                                link: .Some(server_common_link),
+                            },
+                        },
+                    ],
+                },
+            ),
+        )
+        let active_flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move active_flag)
+        let wf_start = temporal.nexus.WorkflowStart.new(
+            wf_ref,
+            "init",
+            temporal.StartWorkflowOptions.new("wf-live-1", "")
+                .with_id_conflict_policy(.UseExisting),
+        )?
+        let op_token = provide { LiveNexusContext(client, "orders-tq", start_ctx, active_flag) } {
+            match temporal.nexus.start_update_with_start_operation(wf_start, upd_ref, "in")? {
+                .Async { operation } => operation.token(),
+                _ => "",
+            }
+        }
+        assert !op_token.is_empty()
+        let decoded = temporal.nexus.OperationToken.decode(op_token)?
+        assert decoded == .Update {
+            namespace_name: "orders-ns",
+            workflow_id: "wf-live-1",
+            run_id: "run-live-1",
+            update_id: "live-req-1",
+        }
+        let calls_after_start = control.recorded_rpc_calls()
+        assert calls_after_start.len() == 1
+        assert calls_after_start[0].rpc == "ExecuteMultiOperation"
+
+        // 3. Attempting to cancel the returned Update token emits ZERO RequestCancelWorkflowExecution RPCs.
+        let converter = temporal.DataConverter.default()
+        provide {
+            temporal.ClientInterceptor.Identity,
+            temporal.nexus.Context.Empty,
+            temporal.nexus.Dispatch.Empty,
+            WorkerBackingsProbeLive,
+            WorkerBackingsProbe.NexusDispatch,
+            NexusHandler.FromDispatch,
+        } {
+            let cancel_ctx = temporal.nexus.OperationContext {
+                endpoint: "orders-ep",
+                namespace_name: "orders-ns",
+                task_queue: "orders-tq",
+                service: "WorkerBackingsProbe",
+                operation: "settle",
+                headers: Map.new(),
+                callback_headers: Map.new(),
+            }
+            let comp = build_cancel_completion(client, converter, [2u8], cancel_ctx, op_token)
+            assert match comp.status {
+                .Some(.Error(err)) => err.error_type == .BadRequest,
+                _ => false,
+            }
+        }
+        assert control.recorded_rpc_calls().len() == 1
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}
