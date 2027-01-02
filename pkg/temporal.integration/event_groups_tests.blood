@@ -1,0 +1,578 @@
+/// Live dev-server E2E verification for inbound Event Groups through
+/// `Worker.from_options`, `sdk-core`, and `temporal.testing.Replayer`.
+///
+/// Captures `complete_workflow_activation` wire bytes before they enter
+/// `sdk-core` via a forwarding `EventGroupTapCore` layer, validates field-`101`
+/// markers across signal/update handlers (before and after park), rejected
+/// update validator, `SignalChannel` delivery, and post-handler main flow,
+/// scans `HistoryEvent.raw_bytes` for field `304` (`event_group_markers`) to
+/// report server retention separately, and replays exported live history JSON.
+namespace temporal.integration
+
+priv const EVENT_ACTIVITY_TASK_COMPLETED: i32 = 12
+priv const EVENT_TIMER_FIRED: i32 = 18
+priv const EVENT_WORKFLOW_EXECUTION_SIGNALED: i32 = 26
+priv const HISTORY_EVENT_FIELD_EVENT_GROUP_MARKERS: u32 = 304
+
+@derive(temporal.Activity)
+priv fn eg_live_ping(input: str) -> str {
+    "ping:${input}"
+}
+
+priv struct LiveEgState {
+    pub sig_done: bool = false
+    pub upd_done: bool = false
+    pub ch_value: str = ""
+    pub sig_value: str = ""
+    pub upd_value: str = ""
+}
+
+@derive(temporal.Workflow)
+priv service LiveEventGroupFlow {
+    @temporal.Init
+    fn init() -> LiveEgState
+
+    fn run(state: temporal.workflow.State<LiveEgState>) -> str
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn sig_live(state: temporal.workflow.State<LiveEgState>, payload: str)
+        fails { temporal.Failure }
+
+    @temporal.Update(validator: "validate_upd_live")
+    fn upd_live(state: temporal.workflow.State<LiveEgState>, payload: str) -> str
+        fails { temporal.Failure }
+
+    fn validate_upd_live(_state: LiveEgState, payload: str)
+        fails { temporal.Failure }
+
+    @temporal.Query
+    fn is_sig_done(state: LiveEgState) -> bool
+}
+
+priv fn run_live_eg_sig(
+    state: temporal.workflow.State<LiveEgState>,
+    payload: str,
+) needs { temporal.workflow.Workflow } fails { temporal.Failure } {
+    let ping_out = temporal.workflow.with_event_group(
+        temporal.workflow.EventGroup { id: "sig-live", label: .Some("SigLive") },
+    ) { =>
+        let out = temporal.workflow.execute_activity(
+            eg_live_ping.target(),
+            payload,
+            temporal.workflow.ActivityOptions {
+                start_to_close_timeout: std.time.seconds(10),
+            },
+        )?
+        // Activity above parked the handler; timer below runs after resume.
+        temporal.workflow.sleep(std.time.millis(1))?
+        move out
+    }?
+    state.write { mut s =>
+        s.sig_done = true
+        s.sig_value = move ping_out
+    }
+}
+
+priv fn run_live_eg_upd(
+    state: temporal.workflow.State<LiveEgState>,
+    payload: str,
+) -> str needs { temporal.workflow.Workflow } fails { temporal.Failure } {
+    temporal.workflow.with_event_group(
+        temporal.workflow.EventGroup { id: "upd-live", label: .Some("UpdLive") },
+    ) { =>
+        temporal.workflow.sleep(std.time.millis(1))?
+        // Timer above parked the handler; timer below runs after resume.
+        temporal.workflow.sleep(std.time.millis(1))?
+    }?
+    let result = "upd:${payload}"
+    state.write { mut s =>
+        s.upd_done = true
+        s.upd_value = result.clone()
+    }
+    move result
+}
+
+priv layer LiveEventGroupFlowLive: LiveEventGroupFlow
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init() -> LiveEgState {
+        LiveEgState {}
+    }
+
+    fn run(state: temporal.workflow.State<LiveEgState>) -> str
+        fails { temporal.Failure }
+    {
+        let ch = temporal.workflow.SignalChannel.new<str>("chan_only")
+        let received = ch.receive()?
+        state.write { mut s =>
+            s.ch_value = move received
+        }
+        // Timer directly after SignalChannel read: MUST carry zero implicit origin.
+        temporal.workflow.sleep(std.time.millis(1))?
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.sig_done && s.upd_done }
+        }?
+        // Post-handler ungrouped main-flow command: MUST carry zero markers.
+        temporal.workflow.sleep(std.time.millis(1))?
+        state.read { s => "${s.ch_value}|${s.sig_value}|${s.upd_value}" }
+    }
+
+    fn sig_live(state: temporal.workflow.State<LiveEgState>, payload: str)
+        fails { temporal.Failure }
+    {
+        run_live_eg_sig(state, payload)?
+    }
+
+    fn upd_live(state: temporal.workflow.State<LiveEgState>, payload: str) -> str
+        fails { temporal.Failure }
+    {
+        run_live_eg_upd(state, payload)?
+    }
+
+    fn validate_upd_live(_state: LiveEgState, payload: str)
+        fails { temporal.Failure }
+    {
+        if payload == "reject" {
+            fail temporal.Failure.non_retryable("rejected live update", "BadUpdate")
+        }
+    }
+
+    fn is_sig_done(state: LiveEgState) -> bool {
+        state.sig_done
+    }
+}
+
+priv fn serve_live_event_group_flow(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { LiveEventGroupFlowLive } { LiveEventGroupFlow.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { LiveEventGroupFlowLive, LiveEventGroupFlow.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), LiveEventGroupFlowLive } {
+                        LiveEventGroupFlow.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+priv fn live_event_group_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register(LiveEventGroupFlow.registration(serve_live_event_group_flow))
+}
+
+priv struct CapturedEgCompletion {
+    pub run_id: str
+    pub commands: Vec<temporal.activation.WorkflowCommand>
+    pub markers: Map<u64, Vec<temporal.activation.EventGroupMarker>>
+}
+
+priv struct EventGroupTapStats {
+    pub completions: Vec<CapturedEgCompletion> = []
+    pub decode_errors: u64 = 0
+}
+
+priv layer EventGroupTapCore(
+    stats: Shared<Mutex<EventGroupTapStats>>,
+): temporal.Core needs { temporal.Core } {
+    fn create_runtime(config: temporal.RuntimeConfig) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.Core.create_runtime(config)?
+    }
+    fn share_runtime(runtime: temporal.RuntimeHandle) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.Core.share_runtime(runtime)?
+    }
+    fn shutdown_runtime(move runtime: temporal.RuntimeHandle) fails { temporal.CoreError } {
+        temporal.Core.shutdown_runtime(move runtime)?
+    }
+    fn connect_client(runtime: temporal.RuntimeHandle, config: temporal.ClientConfig) -> temporal.ClientHandle fails { temporal.CoreError } {
+        temporal.Core.connect_client(runtime, config)?
+    }
+    fn share_client(client: temporal.ClientHandle) -> temporal.ClientHandle fails { temporal.CoreError } {
+        temporal.Core.share_client(client)?
+    }
+    fn rpc_call(client: temporal.ClientHandle, options: temporal.RpcCallOptions) -> Vec<u8> fails { temporal.CoreError } {
+        temporal.Core.rpc_call(client, options)?
+    }
+    fn update_headers(client: temporal.ClientHandle, headers: Map<str, str>) fails { temporal.CoreError } {
+        temporal.Core.update_headers(client, headers)?
+    }
+    fn update_binary_headers(client: temporal.ClientHandle, headers: Map<str, Vec<u8>>) fails { temporal.CoreError } {
+        temporal.Core.update_binary_headers(client, headers)?
+    }
+    fn update_api_key(client: temporal.ClientHandle, api_key: str) fails { temporal.CoreError } {
+        temporal.Core.update_api_key(client, api_key)?
+    }
+    fn close_client(move client: temporal.ClientHandle) fails { temporal.CoreError } {
+        temporal.Core.close_client(move client)?
+    }
+    fn create_worker(client: temporal.ClientHandle, config: temporal.WorkerConfig) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        temporal.Core.create_worker(client, config)?
+    }
+    fn share_worker(worker: temporal.WorkerHandle) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        temporal.Core.share_worker(worker)?
+    }
+    fn validate_worker(worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        temporal.Core.validate_worker(worker)?
+    }
+    fn poll_workflow_activation(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        temporal.Core.poll_workflow_activation(worker)?
+    }
+    fn complete_workflow_activation(worker: temporal.WorkerHandle, completion_bytes: Vec<u8>) fails { temporal.CoreError } {
+        match try temporal.proto.decode_workflow_activation_completion(completion_bytes.view_of()) {
+            .Ok(.Successful { run_id, commands, command_event_group_markers, .. }) => {
+                Shared.with_mutex(stats) { mut st =>
+                    st.completions.push(CapturedEgCompletion {
+                        run_id: move run_id,
+                        commands: move commands,
+                        markers: move command_event_group_markers,
+                    })
+                }
+            },
+            .Ok(.Failed { .. }) => {},
+            .Err(_) => {
+                Shared.with_mutex(stats) { mut st =>
+                    st.decode_errors += 1
+                }
+            },
+        }
+        temporal.Core.complete_workflow_activation(worker, completion_bytes)?
+    }
+    fn poll_activity_task(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        temporal.Core.poll_activity_task(worker)?
+    }
+    fn complete_activity_task(worker: temporal.WorkerHandle, completion_bytes: Vec<u8>) fails { temporal.CoreError } {
+        temporal.Core.complete_activity_task(worker, completion_bytes)?
+    }
+    fn record_activity_heartbeat(worker: temporal.WorkerHandle, heartbeat_bytes: Vec<u8>) fails { temporal.CoreError } {
+        temporal.Core.record_activity_heartbeat(worker, heartbeat_bytes)?
+    }
+    fn request_workflow_eviction(worker: temporal.WorkerHandle, run_id: str) fails { temporal.CoreError } {
+        temporal.Core.request_workflow_eviction(worker, run_id)?
+    }
+    fn poll_nexus_task(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        temporal.Core.poll_nexus_task(worker)?
+    }
+    fn complete_nexus_task(worker: temporal.WorkerHandle, completion_bytes: Vec<u8>) fails { temporal.CoreError } {
+        temporal.Core.complete_nexus_task(worker, completion_bytes)?
+    }
+    fn initiate_worker_shutdown(worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        temporal.Core.initiate_worker_shutdown(worker)?
+    }
+    fn finalize_worker_shutdown(move worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        temporal.Core.finalize_worker_shutdown(move worker)?
+    }
+    fn replace_client(worker: temporal.WorkerHandle, client: temporal.ClientHandle) fails { temporal.CoreError } {
+        temporal.Core.replace_client(worker, client)?
+    }
+    fn start_dev_server(runtime: temporal.RuntimeHandle, config: temporal.DevServerConfig) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) fails { temporal.CoreError } {
+        temporal.Core.start_dev_server(runtime, config)?
+    }
+    fn start_test_server(runtime: temporal.RuntimeHandle, config: temporal.TestServerConfig) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) fails { temporal.CoreError } {
+        temporal.Core.start_test_server(runtime, config)?
+    }
+    fn shutdown_ephemeral_server(move server: temporal.EphemeralServerHandle) fails { temporal.CoreError } {
+        temporal.Core.shutdown_ephemeral_server(move server)?
+    }
+}
+
+priv fn scan_history_event_field_304(
+    raw_bytes: [u8],
+) -> Vec<temporal.activation.EventGroupMarker> fails { temporal.PayloadError } {
+    let reader = temporal.proto.ProtoReader.new(raw_bytes)
+    let found: Vec<temporal.activation.EventGroupMarker> = []
+    while !reader.is_eof() {
+        let (field, wire_type) = reader.read_tag()?
+        if field == HISTORY_EVENT_FIELD_EVENT_GROUP_MARKERS {
+            let sub_bytes = reader.read_bytes_view()?
+            if temporal.proto.decode_event_group_marker(sub_bytes)? is .Some(marker) {
+                found.push(move marker)
+            }
+        } else {
+            reader.skip_field(wire_type)?
+        }
+    }
+    move found
+}
+
+priv fn extract_signaled_event_ids(events: Vec<temporal.BinaryHistoryEvent>) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for event in events {
+        if event.event_type == EVENT_WORKFLOW_EXECUTION_SIGNALED {
+            ids.push(event.event_id)
+        }
+    }
+    move ids
+}
+
+priv fn wait_for_signal_channel_event(
+    handle: temporal.TypedWorkflowHandle<str>,
+    client: temporal.Client,
+) needs { temporal.Core, std.tasks.Tasks } fails { temporal.worker.Error } {
+    for _ in 0..100 {
+        let events = handle.fetch_history(client) catch {
+            err => fail temporal.worker.Error.Client { error: move err },
+        }
+        if !extract_signaled_event_ids(events).is_empty() {
+            return
+        }
+        let _ = try std.tasks.sleep(std.time.millis(20))
+    }
+    fail temporal.worker.Error.Protocol { detail: "timed out waiting for chan_only signal history event" }
+}
+
+priv fn wait_for_signal_handler_done(
+    handle: temporal.TypedWorkflowHandle<str>,
+    client: temporal.Client,
+) needs { temporal.ClientEffects, std.tasks.Tasks }
+    fails { temporal.worker.Error }
+{
+    for _ in 0..200 {
+        let events = handle.fetch_history(client) catch {
+            err => fail temporal.worker.Error.Client { error: move err },
+        }
+        let saw_act_completed = false
+        let timer_fired_count: u64 = 0
+        for event in events {
+            if event.event_type == EVENT_ACTIVITY_TASK_COMPLETED {
+                saw_act_completed = true
+            } else if event.event_type == EVENT_TIMER_FIRED {
+                timer_fired_count += 1
+            }
+        }
+        if saw_act_completed && timer_fired_count >= 2 {
+            let done_res = try handle.query(client, LiveEventGroupFlowWorkflow.is_sig_done, ())
+            match move done_res {
+                .Ok(true) => return,
+                .Ok(false) | .Err(.QueryFailed { .. }) => {},
+                .Err(err) => fail temporal.worker.Error.Client { error: move err },
+            }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(20))
+    }
+    fail temporal.worker.Error.Protocol { detail: "timed out waiting for sig_live handler completion" }
+}
+
+priv fn has_label_id(markers: Vec<temporal.activation.EventGroupMarker>, target_id: str) -> bool {
+    for marker in markers {
+        if marker is .Label { id, .. } && id == target_id {
+            return true
+        }
+    }
+    false
+}
+
+@tag("live-server", "core-ffi")
+test "live dev-server captures field-101 event group markers, scans field-304 retention, and replays history" {
+    let unique = std.sync.next_unique_id()
+    let task_queue = "blood-eg-live-tq-${unique}"
+    let workflow_id = "blood-eg-live-wf-${unique}"
+    let tap_stats = Shared.new_mutex(EventGroupTapStats {})
+    defer Shared.release_mutex(move tap_stats)
+
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, temporal.core.Runtime } {
+        let server = temporal.testing.ServerEnvironment.start_local(live_dev_server_config())?
+        defer temporal.testing.ServerEnvironment.close(move server)?
+        let server_target = server.target_url()
+        let server_addr = if server_target.starts_with("http://") {
+            server_target[7..server_target.len()].clone()
+        } else {
+            server_target.clone()
+        }
+
+        provide { EventGroupTapCore(tap_stats) } {
+            let client = temporal.Client.connect(temporal.ClientConfig.from_target(server_target))?
+            defer temporal.Client.close(move client)?
+
+            let shared_client = std.sync.Mutex.new(client.share())
+            defer temporal.Client.close(std.sync.Mutex.into_inner(move shared_client))?
+            let worker = temporal.worker.Worker.from_options(
+                client,
+                temporal.WorkerOptions.new(task_queue)
+                    .register_workflow(LiveEventGroupFlow.registration(serve_live_event_group_flow))
+                    .register_activity(eg_live_ping.registration()),
+            )?
+            let stop = std.sync.Mutex.new(worker.shutdown_handle())
+            defer temporal.worker.ShutdownHandle.release(std.sync.Mutex.into_inner(move stop))
+
+            let (run_id, wf_result, events) = scope {
+                let driver = fork {
+                    defer stop.with { mut handle => handle.shutdown() }
+                    let driver_client = shared_client.with { mut c => c.share() }
+                    defer temporal.Client.close(move driver_client) catch {
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    let handle = driver_client.start_workflow(
+                        LiveEventGroupFlow.target(),
+                        (),
+                        temporal.StartWorkflowOptions.new(workflow_id, task_queue),
+                    ) catch {
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    handle.signal(driver_client, "chan_only", "hello") catch {
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    wait_for_signal_channel_event(handle, driver_client)?
+                    handle.signal(driver_client, LiveEventGroupFlowWorkflow.sig_live, "s1") catch {
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    wait_for_signal_handler_done(handle, driver_client)?
+                    let rej_is_failure = try {
+                        let _ = handle.execute_update(
+                            driver_client,
+                            LiveEventGroupFlowWorkflow.upd_live,
+                            "reject",
+                            temporal.UpdateWorkflowOptions.default().with_update_id("live-upd-rej-${unique}"),
+                        )?
+                        false
+                    } catch {
+                        temporal.Failure { .. } => true,
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    assert rej_is_failure
+                    let upd_val = handle.execute_update(
+                        driver_client,
+                        LiveEventGroupFlowWorkflow.upd_live,
+                        "u1",
+                        temporal.UpdateWorkflowOptions.default().with_update_id("live-upd-ok-${unique}"),
+                    ) catch {
+                        temporal.Failure { message, .. } =>
+                            fail temporal.worker.Error.Protocol { detail: move message },
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    assert upd_val == "upd:u1"
+                    let value = handle.result<str>(driver_client) catch {
+                        temporal.Failure { message, .. } =>
+                            fail temporal.worker.Error.Protocol { detail: move message },
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    let fetched = handle.fetch_history(driver_client) catch {
+                        err => fail temporal.worker.Error.Client { error: move err },
+                    }
+                    (handle.run_id(), move value, move fetched)
+                }
+                let run = try worker.run()
+                let outcome = driver.join()
+                run?
+                outcome?
+            }
+
+            assert wf_result == "hello|ping:s1|upd:u1"
+            let signal_event_ids = extract_signaled_event_ids(events)
+            assert signal_event_ids.len() == 2
+            let sig_live_event_id = signal_event_ids[1]
+            let expected_upd_id = "live-upd-ok-${unique}"
+
+            // Scan server-persisted BinaryHistoryEvent.raw_bytes for field 304 (event_group_markers).
+            // Recorded separately so the test stays valid on servers that omit field 304 while
+            // strictly validating every retained marker when present (observed 4 events / 8 markers
+            // on Temporal CLI 1.10.1 / Server 1.32.2).
+            let events_with_field_304: u64 = 0
+            let total_field_304_markers: u64 = 0
+            for event in events {
+                let retained = scan_history_event_field_304(event.raw_bytes.view_of())?
+                if !retained.is_empty() {
+                    events_with_field_304 += 1
+                    total_field_304_markers += retained.len()
+                    for marker in retained {
+                        match marker {
+                            .InboundEvent { inbound_event_id } => {
+                                assert inbound_event_id == sig_live_event_id
+                            },
+                            .InboundUpdate { inbound_update_id } => {
+                                assert inbound_update_id == expected_upd_id
+                            },
+                            .Label { id, .. } => {
+                                assert id == "sig-live" || id == "upd-live"
+                            },
+                        }
+                    }
+                }
+            }
+            let _ = events_with_field_304
+            let _ = total_field_304_markers
+
+            // Verify every captured completion wire payload emitted before entering sdk-core.
+            let saw_sig_activity = false
+            let saw_sig_timer_after_park = false
+            let saw_upd_rejected_empty = false
+            let saw_upd_accepted_empty = false
+            let saw_upd_completed_empty = false
+            let upd_timers_with_origin: u64 = 0
+            let ungrouped_timers: u64 = 0
+
+            Shared.with_mutex(tap_stats) { st =>
+                assert st.decode_errors == 0
+                assert !st.completions.is_empty()
+                for comp in st.completions {
+                    assert comp.run_id == run_id
+                    for idx in 0..comp.commands.len() {
+                        let markers = comp.markers.get_cloned(idx) ?? []
+                        match comp.commands[idx] {
+                            .ScheduleActivity { activity_type, .. } if activity_type == "eg_live_ping" => {
+                                saw_sig_activity = true
+                                assert markers.len() == 2
+                                assert markers[0] == .InboundEvent { inbound_event_id: sig_live_event_id }
+                                assert has_label_id(markers, "sig-live")
+                            },
+                            .StartTimer { .. } => {
+                                if markers.is_empty() {
+                                    ungrouped_timers += 1
+                                } else if has_label_id(markers, "sig-live") {
+                                    saw_sig_timer_after_park = true
+                                    assert markers.len() == 2
+                                    assert markers[0] == .InboundEvent { inbound_event_id: sig_live_event_id }
+                                } else if has_label_id(markers, "upd-live") {
+                                    upd_timers_with_origin += 1
+                                    assert markers.len() == 2
+                                    assert markers[0] == .InboundUpdate { inbound_update_id: expected_upd_id.clone() }
+                                } else {
+                                    assert false
+                                }
+                            },
+                            .UpdateResponse { response: .Rejected { .. }, .. } => {
+                                saw_upd_rejected_empty = true
+                                assert markers.is_empty()
+                            },
+                            .UpdateResponse { response: .Accepted, .. } => {
+                                saw_upd_accepted_empty = true
+                                assert markers.is_empty()
+                            },
+                            .UpdateResponse { response: .Completed { .. }, .. } => {
+                                saw_upd_completed_empty = true
+                                assert markers.is_empty()
+                            },
+                            .CompleteWorkflowExecution { .. } => {
+                                assert markers.is_empty()
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+
+            assert saw_sig_activity
+            assert saw_sig_timer_after_park
+            assert saw_upd_rejected_empty
+            assert saw_upd_accepted_empty
+            assert saw_upd_completed_empty
+            assert upd_timers_with_origin == 2
+            // Both SignalChannel timer and post-handler main-flow timer carry zero markers.
+            assert ungrouped_timers == 2
+
+            // Replay exported live history JSON through temporal.testing.Replayer.
+            let history_json = export_history_json_cli(server_addr, workflow_id, run_id)?
+            let report = temporal.testing.Replayer.new(live_event_group_registry())
+                .replay_history_json(history_json)?
+            assert report.turns_replayed > 0
+            assert report.commands_matched > 0
+        }
+    }
+}
