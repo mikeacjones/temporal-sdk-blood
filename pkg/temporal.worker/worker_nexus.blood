@@ -4,117 +4,6 @@
 /// `CancelOperation`, `CancelNexusTask` (`AckCancel`), and graceful shutdown.
 namespace temporal.worker
 
-priv fn is_activity_not_found_error(err: temporal.ClientError) -> bool {
-    match err {
-        .Core(.RpcFailed { status_code: 5u32, details, .. }) => {
-            if !details.is_empty() {
-                if (try temporal.proto.decode_rpc_status(details.view_of())) is .Ok(rpc_status) {
-                    for detail in rpc_status.details {
-                        if detail.type_url == temporal.proto.TYPE_URL_NAMESPACE_NOT_FOUND {
-                            return false
-                        }
-                    }
-                }
-            }
-            true
-        },
-        _ => false,
-    }
-}
-
-/// Validate and dispatch `CancelOperation` through [[temporal.nexus.Dispatch]] before
-/// routing cancellation strictly by the decoded [[temporal.nexus.OperationToken]] kind:
-/// - `.Workflow`: consults [[temporal.nexus.Dispatch.cancel_workflow]], then issues
-///   chain-scoped `RequestCancelWorkflowExecution` (empty run ID; `WorkflowNotFound` is idempotent).
-/// - `.Activity { run_id: .Some(run_id), .. }`: consults
-///   [[temporal.nexus.Dispatch.cancel_activity]], then issues
-///   `RequestCancelActivityExecution` (gRPC `NOT_FOUND` excluding `NamespaceNotFound` is idempotent).
-/// - `.Activity { run_id: .None, .. }` and `.Update`: rejected with `BAD_REQUEST` (0 RPCs, no override).
-pub fn dispatch_and_cancel_nexus_operation(
-    client: temporal.Client,
-    context: temporal.nexus.OperationContext,
-    operation_token: str,
-) needs {
-    temporal.Core,
-    temporal.ClientInterceptor,
-    temporal.nexus.Dispatch,
-}
-    fails { temporal.nexus.HandlerError, temporal.Failure }
-{
-    temporal.nexus.Dispatch.dispatch_cancel(context.service, context.operation, operation_token)?
-    let decoded = temporal.nexus.OperationToken.decode(operation_token)?
-    let token_namespace = decoded.namespace_name()
-    let serving_namespace = client.namespace_name()
-    if !context.namespace_name.is_empty() && token_namespace != context.namespace_name {
-        fail temporal.nexus.HandlerError.bad_request(
-            "operation token namespace '${token_namespace}' does not match context namespace '${context.namespace_name}'",
-        )
-    }
-    if token_namespace != serving_namespace {
-        fail temporal.nexus.HandlerError.bad_request(
-            "operation token namespace '${token_namespace}' does not match serving namespace '${serving_namespace}'",
-        )
-    }
-    match move decoded {
-        .Workflow { workflow_id, .. } => {
-            if temporal.nexus.Dispatch.cancel_workflow(
-                context.service,
-                context.operation,
-                workflow_id,
-            )? is .Handled {
-                return
-            }
-            let cancel_res: Result<(), temporal.ClientError> = try {
-                let handle = client.get_workflow_handle(workflow_id, "")?
-                handle.cancel(client, "nexus operation canceled")?
-            }
-            match move cancel_res {
-                .Ok(()) => {},
-                .Err(temporal.ClientError.WorkflowNotFound { .. }) => {},
-                .Err(temporal.ClientError.InvalidConfig { detail }) =>
-                    fail temporal.nexus.HandlerError.bad_request(detail),
-                .Err(err) => fail temporal.nexus.HandlerError.internal(
-                    "failed to cancel Nexus workflow run: ${std.text.show(err)}",
-                ),
-            }
-        },
-        .Activity { activity_id, run_id: .Some(run_id), .. } => {
-            if temporal.nexus.Dispatch.cancel_activity(
-                context.service,
-                context.operation,
-                activity_id,
-                run_id,
-            )? is .Handled {
-                return
-            }
-            let cancel_res: Result<(), temporal.ClientError> = try {
-                let handle = client.get_activity_handle(activity_id, run_id)?
-                handle.cancel(client, "nexus operation canceled")?
-            }
-            match move cancel_res {
-                .Ok(()) => {},
-                .Err(err) if is_activity_not_found_error(err) => {},
-                .Err(temporal.ClientError.InvalidConfig { detail }) =>
-                    fail temporal.nexus.HandlerError.bad_request(detail),
-                .Err(temporal.ClientError.Core(temporal.CoreError.RpcFailed {
-                    status_code: 5u32,
-                    message,
-                    ..
-                })) => fail temporal.nexus.HandlerError.non_retryable(.NotFound, message),
-                .Err(err) => fail temporal.nexus.HandlerError.internal(
-                    "failed to cancel Nexus activity execution: ${std.text.show(err)}",
-                ),
-            }
-        },
-        .Activity { run_id: .None, .. } => fail temporal.nexus.HandlerError.bad_request(
-            "callback-only activity operation token is not valid for cancellation route '${context.service}/${context.operation}'",
-        ),
-        .Update { .. } => fail temporal.nexus.HandlerError.bad_request(
-            "operation token kind 'update' is not valid for cancellation route '${context.service}/${context.operation}'",
-        ),
-    }
-}
-
 priv fn propagated_context_from_operation(
     context: temporal.nexus.OperationContext,
 ) -> Option<temporal.PropagatedNexusSerializationContext> {
@@ -136,6 +25,7 @@ priv fn invoke_live_nexus_request(
     default_task_queue: str,
     canceled: view Shared<std.sync.Atomic<bool>>,
     invocation: view temporal.OperationInvocationState,
+    messaging: view temporal.NexusMessagingState,
     request: temporal.nexus.OperationRequest,
     propagated_context: Option<temporal.PropagatedNexusSerializationContext> = .None,
 ) -> temporal.nexus.OperationReply
@@ -176,7 +66,7 @@ priv fn invoke_live_nexus_request(
                 task_queue: move resolved_tq,
                 ..options.clone()
             }
-            let execution = client.start_nexus_workflow_run_with_state(
+            let (execution, backing_link) = client.start_nexus_workflow_run_with_state_link(
                 workflow_type,
                 input,
                 effective_options,
@@ -186,6 +76,9 @@ priv fn invoke_live_nexus_request(
                 invocation,
                 propagated_context,
             )?
+            if move backing_link is .Some(link) {
+                messaging.record_link(link)
+            }
             .WorkflowRun { execution: move execution }
         },
         .StartActivity {
@@ -280,15 +173,66 @@ priv fn invoke_live_nexus_request(
                 links: links.clone(),
             },
         )?,
-        .SignalWorkflow { .. } => fail temporal.nexus.HandlerError.not_implemented(
-            "Nexus operation action 'SignalWorkflow' is not yet implemented",
-        ),
-        .SignalWithStartWorkflow { .. } => fail temporal.nexus.HandlerError.not_implemented(
-            "Nexus operation action 'SignalWithStartWorkflow' is not yet implemented",
-        ),
-        .QueryWorkflow { .. } => fail temporal.nexus.HandlerError.not_implemented(
-            "Nexus operation action 'QueryWorkflow' is not yet implemented",
-        ),
+        .SignalWorkflow {
+            workflow_id,
+            run_id,
+            signal_name,
+            input,
+            options,
+            links,
+        } => invoke_live_nexus_signal(
+            client,
+            canceled,
+            messaging,
+            temporal.NexusSignalParams {
+                workflow_id: workflow_id.clone(),
+                run_id: run_id.clone(),
+                signal_name: signal_name.clone(),
+                input: input.clone(),
+                options: options.clone(),
+                links: links.clone(),
+            },
+        )?,
+        .SignalWithStartWorkflow {
+            workflow_type,
+            workflow_input,
+            start_options,
+            signal_name,
+            signal_input,
+            links,
+        } => invoke_live_nexus_signal_with_start(
+            client,
+            default_task_queue,
+            canceled,
+            messaging,
+            temporal.NexusSignalWithStartParams {
+                workflow_type: workflow_type.clone(),
+                workflow_input: workflow_input.clone(),
+                start_options: start_options.clone(),
+                signal_name: signal_name.clone(),
+                signal_input: signal_input.clone(),
+                links: links.clone(),
+            },
+        )?,
+        .QueryWorkflow {
+            workflow_id,
+            run_id,
+            query_name,
+            input,
+            options,
+        } => invoke_live_nexus_query(
+            client,
+            canceled,
+            messaging,
+            temporal.NexusQueryParams {
+                workflow_id: workflow_id.clone(),
+                run_id: run_id.clone(),
+                query_name: query_name.clone(),
+                input: input.clone(),
+                options: options.clone(),
+                link_policy: .BestEffort,
+            },
+        )?,
     }
 }
 
@@ -317,6 +261,8 @@ pub layer LiveNexusContext(
 {
     let invocation: temporal.OperationInvocationState = temporal.OperationInvocationState.new()
     defer temporal.OperationInvocationState.release(move invocation)
+    let messaging: temporal.NexusMessagingState = temporal.NexusMessagingState.new()
+    defer temporal.NexusMessagingState.release(move messaging)
 
     fn current() -> temporal.nexus.OperationContext {
         let resolved = context.clone()
@@ -353,7 +299,7 @@ pub layer LiveNexusContext(
             task_queue: move resolved_tq,
             ..options.clone()
         }
-        client.start_nexus_workflow_run_with_state(
+        let (execution, backing_link) = client.start_nexus_workflow_run_with_state_link(
             workflow_type,
             input,
             effective_options,
@@ -363,6 +309,10 @@ pub layer LiveNexusContext(
             invocation,
             propagated_context_from_operation(context),
         )?
+        if move backing_link is .Some(link) {
+            messaging.record_link(link)
+        }
+        move execution
     }
 
     fn invoke(
@@ -373,6 +323,7 @@ pub layer LiveNexusContext(
             default_task_queue,
             canceled,
             invocation,
+            messaging,
             request,
             propagated_context_from_operation(context),
         )?

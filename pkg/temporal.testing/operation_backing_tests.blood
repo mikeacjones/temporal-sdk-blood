@@ -1,0 +1,742 @@
+/// Hermetic matrix and `std.Tape` property tests for Issue #40 (PR-29):
+/// all 7 Nexus backing and scoped workflow messaging operations inside
+/// [[WorkflowEnvironment]], link aggregation on `StartOperationResponse` field `2`,
+/// callback-before-start buffering, single-signal rule, repeatable queries with
+/// `simulate_query_links` on/off, request-ID deduplication, and per-kind
+/// `cancel_backing` overrides (verifying default Update cancel never cancels a workflow).
+namespace temporal.testing
+
+@derive(temporal.Data, Eq, Show)
+priv struct Op40Req {
+    pub id: str
+    pub target_wf_id: str = ""
+    pub delta: i64 = 1
+    pub async_update: bool = false
+    pub request_id: str = ""
+}
+
+@derive(temporal.Activity)
+priv fn op40_echo_activity(label: str) -> str {
+    "act:${label}"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn op40_backed_wf(req: Op40Req) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.seconds(5))?
+    "wf:${req.id}"
+}
+
+priv struct Op40TargetState {
+    pub count: i64 = 0
+    pub release_updates: bool = false
+    pub finished: bool = false
+}
+
+@derive(temporal.Workflow)
+priv service Op40TargetWf {
+    @temporal.Init
+    fn init(_arg: Op40Req) -> Op40TargetState
+
+    fn run(state: temporal.workflow.State<Op40TargetState>, _arg: Op40Req) -> str
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn bump(mut state: Op40TargetState, delta: i64)
+
+    @temporal.Signal
+    fn release_all(mut state: Op40TargetState)
+
+    @temporal.Signal
+    fn close_target(mut state: Op40TargetState)
+
+    @temporal.Update
+    fn apply_fast(mut state: Op40TargetState, delta: i64) -> i64
+        fails { temporal.Failure }
+
+    @temporal.Update
+    fn apply_async(state: temporal.workflow.State<Op40TargetState>, delta: i64) -> i64
+        fails { temporal.Failure }
+
+    @temporal.Query
+    fn snapshot(state: Op40TargetState, _arg: ()) -> str
+}
+
+priv layer Op40TargetLive: Op40TargetWf
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init(_arg: Op40Req) -> Op40TargetState {
+        Op40TargetState {}
+    }
+
+    fn run(state: temporal.workflow.State<Op40TargetState>, _arg: Op40Req) -> str
+        fails { temporal.Failure }
+    {
+        temporal.workflow.wait_condition { => state.read { s => s.finished } }?
+        let total = state.read { s => s.count }
+        "target:${total}"
+    }
+
+    fn bump(mut state: Op40TargetState, delta: i64) {
+        state.count += delta
+    }
+
+    fn release_all(mut state: Op40TargetState) {
+        state.release_updates = true
+    }
+
+    fn close_target(mut state: Op40TargetState) {
+        state.finished = true
+    }
+
+    fn apply_fast(mut state: Op40TargetState, delta: i64) -> i64
+        fails { temporal.Failure }
+    {
+        state.count += delta
+        state.count
+    }
+
+    fn apply_async(state: temporal.workflow.State<Op40TargetState>, delta: i64) -> i64
+        fails { temporal.Failure }
+    {
+        temporal.workflow.sleep(std.time.seconds(5))?
+        state.write { mut s =>
+            s.count += delta
+        }
+        state.read { s => s.count }
+    }
+
+    fn snapshot(state: Op40TargetState, _arg: ()) -> str {
+        "${state.count}:${state.release_updates}"
+    }
+}
+
+priv fn serve_op40_target(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { Op40TargetLive } { Op40TargetWf.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { Op40TargetLive, Op40TargetWf.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), Op40TargetLive } {
+                        Op40TargetWf.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@derive(temporal.NexusService)
+priv service Op40Svc {
+    fn start_wf(req: Op40Req) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn start_act(req: Op40Req) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn start_upd(req: Op40Req) -> temporal.nexus.OperationOutcome<i64>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn start_upd_ws(req: Op40Req) -> temporal.nexus.OperationOutcome<i64>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn send_sig(req: Op40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn send_sig_ws(req: Op40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn run_query(req: Op40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+
+    fn dup_sig(req: Op40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer Op40SvcLive: Op40Svc needs { temporal.nexus.Context } {
+    fn start_wf(req: Op40Req) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let ctx = temporal.nexus.Context.current()
+        let opts = temporal.StartWorkflowOptions.new(req.target_wf_id, ctx.task_queue)
+            .with_request_id(req.request_id)
+        temporal.nexus.start_workflow_operation(op40_backed_wf_workflow, req, opts)?
+    }
+
+    fn start_act(req: Op40Req) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let ctx = temporal.nexus.Context.current()
+        let opts = temporal.StartActivityOptions.new(req.target_wf_id, ctx.task_queue)
+            .with_start_to_close_timeout(std.time.seconds(30))
+            .with_request_id(req.request_id)
+        temporal.nexus.start_activity_operation(op40_echo_activity_activity, req.id, opts)?
+    }
+
+    fn start_upd(req: Op40Req) -> temporal.nexus.OperationOutcome<i64>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let opts = temporal.UpdateWorkflowOptions.default()
+            .with_wait_for_stage(.Accepted)
+            .with_update_id("upd-${req.id}")
+            .with_request_id(req.request_id)
+        if req.async_update {
+            temporal.nexus.start_update_operation(
+                req.target_wf_id,
+                Op40TargetWfWorkflow.apply_async,
+                req.delta,
+                opts,
+            )?
+        } else {
+            temporal.nexus.start_update_operation(
+                req.target_wf_id,
+                Op40TargetWfWorkflow.apply_fast,
+                req.delta,
+                opts,
+            )?
+        }
+    }
+
+    fn start_upd_ws(req: Op40Req) -> temporal.nexus.OperationOutcome<i64>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let ctx = temporal.nexus.Context.current()
+        let start_opts = temporal.StartWorkflowOptions.new(req.target_wf_id, ctx.task_queue)
+            .with_id_conflict_policy(.UseExisting)
+        let ws = try {
+            temporal.nexus.WorkflowStart.new(
+                Op40TargetWfWorkflow.run,
+                req.clone(),
+                start_opts,
+            )?
+        } catch {
+            err => fail temporal.nexus.HandlerError.bad_request(std.text.show(err)),
+        }
+        let upd_opts = temporal.UpdateWorkflowOptions.default()
+            .with_wait_for_stage(.Accepted)
+            .with_update_id("upd-ws-${req.id}")
+            .with_request_id(req.request_id)
+        if req.async_update {
+            temporal.nexus.start_update_with_start_operation(
+                ws,
+                Op40TargetWfWorkflow.apply_async,
+                req.delta,
+                upd_opts,
+            )?
+        } else {
+            temporal.nexus.start_update_with_start_operation(
+                ws,
+                Op40TargetWfWorkflow.apply_fast,
+                req.delta,
+                upd_opts,
+            )?
+        }
+    }
+
+    fn send_sig(req: Op40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let opts = temporal.SignalWorkflowOptions.default()
+            .with_request_id(req.request_id)
+        temporal.nexus.signal(
+            req.target_wf_id,
+            Op40TargetWfWorkflow.bump,
+            req.delta,
+            opts,
+        )?
+        "signaled:${req.id}"
+    }
+
+    fn send_sig_ws(req: Op40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let ctx = temporal.nexus.Context.current()
+        let start_opts = temporal.StartWorkflowOptions.new(req.target_wf_id, ctx.task_queue)
+            .with_id_conflict_policy(.UseExisting)
+            .with_request_id(req.request_id)
+        let ws = try {
+            temporal.nexus.WorkflowStart.new(
+                Op40TargetWfWorkflow.run,
+                req.clone(),
+                start_opts,
+            )?
+        } catch {
+            err => fail temporal.nexus.HandlerError.bad_request(std.text.show(err)),
+        }
+        let exec = temporal.nexus.signal_with_start(
+            ws,
+            Op40TargetWfWorkflow.bump,
+            req.delta,
+        )?
+        "sws:${exec.workflow_id}:${exec.run_id}"
+    }
+
+    fn run_query(req: Op40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let q1 = temporal.nexus.query(req.target_wf_id, Op40TargetWfWorkflow.snapshot, ())?
+        let q2 = temporal.nexus.query(req.target_wf_id, Op40TargetWfWorkflow.snapshot, ())?
+        "${q1}|${q2}"
+    }
+
+    fn dup_sig(req: Op40Req) -> str
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.signal(req.target_wf_id, Op40TargetWfWorkflow.bump, 1)?
+        let second = try {
+            temporal.nexus.signal(req.target_wf_id, Op40TargetWfWorkflow.bump, 2)?
+            "unexpected-ok"
+        } catch {
+            temporal.nexus.HandlerError { error_type: .BadRequest, message, .. } =>
+                "rejected:${message}",
+            temporal.nexus.HandlerError { error_type, message, .. } =>
+                "wrong-he:${std.text.show(error_type)}:${message}",
+            temporal.Failure { message, .. } =>
+                "wrong-f:${message}",
+        }
+        second
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn op40_caller_single(input: (str, Op40Req)) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let (op_name, req) = input
+    let client = temporal.workflow.create_nexus_client("op40-ep")
+    match op_name {
+        "start_wf" => client.execute_operation(Op40SvcNexus.start_wf, req)?,
+        "start_act" => client.execute_operation(Op40SvcNexus.start_act, req)?,
+        "start_upd" => std.text.show(client.execute_operation(Op40SvcNexus.start_upd, req)?),
+        "start_upd_ws" => std.text.show(client.execute_operation(Op40SvcNexus.start_upd_ws, req)?),
+        "send_sig" => client.execute_operation(Op40SvcNexus.send_sig, req)?,
+        "send_sig_ws" => client.execute_operation(Op40SvcNexus.send_sig_ws, req)?,
+        "run_query" => client.execute_operation(Op40SvcNexus.run_query, req)?,
+        "dup_sig" => client.execute_operation(Op40SvcNexus.dup_sig, req)?,
+        other => fail temporal.Failure.non_retryable("unknown op ${other}", "BadOp"),
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn op40_caller_cancel(input: (str, Op40Req)) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let (op_name, req) = input
+    let client = temporal.workflow.create_nexus_client("op40-ep")
+    let opts = temporal.workflow.NexusOperationOptions {
+        cancellation_type: .TryCancel,
+    }
+    let handle = match op_name {
+        "start_wf" => client.start_operation(Op40SvcNexus.start_wf, req, opts)?,
+        "start_act" => client.start_operation(Op40SvcNexus.start_act, req, opts)?,
+        other => fail temporal.Failure.non_retryable("unknown cancel op ${other}", "BadOp"),
+    }
+    handle.cancel()
+    match try { handle.result<str>()? } {
+        .Ok(val) => "completed:${val}",
+        .Err(failure) => match failure.info {
+            .Canceled { .. } => "canceled",
+            _ => "failed:${failure.message}",
+        },
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn op40_caller_cancel_upd(req: Op40Req) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let client = temporal.workflow.create_nexus_client("op40-ep")
+    let handle = client.start_operation(
+        Op40SvcNexus.start_upd,
+        req,
+        temporal.workflow.NexusOperationOptions {
+            cancellation_type: .TryCancel,
+        },
+    )?
+    handle.cancel()
+    match try { handle.result<i64>()? } {
+        .Ok(val) => "completed:${val}",
+        .Err(failure) => match failure.info {
+            .Canceled { .. } => "canceled",
+            _ => "failed:${failure.message}",
+        },
+    }
+}
+
+priv layer Op40CancelBackingOverride(
+    handle_wf: bool,
+    handle_act: bool,
+    handle_upd: bool,
+    calls: Shared<Mutex<Vec<str>>>,
+): temporal.nexus.Dispatch
+    needs { temporal.nexus.Dispatch }
+{
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        temporal.nexus.Dispatch.dispatch_start(service_name, operation_name, input)?
+    }
+
+    fn dispatch_cancel(
+        service_name: str,
+        operation_name: str,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        temporal.nexus.Dispatch.dispatch_cancel(service_name, operation_name, operation_token)?
+    }
+
+    fn cancel_backing(
+        service_name: str,
+        operation_name: str,
+        token: temporal.nexus.OperationToken,
+    ) -> temporal.nexus.CancelDisposition
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        Shared.with_mutex(calls) { mut log =>
+            log.push("${service_name}/${operation_name}:${token.kind_name()}")
+        }
+        match token {
+            .Workflow { .. } if handle_wf => .Handled,
+            .Activity { .. } if handle_act => .Handled,
+            .Update { .. } if handle_upd => .Handled,
+            _ => .UseDefault,
+        }
+    }
+}
+
+priv fn op40_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register_runner(op40_backed_wf_workflow, op40_backed_wf.serve)
+        .register_runner(Op40TargetWfWorkflow.run, serve_op40_target)
+        .register_runner(op40_caller_single_workflow, op40_caller_single.serve)
+        .register_runner(op40_caller_cancel_workflow, op40_caller_cancel.serve)
+        .register_runner(op40_caller_cancel_upd_workflow, op40_caller_cancel_upd.serve)
+}
+
+test "op40 all 7 nexus backing and messaging variants in WorkflowEnvironment" {
+    let reg = op40_registry()
+    provide {
+        TestServices,
+        op40_echo_activity.Dispatch,
+        Op40SvcLive,
+        Op40Svc.NexusDispatch,
+    } {
+        let env = WorkflowEnvironment.new(reg)
+        env.register_nexus_endpoint("op40-ep")
+
+        // 1. StartWorkflowRun (async + canonical WorkflowEvent link)
+        let wf_h = env.start_workflow(
+            op40_caller_single_workflow,
+            ("start_wf", Op40Req { id: "w1", target_wf_id: "op40-wf-1", request_id: "r-wf-1" }),
+        )?
+        assert env.result<str>(wf_h)? == "wf:w1"
+        let wf_links = env.nexus_operation_links(wf_h, 1)
+        assert wf_links.len() == 1
+        assert wf_links[0].link_type == temporal.proto.COMMON_LINK_TYPE_WORKFLOW_EVENT
+
+        // 2. StartActivity (callback-before-start immediate completion + Activity link)
+        let act_h = env.start_workflow(
+            op40_caller_single_workflow,
+            ("start_act", Op40Req { id: "a1", target_wf_id: "op40-act-1", request_id: "r-act-1" }),
+        )?
+        assert env.result<str>(act_h)? == "act:a1"
+        let act_links = env.nexus_operation_links(act_h, 1)
+        assert act_links.len() == 1
+        assert act_links[0].link_type == temporal.proto.COMMON_LINK_TYPE_ACTIVITY
+
+        // 3. SignalWithStartWorkflow (atomic start + single-signal + link)
+        let sws_h = env.start_workflow(
+            op40_caller_single_workflow,
+            ("send_sig_ws", Op40Req { id: "s1", target_wf_id: "op40-tgt-1", delta: 5, request_id: "r-sws-1" }),
+        )?
+        assert env.result<str>(sws_h)?.starts_with("sws:op40-tgt-1:")
+        let sws_links = env.nexus_operation_links(sws_h, 1)
+        assert sws_links.len() == 1
+        assert sws_links[0].link_type == temporal.proto.COMMON_LINK_TYPE_WORKFLOW_EVENT
+
+        // 4. SignalWorkflow (single-signal + link)
+        let sig_h = env.start_workflow(
+            op40_caller_single_workflow,
+            ("send_sig", Op40Req { id: "s2", target_wf_id: "op40-tgt-1", delta: 3, request_id: "r-sig-1" }),
+        )?
+        assert env.result<str>(sig_h)? == "signaled:s2"
+        assert env.nexus_operation_links(sig_h, 1).len() == 1
+
+        // 5. Duplicate signal in one invocation rejected with BAD_REQUEST
+        let dup_h = env.start_workflow(
+            op40_caller_single_workflow,
+            ("dup_sig", Op40Req { id: "d1", target_wf_id: "op40-tgt-1" }),
+        )?
+        assert env.result<str>(dup_h)?.starts_with("rejected:")
+
+        // 6. QueryWorkflow repeatable (count is 5 + 3 + 1 = 9) with query links ON
+        let q_h = env.start_workflow(
+            op40_caller_single_workflow,
+            ("run_query", Op40Req { id: "q1", target_wf_id: "op40-tgt-1" }),
+        )?
+        assert env.result<str>(q_h)? == "9:false|9:false"
+        assert env.nexus_operation_links(q_h, 1).len() == 1
+
+        // 7. StartUpdate (already-completed -> .Sync, no update link required)
+        let upd_fast = env.execute_workflow(
+            op40_caller_single_workflow,
+            ("start_upd", Op40Req { id: "u1", target_wf_id: "op40-tgt-1", delta: 10, async_update: false }),
+        )?
+        assert upd_fast == "19"
+
+        // 8. StartUpdateWithStart (already-completed -> .Sync on fresh workflow)
+        let upd_ws = env.execute_workflow(
+            op40_caller_single_workflow,
+            ("start_upd_ws", Op40Req { id: "uw1", target_wf_id: "op40-tgt-2", delta: 4, async_update: false }),
+        )?
+        assert upd_ws == "4"
+    }
+}
+
+test "op40 async update waiter resolution and simulate_query_links off" {
+    let reg = op40_registry()
+    provide {
+        TestServices,
+        op40_echo_activity.Dispatch,
+        Op40SvcLive,
+        Op40Svc.NexusDispatch,
+    } {
+        let env = WorkflowEnvironment.new(
+            reg,
+            TestEnvConfig { auto_time_skipping: false, simulate_query_links: false },
+        )
+        env.register_nexus_endpoint("op40-ep")
+
+        let _tgt = env.start_workflow(
+            Op40TargetWfWorkflow.run,
+            Op40Req { id: "t1" },
+            StartOptions { workflow_id: "op40-async-tgt" },
+        )?
+        // Query with simulate_query_links == false returns 0 links.
+        let q_h = env.start_workflow(
+            op40_caller_single_workflow,
+            ("run_query", Op40Req { id: "q-off", target_wf_id: "op40-async-tgt" }),
+        )?
+        assert env.result<str>(q_h)? == "0:false|0:false"
+        assert env.nexus_operation_links(q_h, 1).is_empty()
+
+        // Accepted async Update returns Update link and resolves when unblocked.
+        let upd_caller = env.start_workflow(
+            op40_caller_single_workflow,
+            ("start_upd", Op40Req { id: "ua1", target_wf_id: "op40-async-tgt", delta: 7, async_update: true }),
+        )?
+        assert env.nexus_operation_links(upd_caller, 1).len() == 1
+        assert env.run_status(upd_caller) == .Running
+        
+
+        env.advance_time(std.time.seconds(5))?
+        assert env.result<str>(upd_caller)? == "7"
+    }
+}
+
+test "op40 cancel_backing overrides and default Update cancel never cancels workflow" {
+    let reg = op40_registry()
+
+    // Case A: default Update cancel (.UseDefault) MUST NOT cancel the backing workflow.
+    let calls_default = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move calls_default)
+    provide {
+        TestServices,
+        op40_echo_activity.Dispatch,
+        Op40CancelBackingOverride(false, false, false, calls_default),
+        Op40SvcLive,
+        Op40Svc.NexusDispatch,
+    } {
+        let env = WorkflowEnvironment.new(reg, TestEnvConfig { auto_time_skipping: false })
+        env.register_nexus_endpoint("op40-ep")
+        let tgt = env.start_workflow(
+            Op40TargetWfWorkflow.run,
+            Op40Req { id: "u-safe" },
+            StartOptions { workflow_id: "op40-cancel-upd-safe" },
+        )?
+        let _caller = env.start_workflow(
+            op40_caller_cancel_upd_workflow,
+            Op40Req { id: "uc1", target_wf_id: "op40-cancel-upd-safe", delta: 2, async_update: true },
+        )?
+        assert env.run_status(tgt) == .Running
+        // Still running — never canceled by default Update cancel.
+        env.advance_time(std.time.seconds(5))?
+        env.signal(tgt, Op40TargetWfWorkflow.close_target, ())?
+        assert env.result<str>(tgt)? == "target:2"
+    }
+
+    // Case B: .Handled override suppresses default Workflow cancel RPC/job.
+    let calls_handled = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move calls_handled)
+    provide {
+        TestServices,
+        op40_echo_activity.Dispatch,
+        Op40CancelBackingOverride(true, true, true, calls_handled),
+        Op40SvcLive,
+        Op40Svc.NexusDispatch,
+    } {
+        let env = WorkflowEnvironment.new(reg, TestEnvConfig { auto_time_skipping: false })
+        env.register_nexus_endpoint("op40-ep")
+        let caller = env.start_workflow(
+            op40_caller_cancel_workflow,
+            ("start_wf", Op40Req { id: "wh1", target_wf_id: "op40-wf-override" }),
+        )?
+        assert env.result<str>(caller)? == "canceled"
+        assert env.status_by_workflow_id("op40-wf-override") == .Running
+        let seen = Shared.with_mutex(calls_handled) { list => list.clone() }
+        assert seen.contains("Op40Svc/start_wf:workflow")
+    }
+}
+
+test "op40 matrix: mixed sync/async, dedup, query links, and cancel_backing overrides" {
+    let cases: Vec<(bool, bool, bool)> = [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ]
+    for (query_links, handle_wf_cancel, use_async_update) in cases {
+        let reg = op40_registry()
+        let calls = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move calls)
+
+        provide {
+            TestServices,
+            op40_echo_activity.Dispatch,
+            Op40CancelBackingOverride(handle_wf_cancel, false, false, calls),
+            Op40SvcLive,
+            Op40Svc.NexusDispatch,
+        } {
+            let env = WorkflowEnvironment.new(
+                reg,
+                TestEnvConfig {
+                    auto_time_skipping: false,
+                    simulate_query_links: query_links,
+                },
+            )
+            env.register_nexus_endpoint("op40-ep")
+
+            // Activity callback-before-start + link invariant.
+            let act_h = env.start_workflow(
+                op40_caller_single_workflow,
+                ("start_act", Op40Req { id: "p-a", target_wf_id: "op40-p-act", request_id: "p-req-act" }),
+            )?
+            assert env.result<str>(act_h)? == "act:p-a"
+            assert env.nexus_operation_links(act_h, 1).len() == 1
+
+            // Start target workflow via signal_with_start (single-signal slot).
+            let sws_h = env.start_workflow(
+                op40_caller_single_workflow,
+                ("send_sig_ws", Op40Req { id: "p-s", target_wf_id: "op40-p-tgt", delta: 2, request_id: "p-req-sws" }),
+            )?
+            assert env.result<str>(sws_h)?.starts_with("sws:op40-p-tgt:")
+
+            // Duplicate signal rejected cleanly.
+            let dup_out = env.execute_workflow(
+                op40_caller_single_workflow,
+                ("dup_sig", Op40Req { id: "p-d", target_wf_id: "op40-p-tgt" }),
+            )?
+            assert dup_out.starts_with("rejected:")
+
+            // Repeatable queries obey simulate_query_links toggle.
+            let q_h = env.start_workflow(
+                op40_caller_single_workflow,
+                ("run_query", Op40Req { id: "p-q", target_wf_id: "op40-p-tgt" }),
+            )?
+            assert env.result<str>(q_h)? == "3:false|3:false"
+            let expected_q_links: u64 = if query_links { 1 } else { 0 }
+            assert env.nexus_operation_links(q_h, 1).len() == expected_q_links
+
+            // Sync vs async update.
+            let upd_h = env.start_workflow(
+                op40_caller_single_workflow,
+                ("start_upd", Op40Req { id: "p-u", target_wf_id: "op40-p-tgt", delta: 4, async_update: use_async_update }),
+            )?
+            if use_async_update {
+                assert env.nexus_operation_links(upd_h, 1).len() == 1
+                env.advance_time(std.time.seconds(5))?
+            }
+            assert env.result<str>(upd_h)? == "7"
+
+            // Cancel override invariant.
+            let cancel_h = env.start_workflow(
+                op40_caller_cancel_workflow,
+                ("start_wf", Op40Req { id: "p-c", target_wf_id: "op40-p-wf" }),
+            )?
+            assert env.result<str>(cancel_h)? == "canceled"
+            if handle_wf_cancel {
+                assert env.status_by_workflow_id("op40-p-wf") == .Running
+            } else {
+                env.advance_time(std.time.seconds(1))?
+                assert env.status_by_workflow_id("op40-p-wf") == .Canceled
+            }
+        }
+    }
+}
+
+@tag("property")
+test "op40 property: canonical links, link deduplication, and request dedup key invariants" (
+    _seed: u64,
+    mut tape: std.Tape,
+) {
+    let ns_idx = tape.uint_span(0, 3)
+    let wf_idx = tape.uint_span(0, 7)
+    let run_idx = tape.uint_span(0, 7)
+    let kind_idx = tape.uint_span(0, 3)
+    let has_req_id = tape.bool()
+
+    let ns = "ns-${ns_idx}"
+    let wf_id = "wf/${wf_idx}"
+    let run_id = "run-${run_idx}"
+    let wf_link = canonical_sim_workflow_event_link(ns, wf_id, run_id, "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED")
+    assert wf_link.link_type == temporal.proto.COMMON_LINK_TYPE_WORKFLOW_EVENT
+    assert wf_link.url.starts_with("temporal:///namespaces/")
+
+    let act_link = canonical_sim_activity_link(ns, "act/${wf_idx}", run_id)
+    assert act_link.link_type == temporal.proto.COMMON_LINK_TYPE_ACTIVITY
+    assert act_link.url.starts_with("temporal:///namespaces/")
+
+    let links: Vec<temporal.nexus.Link> = []
+    record_unique_sim_link(mut links, wf_link.clone())
+    record_unique_sim_link(mut links, wf_link.clone())
+    record_unique_sim_link(mut links, act_link.clone())
+    record_unique_sim_link(mut links, act_link.clone())
+    assert links.len() == 2
+
+    let kind = match kind_idx {
+        0 => "workflow",
+        1 => "activity",
+        2 => "update",
+        _ => "signal",
+    }
+    let op_ctx = temporal.nexus.OperationContext {
+        endpoint: "ep-${ns_idx}",
+        service: "Op40Svc",
+        operation: "op-${kind}",
+        request_id: if has_req_id { "req-${run_idx}" } else { "" },
+        headers: Map.new(),
+        callback_headers: Map.new(),
+    }
+    let explicit_id = if has_req_id { "explicit-${wf_idx}" } else { "" }
+    let key = sim_request_dedup_key("caller-${run_idx}", op_ctx, kind, explicit_id)
+    assert key.is_some() == has_req_id
+}

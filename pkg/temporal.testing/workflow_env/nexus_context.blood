@@ -135,6 +135,72 @@ priv fn invoke_sim_nexus_request_in_state(
     }
 }
 
+priv fn invoke_via_sim_bridge(
+    bridge: view Shared<Mutex<Option<SimNexusBridgeClient>>>,
+    request: temporal.nexus.OperationRequest,
+) -> Option<Result<temporal.nexus.OperationReply, SimNexusDispatchError>> {
+    let cloned: Option<SimNexusBridgeClient> = Shared.with_mutex(bridge) { mut slot =>
+        match slot {
+            .Some(client) => .Some(SimNexusBridgeClient {
+                request_tx: client.request_tx.share(),
+                reply_rx: client.reply_rx.share(),
+            }),
+            .None => .None,
+        }
+    }
+    let .Some(client) = move cloned else {
+        return .None
+    }
+    defer release_sim_nexus_bridge_client(move client)
+    if client.request_tx.send(.Invoke { request: request.clone() }) is .Err(_) {
+        return .Some(.Err(.Handler {
+            error: temporal.nexus.HandlerError.internal("simulated Nexus bridge closed"),
+        }))
+    }
+    match try { client.reply_rx.recv()? } {
+        .Ok(.Ok { reply }) => .Some(.Ok(move reply)),
+        .Ok(.Err { error }) => .Some(.Err(move error)),
+        .Err(_) => .Some(.Err(.Handler {
+            error: temporal.nexus.HandlerError.internal("simulated Nexus bridge reply closed"),
+        })),
+    }
+}
+
+priv fn raise_sim_dispatch_error<T>(
+    move err: SimNexusDispatchError,
+) -> T fails { temporal.nexus.HandlerError, temporal.Failure } {
+    match move err {
+        .Handler { error } => fail move error,
+        .Failure { failure } => fail move failure,
+        .Payload { error } => fail temporal.nexus.HandlerError.bad_request(
+            "Nexus payload error: ${std.text.show(error)}",
+        ),
+    }
+}
+
+priv fn attach_sim_bridge(
+    bridge: view Shared<Mutex<Option<SimNexusBridgeClient>>>,
+    move client: SimNexusBridgeClient,
+) {
+    let replaced: Option<SimNexusBridgeClient> = Shared.with_mutex(bridge) { mut slot =>
+        std.mem.replace(mut slot, .Some(move client))
+    }
+    if move replaced is .Some(old) {
+        release_sim_nexus_bridge_client(move old)
+    }
+}
+
+priv fn detach_sim_bridge(
+    bridge: view Shared<Mutex<Option<SimNexusBridgeClient>>>,
+) {
+    let replaced: Option<SimNexusBridgeClient> = Shared.with_mutex(bridge) { mut slot =>
+        std.mem.replace(mut slot, .None)
+    }
+    if move replaced is .Some(old) {
+        release_sim_nexus_bridge_client(move old)
+    }
+}
+
 /// Effect service bridging synchronous Nexus handler dispatch in [[WorkflowEnvironment]]
 /// to the ambient [[temporal.nexus.Context]] layer.
 ///
@@ -156,6 +222,10 @@ pub service SimNexusContext default SimNexusContext.None {
     fn invoke(
         request: temporal.nexus.OperationRequest,
     ) -> temporal.nexus.OperationReply fails { temporal.nexus.HandlerError, temporal.Failure }
+    fn install_bridge(move _client: SimNexusBridgeClient) {
+        release_sim_nexus_bridge_client(move _client)
+    }
+    fn clear_bridge() {}
 }
 
 /// Default no-op [[SimNexusContext]] layer when no live stand-in Nexus host is provided.
@@ -185,30 +255,81 @@ pub layer SimNexusContext.None: SimNexusContext {
             "Nexus Context.invoke requires TestServices or a live NexusHost",
         )
     }
+    fn install_bridge(move _client: SimNexusBridgeClient) {
+        release_sim_nexus_bridge_client(move _client)
+    }
+    fn clear_bridge() {}
+}
+
+priv linear struct SimNexusScopedState {
+    pub context: SimNexusContextState
+    pub bridge: Option<SimNexusBridgeClient> = .None
+}
+
+priv fn release_sim_scoped_state(move state: Shared<Mutex<SimNexusScopedState>>) {
+    Shared.release_mutex_with(move state) { move st =>
+        let SimNexusScopedState { bridge, .. } = move st
+        if move bridge is .Some(client) {
+            release_sim_nexus_bridge_client(move client)
+        }
+    }
+}
+
+priv fn invoke_via_sim_scoped_bridge(
+    state: view Shared<Mutex<SimNexusScopedState>>,
+    request: temporal.nexus.OperationRequest,
+) -> Option<Result<temporal.nexus.OperationReply, SimNexusDispatchError>> {
+    let cloned: Option<SimNexusBridgeClient> = Shared.with_mutex(state) { mut st =>
+        match st.bridge {
+            .Some(client) => .Some(SimNexusBridgeClient {
+                request_tx: client.request_tx.share(),
+                reply_rx: client.reply_rx.share(),
+            }),
+            .None => .None,
+        }
+    }
+    let .Some(client) = move cloned else {
+        return .None
+    }
+    defer release_sim_nexus_bridge_client(move client)
+    if client.request_tx.send(.Invoke { request: request.clone() }) is .Err(_) {
+        return .Some(.Err(.Handler {
+            error: temporal.nexus.HandlerError.internal("simulated Nexus bridge closed"),
+        }))
+    }
+    match try { client.reply_rx.recv()? } {
+        .Ok(.Ok { reply }) => .Some(.Ok(move reply)),
+        .Ok(.Err { error }) => .Some(.Err(move error)),
+        .Err(_) => .Some(.Err(.Handler {
+            error: temporal.nexus.HandlerError.internal("simulated Nexus bridge reply closed"),
+        })),
+    }
 }
 
 /// Scoped [[SimNexusContext]] layer whose internal state is allocated on `provide`
 /// entry and automatically released on `provide` exit.
 pub layer SimNexusContext.Scoped: SimNexusContext {
-    let host: NexusHost = NexusHost.new()
-    defer NexusHost.release(move host)
+    let state: Shared<Mutex<SimNexusScopedState>> = Shared.new_mutex(SimNexusScopedState {
+        context: default_sim_nexus_context_state(),
+    })
+    defer release_sim_scoped_state(move state)
 
     fn is_live() -> bool { true }
 
     fn prepare_call(context: temporal.nexus.OperationContext, run_id: str) {
-        Shared.with_mutex(host.state) { mut st =>
-            prepare_sim_nexus_context_state(mut st, context, run_id)
+        Shared.with_mutex(state) { mut st =>
+            prepare_sim_nexus_context_state(mut st.context, context, run_id)
         }
     }
 
     fn take_started_workflow() -> Option<PendingNexusWorkflowStart> {
-        Shared.with_mutex(host.state) { mut st =>
-            clear_pending_nexus_start_in_state(mut st)
+        Shared.with_mutex(state) { mut st =>
+            clear_pending_nexus_start_in_state(mut st.context)
         }
     }
 
     fn current_context() -> temporal.nexus.OperationContext {
-        Shared.with_mutex(host.state) { mut st => st.current_ctx.clone() }
+        Shared.with_mutex(state) { mut st => st.context.current_ctx.clone() }
     }
 
     fn record_workflow_start(
@@ -219,9 +340,30 @@ pub layer SimNexusContext.Scoped: SimNexusContext {
         callback_headers: Map<str, str>,
         links: Vec<temporal.nexus.Link>,
     ) -> temporal.WorkflowExecution fails { temporal.nexus.HandlerError, temporal.Failure } {
-        Shared.with_mutex(host.state) { mut st =>
+        let bridged = invoke_via_sim_scoped_bridge(
+            state,
+            .StartWorkflowRun {
+                workflow_type: workflow_type.clone(),
+                input: input.clone(),
+                options: options.clone(),
+                callback_url: callback_url.clone(),
+                callback_headers: callback_headers.clone(),
+                links: links.clone(),
+            },
+        )
+        if move bridged is .Some(res) {
+            return match move res {
+                .Ok(.WorkflowRun { execution }) => move execution,
+                .Ok(other) => fail temporal.nexus.HandlerError.non_retryable(
+                    .Internal,
+                    "unexpected simulated Nexus reply for StartWorkflowRun: ${std.text.show(other)}",
+                ),
+                .Err(err) => raise_sim_dispatch_error(move err)?,
+            }
+        }
+        Shared.with_mutex(state) { mut st =>
             record_pending_nexus_start_in_state(
-                mut st,
+                mut st.context,
                 workflow_type,
                 input,
                 options,
@@ -235,8 +377,33 @@ pub layer SimNexusContext.Scoped: SimNexusContext {
     fn invoke(
         request: temporal.nexus.OperationRequest,
     ) -> temporal.nexus.OperationReply fails { temporal.nexus.HandlerError, temporal.Failure } {
-        Shared.with_mutex(host.state) { mut st =>
-            invoke_sim_nexus_request_in_state(mut st, request)?
+        let bridged = invoke_via_sim_scoped_bridge(state, request)
+        if move bridged is .Some(res) {
+            return match move res {
+                .Ok(reply) => move reply,
+                .Err(err) => raise_sim_dispatch_error(move err)?,
+            }
+        }
+        Shared.with_mutex(state) { mut st =>
+            invoke_sim_nexus_request_in_state(mut st.context, request)?
+        }
+    }
+
+    fn install_bridge(move client: SimNexusBridgeClient) {
+        let replaced: Option<SimNexusBridgeClient> = Shared.with_mutex(state) { mut st =>
+            std.mem.replace(mut st.bridge, .Some(move client))
+        }
+        if move replaced is .Some(old) {
+            release_sim_nexus_bridge_client(move old)
+        }
+    }
+
+    fn clear_bridge() {
+        let replaced: Option<SimNexusBridgeClient> = Shared.with_mutex(state) { mut st =>
+            std.mem.replace(mut st.bridge, .None)
+        }
+        if move replaced is .Some(old) {
+            release_sim_nexus_bridge_client(move old)
         }
     }
 }

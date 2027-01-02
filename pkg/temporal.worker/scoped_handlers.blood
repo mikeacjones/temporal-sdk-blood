@@ -292,6 +292,7 @@ priv linear struct ScopedNexusEntry {
     pub context: temporal.nexus.OperationContext
     pub canceled: Shared<std.sync.Atomic<bool>>
     pub invocation: temporal.OperationInvocationState
+    pub messaging: temporal.NexusMessagingState
 }
 
 priv linear struct ScopedNexusState {
@@ -300,10 +301,11 @@ priv linear struct ScopedNexusState {
 }
 
 priv fn release_nexus_entry(move entry: ScopedNexusEntry) needs { temporal.Core } {
-    let ScopedNexusEntry { client, canceled, invocation, .. } = move entry
+    let ScopedNexusEntry { client, canceled, invocation, messaging, .. } = move entry
     close_client_best_effort(move client)
     Shared.release_atomic(move canceled)
     temporal.OperationInvocationState.release(move invocation)
+    temporal.NexusMessagingState.release(move messaging)
 }
 
 priv fn release_nexus_state(
@@ -362,6 +364,7 @@ priv fn push_nexus_entry(
             context: context.clone(),
             canceled: move canceled,
             invocation: temporal.OperationInvocationState.new(),
+            messaging: temporal.NexusMessagingState.new(),
         })
     }
 }
@@ -462,6 +465,7 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
             str,
             temporal.nexus.OperationContext,
             temporal.OperationInvocationState,
+            temporal.NexusMessagingState,
         )> =
             Shared.with_mutex(state) { mut st =>
                 let best_idx: Option<u64> = .None
@@ -483,15 +487,17 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
                     st.entries[found_idx].default_task_queue.clone(),
                     st.entries[found_idx].context.clone(),
                     st.entries[found_idx].invocation.share(),
+                    st.entries[found_idx].messaging.share(),
                 ))
             }
-        let .Some((client, default_tq, op_context, invocation)) = move looked_up else {
+        let .Some((client, default_tq, op_context, invocation, messaging)) = move looked_up else {
             fail temporal.nexus.HandlerError.not_implemented(
                 "no active Nexus operation registered for current worker task",
             )
         }
         defer close_client_best_effort(move client)
         defer temporal.OperationInvocationState.release(move invocation)
+        defer temporal.NexusMessagingState.release(move messaging)
         let resolved_tq = if options.task_queue.is_empty() {
             default_tq
         } else {
@@ -504,7 +510,7 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
             task_queue: move resolved_tq,
             ..options.clone()
         }
-        client.start_nexus_workflow_run_with_state(
+        let (execution, backing_link) = client.start_nexus_workflow_run_with_state_link(
             workflow_type,
             input,
             effective_options,
@@ -514,6 +520,10 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
             invocation,
             propagated_context_from_operation(op_context),
         )?
+        if move backing_link is .Some(link) {
+            messaging.record_link(link)
+        }
+        move execution
     }
 
     fn invoke(
@@ -526,6 +536,7 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
             temporal.nexus.OperationContext,
             Shared<std.sync.Atomic<bool>>,
             temporal.OperationInvocationState,
+            temporal.NexusMessagingState,
         )> = Shared.with_mutex(state) { mut st =>
             let best_idx: Option<u64> = .None
             let best_seq: u64 = 0
@@ -547,9 +558,10 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
                 st.entries[found_idx].context.clone(),
                 st.entries[found_idx].canceled.share(),
                 st.entries[found_idx].invocation.share(),
+                st.entries[found_idx].messaging.share(),
             ))
         }
-        let .Some((client, default_tq, op_context, canceled, invocation)) = move looked_up else {
+        let .Some((client, default_tq, op_context, canceled, invocation, messaging)) = move looked_up else {
             fail temporal.nexus.HandlerError.not_implemented(
                 "no active Nexus operation registered for current worker task",
             )
@@ -557,11 +569,13 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
         defer close_client_best_effort(move client)
         defer Shared.release_atomic(move canceled)
         defer temporal.OperationInvocationState.release(move invocation)
+        defer temporal.NexusMessagingState.release(move messaging)
         invoke_live_nexus_request(
             client,
             default_tq,
             canceled,
             invocation,
+            messaging,
             request,
             propagated_context_from_operation(op_context),
         )?
@@ -594,6 +608,32 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
         }
         defer temporal.OperationInvocationState.release(move invocation)
         invocation.validate_outcome(outcome)?
+    }
+
+    fn recorded_links(job_id: u64) -> Vec<temporal.nexus.Link> {
+        let messaging_opt: Option<temporal.NexusMessagingState> =
+            Shared.with_mutex(state) { mut st =>
+                let best_idx: Option<u64> = .None
+                let best_seq: u64 = 0
+                let idx: u64 = 0
+                while idx < st.entries.len() {
+                    if st.entries[idx].job_id == job_id {
+                        let seq = st.entries[idx].registration_seq
+                        if best_idx.is_none() || seq > best_seq {
+                            best_idx = .Some(idx)
+                            best_seq = seq
+                        }
+                    }
+                    idx += 1
+                }
+                let .Some(found_idx) = best_idx else { return .None }
+                .Some(st.entries[found_idx].messaging.share())
+            }
+        let .Some(messaging) = move messaging_opt else {
+            return []
+        }
+        defer temporal.NexusMessagingState.release(move messaging)
+        messaging.links()
     }
 }
 
@@ -727,7 +767,8 @@ priv layer ScopedNexusHandler: NexusHandler
             defer temporal.ScopedNexusContext.unregister_operation(job_id)
             let outcome = temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
             temporal.ScopedNexusContext.validate_outcome(job_id, outcome)?
-            move outcome
+            let extra_links = temporal.ScopedNexusContext.recorded_links(job_id)
+            temporal.nexus.attach_outcome_links(move outcome, extra_links)
         } else {
             temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
         }
