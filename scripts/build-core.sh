@@ -19,6 +19,7 @@ BUILD_RS="${NATIVE_DIR}/build.rs"
 LIB_RS="${NATIVE_DIR}/src/lib.rs"
 EXTENSION_SOURCES=(
   "${NATIVE_DIR}/src/connect.rs"
+  "${NATIVE_DIR}/src/secrets.rs"
   "${NATIVE_DIR}/src/tls_policy.rs"
   "${NATIVE_DIR}/src/tracer.rs"
 )

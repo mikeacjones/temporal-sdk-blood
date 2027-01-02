@@ -1,4 +1,5 @@
 #include "temporal_blood_bridge.h"
+#include "secrets.h"
 #include "temporal-sdk-core-c-bridge.h"
 
 #include <pthread.h>
@@ -477,6 +478,47 @@ static void cancel_token_release(TemporalBloodCancelToken *tok) {
         }
         free(tok);
     }
+}
+
+/* --------------------------------------------------------------------------
+ * Internal cross-TU helpers (declared in secrets.h)
+ * -------------------------------------------------------------------------- */
+
+void temporal_blood_internal_runtime_retain(TemporalBloodRuntime *rt) {
+    if (rt != NULL) {
+        rt_retain(rt);
+    }
+}
+
+void temporal_blood_internal_runtime_release(TemporalBloodRuntime *rt, bool from_callback) {
+    rt_release(rt, from_callback);
+}
+
+struct TemporalCoreRuntime *temporal_blood_internal_runtime_raw(TemporalBloodRuntime *rt) {
+    return (rt != NULL) ? rt->raw : NULL;
+}
+
+void temporal_blood_internal_cancel_token_retain(TemporalBloodCancelToken *tok) {
+    cancel_token_retain(tok);
+}
+
+void temporal_blood_internal_cancel_token_release(TemporalBloodCancelToken *tok) {
+    cancel_token_release(tok);
+}
+
+const struct TemporalCoreCancellationToken *temporal_blood_internal_cancel_token_raw(
+    TemporalBloodCancelToken *tok
+) {
+    return (tok != NULL) ? tok->raw : NULL;
+}
+
+uint8_t temporal_blood_internal_deliver_bytes(
+    uint64_t box_id,
+    uint8_t ok,
+    const uint8_t *data,
+    size_t len
+) {
+    return temporal_blood_on_poll_result(box_id, ok ? 1 : 0, data, len);
 }
 
 /* --------------------------------------------------------------------------

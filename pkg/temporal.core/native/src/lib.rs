@@ -16,5 +16,6 @@
 include!(concat!(env!("OUT_DIR"), "/upstream_bridge_root.rs"));
 
 pub mod connect;
+pub mod secrets;
 pub mod tls_policy;
 pub mod tracer;

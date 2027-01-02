@@ -86,6 +86,7 @@ make_fixture_repo() {
   cp "${REPO_ROOT}/pkg/temporal.core/native/build.rs" "${fixture}/pkg/temporal.core/native/build.rs"
   cp "${REPO_ROOT}/pkg/temporal.core/native/src/lib.rs" "${fixture}/pkg/temporal.core/native/src/lib.rs"
   cp "${REPO_ROOT}/pkg/temporal.core/native/src/connect.rs" "${fixture}/pkg/temporal.core/native/src/connect.rs"
+  cp "${REPO_ROOT}/pkg/temporal.core/native/src/secrets.rs" "${fixture}/pkg/temporal.core/native/src/secrets.rs"
   cp "${REPO_ROOT}/pkg/temporal.core/native/src/tls_policy.rs" "${fixture}/pkg/temporal.core/native/src/tls_policy.rs"
   cp "${REPO_ROOT}/pkg/temporal.core/native/src/tracer.rs" "${fixture}/pkg/temporal.core/native/src/tracer.rs"
   cp "${REPO_ROOT}/pkg/temporal.core/native/include/temporal-sdk-core-c-bridge.h" \
@@ -223,8 +224,8 @@ assert_fails_with \
   "missing or empty wrapper build\.rs" \
   env PATH="${POISON_BIN}:${PATH}" bash "${MISSING_BUILD_RS_FIXTURE}/scripts/build-core.sh" --check
 
-# 11c. Negative: missing native extension source (connect.rs / tls_policy.rs / tracer.rs) fails --check.
-for ext_file in connect.rs tls_policy.rs tracer.rs; do
+# 11c. Negative: missing native extension source (connect.rs / secrets.rs / tls_policy.rs / tracer.rs) fails --check.
+for ext_file in connect.rs secrets.rs tls_policy.rs tracer.rs; do
   MISSING_EXT_FIXTURE="${TMP_ROOT}/fixture-missing-${ext_file%.rs}"
   make_fixture_repo "${MISSING_EXT_FIXTURE}"
   ln -s "${REPO_ROOT}/third_party/sdk-rust" "${MISSING_EXT_FIXTURE}/third_party/sdk-rust"
@@ -237,9 +238,22 @@ done
 
 # 12. update-ffi-archives.sh populates an empty `archives: []` block and updates an existing populated block.
 ARCHIVE_TEST_MANIFEST="${TMP_ROOT}/package.blood"
-cp "${REPO_ROOT}/pkg/temporal.core/package.blood" "${ARCHIVE_TEST_MANIFEST}"
+# Normalize the isolated fixture copy to an empty archives list before exercising initial population.
+awk '
+  BEGIN { skip = 0 }
+  /^        archives: \[/ {
+    print "        archives: []"
+    if ($0 !~ /\]/) skip = 1
+    next
+  }
+  skip {
+    if ($0 ~ /^        \]/) skip = 0
+    next
+  }
+  { print }
+' "${REPO_ROOT}/pkg/temporal.core/package.blood" >"${ARCHIVE_TEST_MANIFEST}"
 grep -Fq '        archives: []' "${ARCHIVE_TEST_MANIFEST}" \
-  || fail_test "expected pkg/temporal.core/package.blood to contain empty archives: [] for regression test"
+  || fail_test "failed to normalize isolated package.blood fixture to archives: []"
 
 SUMS_V1="${TMP_ROOT}/SHA256SUMS-v1.txt"
 cat >"${SUMS_V1}" <<'EOF'
