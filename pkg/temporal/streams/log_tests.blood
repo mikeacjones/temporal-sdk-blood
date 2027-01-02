@@ -1,0 +1,909 @@
+/// Unit and property tests for Workflow Streams log retention, deduplication,
+/// atomic batch appends, deterministic paging, byte boundaries, integer limits,
+/// snapshot restoration, and outer `PayloadSizeLimits` enforcement.
+namespace temporal
+
+priv fn log_test_timestamp(seconds: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: seconds * NANOS_PER_SECOND }
+}
+
+priv fn log_test_encode_str(text: str) -> str fails { PayloadError } {
+    provide { PayloadConverter.Default } {
+        encode_stream_data<str>(SerializationContext.Unspecified, text)?
+    }
+}
+
+priv fn log_test_entry(topic: str, text: str) -> PublishEntry fails { PayloadError } {
+    PublishEntry { topic: topic.clone(), data: log_test_encode_str(text)? }
+}
+
+priv fn log_test_raw_bytes_data(len: u64) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        bytes.push(0x61u8)
+    }
+    encode_stream_payload(Payload { metadata: Map.new(), data: move bytes })
+}
+
+priv fn log_test_expect_failure_type<T>(
+    result: Result<T, Failure>,
+    expected_type: str,
+) -> bool {
+    match result {
+        .Err(failure) => {
+            failure.error_type() == expected_type && failure.is_non_retryable()
+        },
+        .Ok(_) => false,
+    }
+}
+
+priv fn log_test_expect_payload_err<T>(result: Result<T, PayloadError>) -> bool {
+    result is .Err(_)
+}
+
+test "workflow streams log deduplicates nonempty publishers and preserves anonymous batches" {
+    let log = stream_log_new()
+    let t1 = log_test_timestamp(100)
+    let t2 = log_test_timestamp(200)
+    let t3 = log_test_timestamp(300)
+
+    let e1 = log_test_entry("events", "one")?
+    let e2 = log_test_entry("events", "two")?
+    let e3 = log_test_entry("events", "three")?
+    let e4 = log_test_entry("events", "four")?
+    let e_anon_a = log_test_entry("events", "anon-a")?
+    let e_anon_b = log_test_entry("events", "anon-b")?
+
+    // Non-empty publisher with sequence <= 0 is ignored before decoding or timestamp recording.
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [PublishEntry { topic: "events", data: "!!!not-base64!!!" }],
+            publisher_id: "pub-1",
+            sequence: 0,
+        },
+        t1,
+    )?
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [PublishEntry { topic: "events", data: "!!!not-base64!!!" }],
+            publisher_id: "pub-1",
+            sequence: -5,
+        },
+        t1,
+    )?
+    assert stream_log_end(log) == 0
+    let snap0 = stream_log_snapshot(log)
+    assert snap0.publisher_sequences.is_empty()
+    assert snap0.publisher_last_seen.is_empty()
+
+    // First positive sequence accepted.
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [e1.clone()],
+            publisher_id: "pub-1",
+            sequence: 1,
+        },
+        t1,
+    )?
+    assert stream_log_end(log) == 1
+
+    // Duplicate and lower sequences are ignored even with malformed payload; timestamp unchanged.
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [PublishEntry { topic: "events", data: "!!!bad!!!" }],
+            publisher_id: "pub-1",
+            sequence: 1,
+        },
+        t2,
+    )?
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [e2.clone()],
+            publisher_id: "pub-1",
+            sequence: 0,
+        },
+        t2,
+    )?
+    let snap1 = stream_log_snapshot(log)
+    assert snap1.log.len() == 1
+    assert snap1.publisher_sequences.get_cloned("pub-1") == .Some(1)
+    assert snap1.publisher_last_seen.get_cloned("pub-1") == .Some(100.0)
+
+    // Sequence gaps are accepted and update publisher metadata.
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [e2.clone(), e3.clone()],
+            publisher_id: "pub-1",
+            sequence: 10,
+        },
+        t2,
+    )?
+    assert stream_log_end(log) == 3
+
+    // Accepted empty batch advances sequence and timestamp without appending items.
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [],
+            publisher_id: "pub-1",
+            sequence: 11,
+        },
+        t3,
+    )?
+    assert stream_log_end(log) == 3
+    let snap2 = stream_log_snapshot(log)
+    assert snap2.publisher_sequences.get_cloned("pub-1") == .Some(11)
+    assert snap2.publisher_last_seen.get_cloned("pub-1") == .Some(300.0)
+
+    // Anonymous publisher is never deduplicated or stored in either map.
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [e_anon_a.clone()],
+            publisher_id: "",
+            sequence: 0,
+        },
+        t3,
+    )?
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [e_anon_b.clone()],
+            publisher_id: "",
+            sequence: -1,
+        },
+        t3,
+    )?
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [e4.clone()],
+            publisher_id: "",
+            sequence: 0,
+        },
+        t3,
+    )?
+    assert stream_log_end(log) == 6
+    let snap3 = stream_log_snapshot(log)
+    assert snap3.publisher_sequences.get_cloned("") == .None
+    assert snap3.publisher_last_seen.get_cloned("") == .None
+    assert snap3.publisher_sequences.len() == 1
+    assert snap3.publisher_last_seen.len() == 1
+
+    let page = stream_log_page(log, PollInput { topics: [], from_offset: 0 })?
+    assert page.items.len() == 6
+    assert page.items[0].offset == 0 && page.items[0].data == e1.data
+    assert page.items[3].offset == 3 && page.items[3].data == e_anon_a.data
+    assert page.items[4].offset == 4 && page.items[4].data == e_anon_b.data
+    assert page.items[5].offset == 5 && page.items[5].data == e4.data
+    assert page.next_offset == 6
+    assert page.more_ready == false
+}
+
+test "workflow streams log append rolls back atomically on malformed middle item" {
+    let log = stream_log_new()
+    let valid_a = log_test_entry("events", "alpha")?
+    let valid_b = log_test_entry("events", "beta")?
+    let valid_c = log_test_entry("events", "gamma")?
+
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [valid_a.clone()],
+            publisher_id: "pub-a",
+            sequence: 1,
+        },
+        log_test_timestamp(10),
+    )?
+    let before = stream_log_snapshot(log)
+
+    // Middle item fails base64 decoding; entire batch including publisher state must roll back.
+    let bad_result = try stream_log_append(
+        mut log,
+        PublishInput {
+            items: [
+                valid_b.clone(),
+                PublishEntry { topic: "events", data: "%%%invalid%%%" },
+                valid_c.clone(),
+            ],
+            publisher_id: "pub-a",
+            sequence: 2,
+        },
+        log_test_timestamp(999),
+    )
+    assert log_test_expect_payload_err(bad_result)
+    assert stream_log_snapshot(log) == before
+
+    // Also verify invalid protobuf wire bytes after valid base64 roll back atomically.
+    let bad_proto_b64 = std.enc.base64_str([0xFFu8, 0xFFu8, 0xFFu8], .Standard)
+    let bad_proto_result = try stream_log_append(
+        mut log,
+        PublishInput {
+            items: [
+                valid_b.clone(),
+                PublishEntry { topic: "events", data: bad_proto_b64 },
+            ],
+            publisher_id: "pub-new",
+            sequence: 1,
+        },
+        log_test_timestamp(500),
+    )
+    assert log_test_expect_payload_err(bad_proto_result)
+    assert stream_log_snapshot(log) == before
+
+    // Corrected retry with the exact same publisher_id and sequence succeeds.
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [valid_b.clone(), valid_c.clone()],
+            publisher_id: "pub-a",
+            sequence: 2,
+        },
+        log_test_timestamp(20),
+    )?
+    let after = stream_log_snapshot(log)
+    assert after.log.len() == 3
+    assert after.publisher_sequences.get_cloned("pub-a") == .Some(2)
+    assert after.publisher_last_seen.get_cloned("pub-a") == .Some(20.0)
+}
+
+test "workflow streams log truncates cleanly and handles truncated cursors without underflow" {
+    let log = stream_log_new()
+    let e0 = log_test_entry("a", "0")?
+    let e1 = log_test_entry("b", "1")?
+    let e2 = log_test_entry("a", "2")?
+    stream_log_append(
+        mut log,
+        PublishInput { items: [e0, e1.clone(), e2.clone()], publisher_id: "pub-1", sequence: 5 },
+        log_test_timestamp(50),
+    )?
+
+    // Negative and past-end truncations fail TruncateOutOfRange without mutating state.
+    let before = stream_log_snapshot(log)
+    assert log_test_expect_failure_type(
+        try stream_log_truncate(mut log, -1),
+        STREAM_ERROR_TRUNCATE_OUT_OF_RANGE,
+    )
+    assert log_test_expect_failure_type(
+        try stream_log_truncate(mut log, std.i64.MIN),
+        STREAM_ERROR_TRUNCATE_OUT_OF_RANGE,
+    )
+    assert log_test_expect_failure_type(
+        try stream_log_truncate(mut log, 4),
+        STREAM_ERROR_TRUNCATE_OUT_OF_RANGE,
+    )
+    assert stream_log_snapshot(log) == before
+
+    // Truncating at 0 or base_offset is a no-op.
+    stream_log_truncate(mut log, 0)?
+    assert stream_log_snapshot(log) == before
+
+    // Truncate offset 0; retained offsets are [1, 2].
+    stream_log_truncate(mut log, 1)?
+    assert stream_log_end(log) == 3
+    let snap = stream_log_snapshot(log)
+    assert snap.base_offset == 1
+    assert snap.log.len() == 2
+    assert snap.log[0].offset == 0
+    assert snap.publisher_sequences.get_cloned("pub-1") == .Some(5)
+    assert snap.publisher_last_seen.get_cloned("pub-1") == .Some(50.0)
+
+    // Repeat truncation in [0, base_offset] is still a no-op.
+    stream_log_truncate(mut log, 0)?
+    stream_log_truncate(mut log, 1)?
+    assert stream_log_snapshot(log) == snap
+
+    // Nonzero cursor before base_offset (including std.i64.MIN) fails TruncatedOffset.
+    // Wait: here base_offset == 1, so -1 and std.i64.MIN are strictly less than base_offset.
+    assert log_test_expect_failure_type(
+        try stream_log_page(log, PollInput { topics: [], from_offset: -1 }),
+        STREAM_ERROR_TRUNCATED_OFFSET,
+    )
+    assert log_test_expect_failure_type(
+        try stream_log_page(log, PollInput { topics: [], from_offset: std.i64.MIN }),
+        STREAM_ERROR_TRUNCATED_OFFSET,
+    )
+    assert !stream_log_has_ready(log, PollInput { topics: [], from_offset: std.i64.MIN })
+
+    // Cursor 0 starts at retained base_offset (1).
+    let from_zero = stream_log_page(log, PollInput { topics: [], from_offset: 0 })?
+    assert from_zero.items.len() == 2
+    assert from_zero.items[0].offset == 1 && from_zero.items[0].data == e1.data
+    assert from_zero.items[1].offset == 2 && from_zero.items[1].data == e2.data
+    assert from_zero.next_offset == 3
+    assert from_zero.more_ready == false
+
+    // Truncate everything; global end and publisher state remain preserved.
+    stream_log_truncate(mut log, 3)?
+    assert stream_log_end(log) == 3
+    let empty_page = stream_log_page(log, PollInput { topics: [], from_offset: 0 })?
+    assert empty_page.items.is_empty()
+    assert empty_page.next_offset == 3
+    assert empty_page.more_ready == false
+    assert !stream_log_has_ready(log, PollInput { topics: [], from_offset: 0 })
+    assert log_test_expect_failure_type(
+        try stream_log_page(log, PollInput { topics: [], from_offset: 2 }),
+        STREAM_ERROR_TRUNCATED_OFFSET,
+    )
+    let after_full = stream_log_snapshot(log)
+    assert after_full.publisher_sequences.get_cloned("pub-1") == .Some(5)
+    assert after_full.publisher_last_seen.get_cloned("pub-1") == .Some(50.0)
+}
+
+test "workflow streams log enforces exact 1_000_000 UTF-8 byte page boundary and first-item progress" {
+    // 749_993 raw bytes -> proto length 749_997 -> standard base64 length 999_996.
+    let big_data = log_test_raw_bytes_data(749_993)
+    assert big_data.len() == 999_996
+
+    // Small payload: "" encoded is 16 bytes? Check dynamically via exact len.
+    let tiny_data = log_test_encode_str("")?
+    let tiny_total = tiny_data.len()
+
+    // Case 1: first item is 999_996 + 3 ("abc") = 999_999 bytes.
+    let log_999_999 = stream_log_new()
+    stream_log_append(
+        mut log_999_999,
+        PublishInput {
+            items: [
+                PublishEntry { topic: "abc", data: big_data.clone() },
+                PublishEntry { topic: "x", data: tiny_data.clone() },
+            ],
+            publisher_id: "",
+            sequence: 0,
+        },
+        log_test_timestamp(1),
+    )?
+    assert big_data.len() + "abc".len() == 999_999
+    let p_999 = stream_log_page(log_999_999, PollInput { topics: [], from_offset: 0 })?
+    // Adding second item exceeds 1_000_000, so page splits at offset 1 with more_ready: true.
+    assert p_999.items.len() == 1
+    assert p_999.next_offset == 1
+    assert p_999.more_ready == true
+    assert tiny_total > 0
+
+    // Case 2: exact 1_000_000 bytes (999_996 + 4-byte UTF-8 emoji "🚀") fits cleanly on one page.
+    let exact_topic = "🚀"
+    assert exact_topic.len() == 4
+    let log_exact = stream_log_new()
+    stream_log_append(
+        mut log_exact,
+        PublishInput {
+            items: [PublishEntry { topic: exact_topic.clone(), data: big_data.clone() }],
+            publisher_id: "",
+            sequence: 0,
+        },
+        log_test_timestamp(1),
+    )?
+    assert big_data.len() + exact_topic.len() == 1_000_000
+    let p_exact = stream_log_page(log_exact, PollInput { topics: [], from_offset: 0 })?
+    assert p_exact.items.len() == 1
+    assert p_exact.next_offset == 1
+    assert p_exact.more_ready == false
+
+    // Case 3: exact 1_000_000 split across two items (999_996 + 2 + "" (2) = 1_000_000).
+    let empty_item_data = ""
+    let log_two_exact = stream_log_new()
+    stream_log_append(
+        mut log_two_exact,
+        PublishInput {
+            items: [
+                PublishEntry { topic: "é", data: big_data.clone() },
+                PublishEntry { topic: "é", data: empty_item_data.clone() },
+            ],
+            publisher_id: "",
+            sequence: 0,
+        },
+        log_test_timestamp(1),
+    )?
+    assert big_data.len() + "é".len() == 999_998
+    assert "é".len() + empty_item_data.len() == 2
+    let p_two_exact = stream_log_page(log_two_exact, PollInput { topics: [], from_offset: 0 })?
+    assert p_two_exact.items.len() == 2
+    assert p_two_exact.next_offset == 2
+    assert p_two_exact.more_ready == false
+
+    // Case 4: 1_000_001 bytes (999_996 + 5) still makes first-item progress and splits before item 1.
+    let log_over = stream_log_new()
+    stream_log_append(
+        mut log_over,
+        PublishInput {
+            items: [
+                PublishEntry { topic: "abcde", data: big_data.clone() },
+                PublishEntry { topic: "other", data: tiny_data.clone() },
+                PublishEntry { topic: "abcde", data: tiny_data.clone() },
+            ],
+            publisher_id: "",
+            sequence: 0,
+        },
+        log_test_timestamp(1),
+    )?
+    assert big_data.len() + "abcde".len() == 1_000_001
+    let p_over = stream_log_page(
+        log_over,
+        PollInput { topics: ["abcde"], from_offset: 0 },
+    )?
+    assert p_over.items.len() == 1
+    assert p_over.items[0].offset == 0
+    // Skips unmatched offset 1 and points directly at first unreturned matching offset 2.
+    assert p_over.next_offset == 2
+    assert p_over.more_ready == true
+
+    let p_over_next = stream_log_page(
+        log_over,
+        PollInput { topics: ["abcde"], from_offset: p_over.next_offset },
+    )?
+    assert p_over_next.items.len() == 1
+    assert p_over_next.items[0].offset == 2
+    assert p_over_next.next_offset == 3
+    assert p_over_next.more_ready == false
+}
+
+test "workflow streams log clamps page byte budget by PayloadSizeLimits and enforces outer limit" {
+    let payload_data = log_test_encode_str("01234567890123456789")?
+    let log = stream_log_new()
+    stream_log_append(
+        mut log,
+        PublishInput {
+            items: [
+                PublishEntry { topic: "t", data: payload_data.clone() },
+                PublishEntry { topic: "t", data: payload_data.clone() },
+                PublishEntry { topic: "t", data: payload_data.clone() },
+            ],
+            publisher_id: "",
+            sequence: 0,
+        },
+        log_test_timestamp(1),
+    )?
+
+    // Limits smaller than default clamp paging while preserving first-item progress.
+    let single_size = payload_data.len() + "t".len()
+    let tight_limits = PayloadSizeLimits.unlimited().with_error_bytes(single_size)
+    let page1 = stream_log_page_with_limits(
+        log,
+        PollInput { topics: [], from_offset: 0 },
+        tight_limits,
+    )?
+    assert page1.items.len() == 1
+    assert page1.next_offset == 1
+    assert page1.more_ready == true
+
+    // Unlimited (0) and larger limits keep default 1_000_000 behavior.
+    let all_unlimited = stream_log_page_with_limits(
+        log,
+        PollInput { topics: [], from_offset: 0 },
+        PayloadSizeLimits.unlimited(),
+    )?
+    assert all_unlimited.items.len() == 3
+    assert all_unlimited.more_ready == false
+
+    let all_large = stream_log_page_with_limits(
+        log,
+        PollInput { topics: [], from_offset: 0 },
+        PayloadSizeLimits.default(),
+    )?
+    assert all_large.items.len() == 3
+    assert all_large.more_ready == false
+
+    // Outer DataConverter enforces post-codec PayloadSizeLimits.
+    let tiny_converter = DataConverter.with_limits(
+        DataConverter.default(),
+        PayloadSizeLimits.unlimited().with_error_bytes(32),
+    )
+    let ctx = SerializationContext.Unspecified
+    provide { DataServices } {
+        let encoded = try tiny_converter.to_payload(ctx, all_unlimited)
+        match encoded {
+            .Err(.SizeLimitExceeded { actual, limit }) => {
+                assert actual > limit && limit == 32
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "workflow streams log handles empty filtered pages and large i64 boundaries" {
+    let e0 = log_test_entry("alpha", "a0")?
+    let e1 = log_test_entry("beta", "b1")?
+    let base_above_2_53: i64 = 9_007_199_254_740_993
+
+    let high_state = WorkflowStreamState {
+        log: [
+            WireItem { topic: e0.topic.clone(), data: e0.data.clone(), offset: 999 },
+            WireItem { topic: e1.topic.clone(), data: e1.data.clone(), offset: 1234 },
+        ],
+        base_offset: base_above_2_53,
+        publisher_sequences: Map.new(),
+        publisher_last_seen: Map.new(),
+    }
+    let log = stream_log_from_state(move high_state)?
+    assert stream_log_end(log) == base_above_2_53 + 2
+
+    // Serialized item offsets are ignored and normalized to 0 in snapshots.
+    let snap = stream_log_snapshot(log)
+    assert snap.log[0].offset == 0
+    assert snap.log[1].offset == 0
+
+    // Empty filtered page advances cursor to global end with more_ready: false.
+    let missing = stream_log_page(log, PollInput { topics: ["gamma"], from_offset: 0 })?
+    assert missing.items.is_empty()
+    assert missing.next_offset == base_above_2_53 + 2
+    assert missing.more_ready == false
+    assert !stream_log_has_ready(log, PollInput { topics: ["gamma"], from_offset: 0 })
+    assert stream_log_has_ready(log, PollInput { topics: ["beta"], from_offset: 0 })
+
+    // Precision preserved strictly above 2^53.
+    let beta_page = stream_log_page(log, PollInput { topics: ["beta"], from_offset: 0 })?
+    assert beta_page.items.len() == 1
+    assert beta_page.items[0].offset == base_above_2_53 + 1
+    assert beta_page.next_offset == base_above_2_53 + 2
+    assert beta_page.more_ready == false
+
+    // Future cursor returns empty page at global end with more_ready: false.
+    let future = stream_log_page(log, PollInput { topics: [], from_offset: std.i64.MAX })?
+    assert future.items.is_empty()
+    assert future.next_offset == base_above_2_53 + 2
+    assert future.more_ready == false
+
+    // Truncated cursor at std.i64.MIN fails TruncatedOffset without signed underflow.
+    assert log_test_expect_failure_type(
+        try stream_log_page(log, PollInput { topics: [], from_offset: std.i64.MIN }),
+        STREAM_ERROR_TRUNCATED_OFFSET,
+    )
+
+    // Append overflow preflight rejects additions past std.i64.MAX.
+    let max_log = stream_log_from_state(WorkflowStreamState {
+        log: [],
+        base_offset: std.i64.MAX,
+        publisher_sequences: Map.new(),
+        publisher_last_seen: Map.new(),
+    })?
+    let overflow_res = try stream_log_append(
+        mut max_log,
+        PublishInput { items: [e0.clone()], publisher_id: "p", sequence: 1 },
+        log_test_timestamp(1),
+    )
+    assert log_test_expect_payload_err(overflow_res)
+    assert stream_log_end(max_log) == std.i64.MAX
+    // Accepted empty batch at std.i64.MAX still succeeds and records publisher state.
+    stream_log_append(
+        mut max_log,
+        PublishInput { items: [], publisher_id: "p", sequence: 1 },
+        log_test_timestamp(42),
+    )?
+    let max_snap = stream_log_snapshot(max_log)
+    assert max_snap.publisher_sequences.get_cloned("p") == .Some(1)
+    assert max_snap.publisher_last_seen.get_cloned("p") == .Some(42.0)
+}
+
+test "workflow streams log snapshot round-trips through DataConverter and validates restore" {
+    let converter = DataConverter.default()
+    let ctx = SerializationContext.Unspecified
+    let e0 = log_test_entry("orders", "first")?
+    let e1 = log_test_entry("orders", "second")?
+
+    let log = stream_log_new()
+    stream_log_append(
+        mut log,
+        PublishInput { items: [e0, e1.clone()], publisher_id: "pub-x", sequence: 7 },
+        log_test_timestamp(1_700_000_000),
+    )?
+    stream_log_truncate(mut log, 1)?
+
+    let restored = provide { DataServices } {
+        let encoded = converter.to_payload(ctx, stream_log_snapshot(log))?
+        let decoded = converter.from_payload<WorkflowStreamState>(ctx, move encoded)?
+        stream_log_from_state(move decoded)?
+    }
+    assert stream_log_snapshot(restored) == stream_log_snapshot(log)
+
+    // Duplicate sequence remains suppressed after restore.
+    stream_log_append(
+        mut restored,
+        PublishInput {
+            items: [PublishEntry { topic: "orders", data: "!!!bad!!!" }],
+            publisher_id: "pub-x",
+            sequence: 7,
+        },
+        log_test_timestamp(1_700_000_999),
+    )?
+    assert stream_log_end(restored) == 2
+    assert stream_log_snapshot(restored).publisher_last_seen.get_cloned("pub-x")
+        == .Some(1_700_000_000.0)
+
+    // Negative base_offset fails restore.
+    assert log_test_expect_payload_err(try stream_log_from_state(WorkflowStreamState {
+        log: [],
+        base_offset: -1,
+        publisher_sequences: Map.new(),
+        publisher_last_seen: Map.new(),
+    }))
+
+    // Overflowing end offset fails restore.
+    assert log_test_expect_payload_err(try stream_log_from_state(WorkflowStreamState {
+        log: [WireItem { topic: "orders", data: e1.data.clone(), offset: 0 }],
+        base_offset: std.i64.MAX,
+        publisher_sequences: Map.new(),
+        publisher_last_seen: Map.new(),
+    }))
+
+    // Invalid item payload fails restore.
+    assert log_test_expect_payload_err(try stream_log_from_state(WorkflowStreamState {
+        log: [WireItem { topic: "orders", data: "%%%bad%%%", offset: 0 }],
+        base_offset: 0,
+        publisher_sequences: Map.new(),
+        publisher_last_seen: Map.new(),
+    }))
+
+    // Non-finite publisher_last_seen values fail restore.
+    let nan_map: Map<str, f64> = Map.new()
+    nan_map.insert("pub", std.f64.NAN)
+    assert log_test_expect_payload_err(try stream_log_from_state(WorkflowStreamState {
+        log: [],
+        base_offset: 0,
+        publisher_sequences: Map.new(),
+        publisher_last_seen: move nan_map,
+    }))
+    let inf_map: Map<str, f64> = Map.new()
+    inf_map.insert("pub", std.f64.INFINITY)
+    assert log_test_expect_payload_err(try stream_log_from_state(WorkflowStreamState {
+        log: [],
+        base_offset: 0,
+        publisher_sequences: Map.new(),
+        publisher_last_seen: move inf_map,
+    }))
+    let neg_inf_map: Map<str, f64> = Map.new()
+    neg_inf_map.insert("pub", std.f64.NEG_INFINITY)
+    assert log_test_expect_payload_err(try stream_log_from_state(WorkflowStreamState {
+        log: [],
+        base_offset: 0,
+        publisher_sequences: Map.new(),
+        publisher_last_seen: move neg_inf_map,
+    }))
+}
+
+@derive(Eq, Show)
+priv struct OracleEntry {
+    pub offset: i64
+    pub topic: str
+    pub data: str
+}
+
+priv fn oracle_end(base: i64, items: [OracleEntry]) -> i64 {
+    base + items.len().to_i64()
+}
+
+priv fn oracle_topic_match(topic: str, filter: [str]) -> bool {
+    if filter.is_empty() {
+        return true
+    }
+    for candidate in filter {
+        if candidate == topic {
+            return true
+        }
+    }
+    false
+}
+
+priv fn oracle_page(
+    base: i64,
+    items: [OracleEntry],
+    topics: [str],
+    from_offset: i64,
+    max_bytes: u64,
+) -> Result<PollResult, Failure> {
+    let end = oracle_end(base, items)
+    let cursor = if from_offset == 0 {
+        base
+    } else if from_offset < base {
+        return .Err(Failure.non_retryable("truncated", STREAM_ERROR_TRUNCATED_OFFSET))
+    } else {
+        from_offset
+    }
+    if cursor >= end {
+        return .Ok(PollResult { items: [], next_offset: end, more_ready: false })
+    }
+    let out: Vec<WireItem> = []
+    let bytes: u64 = 0
+    for entry in items {
+        if entry.offset < cursor || !oracle_topic_match(entry.topic, topics) {
+            continue
+        }
+        let cost = std.u64.saturating_add(entry.data.len(), entry.topic.len())
+        let next_bytes = std.u64.saturating_add(bytes, cost)
+        if !out.is_empty() && next_bytes > max_bytes {
+            return .Ok(PollResult { items: move out, next_offset: entry.offset, more_ready: true })
+        }
+        bytes = next_bytes
+        out.push(WireItem {
+            topic: entry.topic.clone(),
+            data: entry.data.clone(),
+            offset: entry.offset,
+        })
+    }
+    .Ok(PollResult { items: move out, next_offset: end, more_ready: false })
+}
+
+@tag("property")
+test "workflow streams property: log reducer matches independent list oracle" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let _ = seed
+    let topics_pool: Vec<str> = ["alpha", "beta", "gamma", "é"]
+    let publishers_pool: Vec<str> = ["", "pub-a", "pub-b"]
+    let valid_payloads: Vec<str> = [
+        log_test_encode_str("x")?,
+        log_test_encode_str("hello-world")?,
+        log_test_encode_str("{\"k\":123}")?,
+    ]
+
+    let log = stream_log_new()
+    let oracle_items: Vec<OracleEntry> = []
+    let oracle_base: i64 = 0
+    let oracle_seqs: Map<str, i64> = Map.new()
+    let oracle_seen: Map<str, f64> = Map.new()
+
+    let steps = 8 + random.pick(20)
+    let converter = DataConverter.default()
+    let ctx = SerializationContext.Unspecified
+
+    for step in 0..steps {
+        let action = random.pick(6)
+        match action {
+            0 | 1 => {
+                // Publish valid batch (may be duplicate, lower, zero, negative, gap, empty, or anonymous).
+                let pub_id = publishers_pool[random.pick(publishers_pool.len())].clone()
+                let seq = random.pick(8).to_i64() - 2
+                let count = random.pick(4)
+                let batch_items: Vec<PublishEntry> = Vec.with_capacity(count)
+                for _ in 0..count {
+                    let topic = topics_pool[random.pick(topics_pool.len())].clone()
+                    let data = valid_payloads[random.pick(valid_payloads.len())].clone()
+                    batch_items.push(PublishEntry { topic: move topic, data: move data })
+                }
+                let batch = PublishInput {
+                    items: move batch_items,
+                    publisher_id: pub_id.clone(),
+                    sequence: seq,
+                }
+                let ts_sec = (step + 1).to_i64() * 10
+                stream_log_append(mut log, batch, log_test_timestamp(ts_sec))?
+
+                let accepted = if pub_id.is_empty() {
+                    true
+                } else {
+                    seq > (oracle_seqs.get_cloned(pub_id) ?? 0)
+                }
+                if accepted {
+                    for entry in batch.items {
+                        let offset = oracle_end(oracle_base, oracle_items.view_of())
+                        oracle_items.push(OracleEntry {
+                            offset,
+                            topic: entry.topic.clone(),
+                            data: entry.data.clone(),
+                        })
+                    }
+                    if !pub_id.is_empty() {
+                        oracle_seqs.insert(move pub_id, seq)
+                        oracle_seen.insert(batch.publisher_id.clone(), ts_sec.to_f64())
+                    }
+                }
+            },
+            2 => {
+                // Bad batch with malformed middle entry must fail if accepted, or no-op if duplicate.
+                let pub_id = publishers_pool[random.pick(publishers_pool.len())].clone()
+                let seq = random.pick(8).to_i64()
+                let batch = PublishInput {
+                    items: [
+                        PublishEntry { topic: "alpha", data: valid_payloads[0].clone() },
+                        PublishEntry { topic: "beta", data: "!!!bad!!!" },
+                        PublishEntry { topic: "gamma", data: valid_payloads[1].clone() },
+                    ],
+                    publisher_id: pub_id.clone(),
+                    sequence: seq,
+                }
+                let before = stream_log_snapshot(log)
+                let res = try stream_log_append(
+                    mut log,
+                    batch,
+                    log_test_timestamp((step + 1).to_i64() * 100),
+                )
+                let is_dup = !pub_id.is_empty() && seq <= (oracle_seqs.get_cloned(pub_id) ?? 0)
+                if is_dup {
+                    assert res is .Ok(_)
+                } else {
+                    assert res is .Err(_)
+                }
+                assert stream_log_snapshot(log) == before
+            },
+            3 => {
+                // Filtered or unfiltered page compared against independent list oracle.
+                let filter_count = random.pick(3)
+                let filter: Vec<str> = Vec.with_capacity(filter_count)
+                for _ in 0..filter_count {
+                    filter.push(topics_pool[random.pick(topics_pool.len())].clone())
+                }
+                let end = oracle_end(oracle_base, oracle_items.view_of())
+                let raw_cursor = match random.pick(5) {
+                    0 => 0,
+                    1 => oracle_base,
+                    2 => end + 2,
+                    3 => std.i64.MIN,
+                    _ => random.pick((end + 2).to_u64()).to_i64(),
+                }
+                let limits = PayloadSizeLimits.unlimited().with_error_bytes(
+                    match random.pick(3) {
+                        0 => 0,
+                        1 => 40,
+                        _ => 120,
+                    },
+                )
+                let effective_budget = stream_effective_page_bytes(limits)
+                let input = PollInput { topics: filter.clone(), from_offset: raw_cursor }
+                let actual = try stream_log_page_with_limits(log, input, limits)
+                let expected = oracle_page(
+                    oracle_base,
+                    oracle_items.view_of(),
+                    filter.view_of(),
+                    raw_cursor,
+                    effective_budget,
+                )
+                match (actual, expected) {
+                    (.Ok(a), .Ok(e)) => assert a == e,
+                    (.Err(af), .Err(ef)) => assert af.error_type() == ef.error_type(),
+                    _ => assert false,
+                }
+                let ready = stream_log_has_ready(log, input)
+                let oracle_ready = match expected {
+                    .Ok(page) => !page.items.is_empty(),
+                    .Err(_) => false,
+                }
+                assert ready == oracle_ready
+            },
+            4 => {
+                // Truncation checked against oracle bounds.
+                let end = oracle_end(oracle_base, oracle_items.view_of())
+                let target = match random.pick(5) {
+                    0 => -1,
+                    1 => 0,
+                    2 => oracle_base,
+                    3 => end + 1,
+                    _ => random.pick((end + 1).to_u64()).to_i64(),
+                }
+                let res = try stream_log_truncate(mut log, target)
+                if target < 0 || target > end {
+                    assert log_test_expect_failure_type(res, STREAM_ERROR_TRUNCATE_OUT_OF_RANGE)
+                } else {
+                    assert res is .Ok(_)
+                    if target > oracle_base {
+                        let drop_n = (target - oracle_base).to_u64()
+                        oracle_items = oracle_items.slice(drop_n, oracle_items.len())
+                        oracle_base = target
+                    }
+                }
+            },
+            _ => {
+                // Snapshot round-trip through DataConverter preserves exact state.
+                let restored = provide { DataServices } {
+                    let wire = converter.to_payload(ctx, stream_log_snapshot(log))?
+                    let state = converter.from_payload<WorkflowStreamState>(ctx, move wire)?
+                    stream_log_from_state(move state)?
+                }
+                assert stream_log_snapshot(restored) == stream_log_snapshot(log)
+                log = move restored
+            },
+        }
+
+        let snap = stream_log_snapshot(log)
+        assert snap.base_offset == oracle_base
+        assert snap.log.len() == oracle_items.len()
+        assert snap.publisher_sequences == oracle_seqs
+        assert snap.publisher_last_seen == oracle_seen
+    }
+}
