@@ -1,0 +1,783 @@
+/// Hermetic unit and property tests for `temporal.env.AwsSecretsManagerDirect`.
+namespace temporal.env
+
+priv struct FakeTransportState {
+    calls: Vec<temporal.SecretRequest>
+    secrets: Map<str, Vec<u8>>
+    env_aws_region: Option<str> = .None
+    env_aws_default_region: Option<str> = .None
+    has_credentials: bool = true
+    next_error: Option<temporal.EnvConfigError> = .None
+    effective_regions: Vec<str>
+}
+
+priv fn release_fake_transport_state(move state: std.sync.Shared<std.sync.Mutex<FakeTransportState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv linear struct FakeTransportControl {
+    state: std.sync.Shared<std.sync.Mutex<FakeTransportState>>
+}
+
+priv fn FakeTransportControl.new() -> FakeTransportControl {
+    FakeTransportControl {
+        state: std.sync.Shared.new_mutex(FakeTransportState {
+            calls: [],
+            secrets: Map.new(),
+            effective_regions: [],
+        }),
+    }
+}
+
+priv fn FakeTransportControl.release(move control: FakeTransportControl) {
+    let FakeTransportControl { state } = move control
+    release_fake_transport_state(move state)
+}
+
+priv fn FakeTransportControl.share_state(
+    control: FakeTransportControl,
+) -> std.sync.Shared<std.sync.Mutex<FakeTransportState>> {
+    control.state.share()
+}
+
+priv fn FakeTransportControl.set_secret(
+    control: FakeTransportControl,
+    secret_id: str,
+    bytes: Vec<u8>,
+) {
+    std.sync.Shared.with_mutex(control.state) { mut state =>
+        state.secrets.insert(secret_id.clone(), bytes.clone())
+    }
+}
+
+priv fn FakeTransportControl.set_env_regions(
+    control: FakeTransportControl,
+    aws_region: Option<str>,
+    aws_default_region: Option<str>,
+) {
+    std.sync.Shared.with_mutex(control.state) { mut state =>
+        state.env_aws_region = aws_region.clone()
+        state.env_aws_default_region = aws_default_region.clone()
+    }
+}
+
+priv fn FakeTransportControl.set_has_credentials(
+    control: FakeTransportControl,
+    enabled: bool,
+) {
+    std.sync.Shared.with_mutex(control.state) { mut state =>
+        state.has_credentials = enabled
+    }
+}
+
+priv fn FakeTransportControl.set_next_error(
+    control: FakeTransportControl,
+    error: temporal.EnvConfigError,
+) {
+    std.sync.Shared.with_mutex(control.state) { mut state =>
+        state.next_error = .Some(error.clone())
+    }
+}
+
+priv fn FakeTransportControl.take_calls(
+    control: FakeTransportControl,
+) -> Vec<temporal.SecretRequest> {
+    std.sync.Shared.with_mutex(control.state) { mut state =>
+        std.mem.replace(mut state.calls, [])
+    }
+}
+
+priv fn FakeTransportControl.take_effective_regions(
+    control: FakeTransportControl,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex(control.state) { mut state =>
+        std.mem.replace(mut state.effective_regions, [])
+    }
+}
+
+priv fn FakeTransportControl.call_count(control: FakeTransportControl) -> u64 {
+    std.sync.Shared.with_mutex(control.state) { state =>
+        state.calls.len()
+    }
+}
+
+priv layer FakeSecretsTransport(
+    move state: std.sync.Shared<std.sync.Mutex<FakeTransportState>>,
+): temporal.SecretsTransport {
+    defer release_fake_transport_state(move state)
+
+    fn get_secret(request: temporal.SecretRequest) -> Vec<u8> fails { temporal.EnvConfigError } {
+        let outcome: Result<Vec<u8>, temporal.EnvConfigError> =
+            std.sync.Shared.with_mutex(state) { mut guard =>
+                guard.calls.push(request.clone())
+                if std.mem.replace(mut guard.next_error, .None) is .Some(err) {
+                    .Err(move err)
+                } else if !guard.has_credentials {
+                    .Err(temporal.EnvConfigError.InvalidConfig {
+                        detail: "AWS credentials are missing for direct Secrets Manager access",
+                    })
+                } else {
+                    let resolved_region: Option<str> = match request.aws_region {
+                        .Some(r) => .Some(r.clone()),
+                        .None => match guard.env_aws_region {
+                            .Some(r) if !r.trim().is_empty() => .Some(r.trim().clone()),
+                            _ => match guard.env_aws_default_region {
+                                .Some(r) if !r.trim().is_empty() => .Some(r.trim().clone()),
+                                _ => .None,
+                            },
+                        },
+                    }
+                    match resolved_region {
+                        .None => .Err(temporal.EnvConfigError.InvalidConfig {
+                            detail: "AWS region is not configured",
+                        }),
+                        .Some(region_name) => {
+                            guard.effective_regions.push(move region_name)
+                            match guard.secrets.get_cloned(request.secret_id) {
+                                .Some(bytes) => .Ok(move bytes),
+                                .None => .Err(temporal.EnvConfigError.IoError {
+                                    path: "aws_secrets_manager",
+                                    detail: "secret lookup failed in direct transport",
+                                }),
+                            }
+                        },
+                    }
+                }
+            }
+        match move outcome {
+            .Ok(bytes) => move bytes,
+            .Err(err) => fail move err,
+        }
+    }
+}
+
+priv fn assert_error_excludes(text: str, forbidden: [str]) {
+    for token in forbidden {
+        if !token.is_empty() {
+            assert !text.contains(token)
+        }
+    }
+}
+
+priv fn assert_env_error_excludes(err: temporal.EnvConfigError, forbidden: [str]) {
+    match err {
+        .IoError { path, detail } => {
+            assert_error_excludes(path, forbidden)
+            assert_error_excludes(detail, forbidden)
+        },
+        .InvalidConfig { detail } => {
+            assert_error_excludes(detail, forbidden)
+        },
+        .ParseError { line: _, detail } => {
+            assert_error_excludes(detail, forbidden)
+        },
+        .ProfileNotFound { profile } => {
+            assert_error_excludes(profile, forbidden)
+        },
+    }
+}
+
+test "AwsSecretsManagerDirect resolves API key only and all four secrets with exact bytes" {
+    let control = FakeTransportControl.new()
+    defer FakeTransportControl.release(move control)
+
+    let cert_bytes: Vec<u8> = std.bytes.of_str("-----BEGIN CERTIFICATE-----\r\nCERT\r\n-----END CERTIFICATE-----\r\n")
+    let key_bytes: Vec<u8> = [0x00u8, 0xfeu8, 0xffu8, 0x0du8, 0x0au8, 0x41u8]
+    let ca_bytes: Vec<u8> = std.bytes.of_str("-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n\n")
+    control.set_secret("prod/api-key", std.bytes.of_str("direct-api-key-exact"))
+    control.set_secret("prod/client-cert", cert_bytes)
+    control.set_secret("prod/client-key", key_bytes)
+    control.set_secret("prod/server-ca", ca_bytes)
+
+    let toml_text = """
+    [profile.cloud]
+    address = "ns.acct.tmprl.cloud:7233"
+    namespace = "ns.acct"
+
+    [profile.cloud.ext.aws_secrets_manager]
+    region = "us-west-2"
+    api_key_id = "prod/api-key"
+
+    [profile.mtls]
+    address = "mtls.acct.tmprl.cloud:7233"
+    namespace = "mtls.acct"
+
+    [profile.mtls.tls]
+    server_name = "mtls.acct.tmprl.cloud"
+
+    [profile.mtls.ext.aws_secrets_manager]
+    region = "eu-central-1"
+    api_key_id = "prod/api-key"
+
+    [profile.mtls.ext.aws_secrets_manager.tls]
+    client_cert_id = "prod/client-cert"
+    client_key_id = "prod/client-key"
+    server_ca_cert_id = "prod/server-ca"
+    """
+
+    provide {
+        temporal.EnvConfigHost.Memory(Map.new(), Map.new()),
+        FakeSecretsTransport(control.share_state()),
+        AwsSecretsManagerDirect,
+    } {
+        // API key only: 1 fetch, exact key, implicit TLS enabled.
+        let cloud_config = temporal.load_client_config_from_env(
+            temporal.LoadClientConfigProfileOptions {
+                config_file_profile: .Some("cloud"),
+                config_source: .Some(.Data(std.bytes.of_str(toml_text))),
+                disable_env: true,
+            },
+        )?
+        assert cloud_config.api_key == "direct-api-key-exact"
+        assert cloud_config.tls == .Some(temporal.TlsConfig {})
+        let cloud_calls = control.take_calls()
+        assert cloud_calls.len() == 1
+        assert cloud_calls[0].secret_id == "prod/api-key"
+        assert cloud_calls[0].aws_region == .Some("us-west-2")
+
+        // All 4 secrets: exact PEM/binary bytes (including NUL, 0xff, CRLF, trailing newlines) and TLS domain preserved.
+        let mtls_config = temporal.load_client_config_from_env(
+            temporal.LoadClientConfigProfileOptions {
+                config_file_profile: .Some("mtls"),
+                config_source: .Some(.Data(std.bytes.of_str(toml_text))),
+                disable_env: true,
+            },
+        )?
+        assert mtls_config.api_key == "direct-api-key-exact"
+        assert mtls_config.tls == .Some(temporal.TlsConfig {
+            server_root_ca_cert: move ca_bytes,
+            domain: "mtls.acct.tmprl.cloud",
+            client_cert: move cert_bytes,
+            client_private_key: move key_bytes,
+        })
+        let mtls_calls = control.take_calls()
+        assert mtls_calls.len() == 4
+        for call in mtls_calls {
+            assert call.aws_region == .Some("eu-central-1")
+        }
+    }
+}
+
+test "AwsSecretsManagerDirect honors env override precedence, disable_env, region fallback, and TLS disabled" {
+    let control = FakeTransportControl.new()
+    defer FakeTransportControl.release(move control)
+
+    control.set_secret("toml/api-key", std.bytes.of_str("toml-secret"))
+    control.set_secret("env/api-key", std.bytes.of_str("env-secret"))
+    control.set_secret("env/cert", std.bytes.of_str("ENV-CERT"))
+    control.set_secret("env/key", std.bytes.of_str("ENV-KEY"))
+    control.set_secret("env/ca", std.bytes.of_str("ENV-CA"))
+
+    let toml_text = """
+    [profile.default]
+    address = "cloud.tmprl.cloud:7233"
+    namespace = "prod"
+
+    [profile.default.ext.aws_secrets_manager]
+    region = "us-east-1"
+    api_key_id = "toml/api-key"
+    """
+    let env: Map<str, str> = Map.new()
+    env.insert("TEMPORAL_EXT_AWS_SECRETS_MANAGER_REGION", "ap-southeast-2")
+    env.insert("TEMPORAL_EXT_AWS_SECRETS_MANAGER_API_KEY_ID", "env/api-key")
+    env.insert("TEMPORAL_EXT_AWS_SECRETS_MANAGER_TLS_CLIENT_CERT_ID", "env/cert")
+    env.insert("TEMPORAL_EXT_AWS_SECRETS_MANAGER_TLS_CLIENT_KEY_ID", "env/key")
+    env.insert("TEMPORAL_EXT_AWS_SECRETS_MANAGER_TLS_SERVER_CA_CERT_ID", "env/ca")
+
+    provide {
+        temporal.EnvConfigHost.Memory(env, Map.new()),
+        FakeSecretsTransport(control.share_state()),
+        AwsSecretsManagerDirect,
+    } {
+        let overridden = temporal.load_client_config_from_env(
+            temporal.LoadClientConfigProfileOptions {
+                config_source: .Some(.Data(std.bytes.of_str(toml_text))),
+            },
+        )?
+        assert overridden.api_key == "env-secret"
+        assert overridden.tls == .Some(temporal.TlsConfig {
+            server_root_ca_cert: std.bytes.of_str("ENV-CA"),
+            client_cert: std.bytes.of_str("ENV-CERT"),
+            client_private_key: std.bytes.of_str("ENV-KEY"),
+        })
+        let regions = control.take_effective_regions()
+        assert regions.len() == 4
+        for r in regions {
+            assert r == "ap-southeast-2"
+        }
+
+        // disable_env preserves TOML secret ID and region.
+        let file_only = temporal.load_client_config_from_env(
+            temporal.LoadClientConfigProfileOptions {
+                config_source: .Some(.Data(std.bytes.of_str(toml_text))),
+                disable_env: true,
+            },
+        )?
+        assert file_only.api_key == "toml-secret"
+        assert file_only.tls == .Some(temporal.TlsConfig {})
+        assert control.take_effective_regions() == ["us-east-1"]
+    }
+
+    // Region fallback: explicit wins, blank/absent falls back to AWS_REGION then AWS_DEFAULT_REGION, exhausted fails cleanly.
+    let _ = control.take_calls()
+    control.set_env_regions(.Some("us-west-2"), .Some("eu-west-1"))
+    provide {
+        FakeSecretsTransport(control.share_state()),
+        AwsSecretsManagerDirect,
+    } {
+        let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "toml/api-key",
+            aws_region: .Some("  ca-central-1  "),
+        })?
+        let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "toml/api-key",
+            aws_region: .None,
+        })?
+        let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "toml/api-key",
+            aws_region: .Some("   "),
+        })?
+        let fallback_calls = control.take_calls()
+        assert fallback_calls[0].aws_region == .Some("ca-central-1")
+        assert fallback_calls[1].aws_region == .None
+        assert fallback_calls[2].aws_region == .None
+        assert control.take_effective_regions() == ["ca-central-1", "us-west-2", "us-west-2"]
+
+        control.set_env_regions(.None, .Some("eu-west-1"))
+        let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "toml/api-key",
+            aws_region: .None,
+        })?
+        assert control.take_effective_regions() == ["eu-west-1"]
+
+        control.set_env_regions(.None, .None)
+        let missing_region = try {
+            let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+                secret_id: "sentinel/no-region-id",
+                aws_region: .None,
+            })?
+            false
+        } catch {
+            err => {
+                assert_env_error_excludes(err, ["sentinel/no-region-id"])
+                err is temporal.EnvConfigError.InvalidConfig { .. }
+            },
+        }
+        assert missing_region
+    }
+
+    // TLS disabled: 0 TLS fetches, API key still resolves.
+    control.set_env_regions(.Some("us-east-1"), .None)
+    let _ = control.take_calls()
+    let tls_disabled_toml = """
+    [profile.default]
+    address = "localhost:7233"
+
+    [profile.default.tls]
+    disabled = true
+
+    [profile.default.ext.aws_secrets_manager]
+    api_key_id = "toml/api-key"
+
+    [profile.default.ext.aws_secrets_manager.tls]
+    client_cert_id = "never/cert"
+    client_key_id = "never/key"
+    server_ca_cert_id = "never/ca"
+    """
+    provide {
+        temporal.EnvConfigHost.Memory(Map.new(), Map.new()),
+        FakeSecretsTransport(control.share_state()),
+        AwsSecretsManagerDirect,
+    } {
+        let cfg = temporal.load_client_config_from_env(
+            temporal.LoadClientConfigProfileOptions {
+                config_source: .Some(.Data(std.bytes.of_str(tls_disabled_toml))),
+                disable_env: true,
+            },
+        )?
+        assert cfg.api_key == "toml-secret"
+        assert cfg.tls == .None
+        let calls = control.take_calls()
+        assert calls.len() == 1
+        assert calls[0].secret_id == "toml/api-key"
+    }
+}
+
+test "AwsSecretsManagerDirect rejects missing credentials, all 4 literal conflicts before fetch, and invalid inputs" {
+    let control = FakeTransportControl.new()
+    defer FakeTransportControl.release(move control)
+    control.set_env_regions(.Some("us-east-1"), .None)
+    control.set_secret("prod/item", std.bytes.of_str("val"))
+    control.set_secret("prod/bad-utf8", [0xffu8, 0xfeu8, 0xfdu8])
+
+    // 1. All 4 direct+secret conflicts fail before any transport fetch.
+    let conflicts: Vec<str> = [
+        """
+        [profile.default]
+        address = "cloud.tmprl.cloud:7233"
+        api_key = "direct-key"
+        [profile.default.ext.aws_secrets_manager]
+        api_key_id = "prod/item"
+        """,
+        """
+        [profile.default]
+        address = "cloud.tmprl.cloud:7233"
+        [profile.default.tls]
+        client_cert_data = "DIRECT-CERT"
+        [profile.default.ext.aws_secrets_manager.tls]
+        client_cert_id = "prod/item"
+        """,
+        """
+        [profile.default]
+        address = "cloud.tmprl.cloud:7233"
+        [profile.default.tls]
+        client_key_data = "DIRECT-KEY"
+        [profile.default.ext.aws_secrets_manager.tls]
+        client_key_id = "prod/item"
+        """,
+        """
+        [profile.default]
+        address = "cloud.tmprl.cloud:7233"
+        [profile.default.tls]
+        server_ca_cert_data = "DIRECT-CA"
+        [profile.default.ext.aws_secrets_manager.tls]
+        server_ca_cert_id = "prod/item"
+        """,
+    ]
+    provide {
+        temporal.EnvConfigHost.Memory(Map.new(), Map.new()),
+        FakeSecretsTransport(control.share_state()),
+        AwsSecretsManagerDirect,
+    } {
+        for toml_text in conflicts {
+            let conflicted = try {
+                let _ = temporal.load_client_config_from_env(
+                    temporal.LoadClientConfigProfileOptions {
+                        config_source: .Some(.Data(std.bytes.of_str(toml_text))),
+                        disable_env: true,
+                    },
+                )?
+                false
+            } catch {
+                temporal.EnvConfigError.InvalidConfig { detail } => detail.contains("cannot specify both"),
+                _ => ?,
+            }
+            assert conflicted
+        }
+        assert control.call_count() == 0
+
+        // Non-UTF-8 API key payload fails cleanly with InvalidConfig.
+        let bad_api_key_toml = """
+        [profile.default]
+        address = "cloud.tmprl.cloud:7233"
+        [profile.default.ext.aws_secrets_manager]
+        api_key_id = "prod/bad-utf8"
+        """
+        let bad_utf8_rejected = try {
+            let _ = temporal.load_client_config_from_env(
+                temporal.LoadClientConfigProfileOptions {
+                    config_source: .Some(.Data(std.bytes.of_str(bad_api_key_toml))),
+                    disable_env: true,
+                },
+            )?
+            false
+        } catch {
+            temporal.EnvConfigError.InvalidConfig { detail } => detail.contains("not valid UTF-8"),
+            _ => ?,
+        }
+        assert bad_utf8_rejected
+    }
+
+    // 2. Missing credentials -> typed redacted failure, exactly 1 attempt (no fallback).
+    let _ = control.take_calls()
+    control.set_has_credentials(false)
+    provide {
+        FakeSecretsTransport(control.share_state()),
+        AwsSecretsManagerDirect,
+    } {
+        let missing_creds = try {
+            let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+                secret_id: "sentinel/creds-missing",
+            })?
+            false
+        } catch {
+            err => {
+                assert_env_error_excludes(err, ["sentinel/creds-missing"])
+                match err {
+                    temporal.EnvConfigError.InvalidConfig { detail } => detail.contains("credentials"),
+                    _ => false,
+                }
+            },
+        }
+        assert missing_creds
+        assert control.call_count() == 1
+    }
+
+    // 3. Version selectors and validation of secret_id / control chars.
+    control.set_has_credentials(true)
+    let _ = control.take_calls()
+    provide {
+        FakeSecretsTransport(control.share_state()),
+        AwsSecretsManagerDirect,
+    } {
+        // Neither, ID only, stage only, both, whitespace-only -> .None.
+        let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "prod/item",
+        })?
+        let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "prod/item",
+            version_id: .Some("  ver-1  "),
+        })?
+        let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "prod/item",
+            version_stage: .Some("  AWSPREVIOUS  "),
+        })?
+        let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "prod/item",
+            version_id: .Some("ver-2"),
+            version_stage: .Some("AWSCURRENT"),
+        })?
+        let _ = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "prod/item",
+            version_id: .Some("   "),
+            version_stage: .Some("\t "),
+        })?
+        let version_calls = control.take_calls()
+        assert version_calls.len() == 5
+        assert version_calls[0].version_id == .None && version_calls[0].version_stage == .None
+        assert version_calls[1].version_id == .Some("ver-1") && version_calls[1].version_stage == .None
+        assert version_calls[2].version_id == .None && version_calls[2].version_stage == .Some("AWSPREVIOUS")
+        assert version_calls[3].version_id == .Some("ver-2") && version_calls[3].version_stage == .Some("AWSCURRENT")
+        assert version_calls[4].version_id == .None && version_calls[4].version_stage == .None
+
+        // Preserve valid secret_id verbatim (including surrounding spaces).
+        control.set_secret("  prod/item-spaced  ", std.bytes.of_str("spaced-val"))
+        let spaced = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: "  prod/item-spaced  ",
+        })?
+        assert spaced == std.bytes.of_str("spaced-val")
+        let spaced_calls = control.take_calls()
+        assert spaced_calls[0].secret_id == "  prod/item-spaced  "
+
+        // Empty/whitespace/control-char secret_id and control-char region/version rejected before transport.
+        let invalid_requests: Vec<temporal.SecretRequest> = [
+            temporal.SecretRequest { secret_id: "" },
+            temporal.SecretRequest { secret_id: "   \t " },
+            temporal.SecretRequest { secret_id: "bad\rsecret" },
+            temporal.SecretRequest { secret_id: "bad\nsecret" },
+            temporal.SecretRequest { secret_id: "bad\0secret" },
+            temporal.SecretRequest { secret_id: "prod/item", aws_region: .Some("us-east-1\r\n") },
+            temporal.SecretRequest { secret_id: "prod/item", aws_region: .Some("us\0east-1") },
+            temporal.SecretRequest { secret_id: "prod/item", version_id: .Some("ver\n1") },
+            temporal.SecretRequest { secret_id: "prod/item", version_stage: .Some("stage\r1") },
+            temporal.SecretRequest { secret_id: "prod/item", version_stage: .Some("stage\01") },
+        ]
+        for req in invalid_requests {
+            let rejected = try {
+                let _ = temporal.SecretResolver.resolve_secret(req)?
+                false
+            } catch {
+                err => {
+                    assert_env_error_excludes(err, ["bad\rsecret", "bad\nsecret", "bad\0secret", "ver\n1", "stage\r1", "stage\01"])
+                    err is temporal.EnvConfigError.InvalidConfig { .. }
+                },
+            }
+            assert rejected
+        }
+        assert control.call_count() == 0
+    }
+}
+
+test "AwsSecretsManagerDirect redacts leaked secret metadata while preserving clean transport errors" {
+    let control = FakeTransportControl.new()
+    defer FakeTransportControl.release(move control)
+
+    let sentinel_id = "sentinel/secret-id-xyz"
+    let sentinel_vid = "sentinel-version-id-123"
+    let sentinel_stage = "SENTINEL_STAGE_999"
+    let sentinel_body = "SENTINEL_RESPONSE_BODY_SECRET"
+    let forbidden: [str] = [
+        sentinel_id.clone(),
+        sentinel_vid.clone(),
+        sentinel_stage.clone(),
+        sentinel_body.clone(),
+    ]
+
+    let req = temporal.SecretRequest {
+        secret_id: sentinel_id.clone(),
+        version_id: .Some(sentinel_vid.clone()),
+        version_stage: .Some(sentinel_stage.clone()),
+    }
+
+    provide {
+        FakeSecretsTransport(control.share_state()),
+        AwsSecretsManagerDirect,
+    } {
+        // IoError leaking secret_id, version_id, version_stage, and response body.
+        control.set_next_error(temporal.EnvConfigError.IoError {
+            path: "arn:${sentinel_id}",
+            detail: "failed for ${sentinel_id} (${sentinel_vid}/${sentinel_stage}): ${sentinel_body}",
+        })
+        let io_redacted = try {
+            let _ = temporal.SecretResolver.resolve_secret(req)?
+            false
+        } catch {
+            temporal.EnvConfigError.IoError { path, detail } => {
+                assert_error_excludes(path, forbidden)
+                assert_error_excludes(detail, forbidden)
+                path == "aws_secrets_manager"
+                    && detail == "AWS Secrets Manager direct transport request failed"
+            },
+            _ => ?,
+        }
+        assert io_redacted
+
+        // InvalidConfig leaking version_id + body.
+        control.set_next_error(temporal.EnvConfigError.InvalidConfig {
+            detail: "bad response for ${sentinel_vid}: ${sentinel_body}",
+        })
+        let invalid_redacted = try {
+            let _ = temporal.SecretResolver.resolve_secret(req)?
+            false
+        } catch {
+            temporal.EnvConfigError.InvalidConfig { detail } => {
+                assert_error_excludes(detail, forbidden)
+                detail == "AWS Secrets Manager direct transport request failed"
+            },
+            _ => ?,
+        }
+        assert invalid_redacted
+
+        // ParseError leaking version_stage + body.
+        control.set_next_error(temporal.EnvConfigError.ParseError {
+            line: 7,
+            detail: "stage ${sentinel_stage} parse failed: ${sentinel_body}",
+        })
+        let parse_redacted = try {
+            let _ = temporal.SecretResolver.resolve_secret(req)?
+            false
+        } catch {
+            temporal.EnvConfigError.ParseError { line, detail } => {
+                assert_error_excludes(detail, forbidden)
+                line == 7 && detail == "AWS Secrets Manager direct transport request failed"
+            },
+            _ => ?,
+        }
+        assert parse_redacted
+
+        // ProfileNotFound leaking secret_id.
+        control.set_next_error(temporal.EnvConfigError.ProfileNotFound {
+            profile: sentinel_id,
+        })
+        let profile_redacted = try {
+            let _ = temporal.SecretResolver.resolve_secret(req)?
+            false
+        } catch {
+            temporal.EnvConfigError.ProfileNotFound { profile } => {
+                assert_error_excludes(profile, forbidden)
+                profile == "aws_secrets_manager"
+            },
+            _ => ?,
+        }
+        assert profile_redacted
+
+        // Clean transport error passes through intact.
+        control.set_next_error(temporal.EnvConfigError.IoError {
+            path: "aws_secrets_manager",
+            detail: "upstream timeout",
+        })
+        let clean_preserved = try {
+            let _ = temporal.SecretResolver.resolve_secret(req)?
+            false
+        } catch {
+            temporal.EnvConfigError.IoError { path, detail } => {
+                path == "aws_secrets_manager" && detail == "upstream timeout"
+            },
+            _ => ?,
+        }
+        assert clean_preserved
+    }
+}
+
+priv fn draw_secret_bytes(mut random: std.Tape) -> Vec<u8> {
+    let mode = random.pick(4)
+    if mode == 0 {
+        return std.bytes.of_str("-----BEGIN CERTIFICATE-----\r\nLINE1\r\nLINE2\r\n-----END CERTIFICATE-----\r\n")
+    }
+    if mode == 1 {
+        return [0x00u8, 0xffu8, 0x0du8, 0x0au8, 0x80u8, 0x00u8]
+    }
+    if mode == 2 {
+        return std.bytes.of_str("trailing-newlines\n\n\r\n")
+    }
+    let len = random.pick(48)
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(random.pick(256).to_u8())
+    }
+    move out
+}
+
+priv fn draw_optional_selector(mut random: std.Tape, token: str) -> Option<str> {
+    let kind = random.pick(4)
+    match kind {
+        0 => .None,
+        1 => .Some(""),
+        2 => .Some("  \t "),
+        _ => .Some("  ${token}  "),
+    }
+}
+
+@tag("property")
+test "property: AwsSecretsManagerDirect normalizes selectors and preserves arbitrary bytes verbatim" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let control = FakeTransportControl.new()
+    defer FakeTransportControl.release(move control)
+    control.set_env_regions(.Some("env-fallback-region"), .None)
+
+    let payload = draw_secret_bytes(mut random)
+    let region_opt = draw_optional_selector(mut random, "us-west-2")
+    let version_id_opt = draw_optional_selector(mut random, "ver-abc")
+    let version_stage_opt = draw_optional_selector(mut random, "AWSPREVIOUS")
+    let secret_id = if random.pick(2) == 0 {
+        "prod/prop-secret"
+    } else {
+        "  prod/prop-secret-spaced  "
+    }
+    control.set_secret(secret_id, payload)
+
+    let expected_region: Option<str> = match region_opt {
+        .Some(r) if !r.trim().is_empty() => .Some(r.trim().clone()),
+        _ => .None,
+    }
+    let expected_vid: Option<str> = match version_id_opt {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone()),
+        _ => .None,
+    }
+    let expected_stage: Option<str> = match version_stage_opt {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone()),
+        _ => .None,
+    }
+
+    provide {
+        FakeSecretsTransport(control.share_state()),
+        AwsSecretsManagerDirect,
+    } {
+        let got = temporal.SecretResolver.resolve_secret(temporal.SecretRequest {
+            secret_id: secret_id.clone(),
+            aws_region: move region_opt,
+            version_id: move version_id_opt,
+            version_stage: move version_stage_opt,
+        })?
+        assert got == payload
+    }
+
+    let calls = control.take_calls()
+    assert calls.len() == 1
+    assert calls[0].secret_id == secret_id
+    assert calls[0].aws_region == expected_region
+    assert calls[0].version_id == expected_vid
+    assert calls[0].version_stage == expected_stage
+}
