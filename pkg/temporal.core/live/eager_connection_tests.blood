@@ -1,0 +1,430 @@
+/// Offline `LiveRegistry` and live dev-server proof that eager workflow starts
+/// flow through the shared `temporalio/sdk-core` `Connection` and its
+/// `Arc<ClientWorkerSet>` without any Blood-side dispatch duplication.
+namespace temporal.core
+
+priv fn eager_dev_server_config() -> temporal.DevServerConfig needs { std.sys.Env } {
+    let existing_path = std.sys.Env.var("TEMPORAL_CLI_PATH") ?? ""
+    let download_dir = std.sys.Env.var("TEMPORAL_CLI_DOWNLOAD_DIR") ?? ""
+    temporal.DevServerConfig {
+        existing_path: move existing_path,
+        download_dir: move download_dir,
+        ip: "127.0.0.1",
+        port: 0,
+        namespace_name: "default",
+        ui: false,
+        log_format: "pretty",
+        log_level: "warn",
+        extra_args: ["--dynamic-config-value", "system.enableEagerWorkflowStart=true"],
+    }
+}
+
+priv fn has_eager_task(bytes: [u8]) -> bool fails { temporal.PayloadError } {
+    let reader = temporal.proto.ProtoReader.new(bytes)
+    while !reader.is_eof() {
+        let (field_number, wire_type) = reader.read_tag()?
+        if field_number == 2 && wire_type == .LengthDelimited {
+            let task = reader.read_bytes_view()?
+            return task.len() > 0
+        }
+        reader.skip_field(wire_type)?
+    }
+    false
+}
+
+priv fn probe_eager_start(
+    client: temporal.Client,
+    workflow_id: str,
+    task_queue: str,
+    eager: bool,
+) -> (temporal.proto.StartWorkflowExecutionResponse, bool)
+    needs { temporal.Core }
+    fails { temporal.ClientError, temporal.PayloadError }
+{
+    let request = temporal.proto.StartWorkflowExecutionRequest {
+        namespace_name: "default",
+        workflow_id: workflow_id.clone(),
+        workflow_type: "EagerConnectionWf",
+        task_queue: .Some(temporal.TaskQueue { name: task_queue.clone(), kind: .Normal }),
+        input: [],
+        workflow_task_timeout_ms: .Some(120_000),
+        identity: "temporal-sdk-blood-eager-test",
+        request_id: "${workflow_id}-req",
+        memo: Map.new(),
+        search_attributes: Map.new(),
+        header: Map.new(),
+        request_eager_execution: eager,
+    }
+    let request_bytes = temporal.proto.encode_start_workflow_execution_request(request)
+    let response_bytes = client.call_workflow_service("StartWorkflowExecution", move request_bytes)?
+    let saw_eager_task = has_eager_task(response_bytes.view_of())?
+    let decoded = temporal.proto.decode_start_workflow_execution_response(response_bytes.view_of())?
+    (move decoded, saw_eager_task)
+}
+
+priv fn terminate_execution_best_effort(
+    client: temporal.Client,
+    workflow_id: str,
+    run_id: str,
+    reason: str,
+) needs { temporal.Core } {
+    let request = temporal.proto.TerminateWorkflowExecutionRequest {
+        namespace_name: "default",
+        workflow_execution: .Some(temporal.WorkflowExecution {
+            workflow_id: workflow_id.clone(),
+            run_id: run_id.clone(),
+        }),
+        reason: reason.clone(),
+        details: [],
+        identity: "temporal-sdk-blood-eager-test",
+        first_execution_run_id: "",
+    }
+    let request_bytes = temporal.proto.encode_terminate_workflow_execution_request(request)
+    let _ = try client.call_workflow_service("TerminateWorkflowExecution", move request_bytes)
+}
+
+priv fn complete_eager_activation(
+    worker: temporal.WorkerHandle,
+    expected_run_id: str,
+    expected_workflow_id: str,
+    drainable_run_ids: [str],
+) needs { temporal.Core }
+    fails { temporal.CoreError, temporal.PayloadError }
+{
+    loop {
+        let activation_bytes = temporal.Core.poll_workflow_activation(worker)?
+        let activation = temporal.proto.decode_workflow_activation(activation_bytes.view_of())?
+        if activation.run_id != expected_run_id {
+            // Earlier runs on the same task queue may emit either a raced
+            // InitializeWorkflow (negative-control runs before termination lands)
+            // or a trailing RemoveFromCache (completed eager runs).
+            let known_drainable = false
+            for run_id in drainable_run_ids {
+                if run_id == activation.run_id {
+                    known_drainable = true
+                }
+            }
+            if !known_drainable {
+                fail temporal.CoreError.Internal {
+                    detail: "unexpected activation run_id='${activation.run_id}' while awaiting '${expected_workflow_id}' (${expected_run_id})",
+                }
+            }
+            let is_init = false
+            for job in activation.jobs {
+                if job is .InitializeWorkflow { .. } {
+                    is_init = true
+                }
+            }
+            let commands: Vec<temporal.activation.WorkflowCommand> = if is_init {
+                [
+                    .CompleteWorkflowExecution {
+                        result: temporal.Payload.from_json("negative-control"),
+                    },
+                ]
+            } else {
+                []
+            }
+            let completion = temporal.activation.WorkflowActivationCompletion.Successful {
+                run_id: activation.run_id.clone(),
+                commands,
+            }
+            let completion_bytes = temporal.proto.encode_workflow_activation_completion(completion)
+            temporal.Core.complete_workflow_activation(worker, completion_bytes)?
+            continue
+        }
+
+        let saw_initialize = false
+        for job in activation.jobs {
+            if job is .InitializeWorkflow { workflow_id, workflow_type, attempt, .. } {
+                assert workflow_id == expected_workflow_id
+                assert workflow_type == "EagerConnectionWf"
+                // Eager dispatch delivers attempt 1 immediately without a WFT timeout retry.
+                assert attempt == 1
+                saw_initialize = true
+            }
+        }
+        assert saw_initialize
+
+        let completion = temporal.activation.WorkflowActivationCompletion.Successful {
+            run_id: activation.run_id.clone(),
+            commands: [
+                .CompleteWorkflowExecution {
+                    result: temporal.Payload.from_json("Hello World"),
+                },
+            ],
+        }
+        let completion_bytes = temporal.proto.encode_workflow_activation_completion(completion)
+        temporal.Core.complete_workflow_activation(worker, completion_bytes)?
+        break
+    }
+}
+
+priv fn drain_worker_activations(
+    worker: temporal.WorkerHandle,
+) needs { temporal.Core } fails { temporal.CoreError, temporal.PayloadError } {
+    loop {
+        let poll_res = try temporal.Core.poll_workflow_activation(worker)
+        match move poll_res {
+            .Err(temporal.CoreError.PollShutdown) => break,
+            .Err(err) => fail move err,
+            .Ok(activation_bytes) => {
+                let activation = temporal.proto.decode_workflow_activation(activation_bytes.view_of())?
+                let completion = temporal.activation.WorkflowActivationCompletion.Successful {
+                    run_id: activation.run_id.clone(),
+                    commands: [],
+                }
+                let completion_bytes = temporal.proto.encode_workflow_activation_completion(completion)
+                temporal.Core.complete_workflow_activation(worker, completion_bytes)?
+            },
+        }
+    }
+}
+
+@tag("core-ffi")
+test "live registry shares raw client on share_client and transfers client_id on replace_client" {
+    let registry = Shared.new_mutex(seed_registry_with_worker(2))
+    defer release_live_registry(move registry)
+
+    let client_a = temporal.ClientHandle.from_raw(10)
+    defer drop_client(move client_a)
+    let client_b = temporal.ClientHandle.from_raw(11)
+    defer drop_client(move client_b)
+
+    let shared_a = live_share_client(registry, client_a)?
+    defer drop_client(move shared_a)
+    assert shared_a.id() == client_a.id()
+    assert shared_a.id() != client_b.id()
+
+    let (raw_a, raw_shared_a, raw_b, initial_owner, a_refs_before, b_refs_before) =
+        Shared.with_mutex(registry) { state =>
+            let .Some(ea) = state.clients.get_view(client_a.id()) else {
+                assert false
+                return (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            }
+            let .Some(es) = state.clients.get_view(shared_a.id()) else {
+                assert false
+                return (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            }
+            let .Some(eb) = state.clients.get_view(client_b.id()) else {
+                assert false
+                return (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            }
+            let .Some(w) = state.workers.get_view(30) else {
+                assert false
+                return (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            }
+            (ea.raw, es.raw, eb.raw, w.client_id, ea.internal_refs, eb.internal_refs)
+        }
+    assert raw_a == raw_shared_a
+    assert raw_a != raw_b
+    assert initial_owner == 10
+    assert a_refs_before == 1
+    assert b_refs_before == 0
+
+    // Transfer worker ownership from client A (10) to client B (11).
+    let (worker_cleanup, client_cleanup, waiters) = Shared.with_mutex(registry) { mut state =>
+        let begin = try_begin_replace_client_locked(mut state, 30, 11)?
+        assert begin is .Acquired { worker_raw: 300, new_client_raw: 201 }
+        finish_replace_client_locked(mut state, 30, 11, true)
+    }
+    assert waiters.is_empty()
+    assert worker_cleanup.worker_raw == 0
+    assert client_cleanup.client_raw == 0
+
+    let (owner_after, a_refs_after, b_refs_after) = Shared.with_mutex(registry) { state =>
+        let .Some(ea) = state.clients.get_view(10) else {
+            assert false
+            return (0u64, 0u64, 0u64)
+        }
+        let .Some(eb) = state.clients.get_view(11) else {
+            assert false
+            return (0u64, 0u64, 0u64)
+        }
+        let .Some(w) = state.workers.get_view(30) else {
+            assert false
+            return (0u64, 0u64, 0u64)
+        }
+        (w.client_id, ea.internal_refs, eb.internal_refs)
+    }
+    assert owner_after == 11
+    assert a_refs_after == 0
+    assert b_refs_after == 1
+}
+
+@tag("live-server", "core-ffi", "core-tokio")
+test "live eager workflow start matrix across shared, distinct, replaced, and shutdown clients" {
+    let task_queue = "blood-eager-matrix-tq"
+    let wrong_queue = "blood-eager-other-tq"
+
+    provide { std.sys.SystemEnv, Runtime } {
+        let runtime = temporal.Core.create_runtime(temporal.RuntimeConfig {
+            telemetry_log_level: "warn",
+            heartbeat_interval_ms: 0,
+        })?
+        defer temporal.Core.shutdown_runtime(move runtime)?
+
+        let (server, info) = temporal.Core.start_dev_server(runtime, eager_dev_server_config())?
+        defer temporal.Core.shutdown_ephemeral_server(move server)?
+
+        let client_a = temporal.Client.connect_with_runtime(
+            runtime,
+            temporal.ClientConfig.from_target(info.target),
+        )?
+        defer temporal.Client.close(move client_a)?
+
+        let client_b = temporal.Client.connect_with_runtime(
+            runtime,
+            temporal.ClientConfig.from_target(info.target),
+        )?
+        defer temporal.Client.close(move client_b)?
+
+        let sys_info = client_a.get_system_info()?
+        if sys_info.capabilities is .Some(caps) {
+            assert caps.eager_workflow_start
+        } else {
+            assert false
+        }
+
+        // Verify share_core_handle returns the exact same registry ID for client A's shares
+        // and a distinct registry ID for client B.
+        let share_a1 = client_a.share_core_handle()?
+        defer temporal.Core.close_client(move share_a1)?
+        let share_a2 = client_a.share_core_handle()?
+        defer temporal.Core.close_client(move share_a2)?
+        let share_b1 = client_b.share_core_handle()?
+        defer temporal.Core.close_client(move share_b1)?
+        assert share_a1.id() == share_a2.id()
+        assert share_a1.id() != share_b1.id()
+
+        let worker_config = temporal.WorkerConfig {
+            namespace_name: "default",
+            task_queue: task_queue.clone(),
+            enable_workflows: true,
+            enable_local_activities: false,
+            enable_remote_activities: false,
+            enable_nexus: false,
+            max_outstanding_workflow_tasks: 10,
+        }
+
+        let worker_a_id = 0u64
+        {
+            let worker = temporal.Core.create_worker(share_a1, worker_config)?
+            defer temporal.Core.finalize_worker_shutdown(move worker)?
+            worker_a_id = worker.id()
+            temporal.Core.validate_worker(worker)?
+            let drainable_run_ids: Vec<str> = []
+
+            // 1. Worker A, Start A, eager=false -> field 2 absent.
+            let (resp_no_eager, eager_no_eager) = probe_eager_start(
+                client_a,
+                "wf-eager-m1-off",
+                task_queue,
+                false,
+            )?
+            assert !eager_no_eager
+            assert !resp_no_eager.run_id.is_empty()
+            drainable_run_ids.push(resp_no_eager.run_id.clone())
+            terminate_execution_best_effort(client_a, "wf-eager-m1-off", resp_no_eager.run_id, "negative control")
+
+            // 2. Worker A, Start A, eager=true -> field 2 present + immediate WFT activation.
+            let (resp_a_shared, eager_a_shared) = probe_eager_start(
+                client_a,
+                "wf-eager-m2-shared-a",
+                task_queue,
+                true,
+            )?
+            assert eager_a_shared
+            assert !resp_a_shared.run_id.is_empty()
+            complete_eager_activation(
+                worker,
+                resp_a_shared.run_id,
+                "wf-eager-m2-shared-a",
+                drainable_run_ids.view_of(),
+            )?
+            let handle_a = client_a.get_workflow_handle("wf-eager-m2-shared-a", resp_a_shared.run_id)?
+            assert handle_a.result<str>(client_a)? == "Hello World"
+            // Completed eager run may emit a trailing RemoveFromCache while later probes run.
+            drainable_run_ids.push(resp_a_shared.run_id.clone())
+
+            // 3. Worker A, Start B (distinct client), eager=true -> field 2 absent.
+            let (resp_distinct, eager_distinct) = probe_eager_start(
+                client_b,
+                "wf-eager-m3-distinct-b",
+                task_queue,
+                true,
+            )?
+            assert !eager_distinct
+            assert !resp_distinct.run_id.is_empty()
+            drainable_run_ids.push(resp_distinct.run_id.clone())
+            terminate_execution_best_effort(client_b, "wf-eager-m3-distinct-b", resp_distinct.run_id, "negative control")
+
+            // 4. Worker A, Start A, different queue, eager=true -> field 2 absent.
+            let (resp_wrong_q, eager_wrong_q) = probe_eager_start(
+                client_a,
+                "wf-eager-m4-wrong-queue",
+                wrong_queue,
+                true,
+            )?
+            assert !eager_wrong_q
+            assert !resp_wrong_q.run_id.is_empty()
+            terminate_execution_best_effort(client_a, "wf-eager-m4-wrong-queue", resp_wrong_q.run_id, "negative control")
+
+            // 5. replace_client(worker, client_b): A loses field 2, B gains field 2.
+            temporal.Core.replace_client(worker, share_b1)?
+
+            let (resp_after_a, eager_after_a) = probe_eager_start(
+                client_a,
+                "wf-eager-m5-replaced-a",
+                task_queue,
+                true,
+            )?
+            assert !eager_after_a
+            assert !resp_after_a.run_id.is_empty()
+            drainable_run_ids.push(resp_after_a.run_id.clone())
+            terminate_execution_best_effort(client_a, "wf-eager-m5-replaced-a", resp_after_a.run_id, "negative control")
+
+            let (resp_after_b, eager_after_b) = probe_eager_start(
+                client_b,
+                "wf-eager-m6-replaced-b",
+                task_queue,
+                true,
+            )?
+            assert eager_after_b
+            assert !resp_after_b.run_id.is_empty()
+            complete_eager_activation(
+                worker,
+                resp_after_b.run_id,
+                "wf-eager-m6-replaced-b",
+                drainable_run_ids.view_of(),
+            )?
+            let handle_b = client_b.get_workflow_handle("wf-eager-m6-replaced-b", resp_after_b.run_id)?
+            assert handle_b.result<str>(client_b)? == "Hello World"
+
+            // 6. initiate_worker_shutdown: B loses field 2 immediately.
+            temporal.Core.initiate_worker_shutdown(worker)?
+            let (resp_shutting, eager_shutting) = probe_eager_start(
+                client_b,
+                "wf-eager-m7-shutdown-init",
+                task_queue,
+                true,
+            )?
+            assert !eager_shutting
+            assert !resp_shutting.run_id.is_empty()
+            terminate_execution_best_effort(client_b, "wf-eager-m7-shutdown-init", resp_shutting.run_id, "negative control")
+
+            drain_worker_activations(worker)?
+        }
+        assert worker_a_id > 0
+
+        // 7. After finalize_worker_shutdown: B still has no field 2.
+        let (resp_finalized, eager_finalized) = probe_eager_start(
+            client_b,
+            "wf-eager-m8-shutdown-final",
+            task_queue,
+            true,
+        )?
+        assert !eager_finalized
+        assert !resp_finalized.run_id.is_empty()
+        terminate_execution_best_effort(client_b, "wf-eager-m8-shutdown-final", resp_finalized.run_id, "negative control")
+    }
+}

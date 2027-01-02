@@ -14,6 +14,37 @@ priv fn admin_start_response_bytes(run_id: str) -> Vec<u8> {
     )
 }
 
+priv fn admin_start_response_with_eager_task(
+    run_id: str,
+    first_execution_run_id: str,
+    eager_task_bytes: [u8],
+) -> Vec<u8> {
+    let writer = temporal.proto.ProtoWriter.new()
+    writer.write_string_field(1, run_id)
+    writer.write_message_field(2, eager_task_bytes)
+    writer.write_tag(3, .Varint)
+    writer.write_bool(true)
+    writer.write_tag(5, .Varint)
+    writer.write_i32(1)
+    if !first_execution_run_id.is_empty() {
+        writer.write_string_field(6, first_execution_run_id)
+    }
+    writer.finish()
+}
+
+priv fn find_varint_field(bytes: [u8], target_field: u32) -> Option<u64> fails { PayloadError } {
+    let reader = temporal.proto.ProtoReader.new(bytes)
+    while !reader.is_eof() {
+        let (field_number, wire_type) = reader.read_tag()?
+        if field_number == target_field {
+            assert wire_type == .Varint
+            return .Some(reader.read_varint()?)
+        }
+        reader.skip_field(wire_type)?
+    }
+    .None
+}
+
 test "activity admin protobuf messages round-trip all fields and reject malformed wire bytes" {
     let exec = WorkflowExecution { workflow_id: "wf-admin-1", run_id: "run-admin-1" }
     let opts = ActivityExecutionOptions {
@@ -485,11 +516,11 @@ test "Client activity admin APIs reject invalid workflow_id, target, jitter, and
 }
 
 test "StartWorkflowOptions.request_eager_execution defaults false and forwards field 17 via Core.Memory" {
-    let default_opts = StartWorkflowOptions.new("wf-eager-default", "tq-1")
-    assert !default_opts.request_eager_execution
+    let default_options = StartWorkflowOptions.new("wf-eager-default", "tq-1")
+    assert !default_options.request_eager_execution
 
-    let eager_opts = StartWorkflowOptions.new("wf-eager-on", "tq-1").with_eager_execution(true)
-    assert eager_opts.request_eager_execution
+    let eager_options = StartWorkflowOptions.new("wf-eager-on", "tq-1").with_eager_execution(true)
+    assert eager_options.request_eager_execution
 
     let toggled_off = StartWorkflowOptions.new("wf-eager-off", "tq-1")
         .with_eager_execution(true)
@@ -500,22 +531,136 @@ test "StartWorkflowOptions.request_eager_execution defaults false and forwards f
     defer MemoryCoreControl.release(move control)
 
     control.script_rpc_response(.Workflow, "StartWorkflowExecution", admin_start_response_bytes("r-1"))
-    control.script_rpc_response(.Workflow, "StartWorkflowExecution", admin_start_response_bytes("r-2"))
+    // Response containing opaque field 2 (eager_workflow_task) and empty field 6 (tests fallback).
+    control.script_rpc_response(
+        .Workflow,
+        "StartWorkflowExecution",
+        admin_start_response_with_eager_task("r-2", "", [0x0Au8, 0x03u8, 0x01u8, 0x02u8, 0x03u8]),
+    )
+    control.script_rpc_response(.Workflow, "StartWorkflowExecution", admin_start_response_bytes("r-3"))
 
     provide { Core.Memory(control), DataServices } {
         let client = Client.connect()?
         defer Client.close(move client)?
 
-        let _ = client.start_workflow("EagerWf", "arg-1", default_opts)?
-        let _ = client.start_workflow("EagerWf", "arg-2", eager_opts)?
+        let h0 = client.start_workflow("EagerWf", "arg-1", default_options)?
+        assert h0.workflow_id == "wf-eager-default"
+        assert h0.run_id == "r-1"
+        assert h0.first_execution_run_id == "r-1"
+
+        let h1 = client.start_workflow("EagerWf", "arg-2", eager_options)?
+        assert h1.workflow_id == "wf-eager-on"
+        assert h1.run_id == "r-2"
+        assert h1.first_execution_run_id == "r-2"
+
+        let h2 = client.start_workflow("EagerWf", "arg-3", toggled_off)?
+        assert h2.workflow_id == "wf-eager-off"
+        assert h2.run_id == "r-3"
+        assert h2.first_execution_run_id == "r-3"
     }
 
     let calls = control.recorded_rpc_calls()
-    assert calls.len() == 2
+    assert calls.len() == 3
+    for call in calls {
+        assert call.service == .Workflow
+        assert call.rpc == "StartWorkflowExecution"
+    }
+    assert find_varint_field(calls[0].request_bytes.view_of(), 17)? == .None
+    assert find_varint_field(calls[1].request_bytes.view_of(), 17)? == .Some(1u64)
+    assert find_varint_field(calls[2].request_bytes.view_of(), 17)? == .None
+
     let req0 = temporal.proto.decode_start_workflow_execution_request(calls[0].request_bytes.view_of())?
     let req1 = temporal.proto.decode_start_workflow_execution_request(calls[1].request_bytes.view_of())?
+    let req2 = temporal.proto.decode_start_workflow_execution_request(calls[2].request_bytes.view_of())?
     assert !req0.request_eager_execution
     assert req1.request_eager_execution
+    assert !req2.request_eager_execution
+}
+
+test "execute_workflow forwards field 17 and decodes eager response field 2" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(
+        .Workflow,
+        "StartWorkflowExecution",
+        admin_start_response_with_eager_task("r-exec-1", "r-first-1", [0x12u8, 0x04u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "GetWorkflowExecutionHistory",
+        temporal.proto.encode_get_workflow_execution_history_response(
+            temporal.proto.GetWorkflowExecutionHistoryResponse {
+                history: [
+                    BinaryHistoryEvent {
+                        event_id: 10,
+                        event_type: 2,
+                        attributes: .WorkflowExecutionCompleted {
+                            result: [Payload.from_json("ok")],
+                            workflow_task_completed_event_id: 9,
+                            new_execution_run_id: "",
+                        },
+                    },
+                ],
+            },
+        ),
+    )
+
+    let out = provide { Core.Memory(control), DataServices } {
+        let client = Client.connect()?
+        defer Client.close(move client)?
+
+        let options = StartWorkflowOptions.new("wf-eager-exec", "tq-1").with_eager_execution(true)
+        let wf_ref = WorkflowRef.new<str, str>("EagerWf")
+        client.execute_workflow(wf_ref, "arg-exec", options)?
+    }
+
+    assert out == "ok"
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 2
+    assert calls[0].service == .Workflow
+    assert calls[0].rpc == "StartWorkflowExecution"
+    assert find_varint_field(calls[0].request_bytes.view_of(), 17)? == .Some(1u64)
+    assert calls[1].service == .Workflow
+    assert calls[1].rpc == "GetWorkflowExecutionHistory"
+}
+
+test "signal_with_start never emits eager bool on field 17" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(
+        .Workflow,
+        "SignalWithStartWorkflowExecution",
+        temporal.proto.encode_signal_with_start_workflow_execution_response(
+            temporal.proto.SignalWithStartWorkflowExecutionResponse {
+                run_id: "r-sws-1",
+                started: true,
+                first_execution_run_id: "r-sws-1",
+            },
+        ),
+    )
+
+    provide { Core.Memory(control), DataServices } {
+        let client = Client.connect()?
+        defer Client.close(move client)?
+
+        let options = StartWorkflowOptions.new("wf-sws-eager", "tq-1").with_eager_execution(true)
+        let handle = client.signal_with_start("EagerWf", "arg-1", "sig", "sig-arg", options)?
+        assert handle.run_id == "r-sws-1"
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 1
+    assert calls[0].service == .Workflow
+    assert calls[0].rpc == "SignalWithStartWorkflowExecution"
+    // In SignalWithStartWorkflowExecutionRequest, field 17 is memo (length-delimited), never a varint eager flag.
+    let reader = temporal.proto.ProtoReader.new(calls[0].request_bytes.view_of())
+    while !reader.is_eof() {
+        let (field_number, wire_type) = reader.read_tag()?
+        assert field_number != 17
+        reader.skip_field(wire_type)?
+    }
 }
 
 test "update_with_start rejects request_eager_execution client-side without emitting RPCs" {
