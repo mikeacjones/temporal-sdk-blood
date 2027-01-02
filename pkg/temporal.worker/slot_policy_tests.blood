@@ -1,0 +1,566 @@
+/// Hermetic `Core.Memory` + `SlotSupplierHandler.Memory` unit tests and pure VM
+/// `@tag("property")` `std.Tape` trace-equivalence tests for `serve_slot_requests`.
+namespace temporal.worker
+
+priv fn make_test_reserve_ctx(
+    supplier_name: str,
+    slot_kind: temporal.SlotKind,
+    is_sticky: bool = false,
+) -> temporal.SlotReserveContext {
+    temporal.SlotReserveContext {
+        slot_kind,
+        task_queue: "slot-tq",
+        worker_identity: "w-slot-test",
+        worker_build_id: "b1",
+        is_sticky,
+        supplier_name: supplier_name.clone(),
+    }
+}
+
+priv fn make_test_slot_info(kind: temporal.SlotKind, label: str, is_sticky: bool = false) -> temporal.SlotInfo {
+    match kind {
+        .Workflow => .Workflow { workflow_type: label.clone(), is_sticky },
+        .Activity => .Activity { activity_type: label.clone() },
+        .LocalActivity => .LocalActivity { activity_type: label.clone() },
+        .Nexus => .Nexus { service: "svc", operation: label.clone() },
+    }
+}
+
+priv fn setup_slot_test_worker(
+    control: view temporal.MemoryCoreControl,
+) -> (temporal.RuntimeHandle, temporal.ClientHandle, temporal.WorkerHandle)
+    needs { temporal.Core }
+    fails { temporal.CoreError }
+{
+    let rt = temporal.Core.create_runtime(temporal.RuntimeConfig {})?
+    let client_res = try {
+        temporal.Core.connect_client(rt, temporal.ClientConfig.default())?
+    }
+    let client = match move client_res {
+        .Ok(c) => move c,
+        .Err(err) => {
+            let _ = try temporal.Core.shutdown_runtime(move rt)
+            fail move err
+        },
+    }
+    let worker_res = try {
+        temporal.Core.create_worker(
+            client,
+            temporal.WorkerConfig {
+                namespace_name: "default",
+                task_queue: "slot-tq",
+            },
+        )?
+    }
+    let worker = match move worker_res {
+        .Ok(w) => move w,
+        .Err(err) => {
+            let _ = try temporal.Core.close_client(move client)
+            let _ = try temporal.Core.shutdown_runtime(move rt)
+            fail move err
+        },
+    }
+    let _ = control
+    (move rt, move client, move worker)
+}
+
+priv fn teardown_slot_test_worker(
+    move rt: temporal.RuntimeHandle,
+    move client: temporal.ClientHandle,
+    move worker: temporal.WorkerHandle,
+) needs { temporal.Core } fails { temporal.CoreError } {
+    let r1 = try temporal.Core.finalize_worker_shutdown(move worker)
+    let r2 = try temporal.Core.close_client(move client)
+    let r3 = try temporal.Core.shutdown_runtime(move rt)
+    r1?
+    r2?
+    r3?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Multi-kind routing, nonsequential IDs, mark_used & release
+// ---------------------------------------------------------------------------
+
+test "serve_slot_requests routes simultaneous suppliers across all 4 SlotKinds with nonsequential IDs" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let supplier = temporal.MemorySlotSupplier.new_routed()
+    defer temporal.MemorySlotSupplier.release(move supplier)
+    supplier.add_route("shared", .Workflow, 1, true, 1001)
+    supplier.add_route("shared", .Activity, 1, true, 2002)
+    supplier.add_route("shared", .LocalActivity, 1, false, 3003)
+    supplier.add_route("shared", .Nexus, 1, true, 4004)
+
+    provide { temporal.Core.Memory(control), temporal.SlotSupplierHandler.Memory(supplier) } {
+        let (rt, client, worker) = setup_slot_test_worker(control)?
+        defer teardown_slot_test_worker(move rt, move client, move worker)?
+        let wid = worker.id()
+
+        control.enqueue_slot_request(wid, .Reserve { request_id: 901, context: make_test_reserve_ctx("shared", .Workflow, true) })?
+        control.enqueue_slot_request(wid, .Reserve { request_id: 702, context: make_test_reserve_ctx("shared", .Activity) })?
+        control.enqueue_slot_request(wid, .Reserve { request_id: 503, context: make_test_reserve_ctx("shared", .LocalActivity) })?
+        control.enqueue_slot_request(wid, .Reserve { request_id: 304, context: make_test_reserve_ctx("shared", .Nexus) })?
+
+        control.enqueue_slot_request(wid, .MarkUsed {
+            context: temporal.SlotMarkUsedContext {
+                slot_info: make_test_slot_info(.Workflow, "OrderWf", true),
+                slot_permit: 1001,
+                supplier_name: "shared",
+                slot_kind: .Some(.Workflow),
+            },
+        })?
+        // Duplicate and unknown MarkUsed must be ignored without forwarding.
+        control.enqueue_slot_request(wid, .MarkUsed {
+            context: temporal.SlotMarkUsedContext {
+                slot_info: make_test_slot_info(.Workflow, "OrderWf", true),
+                slot_permit: 1001,
+                supplier_name: "shared",
+                slot_kind: .Some(.Workflow),
+            },
+        })?
+        control.enqueue_slot_request(wid, .MarkUsed {
+            context: temporal.SlotMarkUsedContext {
+                slot_info: make_test_slot_info(.Activity, "Ghost", false),
+                slot_permit: 99999,
+                supplier_name: "shared",
+                slot_kind: .Some(.Activity),
+            },
+        })?
+
+        // Release Workflow with slot_info: .Some and Activity with slot_info: .None.
+        control.enqueue_slot_request(wid, .Release {
+            context: temporal.SlotReleaseContext {
+                slot_info: .Some(make_test_slot_info(.Workflow, "OrderWf", true)),
+                slot_permit: 1001,
+                supplier_name: "shared",
+                slot_kind: .Some(.Workflow),
+            },
+        })?
+        control.enqueue_slot_request(wid, .Release {
+            context: temporal.SlotReleaseContext {
+                slot_info: .None,
+                slot_permit: 2002,
+                supplier_name: "shared",
+                slot_kind: .Some(.Activity),
+            },
+        })?
+        // Duplicate release ignored.
+        control.enqueue_slot_request(wid, .Release {
+            context: temporal.SlotReleaseContext {
+                slot_info: .None,
+                slot_permit: 2002,
+                supplier_name: "shared",
+                slot_kind: .Some(.Activity),
+            },
+        })?
+        control.enqueue_slot_request(wid, .Release {
+            context: temporal.SlotReleaseContext {
+                slot_info: .None,
+                slot_permit: 3003,
+                supplier_name: "shared",
+                slot_kind: .Some(.LocalActivity),
+            },
+        })?
+        control.enqueue_slot_request(wid, .Release {
+            context: temporal.SlotReleaseContext {
+                slot_info: .Some(make_test_slot_info(.Nexus, "Refund")),
+                slot_permit: 4004,
+                supplier_name: "shared",
+                slot_kind: .Some(.Nexus),
+            },
+        })?
+
+        serve_slot_requests(worker)?
+
+        let replies = control.recorded_slot_replies(wid)
+        assert replies == [
+            temporal.SlotReply { request_id: 901, permit_id: 1001 },
+            temporal.SlotReply { request_id: 702, permit_id: 2002 },
+            temporal.SlotReply { request_id: 503, permit_id: 3003 },
+            temporal.SlotReply { request_id: 304, permit_id: 4004 },
+        ]
+
+        assert supplier.snapshot_for("shared", .Workflow).map { move s => s.active_permits } == .Some(0)
+        assert supplier.snapshot_for("shared", .Workflow).map { move s => s.marked_used.len() } == .Some(1)
+        assert supplier.snapshot_for("shared", .Activity).map { move s => s.active_permits } == .Some(0)
+        assert supplier.snapshot_for("shared", .Activity).map { move s => s.released.len() } == .Some(1)
+        assert supplier.snapshot_for("shared", .LocalActivity).map { move s => s.active_permits } == .Some(0)
+        assert supplier.snapshot_for("shared", .Nexus).map { move s => s.active_permits } == .Some(0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. FIFO pending wakeup, cancellation & reply-failure refunds
+// ---------------------------------------------------------------------------
+
+test "serve_slot_requests wakes FIFO waiters on Release and refunds on Cancelled reply" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let supplier = temporal.MemorySlotSupplier.new_routed()
+    defer temporal.MemorySlotSupplier.release(move supplier)
+    supplier.add_route("act", .Activity, 1, true, 50)
+
+    provide { temporal.Core.Memory(control), temporal.SlotSupplierHandler.Memory(supplier) } {
+        let (rt, client, worker) = setup_slot_test_worker(control)?
+        defer teardown_slot_test_worker(move rt, move client, move worker)?
+        let wid = worker.id()
+
+        // Req 1 gets permit 50; req 2, 3, 4 queue FIFO; req 3 is canceled before wakeup.
+        control.enqueue_slot_request(wid, .Reserve { request_id: 1, context: make_test_reserve_ctx("act", .Activity) })?
+        control.enqueue_slot_request(wid, .Reserve { request_id: 2, context: make_test_reserve_ctx("act", .Activity) })?
+        control.enqueue_slot_request(wid, .Reserve { request_id: 3, context: make_test_reserve_ctx("act", .Activity) })?
+        control.enqueue_slot_request(wid, .Reserve { request_id: 4, context: make_test_reserve_ctx("act", .Activity) })?
+        control.enqueue_slot_request(wid, .CancelReserve { request_id: 3, supplier_name: "act", slot_kind: .Activity })?
+
+        // Reply 1 succeeds; reply 2 fails Cancelled (refunds permit 51 and wakes req 4!).
+        control.script_slot_reply_error(wid, .None)?
+        control.script_slot_reply_error(wid, .Some(.Cancelled))?
+        control.script_slot_reply_error(wid, .None)?
+
+        control.enqueue_slot_request(wid, .Release {
+            context: temporal.SlotReleaseContext {
+                slot_info: .None,
+                slot_permit: 50,
+                supplier_name: "act",
+                slot_kind: .Some(.Activity),
+            },
+        })?
+        // Release permit 52 granted to req 4.
+        control.enqueue_slot_request(wid, .Release {
+            context: temporal.SlotReleaseContext {
+                slot_info: .None,
+                slot_permit: 52,
+                supplier_name: "act",
+                slot_kind: .Some(.Activity),
+            },
+        })?
+
+        serve_slot_requests(worker)?
+
+        let replies = control.recorded_slot_replies(wid)
+        assert replies == [
+            temporal.SlotReply { request_id: 1, permit_id: 50 },
+            temporal.SlotReply { request_id: 2, permit_id: 51 },
+            temporal.SlotReply { request_id: 4, permit_id: 52 },
+        ]
+        // Permit 51 was refunded with slot_info: .None!
+        let .Some(snap) = supplier.snapshot_for("act", .Activity) else {
+            assert false
+            return
+        }
+        assert snap.active_permits == 0
+        assert snap.released.len() == 3
+        assert snap.released[1].slot_permit == 51 && snap.released[1].slot_info == .None
+    }
+}
+
+test "serve_slot_requests refunds on PollShutdown and InvalidHandle replies and drains prefetch on exit" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let supplier = temporal.MemorySlotSupplier.new_routed()
+    defer temporal.MemorySlotSupplier.release(move supplier)
+    supplier.add_route("wf", .Workflow, 4, true, 10)
+
+    provide { temporal.Core.Memory(control), temporal.SlotSupplierHandler.Memory(supplier) } {
+        let (rt, client, worker) = setup_slot_test_worker(control)?
+        defer teardown_slot_test_worker(move rt, move client, move worker)?
+        let wid = worker.id()
+
+        // Reserve 1 succeeds and triggers prefetch of 2 sticky permits (11, 12).
+        // Reserve 2 (non-sticky) gets 13, reply fails PollShutdown -> refunds 13 AND drains 11, 12 with slot_info: .None!
+        control.enqueue_slot_request(wid, .Reserve { request_id: 1, context: make_test_reserve_ctx("wf", .Workflow, true) })?
+        control.enqueue_slot_request(wid, .Reserve { request_id: 2, context: make_test_reserve_ctx("wf", .Workflow, false) })?
+        control.script_slot_reply_error(wid, .None)?
+        control.script_slot_reply_error(wid, .Some(.PollShutdown))?
+
+        serve_slot_requests(worker, SlotServiceOptions { prefetch_limit: 2 })?
+
+        let .Some(snap) = supplier.snapshot_for("wf", .Workflow) else {
+            assert false
+            return
+        }
+        // Only permit 10 remains held by Core; 13 (reply refund) and 11, 12 (prefetch drain) released with slot_info: .None.
+        assert snap.active_permits == 1
+        assert snap.released.len() == 3
+        for rel in snap.released {
+            assert rel.slot_info == .None
+        }
+
+        // Also test InvalidHandle reply refund cleanly.
+        let control2 = temporal.MemoryCoreControl.new()
+        defer temporal.MemoryCoreControl.release(move control2)
+        let supplier2 = temporal.MemorySlotSupplier.new_routed()
+        defer temporal.MemorySlotSupplier.release(move supplier2)
+        supplier2.add_route("wf", .Workflow, 2, true, 70)
+
+        provide { temporal.Core.Memory(control2), temporal.SlotSupplierHandler.Memory(supplier2) } {
+            let (rt2, client2, worker2) = setup_slot_test_worker(control2)?
+            defer teardown_slot_test_worker(move rt2, move client2, move worker2)?
+            let w2 = worker2.id()
+            control2.enqueue_slot_request(w2, .Reserve { request_id: 11, context: make_test_reserve_ctx("wf", .Workflow, false) })?
+            control2.script_slot_reply_error(w2, .Some(.InvalidHandle { resource: "slot_request", id: 11 }))?
+            serve_slot_requests(worker2)?
+            let .Some(s2) = supplier2.snapshot_for("wf", .Workflow) else {
+                assert false
+                return
+            }
+            assert s2.active_permits == 0
+            assert s2.released.len() == 1
+            assert s2.released[0].slot_permit == 70 && s2.released[0].slot_info == .None
+        }
+    }
+}
+
+test "serve_slot_requests drains prefetched permits on reply error exit" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let supplier = temporal.MemorySlotSupplier.new_routed()
+    defer temporal.MemorySlotSupplier.release(move supplier)
+    supplier.add_route("wf", .Workflow, 5, true, 200)
+
+    provide { temporal.Core.Memory(control), temporal.SlotSupplierHandler.Memory(supplier) } {
+        let (rt, client, worker) = setup_slot_test_worker(control)?
+        defer teardown_slot_test_worker(move rt, move client, move worker)?
+        let wid = worker.id()
+
+        control.enqueue_slot_request(wid, .Reserve { request_id: 1, context: make_test_reserve_ctx("wf", .Workflow, true) })?
+        control.enqueue_slot_request(wid, .Reserve { request_id: 2, context: make_test_reserve_ctx("wf", .Workflow, true) })?
+        control.script_slot_reply_error(wid, .None)?
+        control.script_slot_reply_error(wid, .Some(.Internal { detail: "boom" }))?
+
+        let saw_boom = try {
+            serve_slot_requests(worker, SlotServiceOptions { prefetch_limit: 2 })?
+            false
+        } catch {
+            temporal.CoreError.Internal { detail } => detail == "boom",
+            _ => ?,
+        }
+        assert saw_boom
+
+        // Permit 200 still held by Core; prefetched 201 (failed reply) & 202 (drained) released with slot_info: .None.
+        let .Some(snap) = supplier.snapshot_for("wf", .Workflow) else {
+            assert false
+            return
+        }
+        assert snap.active_permits == 1
+        assert snap.released.len() == 2
+        for rel in snap.released {
+            assert rel.slot_info == .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero & duplicate permit rejection (never reach Core)
+// ---------------------------------------------------------------------------
+
+priv layer BadPermitSupplier(permits: view Shared<Mutex<std.VecDeque<Option<u64>>>>): temporal.SlotSupplierHandler {
+    fn try_reserve(_context: temporal.SlotReserveContext) -> Option<u64> {
+        Shared.with_mutex(permits) { mut q => q.pop_front() ?? .None }
+    }
+    fn mark_used(_context: temporal.SlotMarkUsedContext) {}
+    fn release(_context: temporal.SlotReleaseContext) {}
+    fn available_slots() -> Option<u64> { .None }
+}
+
+test "serve_slot_requests rejects zero and duplicate live permits before replying to Core" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let script = Shared.new_mutex<std.VecDeque<Option<u64>>>(std.VecDeque.new())
+    defer Shared.release_mutex(move script)
+    Shared.with_mutex(script) { mut q =>
+        q.push_back(.Some(0))    // rejected (zero)
+        q.push_back(.Some(42))   // accepted for req 2
+        q.push_back(.Some(42))   // rejected (duplicate live)
+        q.push_back(.Some(99))   // accepted after release wakes req 3
+    }
+
+    provide { temporal.Core.Memory(control), BadPermitSupplier(script) } {
+        let (rt, client, worker) = setup_slot_test_worker(control)?
+        defer teardown_slot_test_worker(move rt, move client, move worker)?
+        let wid = worker.id()
+
+        control.enqueue_slot_request(wid, .Reserve { request_id: 1, context: make_test_reserve_ctx("s", .Activity) })?
+        control.enqueue_slot_request(wid, .Reserve { request_id: 2, context: make_test_reserve_ctx("s", .Activity) })?
+        control.enqueue_slot_request(wid, .Reserve { request_id: 3, context: make_test_reserve_ctx("s", .Activity) })?
+        control.enqueue_slot_request(wid, .Release {
+            context: temporal.SlotReleaseContext {
+                slot_info: .None,
+                slot_permit: 42,
+                supplier_name: "s",
+                slot_kind: .Some(.Activity),
+            },
+        })?
+
+        serve_slot_requests(worker)?
+
+        let replies = control.recorded_slot_replies(wid)
+        // Req 1 (rejected 0) stayed ahead of req 3 (rejected duplicate 42), so Release(42) wakes req 1 FIFO.
+        assert replies == [
+            temporal.SlotReply { request_id: 2, permit_id: 42 },
+            temporal.SlotReply { request_id: 1, permit_id: 99 },
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Property test: std.Tape trace equivalence against PR-09 SlotPolicyModel
+// ---------------------------------------------------------------------------
+
+@tag("property")
+test "serve_slot_requests matches PR-09 SlotPolicyModel under std.Tape fuzz traces" (_seed: u64, mut tape: std.Tape) {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let routes = [
+        temporal.SlotPolicyKey.new("shared", .Workflow),
+        temporal.SlotPolicyKey.new("shared", .Activity),
+        temporal.SlotPolicyKey.new("other", .Nexus),
+    ]
+
+    let script = Shared.new_mutex<std.VecDeque<Option<u64>>>(std.VecDeque.new())
+    defer Shared.release_mutex(move script)
+
+    let state = new_slot_service_state(SlotServiceOptions {
+        prefetch_limit: tape.pick(3),
+    })
+    let reference = temporal.SlotPolicyModel.new()
+    let ref_pending: Map<u64, temporal.SlotPolicyKey> = Map.new()
+    let ref_live: Vec<(temporal.SlotPolicyKey, u64)> = []
+    let next_req: u64 = 1
+
+    provide { temporal.Core.Memory(control), BadPermitSupplier(script) } {
+        let (rt, client, worker) = setup_slot_test_worker(control)?
+        defer teardown_slot_test_worker(move rt, move client, move worker)?
+        let wid = worker.id()
+        let steps = tape.pick(30) + 10
+        for _ in 0..steps {
+            let r_idx = tape.pick(routes.len())
+            let key = routes[r_idx].clone()
+            let sticky = tape.pick(2) == 0
+            let op = tape.pick(5)
+            match op {
+                0 => {
+                    let req_id = next_req
+                    next_req += 1
+                    let id_pick = tape.pick(5)
+                    let attempt: Option<u64> = match id_pick {
+                        0 => .None,
+                        1 => .Some(0),
+                        2 => .Some(1),
+                        3 => .Some(100 + req_id),
+                        _ => .Some(1_000_000 + req_id),
+                    }
+                    if state.prefetch_limit == 0 {
+                        let ctx = make_test_reserve_ctx(key.supplier_name, key.slot_kind, sticky)
+                        Shared.with_mutex(script) { mut q => q.push_back(attempt) }
+                        let step = reference.begin_async_reserve(req_id, ctx, attempt)
+                        match step {
+                            .Granted { permit } => ref_live.push((key.clone(), permit)),
+                            .Wait { .. } => ref_pending.insert(req_id, key.clone()),
+                            .Canceled { .. } => {},
+                        }
+                        handle_slot_request(mut state, worker, .Reserve { request_id: req_id, context: ctx })?
+                    } else {
+                        let ctx = make_test_reserve_ctx(key.supplier_name, key.slot_kind, sticky)
+                        Shared.with_mutex(script) { mut q =>
+                            q.push_back(attempt)
+                            q.push_back(.Some(2_000_000 + req_id * 10))
+                            q.push_back(.Some(2_000_001 + req_id * 10))
+                        }
+                        handle_slot_request(mut state, worker, .Reserve { request_id: req_id, context: ctx })?
+                    }
+                },
+                1 => {
+                    if !state.pending_order.is_empty() {
+                        let target = state.pending_order[tape.pick(state.pending_order.len())]
+                        if state.prefetch_limit == 0 {
+                            let _ = reference.cancel_async_reserve(target)
+                            let _ = ref_pending.remove(target)
+                        }
+                        handle_slot_request(mut state, worker, .CancelReserve {
+                            request_id: target,
+                            supplier_name: key.supplier_name.clone(),
+                            slot_kind: key.slot_kind,
+                        })?
+                    }
+                },
+                2 => {
+                    let permit: u64 = if !ref_live.is_empty() && tape.pick(2) == 0 {
+                        let (k, p) = ref_live[tape.pick(ref_live.len())]
+                        key = k.clone()
+                        p
+                    } else {
+                        777_777
+                    }
+                    let mark_ctx = temporal.SlotMarkUsedContext {
+                        slot_info: make_test_slot_info(key.slot_kind, "op", sticky),
+                        slot_permit: permit,
+                        supplier_name: key.supplier_name.clone(),
+                        slot_kind: .Some(key.slot_kind),
+                    }
+                    if state.prefetch_limit == 0 {
+                        let _ = reference.mark_used(mark_ctx)
+                    }
+                    handle_slot_request(mut state, worker, .MarkUsed { context: mark_ctx })?
+                },
+                _ => {
+                    let permit: u64 = if !ref_live.is_empty() && tape.pick(2) == 0 {
+                        let idx = tape.pick(ref_live.len())
+                        let (k, p) = ref_live[idx]
+                        key = k.clone()
+                        let kept: Vec<(temporal.SlotPolicyKey, u64)> = []
+                        for i in 0..ref_live.len() {
+                            if i != idx {
+                                kept.push(ref_live[i].clone())
+                            }
+                        }
+                        ref_live = move kept
+                        p
+                    } else {
+                        888_888
+                    }
+                    let rel_ctx = temporal.SlotReleaseContext {
+                        slot_info: .None,
+                        slot_permit: permit,
+                        supplier_name: key.supplier_name.clone(),
+                        slot_kind: .Some(key.slot_kind),
+                    }
+                    if state.prefetch_limit == 0 {
+                        let _ = reference.release(rel_ctx)
+                    }
+                    handle_slot_request(mut state, worker, .Release { context: rel_ctx })?
+                },
+            }
+
+            if state.prefetch_limit == 0 {
+                let actual = state.model.snapshot()
+                let expected = reference.snapshot()
+                assert actual.live_reserved == expected.live_reserved
+                assert actual.live_used == expected.live_used
+                assert actual.pending_requests == expected.pending_requests
+                assert actual.zero_permits_rejected == expected.zero_permits_rejected
+                assert actual.duplicate_permits_rejected == expected.duplicate_permits_rejected
+                assert state.pending_order.len() == expected.pending_requests
+            }
+        }
+
+        // Drain queues & prefetched permits to zero.
+        drain_slot_service(mut state)
+        assert state.pending_order.is_empty()
+        assert state.pending_contexts.is_empty()
+        assert state.prefetched.is_empty()
+        assert state.model.pending_count() == 0
+
+        let replies = control.recorded_slot_replies(wid)
+        for reply in replies {
+            assert reply.request_id != 0
+            assert reply.permit_id != 0
+        }
+    }
+}
