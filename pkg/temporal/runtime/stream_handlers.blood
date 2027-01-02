@@ -20,6 +20,7 @@ priv struct PendingStreamPoll {
 priv struct StreamRuntimeState {
     pub attached: bool
     pub stream_id: u32
+    pub draining: bool
     pub log: temporal.WorkflowStreamState
     pub pending_polls: Vec<PendingStreamPoll>
     pub accepted_poll_ids: Set<str>
@@ -34,6 +35,7 @@ priv fn new_stream_runtime_state() -> StreamRuntimeState {
     StreamRuntimeState {
         attached: false,
         stream_id: 0u32,
+        draining: false,
         log: temporal.stream_state_empty(),
         pending_polls: [],
         accepted_poll_ids: Set.new(),
@@ -70,6 +72,13 @@ priv fn stream_invalid_poll_offset_failure(from_offset: i64) -> temporal.Failure
     temporal.Failure.non_retryable(
         "stream poll from_offset must be non-negative, got ${from_offset}",
         "InvalidPollOffset",
+    )
+}
+
+priv fn stream_draining_failure() -> temporal.Failure {
+    temporal.Failure.non_retryable(
+        "workflow stream is draining for Continue-As-New",
+        temporal.STREAM_ERROR_DRAINING,
     )
 }
 
@@ -157,6 +166,17 @@ priv fn handle_stream_publish_signal_locked(mut run: RunState, move signal: Inco
 /// workflow cancellation, or parking in `pending_polls`.
 priv fn handle_stream_poll_update_locked(mut run: RunState, move update: IncomingUpdate) {
     if run.evicted || !run.stream.attached {
+        return
+    }
+    if run.stream.draining {
+        if !update.run_validator {
+            stream_accept_poll_once(mut run, update.protocol_instance_id)
+        }
+        reject_update_locked(
+            mut run,
+            update.protocol_instance_id,
+            stream_draining_failure(),
+        )
         return
     }
     let (topics, from_offset) = match try {
@@ -427,6 +447,7 @@ priv fn state_open_stream(
     }
     run.stream.log = move log
     run.stream.attached = true
+    run.stream.draining = false
     run.stream.turn1_buffering = false
     run.stream.stream_id = 1u32
 
@@ -548,11 +569,23 @@ priv fn state_stream_publish(
 
 /// Truncate retained entries before `up_to_offset` and reject pending polls whose
 /// nonzero `from_offset` falls strictly before the new `base_offset`.
-priv fn state_stream_truncate(mut run: RunState, up_to_offset: i64) fails { temporal.Failure } {
+priv fn state_stream_truncate(
+    mut run: RunState,
+    stream_id: u32,
+    up_to_offset: i64,
+) fails { temporal.Failure } {
     if run.evicted || run.task_aborted {
         fail temporal.Failure.terminated("workflow evicted from cache")
     }
-    if !run.stream.attached {
+    if run.pending_task_failure is .Some(tf) {
+        fail tf.to_failure()
+    }
+    if state_check_read_only(mut run, "stream.truncate") {
+        fail TaskFailure.read_only_violation(
+            "cannot truncate workflow stream inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    if !run.stream.attached || stream_id == 0 || stream_id != run.stream.stream_id {
         fail temporal.Failure.non_retryable(
             "workflow stream is not open on this execution",
             "StreamNotOpen",
@@ -575,6 +608,70 @@ priv fn state_stream_truncate(mut run: RunState, up_to_offset: i64) fails { temp
         }
     }
     run.stream.pending_polls = move remaining
+}
+
+/// Begin draining stream `stream_id` and wake every accepted pending poll in FIFO
+/// order with a bounded page (or `TruncatedOffset` if previously truncated).
+///
+/// Idempotent. Decrements active handler accounting for each woken poll so
+/// `all_handlers_finished()` settles cleanly to `true`.
+priv fn state_stream_detach_pollers(mut run: RunState, stream_id: u32) {
+    if run.evicted || run.task_aborted || run.pending_task_failure.is_some() {
+        return
+    }
+    if state_check_read_only(mut run, "stream.detach_pollers") {
+        return
+    }
+    if !run.stream.attached || stream_id == 0 || stream_id != run.stream.stream_id {
+        return
+    }
+    run.stream.draining = true
+    let current = std.mem.replace(mut run.stream.pending_polls, [])
+    for poll in move current {
+        match try {
+            temporal.stream_state_page_value(
+                run.stream.log,
+                poll.topics,
+                poll.from_offset,
+                run.data_converter.limits,
+            )?
+        } {
+            .Ok(page_value) => {
+                complete_update_locked(mut run, poll.protocol_instance_id, move page_value)
+            },
+            .Err(err) => {
+                reject_update_locked(mut run, poll.protocol_instance_id, move err)
+            },
+        }
+        end_active_handler_locked(mut run, poll.handler_id)
+    }
+}
+
+/// Export a non-destructive TTL-pruned [[temporal.WorkflowStreamState]] snapshot
+/// for stream `stream_id` using the current deterministic workflow timestamp.
+priv fn state_stream_snapshot(
+    mut run: RunState,
+    stream_id: u32,
+    publisher_ttl: std.time.Duration,
+) -> temporal.WorkflowStreamState fails { temporal.Failure } {
+    if run.evicted || run.task_aborted {
+        fail temporal.Failure.terminated("workflow evicted from cache")
+    }
+    if run.pending_task_failure is .Some(tf) {
+        fail tf.to_failure()
+    }
+    if state_check_read_only(mut run, "stream.snapshot") {
+        fail TaskFailure.read_only_violation(
+            "cannot snapshot workflow stream inside read-only init, query, or update validator",
+        ).to_failure()
+    }
+    if !run.stream.attached || stream_id == 0 || stream_id != run.stream.stream_id {
+        fail temporal.Failure.non_retryable(
+            "workflow stream is not open on this execution",
+            "StreamNotOpen",
+        )
+    }
+    temporal.stream_state_snapshot(run.stream.log, run.now, publisher_ttl)?
 }
 
 // ============================================================================
@@ -646,9 +743,10 @@ priv fn flush_turn1_stream_buffer_if_unattached(state: view Shared<Mutex<RunStat
 
 priv fn stream_truncate(
     state: view Shared<Mutex<RunState>>,
+    stream_id: u32,
     up_to_offset: i64,
 ) fails { temporal.Failure } {
     Shared.with_mutex(state) { mut run =>
-        state_stream_truncate(mut run, up_to_offset)?
+        state_stream_truncate(mut run, stream_id, up_to_offset)?
     }
 }
