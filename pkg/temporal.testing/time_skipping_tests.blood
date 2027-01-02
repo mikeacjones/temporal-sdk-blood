@@ -1,0 +1,631 @@
+/// Hermetic `Core.Memory` and `std.Tape` property tests for verified-chain
+/// time skipping v2 helpers (`fast_forward`, `poll_fast_forward`,
+/// `enable_time_skipping`, `disable_time_skipping`, `next_fast_forward_id`,
+/// and `ServerEnvironment` delegations).
+namespace temporal.testing
+
+priv fn encode_describe_resp(
+    workflow_id: str,
+    run_id: str,
+    first_run_id: str,
+    status: temporal.WorkflowExecutionStatus,
+) -> Vec<u8> {
+    let info = temporal.WorkflowExecutionInfo {
+        execution: .Some(temporal.WorkflowExecution {
+            workflow_id: workflow_id.clone(),
+            run_id: run_id.clone(),
+        }),
+        status,
+        memo: Map.new(),
+        search_attributes: Map.new(),
+        first_run_id: first_run_id.clone(),
+    }
+    temporal.proto.encode_describe_workflow_execution_response(
+        temporal.WorkflowExecutionDescription {
+            info: .Some(move info),
+        },
+    )
+}
+
+priv fn encode_can_history_resp(new_execution_run_id: str) -> Vec<u8> {
+    let event = temporal.BinaryHistoryEvent {
+        event_id: 5,
+        event_type: 10,
+        attributes: .WorkflowExecutionContinuedAsNew {
+            new_execution_run_id: new_execution_run_id.clone(),
+            header: Map.new(),
+            memo: Map.new(),
+            search_attributes: Map.new(),
+        },
+    }
+    temporal.proto.encode_get_workflow_execution_history_response(
+        temporal.proto.GetWorkflowExecutionHistoryResponse {
+            history: [move event],
+        },
+    )
+}
+
+priv fn encode_update_opts_ok() -> Vec<u8> {
+    temporal.proto.encode_update_workflow_execution_options_response(
+        temporal.proto.UpdateWorkflowExecutionOptionsResponse {},
+    )
+}
+
+priv fn encode_poll_ts_resp(
+    result: temporal.FastForwardPollingResult,
+    failed_reason: str = "",
+    fast_forward_id: str = "",
+    has_completed: bool = false,
+) -> Vec<u8> {
+    let info: Option<temporal.FastForwardInfo> = if fast_forward_id.is_empty() {
+        .None
+    } else {
+        .Some(temporal.FastForwardInfo {
+            duration: .Some(std.time.seconds(30)),
+            id: fast_forward_id.clone(),
+            target_time: .Some(std.time.Timestamp { ns: 1_700_000_030_000_000_000 }),
+            has_completed,
+        })
+    }
+    temporal.proto.encode_poll_workflow_execution_time_skipping_response(
+        temporal.FastForwardResult {
+            result,
+            failed_reason: failed_reason.clone(),
+            fast_forward_info: move info,
+        },
+    )
+}
+
+priv fn count_rpc(calls: [temporal.RecordedRpcCall], rpc_name: str) -> u64 {
+    let count: u64 = 0
+    for call in calls {
+        if call.rpc == rpc_name {
+            count = count + 1
+        }
+    }
+    count
+}
+
+priv fn assert_zero_test_service_calls(calls: [temporal.RecordedRpcCall]) {
+    for call in calls {
+        assert call.service != .Test
+    }
+}
+
+priv fn expect_unexpected_resp(
+    result: Result<temporal.FastForwardResult, temporal.ClientError>,
+) -> bool {
+    match result {
+        .Err(temporal.ClientError.UnexpectedResponse { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_cfg_res(
+    result: Result<temporal.FastForwardResult, temporal.ClientError>,
+) -> bool {
+    match result {
+        .Err(temporal.ClientError.InvalidConfig { .. }) => true,
+        _ => false,
+    }
+}
+
+test "time_skipping testing: next_fast_forward_id produces distinct prefixed ids" {
+    let a = next_fast_forward_id("probe")
+    let b = next_fast_forward_id("probe")
+    let c = next_fast_forward_id("")
+    assert a != b
+    assert std.text.starts_with(a, "probe-")
+    assert std.text.starts_with(b, "probe-")
+    assert std.text.starts_with(c, "ff-")
+}
+
+test "time_skipping testing: fast_forward resolves CAN chain, timeout->timeout->completed, and uses zero TestService" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    // Pinned run-a continued as new -> run-b (running, first_run_id=run-a).
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-1", "run-a", "run-a", .ContinuedAsNew))
+    control.script_rpc_response(.Workflow, "GetWorkflowExecutionHistory", encode_can_history_resp("run-b"))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-1", "run-b", "run-a", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-1", "run-b", "run-a", .Running))
+    control.script_rpc_response(.Workflow, "UpdateWorkflowExecutionOptions", encode_update_opts_ok())
+    // Poll timeout -> revalidate -> poll timeout -> revalidate -> completed -> post-poll revalidate.
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.PollTimeout))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-1", "run-b", "run-a", .Running))
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.PollTimeout, "", "ff-chain-1", false))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-1", "run-c", "run-a", .Running))
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.Completed, "", "ff-chain-1", true))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-1", "run-c", "run-a", .Completed))
+
+    let opts = temporal.RpcOptions.default()
+        .with_timeout(std.time.seconds(15))
+        .with_header("x-test", "ok")
+
+    provide { temporal.Core.Memory(control) } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("127.0.0.1:7233"))?
+        defer temporal.Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-1", "run-a", "run-a")?
+
+        let res = fast_forward(
+            client,
+            handle,
+            temporal.FastForwardConfig {
+                id: "ff-chain-1",
+                duration: std.time.seconds(30),
+            },
+            opts,
+        )?
+        assert res.result == .Completed
+        match res.fast_forward_info {
+            .Some(info) => {
+                assert info.id == "ff-chain-1"
+                assert info.has_completed
+            }
+            .None => assert false,
+        }
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert_zero_test_service_calls(calls)
+    assert count_rpc(calls, "UpdateWorkflowExecutionOptions") == 1
+    assert count_rpc(calls, "PollWorkflowExecutionTimeSkipping") == 3
+    for call in calls {
+        if call.rpc == "UpdateWorkflowExecutionOptions" {
+            assert !call.retry
+            let req = temporal.proto.decode_update_workflow_execution_options_request(
+                call.request_bytes.view_of(),
+            )?
+            assert req.workflow_execution == .Some(temporal.WorkflowExecution {
+                workflow_id: "wf-1",
+                run_id: "run-b",
+            })
+            assert req.update_mask_paths == ["time_skipping_config"]
+        }
+        if call.rpc == "PollWorkflowExecutionTimeSkipping" {
+            assert call.timeout_ms == .Some(15_000u64)
+            assert call.headers.get_cloned("x-test") == .Some("ok")
+            let req = temporal.proto.decode_poll_workflow_execution_time_skipping_request(
+                call.request_bytes.view_of(),
+            )?
+            assert req.workflow_execution == .Some(temporal.WorkflowExecution {
+                workflow_id: "wf-1",
+                run_id: "",
+            })
+            assert req.fast_forward_id == "ff-chain-1"
+        }
+    }
+}
+
+test "time_skipping testing: validation rejects missing run_id, retry=true, and bad config before any RPC" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide { temporal.Core.Memory(control) } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("127.0.0.1:7233"))?
+        defer temporal.Client.close(move client)?
+        let unpinned = client.get_workflow_handle("wf-val", "", "first-1")?
+        let pinned = client.get_workflow_handle("wf-val", "run-1", "first-1")?
+
+        assert expect_invalid_cfg_res(try {
+            fast_forward(client, unpinned, temporal.FastForwardConfig {
+                id: "ff-1",
+                duration: std.time.seconds(5),
+            })?
+        })
+        assert expect_invalid_cfg_res(try {
+            fast_forward(
+                client,
+                pinned,
+                temporal.FastForwardConfig {
+                    id: "ff-1",
+                    duration: std.time.seconds(5),
+                },
+                temporal.RpcOptions.default().with_retry(true),
+            )?
+        })
+        assert expect_invalid_cfg_res(try {
+            fast_forward(client, pinned, temporal.FastForwardConfig {
+                id: "",
+                duration: std.time.seconds(5),
+            })?
+        })
+        assert expect_invalid_cfg_res(try {
+            fast_forward(client, pinned, temporal.FastForwardConfig {
+                id: "ff-1",
+                duration: temporal.ZERO_DURATION,
+            })?
+        })
+        assert expect_invalid_cfg_res(try {
+            poll_fast_forward(client, pinned, "")?
+        })
+        assert expect_invalid_cfg_res(try {
+            poll_fast_forward(client, unpinned, "ff-1")?
+        })
+        match try { enable_time_skipping(client, unpinned)? } {
+            .Err(temporal.ClientError.InvalidConfig { .. }) => {}
+            _ => assert false,
+        }
+        match try { disable_time_skipping(client, unpinned)? } {
+            .Err(temporal.ClientError.InvalidConfig { .. }) => {}
+            _ => assert false,
+        }
+    }
+    assert control.recorded_rpc_calls().is_empty()
+}
+
+test "time_skipping testing: transport failure after single mutation resumes via poll_fast_forward with zero extra writes" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    // fast_forward: verify -> 1 mutation fails with DeadlineExceeded.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-res", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-res", "run-1", "run-1", .Running))
+    control.script_rpc_error(.Workflow, "UpdateWorkflowExecutionOptions", temporal.CoreError.RpcFailed {
+        status_code: 4u32,
+        message: "deadline exceeded after write",
+        details: [],
+    })
+
+    // poll_fast_forward: verify -> poll -> post-poll verify (zero mutations).
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-res", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-res", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.Completed, "", "ff-recover-1", true))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-res", "run-1", "run-1", .Running))
+
+    provide { temporal.Core.Memory(control) } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("127.0.0.1:7233"))?
+        defer temporal.Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-res", "run-1", "run-1")?
+        let ff_cfg = temporal.FastForwardConfig {
+            id: "ff-recover-1",
+            duration: std.time.seconds(60),
+        }
+
+        match try { fast_forward(client, handle, ff_cfg)? } {
+            .Err(temporal.ClientError.Core(temporal.CoreError.RpcFailed { status_code, .. })) => {
+                assert status_code == 4u32
+            }
+            _ => assert false,
+        }
+        let after_fail = control.recorded_rpc_calls()
+        assert count_rpc(after_fail, "UpdateWorkflowExecutionOptions") == 1
+
+        let resumed = poll_fast_forward(client, handle, ff_cfg.id)?
+        assert resumed.result == .Completed
+    }
+
+    let all_calls = control.recorded_rpc_calls()
+    assert count_rpc(all_calls, "UpdateWorkflowExecutionOptions") == 1
+    assert count_rpc(all_calls, "PollWorkflowExecutionTimeSkipping") == 1
+    assert_zero_test_service_calls(all_calls)
+}
+
+test "time_skipping testing: rejects stale/replaced chain before and after mutation, missing/mismatched first_run_id, and closed run" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    // 1. Mismatched handle.first_execution_run_id before mutation.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-s", "run-1", "other-first", .Running))
+    // 2. Missing first_run_id before mutation.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-s", "run-1", "", .Running))
+    // 3. Reused workflow ID detected via latest describe before mutation.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-s", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-s", "run-reused", "run-reused", .Running))
+    // 4. Closed execution before mutation.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-s", "run-1", "run-1", .Canceled))
+    // 5. Replaced chain detected AFTER polling completes.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-s", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-s", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "UpdateWorkflowExecutionOptions", encode_update_opts_ok())
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.Completed, "", "ff-post", true))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-s", "run-new", "run-new", .Running))
+
+    provide { temporal.Core.Memory(control) } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("127.0.0.1:7233"))?
+        defer temporal.Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-s", "run-1", "run-1")?
+        let ff_cfg = temporal.FastForwardConfig {
+            id: "ff-post",
+            duration: std.time.seconds(10),
+        }
+
+        assert expect_unexpected_resp(try { fast_forward(client, handle, ff_cfg)? })
+        assert expect_unexpected_resp(try { fast_forward(client, handle, ff_cfg)? })
+        assert expect_unexpected_resp(try { fast_forward(client, handle, ff_cfg)? })
+        assert expect_unexpected_resp(try { fast_forward(client, handle, ff_cfg)? })
+        assert count_rpc(control.recorded_rpc_calls(), "UpdateWorkflowExecutionOptions") == 0
+
+        // Case 5: mutation happens once, post-poll detects replacement and fails.
+        assert expect_unexpected_resp(try { fast_forward(client, handle, ff_cfg)? })
+        assert count_rpc(control.recorded_rpc_calls(), "UpdateWorkflowExecutionOptions") == 1
+    }
+}
+
+test "time_skipping testing: rejects cycles A -> B -> A in history and across poll revalidation" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    // 1. Static history cycle: run-a -> run-b -> run-a.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-cyc", "run-a", "run-a", .ContinuedAsNew))
+    control.script_rpc_response(.Workflow, "GetWorkflowExecutionHistory", encode_can_history_resp("run-b"))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-cyc", "run-b", "run-a", .ContinuedAsNew))
+    control.script_rpc_response(.Workflow, "GetWorkflowExecutionHistory", encode_can_history_resp("run-a"))
+
+    // 2. Dynamic cycle during poll timeout revalidation: run-a -> run-b -> run-a.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-cyc", "run-a", "run-a", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-cyc", "run-a", "run-a", .Running))
+    control.script_rpc_response(.Workflow, "UpdateWorkflowExecutionOptions", encode_update_opts_ok())
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.PollTimeout))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-cyc", "run-b", "run-a", .Running))
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.PollTimeout))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-cyc", "run-a", "run-a", .Running))
+
+    provide { temporal.Core.Memory(control) } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("127.0.0.1:7233"))?
+        defer temporal.Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-cyc", "run-a", "run-a")?
+        let ff_cfg = temporal.FastForwardConfig {
+            id: "ff-cyc",
+            duration: std.time.seconds(10),
+        }
+
+        assert expect_unexpected_resp(try { fast_forward(client, handle, ff_cfg)? })
+        assert count_rpc(control.recorded_rpc_calls(), "UpdateWorkflowExecutionOptions") == 0
+
+        assert expect_unexpected_resp(try { fast_forward(client, handle, ff_cfg)? })
+        assert count_rpc(control.recorded_rpc_calls(), "UpdateWorkflowExecutionOptions") == 1
+    }
+}
+
+test "time_skipping testing: legacy code 3, code 4 incomplete, superseded id, malformed response, and cancellation" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    // Helper: each poll_fast_forward does 2 pre-describes + 1 poll (+ 1 post-describe if decoded OK).
+    // 1. Legacy code 3 with failed_reason.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.Failed, "early close v1.63.5"))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Completed))
+
+    // 2. Code 4 Incomplete.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.Incomplete))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Completed))
+
+    // 3. Superseded fast_forward_info.id.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.Completed, "", "ff-other", true))
+
+    // 4. Malformed enum code 0.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", [0x08u8, 0x00u8])
+
+    // 5. Scripted CoreError.Cancelled during poll.
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-o", "run-1", "run-1", .Running))
+    control.script_rpc_error(.Workflow, "PollWorkflowExecutionTimeSkipping", temporal.CoreError.Cancelled)
+
+    provide { temporal.Core.Memory(control), std.tasks.PoolTasks } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("127.0.0.1:7233"))?
+        defer temporal.Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-o", "run-1", "run-1")?
+
+        let legacy = poll_fast_forward(client, handle, "ff-1")?
+        assert legacy.result == .Failed
+        assert legacy.failed_reason == "early close v1.63.5"
+
+        let inc = poll_fast_forward(client, handle, "ff-1")?
+        assert inc.result == .Incomplete
+
+        assert expect_unexpected_resp(try { poll_fast_forward(client, handle, "ff-1")? })
+
+        match try { poll_fast_forward(client, handle, "ff-1")? } {
+            .Err(temporal.ClientError.Payload(temporal.PayloadError.InvalidProtobuf { .. })) => {}
+            _ => assert false,
+        }
+
+        match try { poll_fast_forward(client, handle, "ff-1")? } {
+            .Err(temporal.ClientError.Core(temporal.CoreError.Cancelled)) => {}
+            _ => assert false,
+        }
+
+        // 6. Native scope_cancelled() fails before any RPC.
+        let calls_before_cancel = control.recorded_rpc_calls().len()
+        scope {
+            std.tasks.scope_token().cancel()
+            assert std.tasks.scope_cancelled()
+            match try {
+                fast_forward(client, handle, temporal.FastForwardConfig {
+                    id: "ff-cancelled",
+                    duration: std.time.seconds(5),
+                })?
+            } {
+                .Err(temporal.ClientError.Core(temporal.CoreError.Cancelled)) => {}
+                _ => assert false,
+            }
+            match try { poll_fast_forward(client, handle, "ff-cancelled")? } {
+                .Err(temporal.ClientError.Core(temporal.CoreError.Cancelled)) => {}
+                _ => assert false,
+            }
+        }
+        assert control.recorded_rpc_calls().len() == calls_before_cancel
+    }
+}
+
+test "time_skipping testing: enable, disable, typed handle into_untyped, and ServerEnvironment zero V1 TestService calls" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    // Start typed handle
+    control.script_rpc_response(
+        .Workflow,
+        "StartWorkflowExecution",
+        temporal.proto.encode_start_workflow_execution_response(
+            temporal.proto.StartWorkflowExecutionResponse {
+                run_id: "run-env-1",
+                started: true,
+            },
+        ),
+    )
+    // enable_time_skipping
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-env", "run-env-1", "run-env-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-env", "run-env-1", "run-env-1", .Running))
+    control.script_rpc_response(.Workflow, "UpdateWorkflowExecutionOptions", encode_update_opts_ok())
+    // env.fast_forward (on non-time-skipping local env — must NOT be gated on env.time_skipping!)
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-env", "run-env-1", "run-env-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-env", "run-env-1", "run-env-1", .Running))
+    control.script_rpc_response(.Workflow, "UpdateWorkflowExecutionOptions", encode_update_opts_ok())
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.Completed, "", "ff-env", true))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-env", "run-env-1", "run-env-1", .Running))
+    // env.poll_fast_forward
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-env", "run-env-1", "run-env-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-env", "run-env-1", "run-env-1", .Running))
+    control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.Completed, "", "ff-env", true))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-env", "run-env-1", "run-env-1", .Running))
+    // env.disable_time_skipping
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-env", "run-env-1", "run-env-1", .Running))
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-env", "run-env-1", "run-env-1", .Running))
+    control.script_rpc_response(.Workflow, "UpdateWorkflowExecutionOptions", encode_update_opts_ok())
+
+    provide {
+        temporal.Core.Memory(control),
+        temporal.PayloadConverter.Default,
+        temporal.PayloadCodec.Identity,
+        temporal.FailureConverter.Default,
+        temporal.ClientInterceptor.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let env = ServerEnvironment.start_local(temporal.DevServerConfig { port: 7499u16 })?
+        defer ServerEnvironment.close(move env)?
+        assert !env.supports_time_skipping()
+
+        let wf_ref = temporal.WorkflowRef.new<str, str>("EnvClockWf")
+        let typed = env.client().start_workflow(
+            wf_ref,
+            "in",
+            temporal.StartWorkflowOptions.new("wf-env", "tq-env"),
+        )?
+        let handle = typed.into_untyped()
+
+        env.enable_time_skipping(handle)?
+        let ff_res = env.fast_forward(handle, temporal.FastForwardConfig {
+            id: "ff-env",
+            duration: std.time.seconds(10),
+        })?
+        assert ff_res.result == .Completed
+        let polled = env.poll_fast_forward(handle, "ff-env")?
+        assert polled.result == .Completed
+        env.disable_time_skipping(handle)?
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert_zero_test_service_calls(calls)
+    assert count_rpc(calls, "UpdateWorkflowExecutionOptions") == 3
+    let opts_idx: u64 = 0
+    for call in calls {
+        if call.rpc == "UpdateWorkflowExecutionOptions" {
+            let req = temporal.proto.decode_update_workflow_execution_options_request(
+                call.request_bytes.view_of(),
+            )?
+            assert req.update_mask_paths == ["time_skipping_config"]
+            match opts_idx {
+                0 => assert req.time_skipping_config == .Some(temporal.TimeSkippingConfig { enabled: true }),
+                1 => {
+                    assert req.time_skipping_config == .Some(temporal.TimeSkippingConfig {
+                        enabled: true,
+                        fast_forward_config: .Some(temporal.FastForwardConfig {
+                            id: "ff-env",
+                            duration: std.time.seconds(10),
+                        }),
+                    })
+                }
+                _ => assert req.time_skipping_config == .Some(temporal.TimeSkippingConfig { enabled: false }),
+            }
+            opts_idx = opts_idx + 1
+        }
+    }
+}
+
+@tag("property")
+test "time_skipping testing: arbitrary successor chains, cycles, replacements, and timeout counts" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let _ = seed
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let chain_len = 1 + random.pick(5) // 1..=5 runs in the chain
+    let scenario = random.pick(3) // 0=valid chain, 1=cycle, 2=replaced after mutation
+    let timeout_count = random.pick(4) // 0..=3 PollTimeout responses before Completed
+
+    let first_run = "run-0"
+    let last_idx = chain_len - 1
+    let last_run = "run-${last_idx}"
+
+    if scenario == 1 {
+        // Build a cycle back to run-0 on the final hop.
+        for i in 0..chain_len {
+            let cur = "run-${i}"
+            let next = if i + 1 < chain_len { "run-${i + 1}" } else { "run-0" }
+            control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-prop", cur, first_run, .ContinuedAsNew))
+            control.script_rpc_response(.Workflow, "GetWorkflowExecutionHistory", encode_can_history_resp(next))
+        }
+    } else {
+        for i in 0..last_idx {
+            let cur = "run-${i}"
+            let next = "run-${i + 1}"
+            control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-prop", cur, first_run, .ContinuedAsNew))
+            control.script_rpc_response(.Workflow, "GetWorkflowExecutionHistory", encode_can_history_resp(next))
+        }
+        control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-prop", last_run, first_run, .Running))
+        control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-prop", last_run, first_run, .Running))
+        control.script_rpc_response(.Workflow, "UpdateWorkflowExecutionOptions", encode_update_opts_ok())
+        for _ in 0..timeout_count {
+            control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.PollTimeout))
+            control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-prop", last_run, first_run, .Running))
+        }
+        control.script_rpc_response(.Workflow, "PollWorkflowExecutionTimeSkipping", encode_poll_ts_resp(.Completed, "", "ff-prop", true))
+        if scenario == 2 {
+            control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-prop", "run-reused", "run-reused", .Running))
+        } else {
+            control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", encode_describe_resp("wf-prop", last_run, first_run, .Running))
+        }
+    }
+
+    provide { temporal.Core.Memory(control) } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("127.0.0.1:7233"))?
+        defer temporal.Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-prop", first_run, first_run)?
+        let result = try {
+            fast_forward(client, handle, temporal.FastForwardConfig {
+                id: "ff-prop",
+                duration: std.time.seconds(5),
+            })?
+        }
+        match scenario {
+            0 => {
+                match move result {
+                    .Ok(res) => assert res.result == .Completed,
+                    .Err(_) => assert false,
+                }
+            }
+            _ => assert expect_unexpected_resp(result),
+        }
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert_zero_test_service_calls(calls)
+    if scenario == 1 {
+        assert count_rpc(calls, "UpdateWorkflowExecutionOptions") == 0
+    } else {
+        assert count_rpc(calls, "UpdateWorkflowExecutionOptions") == 1
+        assert count_rpc(calls, "PollWorkflowExecutionTimeSkipping") == timeout_count + 1
+    }
+}

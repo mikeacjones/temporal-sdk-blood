@@ -1,0 +1,217 @@
+/// Hermetic `Core.Memory` tests for `WorkflowHandle.fast_forward_result` and
+/// `TypedWorkflowHandle.fast_forward_result`.
+namespace temporal
+
+priv fn encode_poll_resp(
+    result: FastForwardPollingResult,
+    failed_reason: str = "",
+    fast_forward_id: str = "",
+    has_completed: bool = false,
+) -> Vec<u8> {
+    let info: Option<FastForwardInfo> = if fast_forward_id.is_empty() {
+        .None
+    } else {
+        .Some(FastForwardInfo {
+            duration: .Some(std.time.seconds(60)),
+            id: fast_forward_id.clone(),
+            target_time: .Some(std.time.Timestamp { ns: 1_700_000_060_000_000_000 }),
+            has_completed,
+        })
+    }
+    temporal.proto.encode_poll_workflow_execution_time_skipping_response(FastForwardResult {
+        result,
+        failed_reason: failed_reason.clone(),
+        fast_forward_info: move info,
+    })
+}
+
+test "time_skipping poll: timeout -> timeout -> completed uses empty run_id and preserves options" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(
+        .Workflow,
+        "PollWorkflowExecutionTimeSkipping",
+        encode_poll_resp(.PollTimeout),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "PollWorkflowExecutionTimeSkipping",
+        encode_poll_resp(.PollTimeout, "", "ff-1", false),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "PollWorkflowExecutionTimeSkipping",
+        encode_poll_resp(.Completed, "", "ff-1", true),
+    )
+
+    let options = RpcOptions.default()
+        .with_timeout(std.time.seconds(12))
+        .with_header("x-trace-id", "trace-42")
+
+    provide { Core.Memory(control) } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-poll-1", "run-pinned-1", "run-first-1")?
+
+        let outcome = handle.fast_forward_result(client, "ff-1", options)?
+        assert outcome.result == .Completed
+        assert outcome.failed_reason == ""
+        match outcome.fast_forward_info {
+            .Some(info) => {
+                assert info.id == "ff-1"
+                assert info.has_completed
+            }
+            .None => assert false,
+        }
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 3
+    for call in calls {
+        assert call.service == .Workflow
+        assert call.rpc == "PollWorkflowExecutionTimeSkipping"
+        assert call.timeout_ms == .Some(12_000u64)
+        assert call.headers.get_cloned("x-trace-id") == .Some("trace-42")
+        let req = temporal.proto.decode_poll_workflow_execution_time_skipping_request(
+            call.request_bytes.view_of(),
+        )?
+        assert req.namespace_name == "default"
+        assert req.fast_forward_id == "ff-1"
+        assert req.workflow_execution == .Some(WorkflowExecution {
+            workflow_id: "wf-poll-1",
+            run_id: "",
+        })
+    }
+}
+
+test "time_skipping poll: typed handle, validation, legacy failed reason, and incomplete" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    control.script_rpc_response(
+        .Workflow,
+        "StartWorkflowExecution",
+        temporal.proto.encode_start_workflow_execution_response(
+            temporal.proto.StartWorkflowExecutionResponse {
+                run_id: "run-typed-poll",
+                started: true,
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "PollWorkflowExecutionTimeSkipping",
+        encode_poll_resp(.Failed, "workflow closed before target (v1.63.5)"),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "PollWorkflowExecutionTimeSkipping",
+        encode_poll_resp(.Incomplete),
+    )
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let wf_ref = WorkflowRef.new<str, str>("ClockWf")
+        let typed = client.start_workflow(
+            wf_ref,
+            "in",
+            StartWorkflowOptions.new("wf-typed-poll", "tq-ts"),
+        )?
+
+        // Empty ID fails before any RPC.
+        let calls_before = control.recorded_rpc_calls().len()
+        match try { typed.fast_forward_result(client, "")? } {
+            .Err(ClientError.InvalidConfig { .. }) => {}
+            _ => assert false,
+        }
+        assert control.recorded_rpc_calls().len() == calls_before
+
+        // Legacy API v1.63.5 code 3 preserves failed_reason.
+        let legacy_failed = typed.fast_forward_result(client, "ff-legacy")?
+        assert legacy_failed.result == .Failed
+        assert legacy_failed.failed_reason == "workflow closed before target (v1.63.5)"
+
+        // Code 4 returns Incomplete.
+        let incomplete = typed.into_untyped().fast_forward_result(client, "ff-inc")?
+        assert incomplete.result == .Incomplete
+        assert incomplete.failed_reason == ""
+    }
+}
+
+test "time_skipping poll: rejects mismatched id, malformed enum, and cancellation" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    // 1. Superseded / mismatched fast_forward_info.id on Completed.
+    control.script_rpc_response(
+        .Workflow,
+        "PollWorkflowExecutionTimeSkipping",
+        encode_poll_resp(.Completed, "", "ff-other", true),
+    )
+    // 2. Superseded / mismatched fast_forward_info.id on PollTimeout fails immediately.
+    control.script_rpc_response(
+        .Workflow,
+        "PollWorkflowExecutionTimeSkipping",
+        encode_poll_resp(.PollTimeout, "", "ff-superseded", false),
+    )
+    // 3. Malformed enum code 0.
+    control.script_rpc_response(
+        .Workflow,
+        "PollWorkflowExecutionTimeSkipping",
+        [0x08u8, 0x00u8],
+    )
+    // 4. Unknown enum code 9.
+    control.script_rpc_response(
+        .Workflow,
+        "PollWorkflowExecutionTimeSkipping",
+        [0x08u8, 0x09u8],
+    )
+    // 5. Cancellation error propagated.
+    control.script_rpc_error(
+        .Workflow,
+        "PollWorkflowExecutionTimeSkipping",
+        CoreError.Cancelled,
+    )
+
+    provide { Core.Memory(control) } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-poll-err", "run-1")?
+
+        match try { handle.fast_forward_result(client, "ff-expected")? } {
+            .Err(ClientError.UnexpectedResponse { rpc, .. }) => {
+                assert rpc == "PollWorkflowExecutionTimeSkipping"
+            }
+            _ => assert false,
+        }
+        match try { handle.fast_forward_result(client, "ff-expected")? } {
+            .Err(ClientError.UnexpectedResponse { rpc, .. }) => {
+                assert rpc == "PollWorkflowExecutionTimeSkipping"
+            }
+            _ => assert false,
+        }
+        match try { handle.fast_forward_result(client, "ff-expected")? } {
+            .Err(ClientError.Payload(PayloadError.InvalidProtobuf { .. })) => {}
+            _ => assert false,
+        }
+        match try { handle.fast_forward_result(client, "ff-expected")? } {
+            .Err(ClientError.Payload(PayloadError.InvalidProtobuf { .. })) => {}
+            _ => assert false,
+        }
+        match try { handle.fast_forward_result(client, "ff-expected")? } {
+            .Err(ClientError.Core(CoreError.Cancelled)) => {}
+            _ => assert false,
+        }
+    }
+    assert control.recorded_rpc_calls().len() == 5
+}
