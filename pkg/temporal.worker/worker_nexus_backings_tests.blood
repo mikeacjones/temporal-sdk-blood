@@ -1,0 +1,206 @@
+/// Worker-level tests verifying foreign-kind cancellation rejection (0 RPCs) and
+/// backing-state guarding on duplicate, pre-send-failed, ambiguous-send, and
+/// response-decode-failed starts.
+namespace temporal.worker
+
+@derive(temporal.NexusService)
+priv service WorkerBackingsProbe {
+    fn settle(order_id: str) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer WorkerBackingsProbeLive: WorkerBackingsProbe needs { temporal.nexus.Context } {
+    fn settle(order_id: str) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        temporal.nexus.complete_sync_operation(order_id.clone())
+    }
+}
+
+@tag("conformance")
+test "nexus39_worker_rejects_foreign_kind_cancel_and_guards_duplicate_or_ambiguous_starts" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+    } {
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.from_target("127.0.0.1:7233").with_namespace("billing-ns"),
+        )?
+        defer {
+            let _ = try temporal.Client.close(move client)
+        }
+        let converter = temporal.DataConverter.default()
+        let act_cb = temporal.nexus.OperationToken.encode(.Activity {
+            namespace_name: "billing-ns",
+            activity_id: "act-1",
+            run_id: .None,
+        })?
+        let act_exec = temporal.nexus.OperationToken.encode(.Activity {
+            namespace_name: "billing-ns",
+            activity_id: "act-1",
+            run_id: .Some("run-1"),
+        })?
+        let upd_cb = temporal.nexus.OperationToken.encode(.Update {
+            namespace_name: "billing-ns",
+            workflow_id: "wf-1",
+            run_id: "",
+            update_id: "upd-1",
+        })?
+        let upd_exec = temporal.nexus.OperationToken.encode(.Update {
+            namespace_name: "billing-ns",
+            workflow_id: "wf-1",
+            run_id: "run-1",
+            update_id: "upd-1",
+        })?
+
+        // 1. Foreign-kind tokens (including Update tokens containing wid) emit 0 RPCs.
+        provide {
+            temporal.ClientInterceptor.Identity,
+            temporal.nexus.Context.Empty,
+            temporal.nexus.Dispatch.Empty,
+            WorkerBackingsProbeLive,
+            WorkerBackingsProbe.NexusDispatch,
+            NexusHandler.FromDispatch,
+        } {
+            let cancel_ctx = temporal.nexus.OperationContext {
+                endpoint: "billing-ep",
+                namespace_name: "billing-ns",
+                task_queue: "billing-tq",
+                service: "WorkerBackingsProbe",
+                operation: "settle",
+                headers: Map.new(),
+                callback_headers: Map.new(),
+            }
+            for foreign_tok in [act_cb, act_exec, upd_cb, upd_exec] {
+                let comp = build_cancel_completion(client, converter, [1u8], cancel_ctx, foreign_tok)
+                assert_cancel_rejected(control, comp, .BadRequest)
+            }
+            assert control.recorded_rpc_calls().is_empty()
+        }
+
+        // 2. Duplicate start under one LiveNexusContext issues only 1 RPC.
+        let ok_resp = temporal.proto.encode_start_workflow_execution_response(
+            temporal.proto.StartWorkflowExecutionResponse { run_id: "run-ok-1" },
+        )
+        control.script_rpc_response(.Workflow, "StartWorkflowExecution", move ok_resp)
+        let start_ctx = temporal.nexus.OperationContext {
+            endpoint: "billing-ep",
+            namespace_name: "billing-ns",
+            task_queue: "billing-tq",
+            service: "WorkerBackingsProbe",
+            operation: "settle",
+            headers: Map.new(),
+            callback_headers: Map.new(),
+        }
+        let flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move flag)
+        provide { LiveNexusContext(client, "billing-tq", start_ctx, flag) } {
+            let opts = temporal.StartWorkflowOptions.new("wf-dup-1", "billing-tq")
+            // Pre-send failure (empty workflow type) releases claim so retry succeeds.
+            let bad_prep: bool = try {
+                let _ = temporal.nexus.Context.start_workflow_run_values("", [], opts, "", Map.new(), [])?
+                false
+            } catch {
+                temporal.nexus.HandlerError { error_type: .BadRequest, .. } => true,
+                _ => ?,
+            }
+            assert bad_prep
+            assert control.recorded_rpc_calls().is_empty()
+
+            let first = temporal.nexus.Context.start_workflow_run_values(
+                "SettleWorkflow", [], opts, "", Map.new(), [],
+            )?
+            assert first.run_id == "run-ok-1"
+            let second: bool = try {
+                let _ = temporal.nexus.Context.start_workflow_run_values(
+                    "SettleWorkflow", [], opts, "", Map.new(), [],
+                )?
+                false
+            } catch {
+                temporal.nexus.HandlerError { error_type: .BadRequest, .. } => true,
+                _ => ?,
+            }
+            assert second
+            assert control.recorded_rpc_calls().len() == 1
+        }
+
+        // 3. Ambiguous RPC failure seals state so a second start never issues a 2nd RPC.
+        control.script_rpc_error(
+            .Workflow,
+            "StartWorkflowExecution",
+            temporal.CoreError.RpcFailed { status_code: 4, message: "deadline exceeded", details: [] },
+        )
+        let flag_amb = Shared.new_atomic(false)
+        defer Shared.release_atomic(move flag_amb)
+        provide { LiveNexusContext(client, "billing-tq", start_ctx, flag_amb) } {
+            let opts = temporal.StartWorkflowOptions.new("wf-amb-1", "billing-tq")
+            let first_failed: bool = try {
+                let _ = temporal.nexus.Context.start_workflow_run_values(
+                    "SettleWorkflow", [], opts, "", Map.new(), [],
+                )?
+                false
+            } catch {
+                temporal.nexus.HandlerError { .. } => true,
+                _ => ?,
+            }
+            assert first_failed
+            let second_non_retryable: bool = try {
+                let _ = temporal.nexus.Context.start_workflow_run_values(
+                    "SettleWorkflow", [], opts, "", Map.new(), [],
+                )?
+                false
+            } catch {
+                temporal.nexus.HandlerError { error_type, message, retry_behavior, stack_trace } =>
+                    !temporal.nexus.HandlerError {
+                        error_type,
+                        message: move message,
+                        retry_behavior,
+                        stack_trace: move stack_trace,
+                    }.is_retryable(),
+                _ => ?,
+            }
+            assert second_non_retryable
+            assert control.recorded_rpc_calls().len() == 2
+        }
+
+        // 4. Response decode failure seals state so a second start never issues a 2nd RPC.
+        control.script_rpc_response(.Workflow, "StartWorkflowExecution", [0xffu8, 0xffu8, 0xffu8])
+        let flag_dec = Shared.new_atomic(false)
+        defer Shared.release_atomic(move flag_dec)
+        provide { LiveNexusContext(client, "billing-tq", start_ctx, flag_dec) } {
+            let opts = temporal.StartWorkflowOptions.new("wf-dec-1", "billing-tq")
+            let first_failed: bool = try {
+                let _ = temporal.nexus.Context.start_workflow_run_values(
+                    "SettleWorkflow", [], opts, "", Map.new(), [],
+                )?
+                false
+            } catch {
+                temporal.nexus.HandlerError { .. } => true,
+                _ => ?,
+            }
+            assert first_failed
+            let second_non_retryable: bool = try {
+                let _ = temporal.nexus.Context.start_workflow_run_values(
+                    "SettleWorkflow", [], opts, "", Map.new(), [],
+                )?
+                false
+            } catch {
+                temporal.nexus.HandlerError { error_type, message, retry_behavior, stack_trace } =>
+                    !temporal.nexus.HandlerError {
+                        error_type,
+                        message: move message,
+                        retry_behavior,
+                        stack_trace: move stack_trace,
+                    }.is_retryable(),
+                _ => ?,
+            }
+            assert second_non_retryable
+            assert control.recorded_rpc_calls().len() == 3
+        }
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}

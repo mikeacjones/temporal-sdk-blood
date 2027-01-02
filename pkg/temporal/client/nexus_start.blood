@@ -15,11 +15,7 @@ priv fn map_nexus_start_client_error(move error: ClientError) -> temporal.nexus.
     }
 }
 
-/// Start a Temporal workflow execution backing a Nexus operation, forwarding every
-/// [[StartWorkflowOptions]] field through the shared client request builder, attaching
-/// validated Nexus completion callbacks, and preserving idempotent
-/// `.WorkflowAlreadyStarted` handling.
-pub fn Client.start_nexus_workflow_run(
+priv fn prepare_nexus_workflow_start_request(
     client: Client,
     workflow_type: str,
     input: Vec<PayloadValue>,
@@ -27,8 +23,8 @@ pub fn Client.start_nexus_workflow_run(
     callback_url: str,
     callback_headers: Map<str, str>,
     links: Vec<temporal.nexus.Link>,
-) -> WorkflowExecution
-    needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+) -> Vec<u8>
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
     fails { temporal.nexus.HandlerError }
 {
     match try validate_start_options(workflow_type, options) {
@@ -104,7 +100,57 @@ pub fn Client.start_nexus_workflow_run(
         completion_callbacks: move callbacks,
         ..base_request
     }
-    let request_bytes = temporal.proto.encode_start_workflow_execution_request(request)
+    temporal.proto.encode_start_workflow_execution_request(request)
+}
+
+/// Start a Temporal workflow execution backing a Nexus operation guarded by the
+/// invocation's opaque [[OperationInvocationState]].
+///
+/// Claims the `.Workflow` backing before request preparation, releases the claim only
+/// on proven pre-send preparation failure, transitions to `Sending` immediately before
+/// `StartWorkflowExecution`, seals to `Started` on success or idempotent
+/// `.WorkflowAlreadyStarted`, and seals to `Indeterminate` on any post-send RPC or
+/// response decode error so a second backing can never be unlocked.
+pub fn Client.start_nexus_workflow_run_with_state(
+    client: Client,
+    workflow_type: str,
+    input: Vec<PayloadValue>,
+    options: StartWorkflowOptions,
+    callback_url: str,
+    callback_headers: Map<str, str>,
+    links: Vec<temporal.nexus.Link>,
+    invocation: view OperationInvocationState,
+) -> WorkflowExecution
+    needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError }
+{
+    let attempt = claim_invocation(invocation, .Workflow)?
+    let request_bytes = match try {
+        prepare_nexus_workflow_start_request(
+            client,
+            workflow_type,
+            input,
+            options,
+            callback_url,
+            callback_headers,
+            links,
+        )?
+    } {
+        .Ok(bytes) => move bytes,
+        .Err(err) => {
+            match try { release_unsent_invocation(invocation, .Workflow, attempt)? } {
+                .Ok(()) => {},
+                .Err(state_err) => std.Log.warn(
+                    "failed to release unsent Nexus workflow backing: ${state_err.message}",
+                ),
+            }
+            fail move err
+        },
+    }
+    match try { mark_invocation_sending(invocation, .Workflow, attempt)? } {
+        .Ok(()) => {},
+        .Err(err) => fail move err,
+    }
     let rpc_res: Result<Vec<u8>, ClientError> = try {
         invoke_state_rpc(
             client.state,
@@ -120,23 +166,70 @@ pub fn Client.start_nexus_workflow_run(
     let response_bytes = match move rpc_res {
         .Ok(bytes) => move bytes,
         .Err(ClientError.WorkflowAlreadyStarted { run_id, .. }) => {
+            finish_invocation(invocation, .Workflow, attempt, true)?
             return WorkflowExecution {
                 workflow_id: options.workflow_id.clone(),
                 run_id: move run_id,
             }
         },
-        .Err(err) => fail map_nexus_start_client_error(move err),
+        .Err(err) => {
+            match try { finish_invocation(invocation, .Workflow, attempt, false)? } {
+                .Ok(()) => {},
+                .Err(state_err) => std.Log.warn(
+                    "failed to seal Nexus workflow backing after RPC error: ${state_err.message}",
+                ),
+            }
+            fail map_nexus_start_client_error(move err)
+        },
     }
     let response = match try {
         temporal.proto.decode_start_workflow_execution_response(response_bytes.view_of())?
     } {
         .Ok(resp) => move resp,
-        .Err(err) => fail temporal.nexus.HandlerError.internal(
-            "failed to decode StartWorkflowExecutionResponse: ${std.text.show(err)}",
-        ),
+        .Err(err) => {
+            match try { finish_invocation(invocation, .Workflow, attempt, false)? } {
+                .Ok(()) => {},
+                .Err(state_err) => std.Log.warn(
+                    "failed to seal Nexus workflow backing after response decode error: ${state_err.message}",
+                ),
+            }
+            fail temporal.nexus.HandlerError.internal(
+                "failed to decode StartWorkflowExecutionResponse: ${std.text.show(err)}",
+            )
+        },
     }
+    finish_invocation(invocation, .Workflow, attempt, true)?
     WorkflowExecution {
         workflow_id: options.workflow_id.clone(),
         run_id: move response.run_id,
     }
+}
+
+/// Start a Temporal workflow execution backing a Nexus operation, forwarding every
+/// [[StartWorkflowOptions]] field through the shared client request builder, attaching
+/// validated Nexus completion callbacks, and preserving idempotent
+/// `.WorkflowAlreadyStarted` handling.
+pub fn Client.start_nexus_workflow_run(
+    client: Client,
+    workflow_type: str,
+    input: Vec<PayloadValue>,
+    options: StartWorkflowOptions,
+    callback_url: str,
+    callback_headers: Map<str, str>,
+    links: Vec<temporal.nexus.Link>,
+) -> WorkflowExecution
+    needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError }
+{
+    let invocation = OperationInvocationState.new()
+    defer OperationInvocationState.release(move invocation)
+    client.start_nexus_workflow_run_with_state(
+        workflow_type,
+        input,
+        options,
+        callback_url,
+        callback_headers,
+        links,
+        invocation,
+    )?
 }

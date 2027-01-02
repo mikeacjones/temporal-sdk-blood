@@ -290,12 +290,14 @@ priv linear struct ScopedNexusEntry {
     pub default_task_queue: str
     pub context: temporal.nexus.OperationContext
     pub canceled: Shared<std.sync.Atomic<bool>>
+    pub invocation: temporal.OperationInvocationState
 }
 
 priv fn release_nexus_entry(move entry: ScopedNexusEntry) needs { temporal.Core } {
-    let ScopedNexusEntry { client, canceled, .. } = move entry
+    let ScopedNexusEntry { client, canceled, invocation, .. } = move entry
     close_client_best_effort(move client)
     Shared.release_atomic(move canceled)
+    temporal.OperationInvocationState.release(move invocation)
 }
 
 priv fn release_nexus_entries(
@@ -384,6 +386,7 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
                 default_task_queue: default_task_queue.clone(),
                 context: context.clone(),
                 canceled: move canceled,
+                invocation: temporal.OperationInvocationState.new(),
             },
         )
         .None
@@ -435,39 +438,71 @@ pub layer ScopedNexusContextScoped: temporal.ScopedNexusContext
         callback_headers: Map<str, str>,
         links: Vec<temporal.nexus.Link>,
     ) -> temporal.WorkflowExecution fails { temporal.nexus.HandlerError, temporal.Failure } {
-        let .Some(entry) = take_nexus_entry(entries, job_id) else {
+        let looked_up: Option<(temporal.Client, str, temporal.OperationInvocationState)> =
+            Shared.with_mutex(entries) { mut list =>
+                let idx: u64 = 0
+                while idx < list.len() {
+                    if list[idx].job_id == job_id {
+                        return .Some((
+                            list[idx].client.share(),
+                            list[idx].default_task_queue.clone(),
+                            list[idx].invocation.share(),
+                        ))
+                    }
+                    idx += 1
+                }
+                .None
+            }
+        let .Some((client, default_tq, invocation)) = move looked_up else {
             fail temporal.nexus.HandlerError.not_implemented(
                 "no active Nexus operation registered for current worker task",
             )
         }
+        defer close_client_best_effort(move client)
+        defer temporal.OperationInvocationState.release(move invocation)
         let resolved_tq = if options.task_queue.is_empty() {
-            entry.default_task_queue.clone()
+            default_tq
         } else {
             options.task_queue.clone()
         }
         if resolved_tq.is_empty() {
-            put_nexus_entry(entries, move entry)
             fail temporal.nexus.HandlerError.bad_request("workflow task_queue must not be empty")
         }
         let effective_options = temporal.StartWorkflowOptions {
             task_queue: move resolved_tq,
             ..options.clone()
         }
-        let res = try {
-            entry.client.start_nexus_workflow_run(
-                workflow_type,
-                input,
-                effective_options,
-                callback_url,
-                callback_headers,
-                links,
-            )?
+        client.start_nexus_workflow_run_with_state(
+            workflow_type,
+            input,
+            effective_options,
+            callback_url,
+            callback_headers,
+            links,
+            invocation,
+        )?
+    }
+
+    fn validate_outcome(
+        job_id: u64,
+        outcome: temporal.nexus.DispatchOutcome,
+    ) fails { temporal.nexus.HandlerError } {
+        let invocation_opt: Option<temporal.OperationInvocationState> =
+            Shared.with_mutex(entries) { mut list =>
+                let idx: u64 = 0
+                while idx < list.len() {
+                    if list[idx].job_id == job_id {
+                        return .Some(list[idx].invocation.share())
+                    }
+                    idx += 1
+                }
+                .None
+            }
+        let .Some(invocation) = move invocation_opt else {
+            return
         }
-        put_nexus_entry(entries, move entry)
-        match move res {
-            .Ok(exec) => move exec,
-            .Err(err) => fail move err,
-        }
+        defer temporal.OperationInvocationState.release(move invocation)
+        invocation.validate_outcome(outcome)?
     }
 }
 
@@ -554,7 +589,9 @@ priv layer ScopedNexusHandler: NexusHandler
                 close_client_best_effort(move unregistered)
             }
             defer temporal.ScopedNexusContext.unregister_operation(job_id)
-            temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
+            let outcome = temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
+            temporal.ScopedNexusContext.validate_outcome(job_id, outcome)?
+            move outcome
         } else {
             temporal.nexus.Dispatch.dispatch_start(context.service, context.operation, input)?
         }

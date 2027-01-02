@@ -1,0 +1,360 @@
+/// Unit and `std.Tape` property tests for the closed Nexus operation backing
+/// state machine in `operation_state.blood`.
+namespace temporal
+
+priv fn all_operation_backings() -> Vec<OperationBacking> {
+    [.Workflow, .Activity, .Update]
+}
+
+test "nexus39_operation_state_rejects_cross_kind_and_ambiguous_reopen" {
+    // Every cross-kind and same-kind second claim fails non-retryably while Claimed,
+    // Sending, Started, or Indeterminate.
+    for first in all_operation_backings() {
+        let phase: OperationPhase = .Open
+        claim_backing(mut phase, first)?
+        assert phase == .Claimed { backing: first }
+
+        for second in all_operation_backings() {
+            let dup: Result<(), temporal.nexus.HandlerError> = try {
+                claim_backing(mut phase, second)?
+            }
+            assert match dup {
+                .Err(err) => !err.is_retryable(),
+                .Ok(()) => false,
+            }
+            assert phase == .Claimed { backing: first }
+        }
+
+        // Sync after claim must fail without mutating phase.
+        let sync_after_claim: Result<(), temporal.nexus.HandlerError> = try {
+            finish_sync(mut phase)?
+        }
+        assert sync_after_claim is .Err(_)
+        assert phase == .Claimed { backing: first }
+
+        // Proven pre-send failure releases back to Open so retry succeeds.
+        release_unsent_backing(mut phase, first)?
+        assert phase == .Open
+
+        // Re-claim, enter Sending, then test Indeterminate cannot reopen.
+        claim_backing(mut phase, first)?
+        mark_backing_sending(mut phase, first)?
+        assert phase == .Sending { backing: first }
+        let release_sending: Result<(), temporal.nexus.HandlerError> = try {
+            release_unsent_backing(mut phase, first)?
+        }
+        assert release_sending is .Err(_)
+        assert phase == .Sending { backing: first }
+
+        finish_backing(mut phase, first, false)?
+        assert phase == .Indeterminate { backing: first }
+        for second in all_operation_backings() {
+            let retry_after_ambiguous: Result<(), temporal.nexus.HandlerError> = try {
+                claim_backing(mut phase, second)?
+            }
+            assert match retry_after_ambiguous {
+                .Err(err) => !err.is_retryable(),
+                .Ok(()) => false,
+            }
+            assert phase == .Indeterminate { backing: first }
+        }
+
+        // Started also seals against second claim and against sync.
+        let started_phase: OperationPhase = .Open
+        claim_backing(mut started_phase, first)?
+        mark_backing_sending(mut started_phase, first)?
+        finish_backing(mut started_phase, first, true)?
+        assert started_phase == .Started { backing: first }
+        for second in all_operation_backings() {
+            let dup_started: Result<(), temporal.nexus.HandlerError> = try {
+                claim_backing(mut started_phase, second)?
+            }
+            assert match dup_started {
+                .Err(err) => !err.is_retryable(),
+                .Ok(()) => false,
+            }
+        }
+        let sync_after_started: Result<(), temporal.nexus.HandlerError> = try {
+            finish_sync(mut started_phase)?
+        }
+        assert sync_after_started is .Err(_)
+    }
+
+    // Sync seals Open against any subsequent async claim.
+    let sync_phase: OperationPhase = .Open
+    finish_sync(mut sync_phase)?
+    assert sync_phase == .Sync
+    for backing in all_operation_backings() {
+        let claim_after_sync: Result<(), temporal.nexus.HandlerError> = try {
+            claim_backing(mut sync_phase, backing)?
+        }
+        assert match claim_after_sync {
+            .Err(err) => !err.is_retryable(),
+            .Ok(()) => false,
+        }
+    }
+}
+
+test "nexus39_operation_state_generation_rejects_stale_release_and_validates_outcomes" {
+    let invocation = OperationInvocationState.new()
+    defer OperationInvocationState.release(move invocation)
+
+    // Attempt 1 claims and releases cleanly before send.
+    let gen1 = claim_invocation(invocation, .Workflow)?
+    release_unsent_invocation(invocation, .Workflow, gen1)?
+
+    // Attempt 2 claims; stale gen1 cannot release, send, or finish attempt 2.
+    let gen2 = claim_invocation(invocation, .Activity)?
+    assert gen2 > gen1
+    let stale_release: Result<(), temporal.nexus.HandlerError> = try {
+        release_unsent_invocation(invocation, .Activity, gen1)?
+    }
+    assert stale_release is .Err(_)
+    let stale_send: Result<(), temporal.nexus.HandlerError> = try {
+        mark_invocation_sending(invocation, .Activity, gen1)?
+    }
+    assert stale_send is .Err(_)
+    let stale_finish: Result<(), temporal.nexus.HandlerError> = try {
+        finish_invocation(invocation, .Activity, gen1, true)?
+    }
+    assert stale_finish is .Err(_)
+
+    // Winning gen2 advances to Started.
+    mark_invocation_sending(invocation, .Activity, gen2)?
+    finish_invocation(invocation, .Activity, gen2, true)?
+
+    // Outcome validation rejects callback-only Activity, Workflow, and Update tokens,
+    // and accepts actionable Activity token.
+    let act_cb = temporal.nexus.OperationToken.encode(.Activity {
+        namespace_name: "ns",
+        activity_id: "a-1",
+        run_id: .None,
+    })?
+    let act_ok = temporal.nexus.OperationToken.encode(.Activity {
+        namespace_name: "ns",
+        activity_id: "a-1",
+        run_id: .Some("r-1"),
+    })?
+    let wf_tok = temporal.nexus.OperationToken.encode(.Workflow {
+        namespace_name: "ns",
+        workflow_id: "w-1",
+    })?
+    let upd_cb = temporal.nexus.OperationToken.encode(.Update {
+        namespace_name: "ns",
+        workflow_id: "w-1",
+        run_id: "",
+        update_id: "u-1",
+    })?
+    let upd_ok = temporal.nexus.OperationToken.encode(.Update {
+        namespace_name: "ns",
+        workflow_id: "w-1",
+        run_id: "r-1",
+        update_id: "u-1",
+    })?
+    for bad_tok in [act_cb, wf_tok, upd_cb, upd_ok] {
+        let res: Result<(), temporal.nexus.HandlerError> = try {
+            invocation.validate_outcome(.Async { token: bad_tok.clone(), links: [] })?
+        }
+        assert res is .Err(temporal.nexus.HandlerError { error_type: .BadRequest, .. })
+    }
+    let sync_bad: Result<(), temporal.nexus.HandlerError> = try {
+        invocation.validate_outcome(.Sync { value: .Null, links: [] })?
+    }
+    assert sync_bad is .Err(_)
+    invocation.validate_outcome(.Async { token: act_ok, links: [] })?
+
+    // Fresh invocation is completely isolated.
+    let fresh = OperationInvocationState.new()
+    defer OperationInvocationState.release(move fresh)
+    fresh.validate_outcome(.Sync { value: .Null, links: [] })?
+    let claim_after_sync: Result<u64, temporal.nexus.HandlerError> = try {
+        claim_invocation(fresh, .Workflow)?
+    }
+    assert claim_after_sync is .Err(_)
+}
+
+test "nexus39_operation_state_concurrent_claims_allow_exactly_one_winner" {
+    let invocation = OperationInvocationState.new()
+    defer OperationInvocationState.release(move invocation)
+
+    let ch_a = std.sync.Channel.new<OperationInvocationState>(1)
+    let ch_b = std.sync.Channel.new<OperationInvocationState>(1)
+    match ch_a.send(invocation.share()) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) =>
+            OperationInvocationState.release(move item),
+    }
+    match ch_b.send(invocation.share()) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) =>
+            OperationInvocationState.release(move item),
+    }
+    defer {
+        std.sync.Channel.close_drain(move ch_a) { move s =>
+            OperationInvocationState.release(move s)
+        }
+        std.sync.Channel.close_drain(move ch_b) { move s =>
+            OperationInvocationState.release(move s)
+        }
+    }
+
+    let (win_a, win_b) = provide { std.tasks.PoolTasks } {
+        scope {
+            let ta = fork {
+                match try { ch_a.recv()? } {
+                    .Ok(inv_a) => {
+                        defer OperationInvocationState.release(move inv_a)
+                        match try { claim_invocation(inv_a, .Workflow)? } {
+                            .Ok(gen) => {
+                                let sent = try {
+                                    mark_invocation_sending(inv_a, .Workflow, gen)?
+                                    finish_invocation(inv_a, .Workflow, gen, true)?
+                                }
+                                sent is .Ok(())
+                            },
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            let tb = fork {
+                match try { ch_b.recv()? } {
+                    .Ok(inv_b) => {
+                        defer OperationInvocationState.release(move inv_b)
+                        match try { claim_invocation(inv_b, .Activity)? } {
+                            .Ok(gen) => {
+                                let sent = try {
+                                    mark_invocation_sending(inv_b, .Activity, gen)?
+                                    finish_invocation(inv_b, .Activity, gen, true)?
+                                }
+                                sent is .Ok(())
+                            },
+                            .Err(_) => false,
+                        }
+                    },
+                    .Err(_) => false,
+                }
+            }
+            (ta.join_ok(), tb.join_ok())
+        }
+    }
+    assert (win_a && !win_b) || (!win_a && win_b)
+}
+
+@tag("property")
+test "nexus39 backing claims preserve single send" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let state = OperationPhaseState {}
+    let send_count: u64 = 0
+    let active_backing: Option<OperationBacking> = .None
+    let active_gen: u64 = 0
+    let sealed = false
+    let stale_gen: u64 = 0
+
+    let steps = random.uint_span(1, 32)
+    for _ in 0..steps {
+        let backing: OperationBacking = match random.pick(3) {
+            0 => .Workflow,
+            1 => .Activity,
+            _ => .Update,
+        }
+        let op = random.pick(6)
+        match op {
+            0 => {
+                // Claim attempt
+                let res: Result<u64, temporal.nexus.HandlerError> = try {
+                    claim_backing_attempt(mut state, backing)?
+                }
+                match res {
+                    .Ok(gen) => {
+                        assert !sealed
+                        assert active_backing.is_none()
+                        assert send_count == 0
+                        active_backing = .Some(backing)
+                        active_gen = gen
+                    },
+                    .Err(err) => {
+                        assert !err.is_retryable()
+                        assert sealed || active_backing.is_some()
+                    },
+                }
+            },
+            1 => {
+                // Release unsent using active gen (or stale if none)
+                let gen_to_use = if random.bool() { active_gen } else { stale_gen }
+                let res: Result<(), temporal.nexus.HandlerError> = try {
+                    release_unsent_attempt(mut state, backing, gen_to_use)?
+                }
+                match res {
+                    .Ok(()) => {
+                        assert !sealed
+                        assert send_count == 0
+                        assert active_backing == .Some(backing)
+                        assert gen_to_use == active_gen
+                        stale_gen = active_gen
+                        active_backing = .None
+                    },
+                    .Err(_) => {},
+                }
+            },
+            2 => {
+                // Mark sending
+                let res: Result<(), temporal.nexus.HandlerError> = try {
+                    mark_attempt_sending(mut state, backing, active_gen)?
+                }
+                match res {
+                    .Ok(()) => {
+                        assert !sealed
+                        assert send_count == 0
+                        assert active_backing == .Some(backing)
+                        send_count += 1
+                    },
+                    .Err(_) => {},
+                }
+            },
+            3 => {
+                // Finish (success or ambiguous failure) both seal permanently.
+                let succeeded = random.bool()
+                let res: Result<(), temporal.nexus.HandlerError> = try {
+                    finish_attempt(mut state, backing, active_gen, succeeded)?
+                }
+                match res {
+                    .Ok(()) => {
+                        assert send_count == 1
+                        assert !sealed
+                        sealed = true
+                    },
+                    .Err(_) => {},
+                }
+            },
+            4 => {
+                // Sync completion succeeds only while Open and seals permanently.
+                let res: Result<(), temporal.nexus.HandlerError> = try {
+                    finish_sync_state(mut state)?
+                }
+                match res {
+                    .Ok(()) => {
+                        assert !sealed
+                        assert send_count == 0
+                        assert active_backing.is_none()
+                        sealed = true
+                    },
+                    .Err(_) => {},
+                }
+            },
+            _ => {
+                // Stale release must never unlock a live or sealed backing.
+                let res: Result<(), temporal.nexus.HandlerError> = try {
+                    release_unsent_attempt(mut state, backing, stale_gen)?
+                }
+                if stale_gen != active_gen || sealed || send_count > 0 {
+                    assert res is .Err(_)
+                }
+            },
+        }
+        assert send_count <= 1
+    }
+}
