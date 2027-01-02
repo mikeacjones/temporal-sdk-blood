@@ -7,12 +7,15 @@
 /// `PollShutdown`, or `InvalidHandle`.
 namespace temporal.worker
 
-/// Configuration for [[serve_slot_requests_with_options]].
+/// Configuration for [[serve_slot_requests]] and `run_with_slot_supplier`.
 @derive(Copy, Eq, Show)
 pub struct SlotServiceOptions {
     /// Maximum pre-reserved permits cached per observed exact reserve context.
     /// Defaults to `0` (no prefetching).
     pub prefetch_limit: u64 = 0
+    /// Bounded exponential backoff between retries when pending async reserves
+    /// are waiting without a `Release` event (e.g., external refill policies).
+    pub backoff: temporal.SlotReserveBackoff = temporal.SlotReserveBackoff {}
 }
 
 /// Exact observed reserve context key so prefetching never conflates sticky vs
@@ -47,6 +50,7 @@ priv struct SlotServiceState {
     model: temporal.SlotPolicyModel
     pending_order: Vec<u64>
     pending_contexts: Map<u64, temporal.SlotReserveContext>
+    pending_delays_ns: Map<u64, u64>
     observed_keys: Vec<ExactReserveKey>
     observed_contexts: Map<ExactReserveKey, temporal.SlotReserveContext>
     prefetched: Map<ExactReserveKey, std.VecDeque<u64>>
@@ -56,14 +60,37 @@ priv struct SlotServiceState {
 priv fn new_slot_service_state(options: SlotServiceOptions) -> SlotServiceState {
     SlotServiceState {
         prefetch_limit: options.prefetch_limit,
-        model: temporal.SlotPolicyModel.new(),
+        model: temporal.SlotPolicyModel.new(options.backoff),
         pending_order: [],
         pending_contexts: Map.new(),
+        pending_delays_ns: Map.new(),
         observed_keys: [],
         observed_contexts: Map.new(),
         prefetched: Map.new(),
         shutting_down: false,
     }
+}
+
+priv fn delay_to_wait_ns(delay: std.time.Duration) -> u64 {
+    if delay.ns <= 0 {
+        0u64
+    } else {
+        delay.ns.to_u64()
+    }
+}
+
+priv fn min_pending_delay_ns(
+    state: SlotServiceState,
+    backoff: temporal.SlotReserveBackoff,
+) -> u64 {
+    let best: Option<u64> = .None
+    for delay_ns in state.pending_delays_ns.values_view() {
+        best = match best {
+            .None => .Some(delay_ns),
+            .Some(current) => if delay_ns < current { .Some(delay_ns) } else { .Some(current) },
+        }
+    }
+    best ?? delay_to_wait_ns(backoff.initial)
 }
 
 priv fn record_observed_context(
@@ -248,20 +275,71 @@ priv fn wake_pending_for_route(
             .Granted { permit } => {
                 remove_pending_id(mut state.pending_order, request_id)
                 let _ = state.pending_contexts.remove(request_id)
+                let _ = state.pending_delays_ns.remove(request_id)
                 let refunded = send_slot_reply(mut state, worker, request_id, route_key, permit)?
                 if !refunded {
                     break
                 }
             },
-            .Wait { .. } => break,
+            .Wait { delay, .. } => {
+                state.pending_delays_ns.insert(request_id, delay_to_wait_ns(delay))
+                break
+            },
             .Canceled { returned_permit } => {
                 remove_pending_id(mut state.pending_order, request_id)
                 let _ = state.pending_contexts.remove(request_id)
+                let _ = state.pending_delays_ns.remove(request_id)
                 if returned_permit is .Some(permit) {
                     refund_unused_permit(mut state, route_key, permit)
                 }
             },
         }
+    }
+}
+
+priv fn retry_all_pending(
+    mut state: SlotServiceState,
+    worker: temporal.WorkerHandle,
+) -> Option<u64> needs { temporal.Core, temporal.SlotSupplierHandler } fails { temporal.CoreError } {
+    let snapshot = state.pending_order.clone()
+    let blocked_routes: Set<temporal.SlotPolicyKey> = Set.new()
+    for request_id in snapshot {
+        if state.shutting_down {
+            break
+        }
+        let .Some(context) = state.pending_contexts.get_cloned(request_id) else {
+            continue
+        }
+        let route_key = route_key_of_context(context)
+        if blocked_routes.contains(route_key) {
+            continue
+        }
+        let attempt = temporal.SlotSupplierHandler.try_reserve(context)
+        match state.model.poll_async_reserve(request_id, attempt, false) {
+            .Granted { permit } => {
+                remove_pending_id(mut state.pending_order, request_id)
+                let _ = state.pending_contexts.remove(request_id)
+                let _ = state.pending_delays_ns.remove(request_id)
+                let _ = send_slot_reply(mut state, worker, request_id, route_key, permit)?
+            },
+            .Wait { delay, .. } => {
+                state.pending_delays_ns.insert(request_id, delay_to_wait_ns(delay))
+                let _ = blocked_routes.insert(route_key)
+            },
+            .Canceled { returned_permit } => {
+                remove_pending_id(mut state.pending_order, request_id)
+                let _ = state.pending_contexts.remove(request_id)
+                let _ = state.pending_delays_ns.remove(request_id)
+                if returned_permit is .Some(permit) {
+                    refund_unused_permit(mut state, route_key, permit)
+                }
+            },
+        }
+    }
+    if state.shutting_down || state.pending_order.is_empty() {
+        .None
+    } else {
+        .Some(min_pending_delay_ns(state, state.model.backoff))
     }
 }
 
@@ -301,9 +379,10 @@ priv fn handle_reserve_request(
             }
             refill_prefetch_for_route(mut state, route_key)
         },
-        .Wait { .. } => {
+        .Wait { delay, .. } => {
             state.pending_order.push(request_id)
             state.pending_contexts.insert(request_id, context.clone())
+            state.pending_delays_ns.insert(request_id, delay_to_wait_ns(delay))
         },
         .Canceled { returned_permit } => {
             if returned_permit is .Some(permit) {
@@ -325,6 +404,7 @@ priv fn handle_slot_request(
         .CancelReserve { request_id, .. } => {
             remove_pending_id(mut state.pending_order, request_id)
             let _ = state.pending_contexts.remove(request_id)
+            let _ = state.pending_delays_ns.remove(request_id)
             let _ = state.model.cancel_async_reserve(request_id)
         },
         .MarkUsed { context } => {
@@ -358,10 +438,170 @@ priv fn drain_slot_service(mut state: SlotServiceState) needs { temporal.SlotSup
     state.prefetched.clear()
     for request_id in state.pending_order {
         let _ = state.pending_contexts.remove(request_id)
+        let _ = state.pending_delays_ns.remove(request_id)
         let _ = state.model.cancel_async_reserve(request_id)
     }
     state.pending_order.clear()
     state.pending_contexts.clear()
+    state.pending_delays_ns.clear()
+}
+
+priv enum SlotEventMsg {
+    Event { request: temporal.SlotRequest },
+    Shutdown,
+    Failed { error: temporal.CoreError },
+}
+
+/// Run the live slot callback service with a dedicated reader fork feeding a
+/// channel so the consumer parks with zero busy-spin when idle, wakes immediately
+/// on `Release`/`CancelReserve`/`PollShutdown`, and retries pending FIFO waiters
+/// on bounded backoff timeout so zero-capacity policies wake on external refill.
+priv fn run_slot_service(
+    worker: temporal.WorkerHandle,
+    options: SlotServiceOptions,
+    ready_tx: view std.sync.Sink<()>,
+    fatal_errors: view std.sync.Channel<Error>,
+    slot_shut: view ShutdownHandle,
+) needs { temporal.Core, temporal.SlotSupplierHandler, std.tasks.Tasks } fails { temporal.CoreError } {
+    options.backoff.validate()?
+    let state = new_slot_service_state(options)
+    defer drain_slot_service(mut state)
+
+    let reader_worker = temporal.Core.share_worker_slot_handle(worker)?
+    let reader_worker_ch = std.sync.Channel.new<temporal.WorkerHandle>(1)
+    defer {
+        std.sync.Channel.close_drain(move reader_worker_ch) { move w =>
+            temporal.Core.release_worker_slot_handle(move w)
+        }
+    }
+    match reader_worker_ch.send(move reader_worker) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            temporal.Core.release_worker_slot_handle(move item)
+            fail temporal.CoreError.ChannelClosed
+        },
+    }
+
+    let event_ch = std.sync.Channel.unbounded<SlotEventMsg>()
+    let event_tx = event_ch.sink()
+    defer std.sync.Channel.release(move event_ch)
+    defer std.sync.Sink.release(move event_tx)
+
+    let service_err: Option<temporal.CoreError> = .None
+    scope {
+        let reader = fork {
+            defer std.sync.Sink.close(event_tx)
+            defer std.sync.Sink.close(ready_tx)
+            if try { reader_worker_ch.recv()? } is .Ok(rw) {
+                defer temporal.Core.release_worker_slot_handle(move rw)
+                let _ = ready_tx.try_send(())
+                loop {
+                    match try { temporal.Core.next_slot_request(rw)? } {
+                        .Ok(.Some(request)) => {
+                            match event_tx.send(.Event { request: move request }) {
+                                .Ok(()) => {},
+                                .Err(_) => break,
+                            }
+                        },
+                        .Ok(.None) => {
+                            let _ = event_tx.send(.Shutdown)
+                            break
+                        },
+                        .Err(temporal.CoreError.Cancelled) | .Err(temporal.CoreError.PollShutdown) => {
+                            let _ = event_tx.send(.Shutdown)
+                            break
+                        },
+                        .Err(error) => {
+                            let _ = event_tx.send(.Failed { error: move error })
+                            break
+                        },
+                    }
+                }
+            }
+        }
+
+        let next_delay_ns: Option<u64> = .None
+        let done = false
+        while !done {
+            let received: Result<SlotEventMsg, std.sync.RecvTimeoutError> = match next_delay_ns {
+                .None => match try event_ch.recv() {
+                    .Ok(msg) => .Ok(move msg),
+                    .Err(_) => .Err(.Closed),
+                },
+                .Some(delay_ns) => event_ch.recv_timeout(delay_ns),
+            }
+            match move received {
+                .Ok(.Event { request }) => {
+                    let step_res: Result<(), temporal.CoreError> = if state.shutting_down {
+                        match request {
+                            .Reserve { .. } => .Ok(()),
+                            other => try handle_slot_request(mut state, worker, other),
+                        }
+                    } else {
+                        try handle_slot_request(mut state, worker, request)
+                    }
+                    match move step_res {
+                        .Ok(()) => {
+                            next_delay_ns = if state.shutting_down || state.pending_order.is_empty() {
+                                .None
+                            } else {
+                                .Some(min_pending_delay_ns(state, options.backoff))
+                            }
+                        },
+                        .Err(err) => {
+                            report_fatal_poller_error(
+                                fatal_errors,
+                                slot_shut,
+                                map_core_error(err.clone()),
+                            )
+                            service_err = .Some(move err)
+                            done = true
+                        },
+                    }
+                },
+                .Ok(.Shutdown) => {
+                    done = true
+                },
+                .Ok(.Failed { error }) => {
+                    report_fatal_poller_error(
+                        fatal_errors,
+                        slot_shut,
+                        map_core_error(error.clone()),
+                    )
+                    service_err = .Some(move error)
+                    done = true
+                },
+                .Err(.Closed) => {
+                    done = true
+                },
+                .Err(.Timeout) => {
+                    if !state.shutting_down && !state.pending_order.is_empty() {
+                        match try retry_all_pending(mut state, worker) {
+                            .Ok(next) => next_delay_ns = next,
+                            .Err(err) => {
+                                report_fatal_poller_error(
+                                    fatal_errors,
+                                    slot_shut,
+                                    map_core_error(err.clone()),
+                                )
+                                service_err = .Some(move err)
+                                done = true
+                            },
+                        }
+                    } else {
+                        next_delay_ns = .None
+                    }
+                },
+            }
+        }
+
+        // Wait for reader to exit (it wakes on finalize -> slot_queue_shutdown or scope cancel).
+        reader.join_ok()
+    }
+
+    if move service_err is .Some(err) {
+        fail move err
+    }
 }
 
 /// Serve custom slot supplier callbacks for `worker` until `Core.next_slot_request`

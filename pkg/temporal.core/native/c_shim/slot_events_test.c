@@ -826,6 +826,96 @@ static void test_delivery_requeue_and_shutdown(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * Test 4b: Shutdown drains queued MARK_USED/RELEASE/CANCEL and drops RESERVE
+ * -------------------------------------------------------------------------- */
+
+static void test_shutdown_drains_non_reserve_events(void) {
+    harness_reset();
+    TemporalBloodSlotEventOps ops = make_ops();
+    TemporalBloodSlotEventQueue *q = temporal_blood_slot_queue_new(&ops);
+    g_h.active_queue = q;
+    TemporalBloodSlotRoute *route = temporal_blood_slot_route_new(
+        q, TEMPORAL_BLOOD_SLOT_KIND_ACTIVITY, (const uint8_t *)"drain", 5, false
+    );
+
+    TemporalCoreSlotReserveCtx rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.slot_type = TemporalCoreSlotKindType_ActivitySlotKindType;
+    rctx.task_queue = ref_str("tq");
+
+    /* Delivered reserve whose cancel event will be queued before shutdown. */
+    struct TemporalCoreSlotReserveCompletionCtx *c_delivered = make_ctx(10);
+    temporal_blood_slot_events_reserve(route, &rctx, c_delivered);
+    temporal_blood_slot_events_next(q, 1);
+    DecodedEvent delivered_ev = decode_event(pop_last_poll(0)->bytes, pop_last_poll(0)->len);
+    assert(delivered_ev.event == TEMPORAL_BLOOD_SLOT_EVENT_RESERVE);
+
+    /* Queue: RESERVE(drop), MARK_USED(keep), RESERVE(drop), RELEASE(keep), CANCEL(keep). */
+    struct TemporalCoreSlotReserveCompletionCtx *c_drop1 = make_ctx(11);
+    temporal_blood_slot_events_reserve(route, &rctx, c_drop1);
+
+    TemporalCoreSlotMarkUsedCtx mu;
+    memset(&mu, 0, sizeof(mu));
+    mu.slot_info.tag = TemporalCoreSlotInfo_ActivitySlotInfo;
+    mu.slot_info.activity_slot_info.activity_type = ref_str("DrainAct");
+    mu.slot_permit = 42u;
+    temporal_blood_slot_events_mark_used(route, &mu);
+
+    struct TemporalCoreSlotReserveCompletionCtx *c_drop2 = make_ctx(12);
+    temporal_blood_slot_events_reserve(route, &rctx, c_drop2);
+
+    TemporalCoreSlotReleaseCtx rel;
+    rel.slot_info = NULL;
+    rel.slot_permit = 42u;
+    temporal_blood_slot_events_release(route, &rel);
+
+    temporal_blood_slot_events_cancel_reserve(route, c_delivered);
+    assert(atomic_load(&c_delivered->cancel_calls) == 1);
+
+    /* Shut down while queue holds mixed RESERVE and non-RESERVE events. */
+    temporal_blood_slot_queue_shutdown(q);
+
+    size_t base = g_h.poll_count;
+    temporal_blood_slot_events_next(q, 2);
+    temporal_blood_slot_events_next(q, 3);
+    temporal_blood_slot_events_next(q, 4);
+    temporal_blood_slot_events_next(q, 5);
+
+    PollRecord *p0 = pop_last_poll(base);
+    assert(p0->code == 1u);
+    DecodedEvent e0 = decode_event(p0->bytes, p0->len);
+    assert(e0.event == TEMPORAL_BLOOD_SLOT_EVENT_MARK_USED);
+    assert(e0.permit_id == 42u);
+
+    PollRecord *p1 = pop_last_poll(base + 1);
+    assert(p1->code == 1u);
+    DecodedEvent e1 = decode_event(p1->bytes, p1->len);
+    assert(e1.event == TEMPORAL_BLOOD_SLOT_EVENT_RELEASE);
+    assert(e1.permit_id == 42u);
+
+    PollRecord *p2 = pop_last_poll(base + 2);
+    assert(p2->code == 1u);
+    DecodedEvent e2 = decode_event(p2->bytes, p2->len);
+    assert(e2.event == TEMPORAL_BLOOD_SLOT_EVENT_CANCEL);
+    assert(e2.request_id == delivered_ev.request_id);
+
+    PollRecord *p3 = pop_last_poll(base + 3);
+    assert(p3->code == 2u);
+
+    TemporalBloodSlotQueueStats st;
+    temporal_blood_slot_queue_stats(q, &st);
+    assert(st.queued_events == 0);
+
+    free(c_delivered);
+    free(c_drop1);
+    free(c_drop2);
+    temporal_blood_slot_route_free(route);
+    temporal_blood_slot_queue_release(q);
+    assert(atomic_load(&g_h.live_allocs) == 0);
+    printf("PASS test_shutdown_drains_non_reserve_events\n");
+}
+
+/* --------------------------------------------------------------------------
  * Test 5: Allocation failure injection at every boundary
  * -------------------------------------------------------------------------- */
 
@@ -1095,6 +1185,7 @@ int main(void) {
     test_cancel_orderings_and_validation();
     test_grant_races();
     test_delivery_requeue_and_shutdown();
+    test_shutdown_drains_non_reserve_events();
     test_oom_injection();
     test_tsan_stress();
 
