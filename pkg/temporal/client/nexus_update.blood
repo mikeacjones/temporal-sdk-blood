@@ -1,0 +1,711 @@
+/// Worker-facing Nexus Update and Update-with-Start adapters reusing canonical
+/// [[Client]] validation, conversion, metadata, and RPC paths while enforcing
+/// at-most-one invocation backing via [[OperationInvocationState]].
+namespace temporal
+
+/// Parameters for sending a Nexus-backed `UpdateWorkflowExecution` RPC.
+pub struct NexusUpdateParams {
+    pub workflow_id: str
+    pub run_id: str = ""
+    pub update_name: str
+    pub update_id: str = ""
+    pub input: Vec<PayloadValue> = []
+    pub options: UpdateWorkflowOptions = UpdateWorkflowOptions.default()
+    pub callback_url: str = ""
+    pub callback_headers: Map<str, str> = Map.new()
+    pub links: Vec<temporal.nexus.Link> = []
+}
+
+/// Parameters for sending a Nexus-backed `ExecuteMultiOperation[Start, Update]` RPC.
+pub struct NexusUpdateWithStartParams {
+    pub workflow_type: str
+    pub workflow_input: Vec<PayloadValue> = []
+    pub start_options: StartWorkflowOptions
+    pub update_name: str
+    pub update_id: str = ""
+    pub update_input: Vec<PayloadValue> = []
+    pub options: UpdateWorkflowOptions = UpdateWorkflowOptions.default()
+    pub callback_url: str = ""
+    pub callback_headers: Map<str, str> = Map.new()
+    pub links: Vec<temporal.nexus.Link> = []
+}
+
+priv struct ResolvedUpdateIdentity {
+    workflow_id: str
+    fallback_run_id: str
+    workflow_type: str
+    expected_update_id: str
+}
+
+priv fn lower_hex_nibble(nibble: u8) -> u8 {
+    let masked = nibble & 0x0Fu8
+    if masked < 10u8 {
+        0x30u8 + masked
+    } else {
+        0x61u8 + (masked - 10u8)
+    }
+}
+
+/// Derive the deterministic Start `request_id` for Nexus Update-with-Start matching
+/// Go SDK v1.53.0 (`uuid.NewSHA1(uuid.Nil, []byte(requestID + ":start")).String()`).
+priv fn derive_nexus_start_request_id(update_request_id: str) -> str {
+    let nil_namespace: [u8; 16] = [0u8; 16]
+    let request_bytes: [u8] = update_request_id
+    let suffix_bytes: [u8] = ":start"
+    let hasher = std.crypto.Sha1.new()
+    hasher.update(nil_namespace[0..16])
+    hasher.update(request_bytes)
+    hasher.update(suffix_bytes)
+    let digest = hasher.finish()
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte(0x2Du8)
+        }
+        let byte = if i == 6 {
+            (digest[i] & 0x0Fu8) | 0x50u8
+        } else if i == 8 {
+            (digest[i] & 0x3Fu8) | 0x80u8
+        } else {
+            digest[i]
+        }
+        out.push_byte(lower_hex_nibble(byte >> 4))
+        out.push_byte(lower_hex_nibble(byte))
+    }
+    match try { out.to_str()? } {
+        .Ok(text) => move text,
+        .Err(_) => "",
+    }
+}
+
+priv fn seal_indeterminate_update(
+    invocation: view OperationInvocationState,
+    attempt: u64,
+    context: str,
+) needs { std.Log } {
+    match try { finish_invocation(invocation, .Update, attempt, false)? } {
+        .Ok(()) => {},
+        .Err(state_err) => std.Log.warn(
+            "failed to seal Nexus update backing (${context}): ${state_err.message}",
+        ),
+    }
+}
+
+priv fn map_grpc_status_to_handler_error(
+    status_code: i32,
+    message: str,
+) -> temporal.nexus.HandlerError {
+    match status_code {
+        3 => temporal.nexus.HandlerError.non_retryable(.BadRequest, message),
+        4 => temporal.nexus.HandlerError.retryable(.UpstreamTimeout, message),
+        5 => temporal.nexus.HandlerError.non_retryable(.NotFound, message),
+        6 => temporal.nexus.HandlerError.non_retryable(.BadRequest, message),
+        7 => temporal.nexus.HandlerError.non_retryable(.Unauthorized, message),
+        8 => temporal.nexus.HandlerError.retryable(.ResourceExhausted, message),
+        9 => temporal.nexus.HandlerError.non_retryable(.BadRequest, message),
+        12 => temporal.nexus.HandlerError.non_retryable(.NotImplemented, message),
+        14 => temporal.nexus.HandlerError.retryable(.Unavailable, message),
+        16 => temporal.nexus.HandlerError.non_retryable(.Unauthenticated, message),
+        _ => temporal.nexus.HandlerError.retryable(.Internal, message),
+    }
+}
+
+priv fn map_nexus_update_client_error(move error: ClientError) -> temporal.nexus.HandlerError {
+    match move error {
+        .InvalidConfig { detail } => temporal.nexus.HandlerError.bad_request(detail),
+        .Payload(err) => temporal.nexus.HandlerError.bad_request(
+            "failed to convert Nexus update payload: ${std.text.show(err)}",
+        ),
+        .WorkflowNotFound { message, .. } => temporal.nexus.HandlerError.not_found(message),
+        .WorkflowAlreadyStarted { workflow_id, .. } => temporal.nexus.HandlerError.bad_request(
+            "workflow '${workflow_id}' already started",
+        ),
+        .MultiOperationFailed { message, start_status_code, update_status_code } => {
+            let status_code = if update_status_code != 0
+                && (start_status_code == 0 || start_status_code == 10)
+            {
+                update_status_code
+            } else if start_status_code != 0 {
+                start_status_code
+            } else {
+                update_status_code
+            }
+            map_grpc_status_to_handler_error(status_code, message)
+        },
+        .Core(CoreError.InvalidConfig { detail }) => temporal.nexus.HandlerError.bad_request(detail),
+        .Core(CoreError.RpcFailed { status_code, message, .. }) =>
+            map_grpc_status_to_handler_error(status_code.to_i32(), message),
+        other => temporal.nexus.HandlerError.internal(
+            "UpdateWorkflowExecution failed for Nexus operation: ${std.text.show(other)}",
+        ),
+    }
+}
+
+priv fn prepare_nexus_update_callback_and_links(
+    callback_url: str,
+    callback_headers: Map<str, str>,
+    links: Vec<temporal.nexus.Link>,
+) -> (temporal.proto.NexusCompletionCallback, Vec<temporal.proto.CommonLink>)
+    fails { temporal.nexus.HandlerError }
+{
+    if callback_url.is_empty() {
+        fail temporal.nexus.HandlerError.bad_request(
+            "Nexus update-backed operation requires a non-empty callback_url",
+        )
+    }
+    let caller_links = temporal.nexus.filter_caller_links(links)
+    let checked_links = match try {
+        temporal.proto.checked_common_links(caller_links)?
+    } {
+        .Ok(parsed) => move parsed,
+        .Err(err) => fail temporal.nexus.HandlerError.bad_request(
+            "invalid Nexus caller link: ${std.text.show(err)}",
+        ),
+    }
+    let completion_callback = temporal.nexus.CompletionCallback.nexus(
+        callback_url,
+        callback_headers,
+        caller_links,
+    )
+    let checked_callback = match try {
+        temporal.proto.NexusCompletionCallback.from_completion_callback(completion_callback)?
+    } {
+        .Ok(callback) => move callback,
+        .Err(err) => fail temporal.nexus.HandlerError.bad_request(
+            "invalid Nexus callback: ${std.text.show(err)}",
+        ),
+    }
+    (move checked_callback, move checked_links)
+}
+
+priv fn resolve_nexus_update_outcome(
+    client: Client,
+    identity: ResolvedUpdateIdentity,
+    move response: temporal.proto.UpdateWorkflowExecutionResponse,
+    invocation: view OperationInvocationState,
+    attempt: u64,
+) -> temporal.nexus.OperationReply
+    needs { PayloadConverter, PayloadCodec, FailureConverter, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError, Failure }
+{
+    let snapshot = read_state_snapshot(client.state)
+    let propagated_context = response.propagated_nexus_serialization_context.clone()
+    let resolved_run_id = identity.fallback_run_id.clone()
+    let resolved_update_id = identity.expected_update_id.clone()
+    if response.update_ref is .Some(update_ref) {
+        if !update_ref.update_id.is_empty() {
+            if update_ref.update_id != identity.expected_update_id {
+                seal_indeterminate_update(invocation, attempt, "update_id mismatch")
+                fail temporal.nexus.HandlerError.non_retryable(
+                    .Internal,
+                    "UpdateWorkflowExecutionResponse update_id '${update_ref.update_id}' does not match expected '${identity.expected_update_id}'",
+                )
+            }
+            resolved_update_id = move update_ref.update_id
+        }
+        if update_ref.workflow_execution is .Some(exec) {
+            if !exec.workflow_id.is_empty() && exec.workflow_id != identity.workflow_id {
+                seal_indeterminate_update(invocation, attempt, "workflow_id mismatch")
+                fail temporal.nexus.HandlerError.non_retryable(
+                    .Internal,
+                    "UpdateWorkflowExecutionResponse workflow_id '${exec.workflow_id}' does not match expected '${identity.workflow_id}'",
+                )
+            }
+            if !exec.run_id.is_empty() {
+                resolved_run_id = move exec.run_id
+            }
+        }
+    }
+
+    if move response.outcome is .Some(outcome) {
+        match move outcome {
+            .Failure { failure } => {
+                let decoded_res = try {
+                    decode_update_failure_for_client(
+                        client.state,
+                        client.namespace_name,
+                        identity.workflow_id,
+                        identity.workflow_type,
+                        propagated_context,
+                        failure,
+                    )?
+                }
+                match move decoded_res {
+                    .Ok(decoded_failure) => {
+                        finish_invocation_sync(invocation, .Update, attempt)?
+                        fail move decoded_failure
+                    },
+                    .Err(err) => {
+                        seal_indeterminate_update(invocation, attempt, "failure decode error")
+                        fail map_nexus_update_client_error(move err)
+                    },
+                }
+            },
+            .Success { payloads } => {
+                let result_context = update_result_serialization_context(
+                    client.namespace_name,
+                    identity.workflow_id,
+                    identity.workflow_type,
+                    propagated_context,
+                )
+                let decoded_res: Result<(Vec<PayloadValue>, Option<Payload>), PayloadError> = try {
+                    let retrieved = try {
+                        snapshot.data_converter.retrieve_external_payloads(
+                            result_context,
+                            move payloads,
+                        )?
+                    } catch {
+                        err => fail map_external_storage_error(err),
+                    }
+                    let decoded = PayloadCodec.decode(result_context, move retrieved)?
+                    let raw_payload: Option<Payload> = if decoded.len() == 1 {
+                        .Some(decoded[0].clone())
+                    } else {
+                        .None
+                    }
+                    let values = from_payloads(result_context, decoded)?
+                    (move values, move raw_payload)
+                }
+                match move decoded_res {
+                    .Ok((values, raw_payload)) => {
+                        finish_invocation_sync(invocation, .Update, attempt)?
+                        return .UpdateCompleted {
+                            values: move values,
+                            raw_payload: move raw_payload,
+                        }
+                    },
+                    .Err(err) => {
+                        seal_indeterminate_update(invocation, attempt, "outcome decode error")
+                        fail temporal.nexus.HandlerError.non_retryable(
+                            .Internal,
+                            "failed to decode completed Nexus update outcome: ${std.text.show(err)}",
+                        )
+                    },
+                }
+            },
+            .Unspecified => {},
+        }
+    }
+
+    if resolved_run_id.is_empty() {
+        seal_indeterminate_update(invocation, attempt, "missing resolved run_id")
+        fail temporal.nexus.HandlerError.non_retryable(
+            .Internal,
+            "UpdateWorkflowExecutionResponse missing resolved run_id",
+        )
+    }
+    let .Some(common_link) = move response.link else {
+        seal_indeterminate_update(invocation, attempt, "missing update link")
+        fail temporal.nexus.HandlerError.not_implemented(
+            "server did not return an update link for Nexus operation",
+        )
+    }
+    let started_token_res = try {
+        temporal.nexus.OperationToken.encode(.Update {
+            namespace_name: client.namespace_name.clone(),
+            workflow_id: identity.workflow_id.clone(),
+            run_id: resolved_run_id.clone(),
+            update_id: resolved_update_id.clone(),
+        })?
+    }
+    let started_token = match move started_token_res {
+        .Ok(tok) => move tok,
+        .Err(err) => {
+            seal_indeterminate_update(invocation, attempt, "token encode error")
+            fail move err
+        },
+    }
+    finish_invocation(invocation, .Update, attempt, true, .Some(started_token))?
+    .Update {
+        workflow_id: identity.workflow_id.clone(),
+        run_id: move resolved_run_id,
+        update_id: move resolved_update_id,
+        link: .Some(common_link.to_nexus_link()),
+    }
+}
+
+priv fn prepare_nexus_update_request_bytes(
+    client: Client,
+    params: NexusUpdateParams,
+) -> (Vec<u8>, str)
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError }
+{
+    if params.workflow_id.is_empty() {
+        fail temporal.nexus.HandlerError.bad_request("workflow_id must not be empty")
+    }
+    if params.options.wait_for_stage != .Accepted {
+        fail temporal.nexus.HandlerError.bad_request(
+            "Nexus update-backed operation requires wait_for_stage == .Accepted",
+        )
+    }
+    match try validate_update_options(params.update_name, params.options) {
+        .Ok(()) => {},
+        .Err(err) => fail map_nexus_update_client_error(move err),
+    }
+    let (checked_callback, checked_links) = prepare_nexus_update_callback_and_links(
+        params.callback_url,
+        params.callback_headers,
+        params.links,
+    )?
+    let effective_request_id = resolve_request_id(params.options.request_id)
+    let effective_update_id = if !params.update_id.is_empty() {
+        params.update_id.clone()
+    } else if !params.options.update_id.is_empty() {
+        params.options.update_id.clone()
+    } else {
+        effective_request_id.clone()
+    }
+    let snapshot = read_state_snapshot(client.state)
+    let context = workflow_serialization_context(client.namespace_name, params.workflow_id, "")
+    let encoded_args = match try {
+        encode_data_for_client<Arguments>(
+            snapshot.data_converter,
+            context,
+            Arguments.from_values(params.input.clone()),
+        )?
+    } {
+        .Ok(payloads) => move payloads,
+        .Err(err) => fail map_nexus_update_client_error(move err),
+    }
+    let target = UpdateHandleTarget {
+        namespace_name: client.namespace_name.clone(),
+        workflow_id: params.workflow_id.clone(),
+        run_id: params.run_id.clone(),
+        update_id: effective_update_id.clone(),
+        workflow_type: "",
+    }
+    let request = build_update_workflow_request(
+        target,
+        "",
+        snapshot.identity,
+        params.update_name,
+        move encoded_args,
+        params.options,
+        effective_request_id,
+        [move checked_callback],
+        move checked_links,
+    )
+    (temporal.proto.encode_update_workflow_execution_request(request), move effective_update_id)
+}
+
+/// Send an `UpdateWorkflowExecution` RPC backing a Nexus operation guarded by
+/// `invocation`, attaching exactly one completion callback and caller links.
+pub fn Client.start_nexus_update_with_state(
+    client: Client,
+    params: NexusUpdateParams,
+    invocation: view OperationInvocationState,
+) -> temporal.nexus.OperationReply
+    needs { Core, PayloadConverter, PayloadCodec, FailureConverter, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError, Failure }
+{
+    let attempt = claim_invocation(invocation, .Update)?
+    let prepared: Result<(Vec<u8>, str), temporal.nexus.HandlerError> = try {
+        prepare_nexus_update_request_bytes(client, params)?
+    }
+    let (request_bytes, effective_update_id) = match move prepared {
+        .Ok(pair) => move pair,
+        .Err(err) => {
+            match try { release_unsent_invocation(invocation, .Update, attempt)? } {
+                .Ok(()) => {},
+                .Err(state_err) => std.Log.warn(
+                    "failed to release unsent Nexus update backing: ${state_err.message}",
+                ),
+            }
+            fail move err
+        },
+    }
+    mark_invocation_sending(invocation, .Update, attempt)?
+    let rpc_res: Result<Vec<u8>, ClientError> = try {
+        invoke_state_rpc(
+            client.state,
+            .Workflow,
+            "UpdateWorkflowExecution",
+            move request_bytes,
+            params.options.rpc_options,
+            params.workflow_id,
+            params.run_id,
+            false,
+        )?
+    }
+    let response_bytes = match move rpc_res {
+        .Ok(bytes) => move bytes,
+        .Err(err) => {
+            seal_indeterminate_update(invocation, attempt, "RPC error")
+            fail map_nexus_update_client_error(move err)
+        },
+    }
+    let response = match try {
+        temporal.proto.decode_update_workflow_execution_response(response_bytes.view_of())?
+    } {
+        .Ok(resp) => move resp,
+        .Err(err) => {
+            seal_indeterminate_update(invocation, attempt, "response decode error")
+            fail temporal.nexus.HandlerError.internal(
+                "failed to decode UpdateWorkflowExecutionResponse: ${std.text.show(err)}",
+            )
+        },
+    }
+    resolve_nexus_update_outcome(
+        client,
+        ResolvedUpdateIdentity {
+            workflow_id: params.workflow_id.clone(),
+            fallback_run_id: params.run_id.clone(),
+            workflow_type: "",
+            expected_update_id: move effective_update_id,
+        },
+        move response,
+        invocation,
+        attempt,
+    )?
+}
+
+priv fn prepare_nexus_update_with_start_request_bytes(
+    client: Client,
+    params: NexusUpdateWithStartParams,
+) -> (Vec<u8>, str, RpcOptions)
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError }
+{
+    if params.options.wait_for_stage != .Accepted {
+        fail temporal.nexus.HandlerError.bad_request(
+            "Nexus update-backed operation requires wait_for_stage == .Accepted",
+        )
+    }
+    match try validate_update_with_start_options(
+        params.workflow_type,
+        params.start_options,
+        params.update_name,
+        params.options,
+    ) {
+        .Ok(()) => {},
+        .Err(err) => fail map_nexus_update_client_error(move err),
+    }
+    let update_request_id = resolve_request_id(params.options.request_id)
+    if !params.start_options.request_id.is_empty()
+        && params.start_options.request_id == update_request_id
+    {
+        fail temporal.nexus.HandlerError.bad_request(
+            "start request_id must not equal update request_id",
+        )
+    }
+    let start_request_id = if params.start_options.request_id.is_empty() {
+        derive_nexus_start_request_id(update_request_id)
+    } else {
+        params.start_options.request_id.clone()
+    }
+    let effective_update_id = if !params.update_id.is_empty() {
+        params.update_id.clone()
+    } else if !params.options.update_id.is_empty() {
+        params.options.update_id.clone()
+    } else {
+        update_request_id.clone()
+    }
+    let (checked_callback, checked_links) = prepare_nexus_update_callback_and_links(
+        params.callback_url,
+        params.callback_headers,
+        params.links,
+    )?
+    let start_links = checked_links.clone()
+    let snapshot = read_state_snapshot(client.state)
+    let context = workflow_serialization_context(
+        client.namespace_name,
+        params.start_options.workflow_id,
+        params.workflow_type,
+    )
+    let encoded_wf_args = match try {
+        encode_data_for_client<Arguments>(
+            snapshot.data_converter,
+            context,
+            Arguments.from_values(params.workflow_input.clone()),
+        )?
+    } {
+        .Ok(payloads) => move payloads,
+        .Err(err) => fail map_nexus_update_client_error(move err),
+    }
+    let encoded_upd_args = match try {
+        encode_data_for_client<Arguments>(
+            snapshot.data_converter,
+            context,
+            Arguments.from_values(params.update_input.clone()),
+        )?
+    } {
+        .Ok(payloads) => move payloads,
+        .Err(err) => fail map_nexus_update_client_error(move err),
+    }
+    let encoded_memo = match try {
+        encode_memo_map(snapshot.data_converter, context, params.start_options.memo)?
+    } {
+        .Ok(memo) => move memo,
+        .Err(err) => fail map_nexus_update_client_error(move err),
+    }
+    let encoded_user_metadata = match try {
+        encode_client_user_metadata(
+            snapshot.data_converter,
+            context,
+            params.start_options.static_summary,
+            params.start_options.static_details,
+        )?
+    } {
+        .Ok(meta) => move meta,
+        .Err(err) => fail map_nexus_update_client_error(move err),
+    }
+    let base_start_req = build_start_workflow_request(
+        client.namespace_name,
+        snapshot.identity,
+        params.workflow_type,
+        params.start_options,
+        move encoded_wf_args,
+        move encoded_memo,
+        move encoded_user_metadata,
+        start_request_id,
+    )
+    let start_req = temporal.proto.StartWorkflowExecutionRequest {
+        completion_callbacks: [],
+        links: move start_links,
+        ..base_start_req
+    }
+    let update_target = UpdateHandleTarget {
+        namespace_name: client.namespace_name.clone(),
+        workflow_id: params.start_options.workflow_id.clone(),
+        run_id: "",
+        update_id: effective_update_id.clone(),
+        workflow_type: params.workflow_type.clone(),
+    }
+    let update_req = build_update_workflow_request(
+        update_target,
+        "",
+        snapshot.identity,
+        params.update_name,
+        move encoded_upd_args,
+        params.options,
+        update_request_id,
+        [move checked_callback],
+        move checked_links,
+    )
+    let multi_request = temporal.proto.ExecuteMultiOperationRequest {
+        namespace_name: client.namespace_name.clone(),
+        operations: [
+            .StartWorkflow { request: move start_req },
+            .UpdateWorkflow { request: move update_req },
+        ],
+        resource_id: params.start_options.workflow_id.clone(),
+    }
+    let merged_rpc_options = merge_rpc_options(
+        params.start_options.rpc_options,
+        params.options.rpc_options,
+    )
+    (
+        temporal.proto.encode_execute_multi_operation_request(multi_request),
+        move effective_update_id,
+        move merged_rpc_options,
+    )
+}
+
+/// Atomically send `ExecuteMultiOperation[Start, Update]` backing a Nexus operation
+/// guarded by `invocation`, deriving Start's `request_id` via UUIDv5 when unset,
+/// placing caller links on both requests, and attaching the callback solely on Update.
+pub fn Client.start_nexus_update_with_start_with_state(
+    client: Client,
+    params: NexusUpdateWithStartParams,
+    invocation: view OperationInvocationState,
+) -> temporal.nexus.OperationReply
+    needs { Core, PayloadConverter, PayloadCodec, FailureConverter, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError, Failure }
+{
+    let attempt = claim_invocation(invocation, .Update)?
+    let prepared: Result<(Vec<u8>, str, RpcOptions), temporal.nexus.HandlerError> = try {
+        prepare_nexus_update_with_start_request_bytes(client, params)?
+    }
+    let (request_bytes, effective_update_id, merged_rpc_options) = match move prepared {
+        .Ok(triple) => move triple,
+        .Err(err) => {
+            match try { release_unsent_invocation(invocation, .Update, attempt)? } {
+                .Ok(()) => {},
+                .Err(state_err) => std.Log.warn(
+                    "failed to release unsent Nexus update-with-start backing: ${state_err.message}",
+                ),
+            }
+            fail move err
+        },
+    }
+    mark_invocation_sending(invocation, .Update, attempt)?
+    let rpc_res: Result<Vec<u8>, ClientError> = try {
+        invoke_state_rpc(
+            client.state,
+            .Workflow,
+            "ExecuteMultiOperation",
+            move request_bytes,
+            merged_rpc_options,
+            params.start_options.workflow_id,
+            "",
+            true,
+        )?
+    }
+    let response_bytes = match move rpc_res {
+        .Ok(bytes) => move bytes,
+        .Err(err) => {
+            seal_indeterminate_update(invocation, attempt, "multi-op RPC error")
+            fail map_nexus_update_client_error(move err)
+        },
+    }
+    let response = match try {
+        temporal.proto.decode_execute_multi_operation_response(response_bytes.view_of())?
+    } {
+        .Ok(resp) => move resp,
+        .Err(err) => {
+            seal_indeterminate_update(invocation, attempt, "multi-op decode error")
+            fail temporal.nexus.HandlerError.internal(
+                "failed to decode ExecuteMultiOperationResponse: ${std.text.show(err)}",
+            )
+        },
+    }
+    if response.responses.len() != 2 {
+        seal_indeterminate_update(invocation, attempt, "unexpected multi-op response count")
+        fail temporal.nexus.HandlerError.internal(
+            "expected 2 multi-operation responses, got ${response.responses.len()}",
+        )
+    }
+    let update_item = response.responses.pop() catch {
+        NotFound => {
+            seal_indeterminate_update(invocation, attempt, "missing update response")
+            fail temporal.nexus.HandlerError.internal("missing update response")
+        },
+    }
+    let start_item = response.responses.pop() catch {
+        NotFound => {
+            seal_indeterminate_update(invocation, attempt, "missing start response")
+            fail temporal.nexus.HandlerError.internal("missing start response")
+        },
+    }
+    let start_resp = match move start_item {
+        .StartWorkflow { response: inner } => move inner,
+        _ => {
+            seal_indeterminate_update(invocation, attempt, "invalid start response variant")
+            fail temporal.nexus.HandlerError.internal(
+                "first multi-operation response was not StartWorkflow",
+            )
+        },
+    }
+    let update_resp = match move update_item {
+        .UpdateWorkflow { response: inner } => move inner,
+        _ => {
+            seal_indeterminate_update(invocation, attempt, "invalid update response variant")
+            fail temporal.nexus.HandlerError.internal(
+                "second multi-operation response was not UpdateWorkflow",
+            )
+        },
+    }
+    resolve_nexus_update_outcome(
+        client,
+        ResolvedUpdateIdentity {
+            workflow_id: params.start_options.workflow_id.clone(),
+            fallback_run_id: start_resp.run_id,
+            workflow_type: params.workflow_type.clone(),
+            expected_update_id: move effective_update_id,
+        },
+        move update_resp,
+        invocation,
+        attempt,
+    )?
+}

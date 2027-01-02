@@ -1,0 +1,282 @@
+/// Pure-Blood Nexus Update-backed operation helpers (`namespace temporal.nexus`,
+/// `caps: []`).
+///
+/// Mirrors Temporal Go SDK v1.53.0 Update-backed Nexus operations:
+/// - Pre-start callback token omits `run_id` (`rid: ""`).
+/// - Pending responses must return a resolved `run_id` and server-provided update link,
+///   producing an actionable `OperationToken.Update` token.
+/// - Already-completed responses return `OperationOutcome.Sync` without polling or
+///   requiring a server link.
+namespace temporal.nexus
+
+/// Validated pure-value descriptor for starting a workflow execution inside
+/// Update-with-Start (and future multi-operation) Nexus helpers.
+@derive(Eq, Show)
+pub struct WorkflowStart {
+    priv workflow_type: str
+    priv input: Vec<temporal.PayloadValue>
+    priv options: temporal.StartWorkflowOptions
+}
+
+/// Construct a validated [[WorkflowStart]] from a typed or dynamic
+/// [[temporal.WorkflowTarget]], encoding `input` once at construction time.
+pub fn WorkflowStart.new<A, R, W: temporal.WorkflowTarget<A, R>>(
+    target: W,
+    input: A,
+    options: temporal.StartWorkflowOptions,
+) -> WorkflowStart fails { temporal.PayloadError } {
+    let workflow_type = temporal.WorkflowTarget.workflow_type<W>(target)
+    if workflow_type.is_empty() {
+        fail temporal.PayloadError.InvalidJson {
+            detail: "workflow_type must not be empty",
+        }
+    }
+    let encoded_input = temporal.WorkflowTarget.encode_input<W>(target, input)?
+    WorkflowStart {
+        workflow_type: move workflow_type,
+        input: move encoded_input,
+        options: options.clone(),
+    }
+}
+
+/// Return the validated workflow type name.
+pub fn WorkflowStart.workflow_type(start: WorkflowStart) -> str {
+    start.workflow_type.clone()
+}
+
+/// Return the encoded workflow input values.
+pub fn WorkflowStart.input(start: WorkflowStart) -> Vec<temporal.PayloadValue> {
+    start.input.clone()
+}
+
+/// Return the workflow start options.
+pub fn WorkflowStart.options(start: WorkflowStart) -> temporal.StartWorkflowOptions {
+    start.options.clone()
+}
+
+priv fn validate_update_operation_common(
+    workflow_id: str,
+    update_name: str,
+    options: temporal.UpdateWorkflowOptions,
+    context: OperationContext,
+) -> (str, str, Map<str, str>) fails { HandlerError } {
+    if workflow_id.is_empty() {
+        fail HandlerError.bad_request("workflow_id must not be empty")
+    }
+    if update_name.is_empty() {
+        fail HandlerError.bad_request("update_name must not be empty")
+    }
+    if options.wait_for_stage != .Accepted {
+        fail HandlerError.bad_request(
+            "Nexus update-backed operation requires wait_for_stage == .Accepted",
+        )
+    }
+    if context.callback_url.is_empty() {
+        fail HandlerError.bad_request(
+            "Nexus update-backed operation requires a non-empty callback_url",
+        )
+    }
+    let update_id = if options.update_id.is_empty() {
+        context.request_id.clone()
+    } else {
+        options.update_id.clone()
+    }
+    if update_id.is_empty() {
+        fail HandlerError.bad_request(
+            "Nexus update-backed operation requires a non-empty update_id or context.request_id",
+        )
+    }
+    let request_id = if options.request_id.is_empty() {
+        context.request_id.clone()
+    } else {
+        options.request_id.clone()
+    }
+    let callback_token = OperationToken.encode(.Update {
+        namespace_name: context.namespace_name.clone(),
+        workflow_id: workflow_id.clone(),
+        run_id: "",
+        update_id: update_id.clone(),
+    })?
+    let callback_headers = with_operation_token_header(context.callback_headers, callback_token)
+    (move update_id, move request_id, move callback_headers)
+}
+
+priv fn finish_update_operation_reply<A, R, U: temporal.UpdateTarget<A, R>>(
+    update: U,
+    context: OperationContext,
+    expected_workflow_id: str,
+    move reply: OperationReply,
+) -> OperationOutcome<R> fails { HandlerError } {
+    match move reply {
+        .UpdateCompleted { values, raw_payload } => {
+            if raw_payload is .Some(raw) {
+                if temporal.UpdateTarget.decode_raw_payload<U>(update, raw) is .Some(value) {
+                    return OperationOutcome.Sync { value: move value }
+                }
+            }
+            let value = match try {
+                temporal.UpdateTarget.decode_result_values<U>(update, values)?
+            } {
+                .Ok(decoded) => move decoded,
+                .Err(err) => fail HandlerError.non_retryable(
+                    .Internal,
+                    "failed to decode completed Nexus update result: ${std.text.show(err)}",
+                ),
+            }
+            OperationOutcome.Sync { value: move value }
+        },
+        .Update { workflow_id, run_id, update_id, link } => {
+            if workflow_id != expected_workflow_id {
+                fail HandlerError.non_retryable(
+                    .Internal,
+                    "Nexus update reply workflow_id '${workflow_id}' does not match expected '${expected_workflow_id}'",
+                )
+            }
+            if run_id.is_empty() {
+                fail HandlerError.non_retryable(
+                    .Internal,
+                    "Nexus update reply missing resolved run_id",
+                )
+            }
+            if update_id.is_empty() {
+                fail HandlerError.non_retryable(
+                    .Internal,
+                    "Nexus update reply missing update_id",
+                )
+            }
+            let .Some(server_link) = move link else {
+                fail HandlerError.not_implemented(
+                    "server did not return an update link for Nexus operation",
+                )
+            }
+            let token = OperationToken.encode(.Update {
+                namespace_name: context.namespace_name.clone(),
+                workflow_id: move workflow_id,
+                run_id: move run_id,
+                update_id: move update_id,
+            })?
+            OperationOutcome.Async {
+                operation: AsyncOperation {
+                    token: move token,
+                    links: [move server_link],
+                },
+            }
+        },
+        other => fail HandlerError.non_retryable(
+            .Internal,
+            "unexpected Nexus operation reply for update-backed operation: ${std.text.show(other)}",
+        ),
+    }
+}
+
+/// Start a workflow update backing the active Nexus operation via [[Context.invoke]].
+///
+/// Uses `context.request_id` for RPC deduplication and as the default `update_id`
+/// (preserving an explicit `options.update_id`), requires `wait_for_stage == .Accepted`
+/// and a non-empty `callback_url`, attaches a pre-start callback token (`rid: ""`),
+/// returns `.Sync` when the update already completed, and otherwise verifies the
+/// resolved `run_id` and server-provided update link before returning `.Async`.
+pub fn start_update_operation<A, R, U: temporal.UpdateTarget<A, R>>(
+    workflow_id: str,
+    update: U,
+    input: A,
+    options: temporal.UpdateWorkflowOptions = temporal.UpdateWorkflowOptions.default(),
+) -> OperationOutcome<R>
+    needs { Context }
+    fails { HandlerError, temporal.Failure }
+{
+    let update_name = temporal.UpdateTarget.update_name<U>(update)
+    let context = Context.current()
+    let (update_id, request_id, callback_headers) = validate_update_operation_common(
+        workflow_id,
+        update_name,
+        options,
+        context,
+    )?
+    let encoded_input = match try {
+        temporal.UpdateTarget.encode_arg<U>(update, input)?
+    } {
+        .Ok(values) => move values,
+        .Err(err) => fail HandlerError.bad_request(
+            "failed to encode Nexus update input: ${std.text.show(err)}",
+        ),
+    }
+    let effective_options = temporal.UpdateWorkflowOptions {
+        update_id: update_id.clone(),
+        request_id: move request_id,
+        ..options.clone()
+    }
+    let reply = Context.invoke(.StartUpdate {
+        workflow_id: workflow_id.clone(),
+        run_id: "",
+        update_name: move update_name,
+        update_id: move update_id,
+        input: move encoded_input,
+        options: move effective_options,
+        callback_url: context.callback_url.clone(),
+        callback_headers: move callback_headers,
+        links: context.links.clone(),
+    })?
+    finish_update_operation_reply<A, R, U>(update, context, workflow_id, move reply)?
+}
+
+/// Atomically start-or-reuse a workflow execution and start a workflow update backing
+/// the active Nexus operation (`ExecuteMultiOperation[Start, Update]`) via
+/// [[Context.invoke]].
+///
+/// Leaves `start.options.request_id` untouched when empty so the client adapter can
+/// deterministically derive the Start `request_id` via UUIDv5 matching Go SDK v1.53.0.
+pub fn start_update_with_start_operation<A, R, U: temporal.UpdateTarget<A, R>>(
+    start: WorkflowStart,
+    update: U,
+    input: A,
+    options: temporal.UpdateWorkflowOptions = temporal.UpdateWorkflowOptions.default(),
+) -> OperationOutcome<R>
+    needs { Context }
+    fails { HandlerError, temporal.Failure }
+{
+    let update_name = temporal.UpdateTarget.update_name<U>(update)
+    let context = Context.current()
+    let workflow_id = start.options.workflow_id.clone()
+    let (update_id, request_id, callback_headers) = validate_update_operation_common(
+        workflow_id,
+        update_name,
+        options,
+        context,
+    )?
+    let encoded_update_input = match try {
+        temporal.UpdateTarget.encode_arg<U>(update, input)?
+    } {
+        .Ok(values) => move values,
+        .Err(err) => fail HandlerError.bad_request(
+            "failed to encode Nexus update input: ${std.text.show(err)}",
+        ),
+    }
+    let task_queue = if start.options.task_queue.is_empty() {
+        context.task_queue.clone()
+    } else {
+        start.options.task_queue.clone()
+    }
+    let effective_start_options = temporal.StartWorkflowOptions {
+        task_queue: move task_queue,
+        ..start.options.clone()
+    }
+    let effective_update_options = temporal.UpdateWorkflowOptions {
+        update_id: update_id.clone(),
+        request_id: move request_id,
+        ..options.clone()
+    }
+    let reply = Context.invoke(.StartUpdateWithStart {
+        workflow_type: start.workflow_type.clone(),
+        workflow_input: start.input.clone(),
+        start_options: move effective_start_options,
+        update_name: move update_name,
+        update_id: move update_id,
+        update_input: move encoded_update_input,
+        options: move effective_update_options,
+        callback_url: context.callback_url.clone(),
+        callback_headers: move callback_headers,
+        links: context.links.clone(),
+    })?
+    finish_update_operation_reply<A, R, U>(update, context, workflow_id, move reply)?
+}
