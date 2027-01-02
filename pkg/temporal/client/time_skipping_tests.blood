@@ -1,0 +1,812 @@
+/// Hermetic `Core.Memory` wire-frame, validation, no-retry, pinned-run, and
+/// `std.Tape` property tests for execution-local virtual clocks (time skipping v2).
+namespace temporal
+
+priv fn expect_ts_invalid_config(result: Result<(), ClientError>) -> bool {
+    match result {
+        .Err(ClientError.InvalidConfig { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn expect_ts_invalid_config_handle(result: Result<WorkflowHandle, ClientError>) -> bool {
+    match result {
+        .Err(ClientError.InvalidConfig { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn contains_subslice(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        let matched = for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proto_field_numbers(bytes: [u8]) -> Vec<u32> fails { PayloadError } {
+    let reader = temporal.proto.ProtoReader.new(bytes)
+    let fields: Vec<u32> = []
+    while !reader.is_eof() {
+        let (field_number, wire_type) = reader.read_tag()?
+        fields.push(field_number)
+        reader.skip_field(wire_type)?
+    }
+    move fields
+}
+
+priv fn find_proto_field_bytes(bytes: [u8], target_field: u32) -> Option<Vec<u8>> fails { PayloadError } {
+    let reader = temporal.proto.ProtoReader.new(bytes)
+    while !reader.is_eof() {
+        let (field_number, wire_type) = reader.read_tag()?
+        if field_number == target_field {
+            if wire_type != .LengthDelimited {
+                fail PayloadError.InvalidProtobuf {
+                    detail: "expected length-delimited wire type for test inspection",
+                }
+            }
+            return .Some(reader.read_bytes()?)
+        }
+        reader.skip_field(wire_type)?
+    }
+    .None
+}
+
+priv fn assert_no_field(bytes: [u8], forbidden_field: u32) fails { PayloadError } {
+    let fields = proto_field_numbers(bytes)?
+    for field_number in fields {
+        assert field_number != forbidden_field
+    }
+}
+
+priv fn read_test_varint(bytes: [u8], mut offset: u64) -> u64 fails { PayloadError } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if offset >= bytes.len() || shift >= 64 {
+            fail PayloadError.InvalidProtobuf { detail: "truncated or overflowing varint in test inspector" }
+        }
+        let byte = bytes[offset].to_u64()
+        offset = offset + 1
+        value = value | ((byte & 0x7Fu64) << shift)
+        if (byte & 0x80u64) == 0 {
+            return value
+        }
+        shift = shift + 7
+    }
+}
+
+priv fn find_raw_field_slice(bytes: [u8], target_field: u32) -> Option<Vec<u8>> fails { PayloadError } {
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let start = offset
+        let tag = read_test_varint(bytes, mut offset)?
+        let field_number = (tag >> 3).to_u32()
+        let wire_type = tag & 0x07u64
+        match wire_type {
+            0 => {
+                let _ = read_test_varint(bytes, mut offset)?
+            }
+            1 => offset = offset + 8,
+            2 => {
+                let length = read_test_varint(bytes, mut offset)?
+                offset = offset + length
+            }
+            5 => offset = offset + 4,
+            _ => fail PayloadError.InvalidProtobuf {
+                detail: "unsupported wire type in test inspector",
+            },
+        }
+        if offset > bytes.len() {
+            fail PayloadError.InvalidProtobuf { detail: "field truncated in test inspector" }
+        }
+        if field_number == target_field {
+            let slice: Vec<u8> = []
+            for idx in start..offset {
+                slice.push(bytes[idx])
+            }
+            return .Some(move slice)
+        }
+    }
+    .None
+}
+
+/// Pinned-run guard matching the upcoming testing helper invariant: mutations must
+/// target an explicit `run_id` and never substitute `first_execution_run_id`.
+priv fn set_time_skipping_pinned_run(
+    handle: WorkflowHandle,
+    client: Client,
+    config: Option<TimeSkippingConfig>,
+    rpc_options: RpcOptions = RpcOptions.default(),
+) needs { Core } fails { ClientError } {
+    if handle.run_id.is_empty() {
+        fail ClientError.InvalidConfig {
+            detail: "time-skipping mutation requires an explicit run_id (never substitute first_execution_run_id)",
+        }
+    }
+    handle.set_time_skipping(client, config, rpc_options)?
+}
+
+// ============================================================================
+// Exact wire frames: Start, SignalWithStart, ExecuteMultiOperation
+// ============================================================================
+
+test "time_skipping client: start, signal-with-start, and update-with-start wire frames" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let disabled = TimeSkippingConfig {}
+    let enabled_ff = TimeSkippingConfig {
+        enabled: true,
+        fast_forward_config: .Some(FastForwardConfig {
+            id: "ff-1",
+            duration: std.time.Duration { ns: 1_000_000_001 },
+            enable_fast_forward_propagation: true,
+        }),
+        disable_propagation: true,
+        max_session_skip_count: 5,
+    }
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        // 1. StartWorkflowExecution with explicitly disabled config (field 29 = ea 01 00, no tag 31).
+        control.script_rpc_response(
+            .Workflow,
+            "StartWorkflowExecution",
+            temporal.proto.encode_start_workflow_execution_response(
+                temporal.proto.StartWorkflowExecutionResponse {
+                    run_id: "run-start-disabled",
+                    started: true,
+                },
+            ),
+        )
+        let _ = client.start_workflow(
+            "ClockWf",
+            "in",
+            StartWorkflowOptions.new("wf-ts-1", "tq-ts")
+                .with_time_skipping(disabled),
+        )?
+
+        // 2. StartWorkflowExecution with fast-forward config (field 29 populated, no tag 31).
+        control.script_rpc_response(
+            .Workflow,
+            "StartWorkflowExecution",
+            temporal.proto.encode_start_workflow_execution_response(
+                temporal.proto.StartWorkflowExecutionResponse {
+                    run_id: "run-start-ff",
+                    started: true,
+                },
+            ),
+        )
+        let _ = client.start_workflow(
+            "ClockWf",
+            "in",
+            StartWorkflowOptions.new("wf-ts-2", "tq-ts")
+                .with_time_skipping(enabled_ff),
+        )?
+
+        // 3. SignalWithStartWorkflowExecution with explicitly disabled config (field 27 = da 01 00).
+        control.script_rpc_response(
+            .Workflow,
+            "SignalWithStartWorkflowExecution",
+            temporal.proto.encode_signal_with_start_workflow_execution_response(
+                temporal.proto.SignalWithStartWorkflowExecutionResponse {
+                    run_id: "run-sws-disabled",
+                    started: true,
+                },
+            ),
+        )
+        let _ = client.signal_with_start(
+            "ClockWf",
+            "in",
+            "poke",
+            "sig",
+            StartWorkflowOptions.new("wf-ts-3", "tq-ts")
+                .with_time_skipping(disabled),
+        )?
+
+        // 4. SignalWithStartWorkflowExecution with fast-forward config (field 27 populated).
+        control.script_rpc_response(
+            .Workflow,
+            "SignalWithStartWorkflowExecution",
+            temporal.proto.encode_signal_with_start_workflow_execution_response(
+                temporal.proto.SignalWithStartWorkflowExecutionResponse {
+                    run_id: "run-sws-ff",
+                    started: true,
+                },
+            ),
+        )
+        let _ = client.signal_with_start(
+            "ClockWf",
+            "in",
+            "poke",
+            "sig",
+            StartWorkflowOptions.new("wf-ts-4", "tq-ts")
+                .with_time_skipping(enabled_ff),
+        )?
+
+        // 5. ExecuteMultiOperation (update_with_start): nested 2 -> 1 -> 29, no tag 31.
+        control.script_rpc_response(
+            .Workflow,
+            "ExecuteMultiOperation",
+            temporal.proto.encode_execute_multi_operation_response(
+                temporal.proto.ExecuteMultiOperationResponse {
+                    responses: [
+                        .StartWorkflow {
+                            response: temporal.proto.StartWorkflowExecutionResponse {
+                                run_id: "run-uws-1",
+                                started: true,
+                            },
+                        },
+                        .UpdateWorkflow {
+                            response: temporal.proto.UpdateWorkflowExecutionResponse {
+                                stage: .Completed,
+                                outcome: .Some(.Success { payloads: [Payload.from_json("ok")] }),
+                            },
+                        },
+                    ],
+                },
+            ),
+        )
+        let (uws_handle, uws_update) = client.start_update_with_start(
+            "ClockWf",
+            "in",
+            "advance",
+            "arg",
+            StartWorkflowOptions.new("wf-ts-5", "tq-ts")
+                .with_id_conflict_policy(.UseExisting)
+                .with_time_skipping(disabled),
+            UpdateWorkflowOptions.default().with_wait_for_stage(.Completed),
+        )?
+        assert uws_handle.run_id() == "run-uws-1"
+        assert uws_update.workflow_id() == "wf-ts-5"
+
+        // 6. Invalid time_skipping_config rejected before any RPC on start & signal_with_start.
+        let bad_cfg = TimeSkippingConfig {
+            enabled: false,
+            fast_forward_config: .Some(FastForwardConfig {
+                id: "bad",
+                duration: std.time.Duration { ns: 10 },
+            }),
+        }
+        assert expect_ts_invalid_config_handle(try {
+            client.start_workflow(
+                "ClockWf",
+                "in",
+                StartWorkflowOptions.new("wf-bad-1", "tq-ts")
+                    .with_time_skipping(bad_cfg),
+            )?
+        })
+        assert expect_ts_invalid_config_handle(try {
+            client.signal_with_start(
+                "ClockWf",
+                "in",
+                "poke",
+                "sig",
+                StartWorkflowOptions.new("wf-bad-2", "tq-ts")
+                    .with_time_skipping(bad_cfg),
+            )?
+        })
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 5
+
+    // Call 0: Start disabled -> ea 01 00 and no tag 31.
+    assert calls[0].rpc == "StartWorkflowExecution"
+    let start0 = calls[0].request_bytes.view_of()
+    assert_no_field(start0, 31)?
+    assert find_raw_field_slice(start0, 29)? == .Some([0xEAu8, 0x01u8, 0x00u8])
+    let dec_start0 = temporal.proto.decode_start_workflow_execution_request(start0)?
+    assert dec_start0.time_skipping_config == .Some(disabled.clone())
+
+    // Call 1: Start fast-forward -> exact config decoded, no tag 31.
+    assert calls[1].rpc == "StartWorkflowExecution"
+    let start1 = calls[1].request_bytes.view_of()
+    assert_no_field(start1, 31)?
+    let dec_start1 = temporal.proto.decode_start_workflow_execution_request(start1)?
+    assert dec_start1.time_skipping_config == .Some(enabled_ff.clone())
+
+    // Call 2: SignalWithStart disabled -> da 01 00 and no tag 31.
+    assert calls[2].rpc == "SignalWithStartWorkflowExecution"
+    let sws0 = calls[2].request_bytes.view_of()
+    assert_no_field(sws0, 31)?
+    assert find_raw_field_slice(sws0, 27)? == .Some([0xDAu8, 0x01u8, 0x00u8])
+    let dec_sws0 = temporal.proto.decode_signal_with_start_workflow_execution_request(sws0)?
+    assert dec_sws0.time_skipping_config == .Some(disabled.clone())
+
+    // Call 3: SignalWithStart fast-forward -> exact config decoded.
+    assert calls[3].rpc == "SignalWithStartWorkflowExecution"
+    let dec_sws1 = temporal.proto.decode_signal_with_start_workflow_execution_request(
+        calls[3].request_bytes.view_of(),
+    )?
+    assert dec_sws1.time_skipping_config == .Some(enabled_ff)
+
+    // Call 4: ExecuteMultiOperation -> nested 2 -> 1 -> 29 has ea 01 00 and no tag 31.
+    assert calls[4].rpc == "ExecuteMultiOperation"
+    let .Some(op_bytes) = find_proto_field_bytes(calls[4].request_bytes.view_of(), 2)? else {
+        assert false
+    }
+    let .Some(nested_start) = find_proto_field_bytes(op_bytes.view_of(), 1)? else {
+        assert false
+    }
+    assert_no_field(nested_start.view_of(), 31)?
+    assert find_raw_field_slice(nested_start.view_of(), 29)? == .Some([0xEAu8, 0x01u8, 0x00u8])
+    let dec_multi = temporal.proto.decode_execute_multi_operation_request(
+        calls[4].request_bytes.view_of(),
+    )?
+    match dec_multi.operations[0] {
+        .StartWorkflow { request: start_req } => {
+            assert start_req.time_skipping_config == .Some(disabled)
+        }
+        _ => assert false,
+    }
+}
+
+// ============================================================================
+// DescribeWorkflowExecution: absent vs empty vs populated 8 -> 9
+// ============================================================================
+
+test "time_skipping client: describe preserves absent, empty, populated, and split 8 -> 9" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let populated_info = TimeSkippingInfo {
+        current_time: .Some(std.time.Timestamp { ns: 1_700_000_000_000_000_123 }),
+        effective_config: .Some(TimeSkippingConfig {
+            enabled: false,
+            fast_forward_config: .Some(FastForwardConfig {
+                id: "done-ff",
+                duration: std.time.Duration { ns: 500_000_000 },
+            }),
+        }),
+        fast_forward_info: .Some(FastForwardInfo {
+            duration: .Some(std.time.Duration { ns: 500_000_000 }),
+            id: "done-ff",
+            target_time: .Some(std.time.Timestamp { ns: 1_700_000_000_500_000_123 }),
+            has_completed: true,
+        }),
+        current_session_skip_count: 3,
+    }
+    let populated_desc = WorkflowExecutionDescription {
+        extended_info: .Some(WorkflowExecutionExtendedInfo {
+            time_skipping_info: .Some(populated_info.clone()),
+        }),
+    }
+    let empty_ext_bytes: Vec<u8> = [0x42u8, 0x00u8]
+    let empty_ts_bytes: Vec<u8> = [0x42u8, 0x02u8, 0x4Au8, 0x00u8]
+
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", [])
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", empty_ext_bytes.clone())
+    control.script_rpc_response(.Workflow, "DescribeWorkflowExecution", empty_ts_bytes.clone())
+    control.script_rpc_response(
+        .Workflow,
+        "DescribeWorkflowExecution",
+        temporal.proto.encode_describe_workflow_execution_response(populated_desc),
+    )
+
+    provide { Core.Memory(control) } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-desc", "run-desc")?
+
+        let d0 = handle.describe(client)?
+        assert d0.extended_info == .None
+
+        let d1 = handle.describe(client)?
+        assert d1.extended_info == .Some(WorkflowExecutionExtendedInfo {
+            time_skipping_info: .None,
+        })
+
+        let d2 = handle.describe(client)?
+        assert d2.extended_info == .Some(WorkflowExecutionExtendedInfo {
+            time_skipping_info: .Some(TimeSkippingInfo {}),
+        })
+
+        let d3 = handle.describe(client)?
+        assert d3.extended_info == .Some(WorkflowExecutionExtendedInfo {
+            time_skipping_info: .Some(populated_info),
+        })
+    }
+
+    // Wire encoding preserves present-empty field 8 and field 8 -> 9.
+    assert temporal.proto.encode_describe_workflow_execution_response(
+        WorkflowExecutionDescription {},
+    ).is_empty()
+    assert temporal.proto.encode_describe_workflow_execution_response(
+        WorkflowExecutionDescription {
+            extended_info: .Some(WorkflowExecutionExtendedInfo {}),
+        },
+    ) == empty_ext_bytes
+    assert temporal.proto.encode_describe_workflow_execution_response(
+        WorkflowExecutionDescription {
+            extended_info: .Some(WorkflowExecutionExtendedInfo {
+                time_skipping_info: .Some(TimeSkippingInfo {}),
+            }),
+        },
+    ) == empty_ts_bytes
+
+    // Split repeated field 8 merges nested time_skipping_info fields without clobbering.
+    let split = temporal.proto.ProtoWriter.new()
+    let part1_ts = temporal.proto.ProtoWriter.new()
+    part1_ts.write_tag(6, .Varint)
+    part1_ts.write_i32(4)
+    let part1_ext = temporal.proto.ProtoWriter.new()
+    part1_ext.write_message_field(9, part1_ts.finish().view_of())
+    split.write_message_field(8, part1_ext.finish().view_of())
+
+    let part2_ts = temporal.proto.ProtoWriter.new()
+    part2_ts.write_message_field(2, [0x08u8, 0x01u8])
+    let part2_ext = temporal.proto.ProtoWriter.new()
+    part2_ext.write_message_field(9, part2_ts.finish().view_of())
+    split.write_message_field(8, part2_ext.finish().view_of())
+
+    let merged = temporal.proto.decode_describe_workflow_execution_response(
+        split.finish().view_of(),
+    )?
+    assert merged.extended_info == .Some(WorkflowExecutionExtendedInfo {
+        time_skipping_info: .Some(TimeSkippingInfo {
+            effective_config: .Some(TimeSkippingConfig { enabled: true }),
+            current_session_skip_count: 4,
+        }),
+    })
+
+    // Malformed field 8 wire type is rejected.
+    let bad_wire: Vec<u8> = [0x40u8, 0x01u8]
+    match try { temporal.proto.decode_describe_workflow_execution_response(bad_wire.view_of())? } {
+        .Err(PayloadError.InvalidProtobuf { .. }) => {}
+        _ => assert false,
+    }
+}
+
+// ============================================================================
+// set_time_skipping, TypedWorkflowHandle, validation, no-retry, pinned-run
+// ============================================================================
+
+test "time_skipping client: set_time_skipping exact masks, validation, pinned-run, and no-retry" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let enable_unbounded = TimeSkippingConfig { enabled: true }
+    let disable_explicit = TimeSkippingConfig { enabled: false }
+    let fast_forward = TimeSkippingConfig.fast_forward(
+        "ff-rel-1",
+        std.time.Duration { ns: 250_000_000 },
+    )?
+
+    control.script_rpc_response(
+        .Workflow,
+        "UpdateWorkflowExecutionOptions",
+        temporal.proto.encode_update_workflow_execution_options_response(
+            temporal.proto.UpdateWorkflowExecutionOptionsResponse {
+                time_skipping_config: .Some(enable_unbounded.clone()),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "UpdateWorkflowExecutionOptions",
+        temporal.proto.encode_update_workflow_execution_options_response(
+            temporal.proto.UpdateWorkflowExecutionOptionsResponse {
+                time_skipping_config: .Some(disable_explicit.clone()),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "UpdateWorkflowExecutionOptions",
+        temporal.proto.encode_update_workflow_execution_options_response(
+            temporal.proto.UpdateWorkflowExecutionOptionsResponse {},
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "UpdateWorkflowExecutionOptions",
+        temporal.proto.encode_update_workflow_execution_options_response(
+            temporal.proto.UpdateWorkflowExecutionOptionsResponse {},
+        ),
+    )
+    control.script_rpc_error(
+        .Workflow,
+        "UpdateWorkflowExecutionOptions",
+        CoreError.RpcFailed {
+            status_code: 4u32,
+            message: "deadline exceeded after server may have applied fast-forward",
+            details: [],
+        },
+    )
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let handle = client.get_workflow_handle("wf-set-1", "run-set-1", "first-run-1")?
+        let unpinned = client.get_workflow_handle("wf-set-1", "", "first-run-1")?
+
+        // Validation failures produce zero RPCs.
+        assert expect_ts_invalid_config(try {
+            handle.set_time_skipping(
+                client,
+                .Some(TimeSkippingConfig {
+                    enabled: true,
+                    max_session_skip_count: -1,
+                }),
+            )?
+        })
+        assert expect_ts_invalid_config(try {
+            handle.set_time_skipping(
+                client,
+                .Some(TimeSkippingConfig {
+                    enabled: false,
+                    fast_forward_config: .Some(FastForwardConfig {
+                        id: "ff-x",
+                        duration: std.time.Duration { ns: 10 },
+                    }),
+                }),
+            )?
+        })
+        assert expect_ts_invalid_config(try {
+            handle.set_time_skipping(
+                client,
+                .Some(TimeSkippingConfig {
+                    enabled: true,
+                    fast_forward_config: .Some(FastForwardConfig {
+                        id: "",
+                        duration: std.time.Duration { ns: 10 },
+                    }),
+                }),
+            )?
+        })
+        assert expect_ts_invalid_config(try {
+            handle.set_time_skipping(
+                client,
+                .Some(TimeSkippingConfig {
+                    enabled: true,
+                    fast_forward_config: .Some(FastForwardConfig {
+                        id: "ff-zero",
+                        duration: std.time.Duration { ns: 0 },
+                    }),
+                }),
+            )?
+        })
+        assert expect_ts_invalid_config(try {
+            handle.set_time_skipping(
+                client,
+                .Some(fast_forward.clone()),
+                RpcOptions.default().with_retry(true),
+            )?
+        })
+
+        // Pinned-run helper rejects empty run_id even when first_execution_run_id is set.
+        assert expect_ts_invalid_config(try {
+            set_time_skipping_pinned_run(unpinned, client, .Some(enable_unbounded.clone()))?
+        })
+        assert control.recorded_rpc_calls().is_empty()
+
+        // 0. Enable unbounded via pinned-run helper.
+        set_time_skipping_pinned_run(handle, client, .Some(enable_unbounded.clone()))?
+        // 1. Explicitly disable.
+        handle.set_time_skipping(client, .Some(disable_explicit.clone()))?
+        // 2. Clear with .None.
+        handle.set_time_skipping(client, .None)?
+
+        // 3. TypedWorkflowHandle.set_time_skipping delegates cleanly.
+        control.script_rpc_response(
+            .Workflow,
+            "StartWorkflowExecution",
+            temporal.proto.encode_start_workflow_execution_response(
+                temporal.proto.StartWorkflowExecutionResponse {
+                    run_id: "run-typed-1",
+                    started: true,
+                },
+            ),
+        )
+        let wf_ref = WorkflowRef.new<str, str>("TypedClockWf")
+        let typed_handle = client.start_workflow(
+            wf_ref,
+            "in",
+            StartWorkflowOptions.new("wf-typed-1", "tq-ts"),
+        )?
+        typed_handle.set_time_skipping(client, .Some(enable_unbounded.clone()))?
+
+        // 4. Ambiguous error on relative fast-forward: exactly one RPC, retry = false.
+        let calls_before_ff = control.recorded_rpc_calls().len()
+        match try { handle.set_time_skipping(client, .Some(fast_forward.clone()))? } {
+            .Err(ClientError.Core(CoreError.RpcFailed { status_code, .. })) => {
+                assert status_code == 4u32
+            }
+            _ => assert false,
+        }
+        let calls_after_ff = control.recorded_rpc_calls()
+        assert calls_after_ff.len() == calls_before_ff + 1
+        assert !calls_after_ff[calls_before_ff].retry
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 6
+
+    // Call 0: enable unbounded -> 1a 04 1a 02 08 01
+    assert find_raw_field_slice(calls[0].request_bytes.view_of(), 3)?
+        == .Some([0x1Au8, 0x04u8, 0x1Au8, 0x02u8, 0x08u8, 0x01u8])
+    let dec0 = temporal.proto.decode_update_workflow_execution_options_request(
+        calls[0].request_bytes.view_of(),
+    )?
+    assert dec0.update_mask_paths == ["time_skipping_config"]
+    assert dec0.versioning_override == .None
+    assert dec0.time_skipping_config == .Some(enable_unbounded.clone())
+    assert dec0.workflow_execution == .Some(WorkflowExecution {
+        workflow_id: "wf-set-1",
+        run_id: "run-set-1",
+    })
+
+    // Call 1: explicit disable -> 1a 02 1a 00
+    assert find_raw_field_slice(calls[1].request_bytes.view_of(), 3)?
+        == .Some([0x1Au8, 0x02u8, 0x1Au8, 0x00u8])
+    let dec1 = temporal.proto.decode_update_workflow_execution_options_request(
+        calls[1].request_bytes.view_of(),
+    )?
+    assert dec1.update_mask_paths == ["time_skipping_config"]
+    assert dec1.versioning_override == .None
+    assert dec1.time_skipping_config == .Some(disable_explicit)
+
+    // Call 2: clear with .None -> 1a 00
+    assert find_raw_field_slice(calls[2].request_bytes.view_of(), 3)?
+        == .Some([0x1Au8, 0x00u8])
+    let dec2 = temporal.proto.decode_update_workflow_execution_options_request(
+        calls[2].request_bytes.view_of(),
+    )?
+    assert dec2.update_mask_paths == ["time_skipping_config"]
+    assert dec2.versioning_override == .None
+    assert dec2.time_skipping_config == .None
+
+    // Call 4: TypedWorkflowHandle.set_time_skipping
+    assert calls[4].rpc == "UpdateWorkflowExecutionOptions"
+    let dec4 = temporal.proto.decode_update_workflow_execution_options_request(
+        calls[4].request_bytes.view_of(),
+    )?
+    assert dec4.update_mask_paths == ["time_skipping_config"]
+    assert dec4.time_skipping_config == .Some(enable_unbounded)
+
+    // Call 5: relative fast-forward attempt
+    assert calls[5].rpc == "UpdateWorkflowExecutionOptions"
+    assert !calls[5].retry
+    let dec5 = temporal.proto.decode_update_workflow_execution_options_request(
+        calls[5].request_bytes.view_of(),
+    )?
+    assert dec5.update_mask_paths == ["time_skipping_config"]
+    assert dec5.time_skipping_config == .Some(fast_forward)
+
+    // Verify response decoder preserves both fields independently.
+    let pinned_version = WorkerDeploymentVersion { deployment_name: "dep", build_id: "v1" }
+    let both_resp = temporal.proto.UpdateWorkflowExecutionOptionsResponse {
+        versioning_override: .Some(.Pinned { version: pinned_version }),
+        time_skipping_config: .Some(TimeSkippingConfig { enabled: true }),
+    }
+    let both_bytes = temporal.proto.encode_update_workflow_execution_options_response(both_resp)
+    assert temporal.proto.decode_update_workflow_execution_options_response(both_bytes.view_of())?
+        == both_resp
+    assert contains_subslice(both_bytes.view_of(), [0x1Au8, 0x02u8, 0x08u8, 0x01u8])
+}
+
+// ============================================================================
+// Property test: interleaved set/disable/clear and .Pinned update_options
+// ============================================================================
+
+@tag("property")
+test "time_skipping client: interleaved config and pinned override never cross-contaminate" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let _ = seed
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    let pinned_ver = WorkerDeploymentVersion { deployment_name: "dep-prop", build_id: "b7" }
+    let pinned = VersioningOverride.Pinned { version: pinned_ver }
+    let steps = 4 + random.pick(12)
+    let ops: Vec<u64> = []
+    for _ in 0..steps {
+        let op = random.pick(4)
+        ops.push(op)
+        let resp = if op == 3 {
+            temporal.proto.UpdateWorkflowExecutionOptionsResponse {
+                versioning_override: .Some(pinned.clone()),
+            }
+        } else {
+            temporal.proto.UpdateWorkflowExecutionOptionsResponse {}
+        }
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecutionOptions",
+            temporal.proto.encode_update_workflow_execution_options_response(resp),
+        )
+    }
+
+    provide { Core.Memory(control) } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-prop", "run-prop")?
+
+        for op in ops {
+            match op {
+                0 => handle.set_time_skipping(client, .Some(TimeSkippingConfig { enabled: true }))?,
+                1 => handle.set_time_skipping(client, .Some(TimeSkippingConfig { enabled: false }))?,
+                2 => handle.set_time_skipping(client, .None)?,
+                _ => {
+                    let updated = handle.update_options(client, .Some(pinned.clone()))?
+                    assert updated == .Some(pinned.clone())
+                }
+            }
+        }
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == ops.len()
+    for i in 0..ops.len() {
+        let raw = calls[i].request_bytes.view_of()
+        let .Some(options_bytes) = find_proto_field_bytes(raw, 3)? else { assert false }
+        let decoded = temporal.proto.decode_update_workflow_execution_options_request(raw)?
+        match ops[i] {
+            0 => {
+                assert decoded.update_mask_paths == ["time_skipping_config"]
+                assert decoded.versioning_override == .None
+                assert decoded.time_skipping_config == .Some(TimeSkippingConfig { enabled: true })
+                assert_no_field(options_bytes.view_of(), 1)?
+                assert_no_field(options_bytes.view_of(), 2)?
+            }
+            1 => {
+                assert decoded.update_mask_paths == ["time_skipping_config"]
+                assert decoded.versioning_override == .None
+                assert decoded.time_skipping_config == .Some(TimeSkippingConfig { enabled: false })
+                assert_no_field(options_bytes.view_of(), 1)?
+                assert_no_field(options_bytes.view_of(), 2)?
+            }
+            2 => {
+                assert decoded.update_mask_paths == ["time_skipping_config"]
+                assert decoded.versioning_override == .None
+                assert decoded.time_skipping_config == .None
+                assert options_bytes.is_empty()
+            }
+            _ => {
+                assert decoded.update_mask_paths == ["versioning_override"]
+                assert decoded.versioning_override == .Some(pinned.clone())
+                assert decoded.time_skipping_config == .None
+                assert_no_field(options_bytes.view_of(), 2)?
+                assert_no_field(options_bytes.view_of(), 3)?
+            }
+        }
+    }
+}
