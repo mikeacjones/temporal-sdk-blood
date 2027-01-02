@@ -1,0 +1,869 @@
+/// Hermetic `Core.Memory` and `std.Tape` property tests for `StreamSubscription`
+/// and `WorkflowHandle.stream_offset`.
+namespace temporal
+
+// ============================================================================
+// Test Helpers
+// ============================================================================
+
+priv fn stream_test_wire_item<T: Data>(topic: str, offset: i64, value: T) -> WireItem needs { PayloadConverter } fails { PayloadError } {
+    WireItem { topic: topic.clone(), data: encode_stream_data<T>(.Unspecified, value)?, offset }
+}
+
+priv fn stream_test_poll_result_bytes(result: PollResult) -> Vec<u8> needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log } fails { PayloadError } {
+    let payload = DataConverter.default().to_payload<PollResult>(.Unspecified, result)?
+    temporal.proto.encode_update_workflow_execution_response(
+        temporal.proto.UpdateWorkflowExecutionResponse {
+            stage: .Completed,
+            outcome: .Some(.Success { payloads: [move payload] }),
+        },
+    )
+}
+
+priv fn stream_test_poll_update_response(run_id: str, update_id: str, result: PollResult) -> Vec<u8> needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log } fails { PayloadError } {
+    let payload = DataConverter.default().to_payload<PollResult>(.Unspecified, result)?
+    temporal.proto.encode_update_workflow_execution_response(
+        temporal.proto.UpdateWorkflowExecutionResponse {
+            stage: .Completed,
+            update_ref: .Some(temporal.proto.ProtoUpdateRef {
+                workflow_execution: .Some(WorkflowExecution { workflow_id: "wf-stream", run_id: run_id.clone() }),
+                update_id: update_id.clone(),
+            }),
+            outcome: .Some(.Success { payloads: [move payload] }),
+        },
+    )
+}
+
+priv fn stream_test_update_failure_response(run_id: str, move failure: Failure) -> Vec<u8> {
+    temporal.proto.encode_update_workflow_execution_response(
+        temporal.proto.UpdateWorkflowExecutionResponse {
+            stage: .Completed,
+            update_ref: .Some(temporal.proto.ProtoUpdateRef {
+                workflow_execution: .Some(WorkflowExecution { workflow_id: "wf-stream", run_id: run_id.clone() }),
+                update_id: "upd-fail",
+            }),
+            outcome: .Some(.Failure { failure: move failure }),
+        },
+    )
+}
+
+priv fn stream_test_query_poll_response(result: PollResult) -> Vec<u8> needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log } fails { PayloadError } {
+    let payload = DataConverter.default().to_payload<PollResult>(.Unspecified, result)?
+    temporal.proto.encode_query_workflow_response(temporal.proto.QueryWorkflowResponse { query_result: [move payload] })
+}
+
+priv fn stream_test_query_offset_response(offset: i64) -> Vec<u8> needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log } fails { PayloadError } {
+    let payload = DataConverter.default().to_payload<i64>(.Unspecified, offset)?
+    temporal.proto.encode_query_workflow_response(temporal.proto.QueryWorkflowResponse { query_result: [move payload] })
+}
+
+priv fn stream_test_query_failed_error(message: str, failure: Option<Failure>) -> CoreError {
+    let detail = temporal.proto.encode_query_failed_failure(temporal.proto.QueryFailedFailure { failure: failure.clone() })
+    make_rpc_status_error(3u32, message, temporal.proto.TYPE_URL_QUERY_FAILED, move detail)
+}
+
+priv fn stream_test_not_found_error(message: str) -> CoreError {
+    let detail = temporal.proto.encode_not_found_failure(temporal.proto.NotFoundFailure {})
+    make_rpc_status_error(5u32, message, temporal.proto.TYPE_URL_NOT_FOUND, move detail)
+}
+
+priv fn stream_test_continued_history(
+    event_id: i64,
+    new_run_id: str,
+) -> BinaryHistoryEvent {
+    BinaryHistoryEvent {
+        event_id,
+        event_type: 6,
+        attributes: .WorkflowExecutionContinuedAsNew {
+            new_execution_run_id: new_run_id.clone(),
+            header: Map.new(),
+            memo: Map.new(),
+            search_attributes: Map.new(),
+        },
+    }
+}
+
+priv fn stream_test_completed_history(
+    event_id: i64,
+    new_run_id: str = "",
+) -> BinaryHistoryEvent {
+    BinaryHistoryEvent {
+        event_id,
+        event_type: 2,
+        attributes: .WorkflowExecutionCompleted {
+            result: [],
+            new_execution_run_id: new_run_id.clone(),
+        },
+    }
+}
+
+priv fn stream_test_terminated_history(event_id: i64) -> BinaryHistoryEvent {
+    BinaryHistoryEvent {
+        event_id,
+        event_type: 5,
+        attributes: .WorkflowExecutionTerminated { reason: "replaced" },
+    }
+}
+
+priv fn stream_test_decode_poll_request(
+    bytes: [u8],
+) -> (str, str, PollInput) needs { PayloadConverter, PayloadCodec, ExternalStorageDriver } fails { PayloadError } {
+    let req = temporal.proto.decode_update_workflow_execution_request(bytes)?
+    let run_id = match req.workflow_execution {
+        .Some(exec) => exec.run_id,
+        .None => "",
+    }
+    let first_run_id = req.first_execution_run_id
+    let input = match req.request {
+        .Some(r) => match r.input {
+            .Some(upd_in) => {
+                assert upd_in.name == STREAM_POLL_UPDATE
+                DataConverter.default().from_payloads<PollInput>(
+                    SerializationContext.Unspecified,
+                    upd_in.args,
+                )?
+            }
+            .None => fail PayloadError.InvalidJson { detail: "missing update input" },
+        },
+        .None => fail PayloadError.InvalidJson { detail: "missing update request" },
+    }
+    (move run_id, move first_run_id, move input)
+}
+
+priv fn stream_test_decode_query_poll_request(
+    bytes: [u8],
+) -> (str, PollInput) needs { PayloadConverter, PayloadCodec, ExternalStorageDriver } fails { PayloadError } {
+    let req = temporal.proto.decode_query_workflow_request(bytes)?
+    let run_id = match req.execution {
+        .Some(exec) => exec.run_id,
+        .None => "",
+    }
+    let input = match req.query {
+        .Some(q) => {
+            assert q.query_type == STREAM_POLL_UPDATE
+            DataConverter.default().from_payloads<PollInput>(
+                SerializationContext.Unspecified,
+                q.query_args,
+            )?
+        }
+        .None => fail PayloadError.InvalidJson { detail: "missing query" },
+    }
+    (move run_id, move input)
+}
+
+priv layer PayloadCodec.CountingDecode(
+    decode_calls: Shared<std.sync.Atomic<u64>>,
+): PayloadCodec {
+    fn encode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let _ = context
+        move payloads
+    }
+
+    fn decode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let _ = context
+        let _ = Shared.with(decode_calls) { atomic => atomic.fetch_add(1, .SeqCst) }
+        move payloads
+    }
+}
+
+// ============================================================================
+// Validation, Paging, Resumption, Codec Isolation & Offset Tests
+// ============================================================================
+
+test "temporal_stream validation rejects empty topic negative offset and invalid rpc options" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-stream", "run-1")?
+
+        let empty_topic_sub = StreamSubscription.new(handle, StreamTopic.new<str>(""), 0)
+        expect_invalid_client_config(try empty_topic_sub.next(client), "topic")?
+
+        let neg_sub = StreamSubscription.new(handle, StreamTopic.new<str>("alpha"), -1)
+        expect_invalid_client_config(try neg_sub.next(client), "from_offset")?
+
+        let bad_rpc_sub = StreamSubscription.new(handle, StreamTopic.new<str>("alpha"), 0)
+        let bad_rpc = RpcOptions.default().with_timeout(std.time.millis(0))
+        expect_invalid_client_config(try bad_rpc_sub.next(client, bad_rpc.clone()), "timeout")?
+
+        expect_invalid_client_config(try handle.stream_offset(client, bad_rpc), "timeout")?
+        assert control.recorded_rpc_calls().is_empty()
+    }
+}
+
+test "temporal_stream multi-page partial consumption resume and unpinned run pinning" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let unpinned = client.get_workflow_handle("wf-stream")?
+        let topic = StreamTopic.new<str>("alpha")
+        let sub = StreamSubscription.new(unpinned, topic, 0)
+        assert sub.run_id() == ""
+        assert sub.offset() == 0
+        assert sub.server_cursor() == 0
+
+        let page1 = PollResult {
+            items: [
+                stream_test_wire_item("alpha", 0, "zero")?,
+                stream_test_wire_item("beta", 1, "skip-me")?,
+                stream_test_wire_item("alpha", 2, "two")?,
+            ],
+            next_offset: 3,
+            more_ready: true,
+        }
+        let page2 = PollResult {
+            items: [stream_test_wire_item("alpha", 3, "three")?],
+            next_offset: 6,
+            more_ready: false,
+        }
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_poll_update_response("run-pinned-1", "upd-1", page1)?,
+        )
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_poll_update_response("run-pinned-1", "upd-2", page2)?,
+        )
+
+        // First item pins run_id with zero extra RPC; delivered_offset=1, server_cursor=3.
+        let first = sub.next(client)?
+        assert first == .Some(StreamItem { topic: "alpha", data: "zero", offset: 0 })
+        assert sub.run_id() == "run-pinned-1"
+        assert sub.offset() == 1
+        assert sub.server_cursor() == 3
+        assert control.recorded_rpc_calls().len() == 1
+
+        // Resuming a fresh subscription from sub.offset() starts polling at offset 1.
+        let resumed = StreamSubscription.new(
+            client.get_workflow_handle("wf-stream", sub.run_id())?,
+            StreamTopic.new<str>("alpha"),
+            sub.offset(),
+        )
+        assert resumed.offset() == 1
+        assert resumed.run_id() == "run-pinned-1"
+
+        // Second item comes straight from buffer (0 extra RPCs), advancing offset to server_cursor=3.
+        let second = sub.next(client)?
+        assert second == .Some(StreamItem { topic: "alpha", data: "two", offset: 2 })
+        assert sub.offset() == 3
+        assert sub.server_cursor() == 3
+        assert control.recorded_rpc_calls().len() == 1
+
+        // Third item triggers page2; after last buffered item, offset advances to max(4, 6) == 6.
+        let third = sub.next(client)?
+        assert third == .Some(StreamItem { topic: "alpha", data: "three", offset: 3 })
+        assert sub.offset() == 6
+        assert sub.server_cursor() == 6
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 2
+        let (req1_run, _, req1_input) = stream_test_decode_poll_request(calls[0].request_bytes.view_of())?
+        assert req1_run == ""
+        assert req1_input == PollInput { topics: ["alpha"], from_offset: 0 }
+        let (req2_run, _, req2_input) = stream_test_decode_poll_request(calls[1].request_bytes.view_of())?
+        assert req2_run == "run-pinned-1"
+        assert req2_input == PollInput { topics: ["alpha"], from_offset: 3 }
+    }
+}
+
+test "temporal_stream empty filtered pages duplicates decode failure and codec isolation" {
+    let decode_calls = Shared.new(std.sync.Atomic.new(0u64))
+    defer Shared.release_atomic(move decode_calls)
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.CountingDecode(decode_calls),
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-stream", "run-1")?
+        let sub = StreamSubscription.new(handle, StreamTopic.new<i64>("alpha"), 0)
+
+        // Page 1: only other topic, advances next_offset to 5.
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_poll_update_response(
+                "run-1",
+                "u1",
+                PollResult {
+                    items: [stream_test_wire_item("beta", 0, 99i64)?],
+                    next_offset: 5,
+                    more_ready: true,
+                },
+            )?,
+        )
+        // Page 2: duplicate < 5, valid 5, duplicate 5, out-of-order 4, valid 7.
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_poll_update_response(
+                "run-1",
+                "u2",
+                PollResult {
+                    items: [
+                        stream_test_wire_item("alpha", 3, 300i64)?,
+                        stream_test_wire_item("alpha", 5, 500i64)?,
+                        stream_test_wire_item("alpha", 5, 501i64)?,
+                        stream_test_wire_item("alpha", 4, 400i64)?,
+                        stream_test_wire_item("alpha", 7, 700i64)?,
+                    ],
+                    next_offset: 10,
+                    more_ready: false,
+                },
+            )?,
+        )
+        assert sub.next(client)? == .Some(StreamItem { topic: "alpha", data: 500i64, offset: 5 })
+        assert sub.offset() == 6
+        assert sub.server_cursor() == 10
+        assert sub.next(client)? == .Some(StreamItem { topic: "alpha", data: 700i64, offset: 7 })
+        assert sub.offset() == 10
+        // PayloadCodec.decode ran only twice (once per outer PollResult envelope), never on items.
+        assert Shared.with(decode_calls) { atomic => atomic.load(.SeqCst) } == 2u64
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 2
+        let (_, _, req2) = stream_test_decode_poll_request(calls[1].request_bytes.view_of())?
+        assert req2.from_offset == 5
+
+        // Decode failure on buffered item leaves cursor & buffer unadvanced.
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_poll_update_response(
+                "run-1",
+                "u3",
+                PollResult {
+                    items: [
+                        WireItem { topic: "alpha", data: "!!!not-base64!!!", offset: 10 },
+                        stream_test_wire_item("alpha", 11, 1100i64)?,
+                    ],
+                    next_offset: 12,
+                    more_ready: false,
+                },
+            )?,
+        )
+        let failed = try {
+            let _ = sub.next(client)?
+            false
+        } catch {
+            ClientError.Payload(_) => true,
+            _ => ?,
+        }
+        assert failed
+        assert sub.offset() == 10
+        assert sub.server_cursor() == 12
+        // Retry still fails against the exact same unread item without another RPC.
+        let failed_again = try {
+            let _ = sub.next(client)?
+            false
+        } catch {
+            ClientError.Payload(_) => true,
+            _ => ?,
+        }
+        assert failed_again
+        assert control.recorded_rpc_calls().len() == 3
+    }
+}
+
+test "temporal_stream malformed cursor bounds zero progress timeout cancel and stream failure" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-stream", "run-1")?
+        let sub = StreamSubscription.new(handle, StreamTopic.new<str>("alpha"), 5)
+
+        // Negative next_offset.
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_poll_result_bytes(PollResult { items: [], next_offset: -1, more_ready: false })?,
+        )
+        assert (try sub.next(client)) is .Err(ClientError.UnexpectedResponse { .. })
+
+        // Regressing next_offset < request_offset.
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_poll_result_bytes(PollResult { items: [], next_offset: 4, more_ready: false })?,
+        )
+        assert (try sub.next(client)) is .Err(ClientError.UnexpectedResponse { .. })
+
+        // next_offset <= last_kept_offset.
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_poll_result_bytes(PollResult {
+                items: [stream_test_wire_item("alpha", 5, "x")?],
+                next_offset: 5,
+                more_ready: false,
+            })?,
+        )
+        assert (try sub.next(client)) is .Err(ClientError.UnexpectedResponse { .. })
+
+        // Zero-progress empty page in Active mode.
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_poll_result_bytes(PollResult { items: [], next_offset: 5, more_ready: false })?,
+        )
+        assert (try sub.next(client)) is .Err(ClientError.UnexpectedResponse { .. })
+
+        // Timeout (status 4), cancellation, and generic ApplicationFailure.
+        control.script_rpc_error(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            CoreError.RpcFailed { status_code: 4u32, message: "deadline exceeded", details: [] },
+        )
+        assert (try sub.next(client)) is .Err(ClientError.Core(CoreError.RpcFailed { status_code: 4u32, .. }))
+
+        control.script_rpc_error(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            CoreError.Cancelled,
+        )
+        assert (try sub.next(client)) is .Err(ClientError.Core(CoreError.Cancelled))
+
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_update_failure_response(
+                "run-1",
+                Failure.application("boom", "CustomStreamErr"),
+            ),
+        )
+        let got_stream_failure = try {
+            let _ = sub.next(client)?
+            false
+        } catch {
+            ClientError.StreamFailure { failure } => failure.error_type() == "CustomStreamErr",
+            _ => ?,
+        }
+        assert got_stream_failure
+        assert sub.offset() == 5
+    }
+}
+
+test "temporal_stream draining multi-hop continuation cycle guard and hop cap" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-stream", "run-0")?
+        let sub = StreamSubscription.new(handle, StreamTopic.new<str>("alpha"), 0)
+
+        // run-0 returns StreamDraining -> CloseEvent (wait_new_event=true) -> run-1.
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_update_failure_response(
+                "run-0",
+                Failure.application("draining", "StreamDraining"),
+            ),
+        )
+        script_history_response(control, [stream_test_continued_history(10, "run-1")])
+        // run-1 returns WorkflowNotFound -> non-waiting chain run-1 -> run-2 -> run-3 (open).
+        control.script_rpc_error(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_not_found_error("closed"),
+        )
+        script_history_response(control, [stream_test_continued_history(20, "run-2")])
+        script_history_response(control, [stream_test_continued_history(30, "run-3")])
+        script_history_response(control, [])
+        control.script_rpc_response(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_poll_update_response(
+                "run-3",
+                "u-run3",
+                PollResult {
+                    items: [stream_test_wire_item("alpha", 0, "after-can")?],
+                    next_offset: 1,
+                    more_ready: false,
+                },
+            )?,
+        )
+
+        assert sub.next(client)? == .Some(StreamItem { topic: "alpha", data: "after-can", offset: 0 })
+        assert sub.run_id() == "run-3"
+
+        let calls = control.recorded_rpc_calls()
+        let h1 = temporal.proto.decode_get_workflow_execution_history_request(calls[1].request_bytes.view_of())?
+        assert h1.wait_new_event
+        assert h1.history_event_filter_type == .CloseEvent
+        let h2 = temporal.proto.decode_get_workflow_execution_history_request(calls[3].request_bytes.view_of())?
+        assert !h2.wait_new_event
+
+        // Cyclic continuation guard: run-a -> run-b -> run-a.
+        let cycle_handle = client.get_workflow_handle("wf-stream", "run-a")?
+        let cycle_sub = StreamSubscription.new(cycle_handle, StreamTopic.new<str>("alpha"), 0)
+        control.script_rpc_error(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_not_found_error("closed"),
+        )
+        script_history_response(control, [stream_test_continued_history(1, "run-b")])
+        script_history_response(control, [stream_test_continued_history(2, "run-a")])
+        let got_cycle = try {
+            let _ = cycle_sub.next(client)?
+            false
+        } catch {
+            ClientError.UnexpectedResponse { detail, .. } => detail.contains("cyclic"),
+            _ => ?,
+        }
+        assert got_cycle
+
+        // Hop cap (> 64 hops in a single next() call).
+        let cap_handle = client.get_workflow_handle("wf-stream", "hop-0")?
+        let cap_sub = StreamSubscription.new(cap_handle, StreamTopic.new<str>("alpha"), 0)
+        control.script_rpc_error(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_not_found_error("closed"),
+        )
+        for hop in 0..65u64 {
+            script_history_response(control, [stream_test_continued_history((hop + 1).to_i64(), "hop-${hop + 1}")])
+        }
+        let got_cap = try {
+            let _ = cap_sub.next(client)?
+            false
+        } catch {
+            ClientError.UnexpectedResponse { detail, .. } => detail.contains("maximum"),
+            _ => ?,
+        }
+        assert got_cap
+    }
+}
+
+test "temporal_stream terminal poll verified exhaustion fallback truncation and replacement" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        // 1. Terminal pagination + cached Exhausted (0 RPCs after None).
+        let h1 = client.get_workflow_handle("wf-stream", "run-final")?
+        let s1 = StreamSubscription.new(h1, StreamTopic.new<str>("alpha"), 0)
+        control.script_rpc_error(.Workflow, "UpdateWorkflowExecution", CoreError.RpcFailed { status_code: 9u32, message: "workflow completed", details: [] })
+        script_history_response(control, [stream_test_completed_history(10)])
+        control.script_rpc_response(.Workflow, "QueryWorkflow", stream_test_query_poll_response(PollResult { items: [stream_test_wire_item("alpha", 0, "t0")?], next_offset: 1, more_ready: true })?)
+        control.script_rpc_response(.Workflow, "QueryWorkflow", stream_test_query_poll_response(PollResult { items: [stream_test_wire_item("alpha", 1, "t1")?], next_offset: 2, more_ready: false })?)
+        assert s1.next(client)? == .Some(StreamItem { topic: "alpha", data: "t0", offset: 0 })
+        assert s1.next(client)? == .Some(StreamItem { topic: "alpha", data: "t1", offset: 1 })
+        let calls_before_done = control.recorded_rpc_calls().len()
+        assert s1.next(client)? == .None
+        assert s1.next(client)? == .None
+        assert control.recorded_rpc_calls().len() == calls_before_done
+
+        let calls = control.recorded_rpc_calls()
+        let (q_run, _) = stream_test_decode_query_poll_request(calls[2].request_bytes.view_of())?
+        assert q_run == "run-final"
+
+        // 2. Go v0.1.1 fallback: QueryFailed + stream_offset <= server_cursor -> None.
+        let s2 = StreamSubscription.new(client.get_workflow_handle("wf-stream", "run-go")?, StreamTopic.new<str>("alpha"), 4)
+        control.script_rpc_error(.Workflow, "UpdateWorkflowExecution", stream_test_not_found_error("closed"))
+        script_history_response(control, [stream_test_completed_history(10)])
+        control.script_rpc_error(.Workflow, "QueryWorkflow", stream_test_query_failed_error("unknown query", .None))
+        control.script_rpc_response(.Workflow, "QueryWorkflow", stream_test_query_offset_response(4i64)?)
+        assert s2.next(client)? == .None
+        let calls_after_go = control.recorded_rpc_calls().len()
+        assert s2.next(client)? == .None
+        assert control.recorded_rpc_calls().len() == calls_after_go
+
+        // 3. Unavailable terminal query: QueryFailed + stream_offset > server_cursor -> QueryFailed.
+        let s3 = StreamSubscription.new(client.get_workflow_handle("wf-stream", "run-go-unread")?, StreamTopic.new<str>("alpha"), 4)
+        control.script_rpc_error(.Workflow, "UpdateWorkflowExecution", stream_test_not_found_error("closed"))
+        script_history_response(control, [stream_test_completed_history(10)])
+        control.script_rpc_error(.Workflow, "QueryWorkflow", stream_test_query_failed_error("unknown query", .None))
+        control.script_rpc_response(.Workflow, "QueryWorkflow", stream_test_query_offset_response(9i64)?)
+        assert (try s3.next(client)) is .Err(ClientError.QueryFailed { .. })
+
+        // 3b. Terminal QueryFailed + stream_offset DEADLINE_EXCEEDED propagates timeout.
+        let s3b = StreamSubscription.new(client.get_workflow_handle("wf-stream", "run-go-timeout")?, StreamTopic.new<str>("alpha"), 4)
+        control.script_rpc_error(.Workflow, "UpdateWorkflowExecution", stream_test_not_found_error("closed"))
+        script_history_response(control, [stream_test_completed_history(10)])
+        control.script_rpc_error(.Workflow, "QueryWorkflow", stream_test_query_failed_error("unknown query", .None))
+        control.script_rpc_error(.Workflow, "QueryWorkflow", CoreError.RpcFailed { status_code: 4u32, message: "deadline exceeded", details: [] })
+        assert (try s3b.next(client)) is .Err(ClientError.Core(CoreError.RpcFailed { status_code: 4u32, .. }))
+
+        // 3c. Terminal zero-progress with more_ready=true fails with UnexpectedResponse.
+        let s3c = StreamSubscription.new(client.get_workflow_handle("wf-stream", "run-term-loop")?, StreamTopic.new<str>("alpha"), 4)
+        control.script_rpc_error(.Workflow, "UpdateWorkflowExecution", stream_test_not_found_error("closed"))
+        script_history_response(control, [stream_test_completed_history(10)])
+        control.script_rpc_response(.Workflow, "QueryWorkflow", stream_test_query_poll_response(PollResult { items: [], next_offset: 4, more_ready: true })?)
+        assert (try s3c.next(client)) is .Err(ClientError.UnexpectedResponse { .. })
+
+        // 4. QueryRejected propagates without returning None.
+        let s4 = StreamSubscription.new(client.get_workflow_handle("wf-stream", "run-rej")?, StreamTopic.new<str>("alpha"), 0)
+        control.script_rpc_error(.Workflow, "UpdateWorkflowExecution", stream_test_not_found_error("closed"))
+        script_history_response(control, [stream_test_completed_history(10)])
+        control.script_rpc_response(.Workflow, "QueryWorkflow", temporal.proto.encode_query_workflow_response(temporal.proto.QueryWorkflowResponse { query_rejected: .Some(temporal.proto.QueryRejected { status: .Completed }) }))
+        assert (try s4.next(client)) is .Err(ClientError.QueryRejected { status: .Completed })
+
+        // 5. TruncatedOffset (live + terminal) -> ClientError.StreamTruncated.
+        let s5 = StreamSubscription.new(client.get_workflow_handle("wf-stream", "run-trunc")?, StreamTopic.new<str>("alpha"), 2)
+        control.script_rpc_response(.Workflow, "UpdateWorkflowExecution", stream_test_update_failure_response("run-trunc", Failure.application("offset 2 truncated", "TruncatedOffset")))
+        let live_trunc = try {
+            let _ = s5.next(client)?
+            false
+        } catch {
+            ClientError.StreamTruncated { workflow_id, run_id, requested_offset, .. } => {
+                workflow_id == "wf-stream" && run_id == "run-trunc" && requested_offset == 2
+            }
+            _ => ?,
+        }
+        assert live_trunc
+
+        let s6 = StreamSubscription.new(client.get_workflow_handle("wf-stream", "run-trunc-term")?, StreamTopic.new<str>("alpha"), 3)
+        control.script_rpc_error(.Workflow, "UpdateWorkflowExecution", stream_test_not_found_error("closed"))
+        script_history_response(control, [stream_test_completed_history(10)])
+        control.script_rpc_error(.Workflow, "QueryWorkflow", stream_test_query_failed_error("truncated", .Some(Failure.application("offset 3 evicted", "TruncatedOffset"))))
+        let term_trunc = try {
+            let _ = s6.next(client)?
+            false
+        } catch {
+            ClientError.StreamTruncated { run_id, requested_offset, .. } => {
+                run_id == "run-trunc-term" && requested_offset == 3
+            }
+            _ => ?,
+        }
+        assert term_trunc
+
+        // 6. Replaced execution: anchored by first_execution_run_id, follows ONLY verified
+        // continuation run-first -> run-second and never calls DescribeWorkflowExecution.
+        let calls_before_replace = control.recorded_rpc_calls().len()
+        let s7 = StreamSubscription.new(client.get_workflow_handle("wf-stream", "", "run-first")?, StreamTopic.new<str>("alpha"), 0)
+        control.script_rpc_error(.Workflow, "UpdateWorkflowExecution", CoreError.RpcFailed { status_code: 9u32, message: "first_execution_run_id mismatch", details: [] })
+        script_history_response(control, [stream_test_continued_history(5, "run-second")])
+        script_history_response(control, [stream_test_terminated_history(9)])
+        control.script_rpc_response(.Workflow, "QueryWorkflow", stream_test_query_poll_response(PollResult { items: [], next_offset: 0, more_ready: false })?)
+        assert s7.next(client)? == .None
+        assert s7.run_id() == "run-second"
+        let replace_calls = control.recorded_rpc_calls()
+        for idx in calls_before_replace..replace_calls.len() {
+            assert replace_calls[idx].rpc != "DescribeWorkflowExecution"
+        }
+        let (final_q_run, _) = stream_test_decode_query_poll_request(replace_calls[replace_calls.len() - 1].request_bytes.view_of())?
+        assert final_q_run == "run-second"
+
+        // 7. Unpinned handle (empty run_id & first_execution_run_id) falls back to DescribeWorkflowExecution.
+        let s8 = StreamSubscription.new(client.get_workflow_handle("wf-stream")?, StreamTopic.new<str>("alpha"), 0)
+        control.script_rpc_error(.Workflow, "UpdateWorkflowExecution", stream_test_not_found_error("closed"))
+        control.script_rpc_response(
+            .Workflow,
+            "DescribeWorkflowExecution",
+            temporal.proto.encode_describe_workflow_execution_response(
+                WorkflowExecutionDescription {
+                    info: .Some(WorkflowExecutionInfo {
+                        execution: .Some(WorkflowExecution { workflow_id: "wf-stream", run_id: "run-desc" }),
+                        first_run_id: "run-desc",
+                        memo: Map.new(),
+                        search_attributes: Map.new(),
+                    }),
+                },
+            ),
+        )
+        script_history_response(control, [stream_test_completed_history(12)])
+        control.script_rpc_response(.Workflow, "QueryWorkflow", stream_test_query_poll_response(PollResult { items: [], next_offset: 0, more_ready: false })?)
+        assert s8.next(client)? == .None
+        assert s8.run_id() == "run-desc"
+
+        // 8. WorkflowHandle.stream_offset preserves exact i64 values > 2^53.
+        let big_offset: i64 = 9_007_199_254_740_995i64
+        control.script_rpc_response(.Workflow, "QueryWorkflow", stream_test_query_offset_response(big_offset)?)
+        assert h1.stream_offset(client)? == big_offset
+        let offset_calls = control.recorded_rpc_calls()
+        let last_call = offset_calls.pop() catch {
+            NotFound => fail ClientError.InvalidConfig { detail: "missing offset query call" },
+        }
+        let offset_req = temporal.proto.decode_query_workflow_request(last_call.request_bytes.view_of())?
+        match offset_req.query {
+            .Some(inner) => {
+                assert inner.query_type == STREAM_OFFSET_QUERY
+                assert inner.query_args.is_empty()
+            }
+            .None => assert false,
+        }
+    }
+}
+
+@tag("property")
+test "temporal_stream property multi-topic log duplicates gaps continuations and terminal drain"(
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let total_entries = random.uint_span(0, 24)
+    let page_size = random.uint_span(1, 5)
+    let cont_count = random.uint_span(0, 3)
+
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        PayloadCodec.Identity,
+        FailureConverter.Default,
+        ClientInterceptor.Identity,
+        ExternalStorageDriver.None,
+        std.Log.Null,
+    } {
+        let log: Vec<WireItem> = []
+        let expected: Vec<StreamItem<i64>> = []
+        for idx in 0..total_entries {
+            let offset = idx.to_i64()
+            let is_alpha = random.uint_span(0, 1) == 0u64
+            let value = random.int_span(-1_000, 1_000)
+            let topic_name = if is_alpha { "alpha" } else { "beta" }
+            log.push(stream_test_wire_item(topic_name, offset, value)?)
+            if is_alpha {
+                expected.push(StreamItem { topic: "alpha", data: value, offset })
+            }
+        }
+
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_workflow_handle("wf-stream", "run-0")?
+        let sub = StreamSubscription.new(handle, StreamTopic.new<i64>("alpha"), 0)
+
+        // Emit randomized pages with occasional duplicate earlier entries.
+        let cursor: u64 = 0
+        let run_idx: u64 = 0
+        while cursor < total_entries {
+            let end = std.num.min(cursor + page_size, total_entries)
+            let items: Vec<WireItem> = []
+            if cursor > 0 && random.uint_span(0, 2) == 0u64 {
+                items.push(log[cursor - 1].clone())
+            }
+            for i in cursor..end {
+                items.push(log[i].clone())
+            }
+            if run_idx < cont_count && random.uint_span(0, 2) == 0u64 {
+                control.script_rpc_response(
+                    .Workflow,
+                    "UpdateWorkflowExecution",
+                    stream_test_update_failure_response(
+                        "run-${run_idx}",
+                        Failure.application("draining", "StreamDraining"),
+                    ),
+                )
+                run_idx += 1
+                script_history_response(control, [stream_test_continued_history(run_idx.to_i64(), "run-${run_idx}")])
+            }
+            let more = end < total_entries
+            control.script_rpc_response(
+                .Workflow,
+                "UpdateWorkflowExecution",
+                stream_test_poll_update_response(
+                    "run-${run_idx}",
+                    "upd-${cursor}",
+                    PollResult {
+                        items: move items,
+                        next_offset: end.to_i64(),
+                        more_ready: more,
+                    },
+                )?,
+            )
+            cursor = end
+        }
+
+        // Remaining continuation hops, then close + terminal empty poll.
+        control.script_rpc_error(
+            .Workflow,
+            "UpdateWorkflowExecution",
+            stream_test_not_found_error("closed"),
+        )
+        while run_idx < cont_count {
+            run_idx += 1
+            script_history_response(control, [stream_test_continued_history(run_idx.to_i64(), "run-${run_idx}")])
+        }
+        script_history_response(control, [stream_test_completed_history(100)])
+        control.script_rpc_response(
+            .Workflow,
+            "QueryWorkflow",
+            stream_test_query_poll_response(PollResult {
+                items: [],
+                next_offset: total_entries.to_i64(),
+                more_ready: false,
+            })?,
+        )
+
+        let delivered: Vec<StreamItem<i64>> = []
+        loop {
+            match sub.next(client)? {
+                .Some(item) => delivered.push(move item),
+                .None => break,
+            }
+        }
+        assert delivered == expected
+        assert sub.offset() == total_entries.to_i64()
+        assert sub.run_id() == "run-${cont_count}"
+    }
+}
