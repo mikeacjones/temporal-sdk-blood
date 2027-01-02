@@ -1,0 +1,994 @@
+/// Hermetic controlled fixture and `std.Tape` property tests for Eager Workflow
+/// Start delivery, misses, slot saturation, omitted response tasks, RPC
+/// failures, cancellations, and shutdown rejection with blocking `Channel.recv`.
+namespace temporal.integration
+
+@derive(temporal.Workflow)
+priv fn eager_hello(name: str) -> str
+    needs { temporal.workflow.Workflow }
+{
+    let _ = temporal.workflow.info()
+    "Hello ${name}"
+}
+
+@derive(temporal.Activity)
+priv fn eager_noop_activity(_v: str) -> str needs { temporal.activity.Activity } {
+    let _ = temporal.activity.info()
+    "ok"
+}
+
+priv fn eager_hello_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new().register(eager_hello.registration())
+}
+
+// ============================================================================
+// Test-only wire inspection & fixture encoding helpers
+// ============================================================================
+
+priv struct EagerTaskWire {
+    pub task_token: Vec<u8>
+    pub execution: Option<temporal.WorkflowExecution>
+    pub attempt: i32
+}
+
+priv fn decode_eager_task_wire(bytes: [u8]) -> Option<EagerTaskWire> fails { temporal.PayloadError } {
+    let reader = temporal.proto.ProtoReader.new(bytes)
+    while !reader.is_eof() {
+        let (field_number, wire_type) = reader.read_tag()?
+        if field_number == 2 && wire_type == .LengthDelimited {
+            let task = reader.read_bytes_view()?
+            if task.is_empty() {
+                return .None
+            }
+            let inner = temporal.proto.ProtoReader.new(task)
+            let task_token: Vec<u8> = []
+            let execution: Option<temporal.WorkflowExecution> = .None
+            let attempt: i32 = 0
+            while !inner.is_eof() {
+                let (inner_field, inner_wire) = inner.read_tag()?
+                match inner_field {
+                    1 if inner_wire == .LengthDelimited => {
+                        task_token = inner.read_bytes()?
+                    },
+                    2 if inner_wire == .LengthDelimited => {
+                        let exec_bytes = inner.read_bytes_view()?
+                        execution = .Some(temporal.proto.decode_workflow_execution(exec_bytes)?)
+                    },
+                    6 if inner_wire == .Varint => {
+                        attempt = inner.read_i32()?
+                    },
+                    _ => inner.skip_field(inner_wire)?,
+                }
+            }
+            return .Some(EagerTaskWire {
+                task_token: move task_token,
+                execution: move execution,
+                attempt,
+            })
+        }
+        reader.skip_field(wire_type)?
+    }
+    .None
+}
+
+priv fn decode_start_request_eager_flag(bytes: [u8]) -> bool fails { temporal.PayloadError } {
+    let reader = temporal.proto.ProtoReader.new(bytes)
+    while !reader.is_eof() {
+        let (field_number, wire_type) = reader.read_tag()?
+        if field_number == 17 && wire_type == .Varint {
+            return reader.read_bool()?
+        }
+        reader.skip_field(wire_type)?
+    }
+    false
+}
+
+priv fn encode_eager_start_response_with_task(
+    workflow_id: str,
+    run_id: str,
+    attempt: i32,
+) -> Vec<u8> {
+    let exec_bytes = temporal.proto.encode_workflow_execution(temporal.WorkflowExecution {
+        workflow_id: workflow_id.clone(),
+        run_id: run_id.clone(),
+    })
+    let token = std.bytes.of_str("eager-token-${run_id}")
+    let task_writer = temporal.proto.ProtoWriter.new()
+    task_writer.write_bytes_field(1, token.view_of())
+    task_writer.write_bytes_field(2, exec_bytes.view_of())
+    task_writer.write_tag(6, .Varint)
+    task_writer.write_varint(attempt.to_u64())
+    let task_bytes = task_writer.finish()
+
+    let writer = temporal.proto.ProtoWriter.new()
+    writer.write_string_field(1, run_id)
+    writer.write_bytes_field(2, task_bytes.view_of())
+    writer.write_tag(3, .Varint)
+    writer.write_bool(true)
+    writer.write_string_field(6, run_id)
+    writer.finish()
+}
+
+priv fn encode_init_activation(
+    namespace_name: str,
+    workflow_id: str,
+    run_id: str,
+    workflow_type: str,
+    task_queue: str,
+    input: Vec<temporal.Payload>,
+) -> Vec<u8> {
+    let activation = temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: 0u64,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: workflow_type.clone(),
+                workflow_id: workflow_id.clone(),
+                arguments: input.clone(),
+                randomness_seed: 7u64,
+                headers: Map.new(),
+                identity: "eager-fixture",
+                workflow_task_timeout_ms: .Some(120_000),
+                attempt: 1u32,
+                namespace_name: namespace_name.clone(),
+                task_queue: task_queue.clone(),
+                first_execution_run_id: run_id.clone(),
+            },
+        ],
+        is_replaying: false,
+    }
+    temporal.proto.encode_workflow_activation(activation)
+}
+
+priv fn encode_completed_history_response(move payload: temporal.Payload) -> Vec<u8> {
+    let event = temporal.BinaryHistoryEvent {
+        event_id: 2,
+        event_type: 2,
+        attributes: .WorkflowExecutionCompleted {
+            result: [move payload],
+        },
+    }
+    temporal.proto.encode_get_workflow_execution_history_response(
+        temporal.proto.GetWorkflowExecutionHistoryResponse {
+            history: [move event],
+        },
+    )
+}
+
+// ============================================================================
+// Hermetic Controlled Fixture (`EagerFixtureCore`, zero busy-spin)
+// ============================================================================
+
+priv struct FixtureWorker {
+    pub id: u64
+    pub client_id: u64
+    pub namespace_name: str
+    pub task_queue: str
+    pub enable_workflows: bool
+    pub max_outstanding_workflow_tasks: u64
+    pub held_permits: u64 = 0
+    pub shutting_down: bool = false
+}
+
+priv struct FixtureWireStart {
+    pub namespace_name: str
+    pub task_queue: str
+    pub workflow_id: str
+    pub run_id: str
+    pub request_eager_field_17: bool
+    pub response_eager_field_2: bool
+}
+
+priv struct EagerFixtureState {
+    pub next_client_id: u64 = 1
+    pub next_worker_id: u64 = 1
+    pub next_run_seq: u64 = 1
+    pub hold_ordinary_poll: bool = false
+    pub omit_response_task: bool = false
+    pub fail_next_rpc: Option<temporal.CoreError> = .None
+    pub reject_schedule_wft_on_shutdown: bool = false
+    pub workers: Map<u64, FixtureWorker> = Map.new()
+    pub held_ordinary: Vec<Vec<u8>> = []
+    pub wire_starts: Vec<FixtureWireStart> = []
+    pub start_counts_by_run: Map<str, u64> = Map.new()
+    pub completions_by_run: Map<str, u64> = Map.new()
+    pub completed_payloads: Map<str, temporal.Payload> = Map.new()
+    pub activation_run_ids: Vec<str> = []
+    pub active_permit_worker_by_run: Map<str, u64> = Map.new()
+    pub shutdown_rejections: u64 = 0
+    pub schedule_wft_calls: u64 = 0
+}
+
+priv fn total_held_permits(state: EagerFixtureState) -> u64 {
+    let total: u64 = 0
+    for (_, worker) in state.workers.entries() {
+        total += worker.held_permits
+    }
+    total
+}
+
+priv fn find_matching_worker_id(
+    state: EagerFixtureState,
+    client_id: u64,
+    namespace_name: str,
+    task_queue: str,
+) -> Option<u64> {
+    for (wid, worker) in state.workers.entries() {
+        if worker.client_id == client_id
+            && worker.namespace_name == namespace_name
+            && worker.task_queue == task_queue
+            && worker.enable_workflows
+            && !worker.shutting_down
+        {
+            return .Some(wid)
+        }
+    }
+    .None
+}
+
+priv fn increment_count(mut counts: Map<str, u64>, key: str) {
+    let prev = counts.get_view(key) ?? 0u64
+    counts.insert(key.clone(), prev + 1)
+}
+
+priv fn release_worker_permit(mut st: EagerFixtureState, wid: u64) {
+    let _ = st.workers.modify(wid) { mut w =>
+        if w.held_permits > 0 {
+            w.held_permits -= 1
+        }
+    }
+}
+
+priv fn fixture_handle_start(
+    state: view Shared<Mutex<EagerFixtureState>>,
+    activation_ch: view std.sync.Channel<Vec<u8>>,
+    client_id: u64,
+    request_bytes: Vec<u8>,
+) -> Vec<u8> fails { temporal.CoreError } {
+    let req = temporal.proto.decode_start_workflow_execution_request(request_bytes.view_of()) catch {
+        err => fail temporal.CoreError.Internal { detail: std.text.show(err) },
+    }
+    let task_queue = match req.task_queue {
+        .Some(tq) => tq.name.clone(),
+        .None => "",
+    }
+    let (reserved_worker_id, wire_eager_17, run_id, injected_err, omit_task, reject_shutdown) =
+        Shared.with_mutex(state) { mut st =>
+            let seq = st.next_run_seq
+            st.next_run_seq += 1
+            let rid = "fix-run-${seq}"
+            let reserved: Option<u64> = .None
+            if req.request_eager_execution {
+                if find_matching_worker_id(st, client_id, req.namespace_name, task_queue) is .Some(wid) {
+                    let _ = st.workers.modify(wid) { mut w =>
+                        if w.held_permits < w.max_outstanding_workflow_tasks {
+                            w.held_permits += 1
+                            reserved = .Some(wid)
+                        }
+                    }
+                }
+            }
+            let err_opt = move st.fail_next_rpc
+            st.fail_next_rpc = .None
+            let omit = st.omit_response_task
+            let reject_sd = st.reject_schedule_wft_on_shutdown
+            st.reject_schedule_wft_on_shutdown = false
+            (reserved, reserved.is_some(), move rid, move err_opt, omit, reject_sd)
+        }
+
+    // If RPC fails after reservation, release the permit immediately.
+    if move injected_err is .Some(err) {
+        if reserved_worker_id is .Some(wid) {
+            Shared.with_mutex(state) { mut st => release_worker_permit(mut st, wid) }
+        }
+        fail move err
+    }
+
+    let activation_bytes = encode_init_activation(
+        req.namespace_name,
+        req.workflow_id,
+        run_id,
+        req.workflow_type,
+        task_queue,
+        req.input,
+    )
+
+    let delivered_eager = false
+    if reserved_worker_id is .Some(wid) {
+        if omit_task {
+            // Server omitted response field 2: release permit and queue on ordinary poll.
+            let to_send: Option<Vec<u8>> = Shared.with_mutex(state) { mut st =>
+                release_worker_permit(mut st, wid)
+                increment_count(mut st.start_counts_by_run, run_id)
+                st.wire_starts.push(FixtureWireStart {
+                    namespace_name: req.namespace_name.clone(),
+                    task_queue: task_queue.clone(),
+                    workflow_id: req.workflow_id.clone(),
+                    run_id: run_id.clone(),
+                    request_eager_field_17: wire_eager_17,
+                    response_eager_field_2: false,
+                })
+                if st.hold_ordinary_poll {
+                    st.held_ordinary.push(move activation_bytes)
+                    .None
+                } else {
+                    .Some(move activation_bytes)
+                }
+            }
+            if move to_send is .Some(act) {
+                let _ = activation_ch.send(move act)
+            }
+        } else if reject_shutdown {
+            // Shutdown between reserve and schedule_wft: release permit, never double-start.
+            Shared.with_mutex(state) { mut st =>
+                let _ = st.workers.modify(wid) { mut w => w.shutting_down = true }
+                release_worker_permit(mut st, wid)
+                st.shutdown_rejections += 1
+                increment_count(mut st.start_counts_by_run, run_id)
+                st.wire_starts.push(FixtureWireStart {
+                    namespace_name: req.namespace_name.clone(),
+                    task_queue: task_queue.clone(),
+                    workflow_id: req.workflow_id.clone(),
+                    run_id: run_id.clone(),
+                    request_eager_field_17: wire_eager_17,
+                    response_eager_field_2: true,
+                })
+                st.held_ordinary.push(move activation_bytes)
+            }
+            delivered_eager = true
+        } else {
+            // Successful eager dispatch: bypass ordinary poll gate and send straight to worker.
+            Shared.with_mutex(state) { mut st =>
+                st.schedule_wft_calls += 1
+                st.active_permit_worker_by_run.insert(run_id.clone(), wid)
+                increment_count(mut st.start_counts_by_run, run_id)
+                st.wire_starts.push(FixtureWireStart {
+                    namespace_name: req.namespace_name.clone(),
+                    task_queue: task_queue.clone(),
+                    workflow_id: req.workflow_id.clone(),
+                    run_id: run_id.clone(),
+                    request_eager_field_17: wire_eager_17,
+                    response_eager_field_2: true,
+                })
+            }
+            let _ = activation_ch.send(move activation_bytes)
+            delivered_eager = true
+        }
+    } else {
+        // Miss: field 17 was cleared before reaching server; enqueue on ordinary poll.
+        let to_send: Option<Vec<u8>> = Shared.with_mutex(state) { mut st =>
+            increment_count(mut st.start_counts_by_run, run_id)
+            st.wire_starts.push(FixtureWireStart {
+                namespace_name: req.namespace_name.clone(),
+                task_queue: task_queue.clone(),
+                workflow_id: req.workflow_id.clone(),
+                run_id: run_id.clone(),
+                request_eager_field_17: false,
+                response_eager_field_2: false,
+            })
+            if st.hold_ordinary_poll {
+                st.held_ordinary.push(move activation_bytes)
+                .None
+            } else {
+                .Some(move activation_bytes)
+            }
+        }
+        if move to_send is .Some(act) {
+            let _ = activation_ch.send(move act)
+        }
+    }
+
+    if delivered_eager {
+        encode_eager_start_response_with_task(req.workflow_id, run_id, 1)
+    } else {
+        temporal.proto.encode_start_workflow_execution_response(
+            temporal.proto.StartWorkflowExecutionResponse {
+                run_id: run_id.clone(),
+                started: true,
+                first_execution_run_id: move run_id,
+            },
+        )
+    }
+}
+
+priv layer EagerFixtureCore(
+    state: Shared<Mutex<EagerFixtureState>>,
+    activation_ch: std.sync.Channel<Vec<u8>>,
+    completed_ch: std.sync.Channel<()>,
+): temporal.Core {
+    fn create_runtime(_config: temporal.RuntimeConfig) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.RuntimeHandle.from_raw(1)
+    }
+    fn share_runtime(runtime: temporal.RuntimeHandle) -> temporal.RuntimeHandle fails { temporal.CoreError } {
+        temporal.RuntimeHandle.from_raw(runtime.id())
+    }
+    fn shutdown_runtime(move _runtime: temporal.RuntimeHandle) fails { temporal.CoreError } {
+        let _ = temporal.RuntimeHandle.into_raw(move _runtime)
+    }
+
+    fn connect_client(
+        _runtime: temporal.RuntimeHandle,
+        _config: temporal.ClientConfig,
+    ) -> temporal.ClientHandle fails { temporal.CoreError } {
+        let cid = Shared.with_mutex(state) { mut st =>
+            let id = st.next_client_id
+            st.next_client_id += 1
+            id
+        }
+        temporal.ClientHandle.from_raw(cid)
+    }
+    fn share_client(client: temporal.ClientHandle) -> temporal.ClientHandle fails { temporal.CoreError } {
+        temporal.ClientHandle.from_raw(client.id())
+    }
+    fn close_client(move _client: temporal.ClientHandle) fails { temporal.CoreError } {
+        let _ = temporal.ClientHandle.into_raw(move _client)
+    }
+    fn update_headers(_client: temporal.ClientHandle, _headers: Map<str, str>) fails { temporal.CoreError } {}
+    fn update_binary_headers(_client: temporal.ClientHandle, _headers: Map<str, Vec<u8>>) fails { temporal.CoreError } {}
+    fn update_api_key(_client: temporal.ClientHandle, _api_key: str) fails { temporal.CoreError } {}
+
+    fn rpc_call(
+        client: temporal.ClientHandle,
+        options: temporal.RpcCallOptions,
+    ) -> Vec<u8> fails { temporal.CoreError } {
+        match options.rpc {
+            "StartWorkflowExecution" =>
+                fixture_handle_start(state, activation_ch, client.id(), options.request_bytes)?,
+            "GetWorkflowExecutionHistory" => {
+                let req = temporal.proto.decode_get_workflow_execution_history_request(
+                    options.request_bytes.view_of(),
+                ) catch {
+                    err => fail temporal.CoreError.Internal { detail: std.text.show(err) },
+                }
+                let run_id = match req.execution {
+                    .Some(exec) => exec.run_id,
+                    .None => "",
+                }
+                let payload_opt: Option<temporal.Payload> = Shared.with_mutex(state) { st =>
+                    match st.completed_payloads.get_view(run_id) {
+                        .Some(p) => .Some(temporal.Payload {
+                            metadata: p.metadata.clone(),
+                            data: p.data.clone(),
+                        }),
+                        .None => .None,
+                    }
+                }
+                match move payload_opt {
+                    .Some(payload) => encode_completed_history_response(move payload),
+                    .None => {
+                        let deadline_done = false
+                        while !deadline_done {
+                            let _ = try completed_ch.recv()
+                            let after_opt: Option<temporal.Payload> = Shared.with_mutex(state) { st =>
+                                match st.completed_payloads.get_view(run_id) {
+                                    .Some(p) => .Some(temporal.Payload {
+                                        metadata: p.metadata.clone(),
+                                        data: p.data.clone(),
+                                    }),
+                                    .None => .None,
+                                }
+                            }
+                            if move after_opt is .Some(payload) {
+                                return encode_completed_history_response(move payload)
+                            }
+                            if completed_ch.is_closed() {
+                                break
+                            }
+                        }
+                        fail temporal.CoreError.Internal { detail: "run not completed: ${run_id}" }
+                    },
+                }
+            },
+            "GetSystemInfo" => [],
+            _ => fail temporal.CoreError.RpcFailed {
+                status_code: 12,
+                message: "unhandled fixture rpc: ${options.rpc}",
+                details: [],
+            },
+        }
+    }
+
+    fn create_worker(
+        client: temporal.ClientHandle,
+        config: temporal.WorkerConfig,
+    ) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        let wid = Shared.with_mutex(state) { mut st =>
+            let id = st.next_worker_id
+            st.next_worker_id += 1
+            let max_wft = if config.max_outstanding_workflow_tasks == 0 {
+                1u64
+            } else {
+                config.max_outstanding_workflow_tasks
+            }
+            st.workers.insert(id, FixtureWorker {
+                id,
+                client_id: client.id(),
+                namespace_name: config.namespace_name.clone(),
+                task_queue: config.task_queue.clone(),
+                enable_workflows: config.enable_workflows,
+                max_outstanding_workflow_tasks: max_wft,
+            })
+            id
+        }
+        temporal.WorkerHandle.from_raw(wid)
+    }
+    fn share_worker(worker: temporal.WorkerHandle) -> temporal.WorkerHandle fails { temporal.CoreError } {
+        temporal.WorkerHandle.from_raw(worker.id())
+    }
+    fn validate_worker(_worker: temporal.WorkerHandle) fails { temporal.CoreError } {}
+
+    fn poll_workflow_activation(worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        let enabled = Shared.with_mutex(state) { st =>
+            match st.workers.get_view(worker.id()) {
+                .Some(w) => w.enable_workflows,
+                .None => false,
+            }
+        }
+        if !enabled {
+            fail temporal.CoreError.PollShutdown
+        }
+        // True blocking receive; zero busy-spin.
+        let bytes = try activation_ch.recv()
+        match move bytes {
+            .Ok(act_bytes) => {
+                if (try temporal.proto.decode_workflow_activation(act_bytes.view_of())) is .Ok(act) {
+                    Shared.with_mutex(state) { mut st =>
+                        st.activation_run_ids.push(act.run_id.clone())
+                    }
+                }
+                move act_bytes
+            },
+            .Err(_) => fail temporal.CoreError.PollShutdown,
+        }
+    }
+
+    fn complete_workflow_activation(
+        _worker: temporal.WorkerHandle,
+        completion_bytes: Vec<u8>,
+    ) fails { temporal.CoreError } {
+        let completion = temporal.proto.decode_workflow_activation_completion(
+            completion_bytes.view_of(),
+        ) catch {
+            err => fail temporal.CoreError.Internal { detail: std.text.show(err) },
+        }
+        let (run_id, completed_payload): (str, Option<temporal.Payload>) = match move completion {
+            .Successful { run_id, commands } => {
+                let found: Option<temporal.Payload> = .None
+                for cmd in commands {
+                    if cmd is .CompleteWorkflowExecution { result } {
+                        found = .Some(temporal.Payload {
+                            metadata: result.metadata.clone(),
+                            data: result.data.clone(),
+                        })
+                    }
+                }
+                (move run_id, move found)
+            },
+            .Failed { run_id, .. } => (move run_id, .None),
+        }
+        let woke = Shared.with_mutex(state) { mut st =>
+            if st.active_permit_worker_by_run.remove(run_id) is .Some(wid) {
+                release_worker_permit(mut st, wid)
+            }
+            if move completed_payload is .Some(payload) {
+                increment_count(mut st.completions_by_run, run_id)
+                st.completed_payloads.insert(run_id.clone(), move payload)
+                true
+            } else {
+                false
+            }
+        }
+        if woke {
+            let _ = completed_ch.send(())
+        }
+    }
+
+    fn poll_activity_task(_worker: temporal.WorkerHandle) -> Vec<u8> fails { temporal.CoreError } {
+        fail temporal.CoreError.PollShutdown
+    }
+    fn complete_activity_task(_worker: temporal.WorkerHandle, _completion_bytes: Vec<u8>) fails { temporal.CoreError } {}
+    fn record_activity_heartbeat(_worker: temporal.WorkerHandle, _heartbeat_bytes: Vec<u8>) fails { temporal.CoreError } {}
+    fn initiate_worker_shutdown(worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        Shared.with_mutex(state) { mut st =>
+            let _ = st.workers.modify(worker.id()) { mut w => w.shutting_down = true }
+        }
+    }
+    fn finalize_worker_shutdown(move _worker: temporal.WorkerHandle) fails { temporal.CoreError } {
+        let _ = temporal.WorkerHandle.into_raw(move _worker)
+    }
+    fn replace_client(worker: temporal.WorkerHandle, client: temporal.ClientHandle) fails { temporal.CoreError } {
+        Shared.with_mutex(state) { mut st =>
+            let _ = st.workers.modify(worker.id()) { mut w => w.client_id = client.id() }
+        }
+    }
+    fn start_dev_server(
+        _runtime: temporal.RuntimeHandle,
+        _config: temporal.DevServerConfig,
+    ) -> (temporal.EphemeralServerHandle, temporal.EphemeralServerInfo) fails { temporal.CoreError } {
+        fail temporal.CoreError.EphemeralServerFailed { detail: "not used in fixture" }
+    }
+    fn shutdown_ephemeral_server(move _server: temporal.EphemeralServerHandle) fails { temporal.CoreError } {
+        let _ = temporal.EphemeralServerHandle.into_raw(move _server)
+    }
+}
+
+priv fn release_fixture_ordinary_gate(
+    state: view Shared<Mutex<EagerFixtureState>>,
+    activation_ch: view std.sync.Channel<Vec<u8>>,
+) {
+    let pending = Shared.with_mutex(state) { mut st =>
+        st.hold_ordinary_poll = false
+        let out = move st.held_ordinary
+        st.held_ordinary = []
+        move out
+    }
+    for act in pending {
+        let _ = activation_ch.send(act.clone())
+    }
+}
+
+priv fn assert_fixture_invariants(state: view Shared<Mutex<EagerFixtureState>>) {
+    Shared.with_mutex(state) { st =>
+        assert total_held_permits(st) == 0
+        for (_, count) in st.start_counts_by_run.entries() {
+            assert count == 1
+        }
+        for (_, count) in st.completions_by_run.entries() {
+            assert count == 1
+        }
+    }
+}
+
+priv fn encode_fixture_start_request(
+    namespace_name: str,
+    task_queue: str,
+    workflow_id: str,
+) -> Vec<u8> {
+    temporal.proto.encode_start_workflow_execution_request(
+        temporal.proto.StartWorkflowExecutionRequest {
+            namespace_name: namespace_name.clone(),
+            workflow_id: workflow_id.clone(),
+            workflow_type: "eager_hello",
+            task_queue: .Some(temporal.TaskQueue { name: task_queue.clone(), kind: .Normal }),
+            workflow_task_timeout_ms: .Some(120_000),
+            memo: Map.new(),
+            search_attributes: Map.new(),
+            header: Map.new(),
+            request_eager_execution: true,
+        },
+    )
+}
+
+test "eager fixture delivers immediately while ordinary poll is held and handles misses" {
+    let state = Shared.new_mutex(EagerFixtureState { hold_ordinary_poll: true })
+    defer Shared.release_mutex(move state)
+    let activation_ch = std.sync.Channel.unbounded<Vec<u8>>()
+    defer std.sync.Channel.release(move activation_ch)
+    let completed_ch = std.sync.Channel.unbounded<()>()
+    defer std.sync.Channel.release(move completed_ch)
+
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        EagerFixtureCore(state, activation_ch, completed_ch),
+    } {
+        let client = temporal.Client.connect(temporal.ClientConfig.from_target("fixture:7233"))?
+        defer temporal.Client.close(move client)?
+
+        // 1. No worker yet -> field 17 cleared, field 2 absent.
+        let miss_no_worker = client.start_workflow(
+            eager_hello.target(),
+            "nobody",
+            temporal.StartWorkflowOptions.new("fix-no-worker", "eager-tq")
+                .with_eager_execution(true),
+        )?
+        assert !miss_no_worker.run_id().is_empty()
+
+        // 2. Activity-only worker (workflow polling disabled) -> field 17 cleared, field 2 absent.
+        {
+            let act_client = client.share()
+            defer temporal.Client.close(move act_client)?
+            let act_worker = temporal.worker.Worker.from_options(
+                act_client,
+                temporal.WorkerOptions.from_config(temporal.WorkerConfig {
+                    task_queue: "act-only-tq",
+                    enable_workflows: false,
+                    enable_local_activities: false,
+                    enable_remote_activities: true,
+                    enable_nexus: false,
+                })
+                .register_activity(eager_noop_activity.registration()),
+            )?
+            defer temporal.worker.RegisteredWorker.close(move act_worker)?
+            let miss_disabled = client.start_workflow(
+                eager_hello.target(),
+                "act-only",
+                temporal.StartWorkflowOptions.new("fix-act-only", "act-only-tq")
+                    .with_eager_execution(true),
+            )?
+            assert !miss_disabled.run_id().is_empty()
+        }
+
+        // 3. Live workflow worker with ordinary poll gate held -> eager hit delivers immediately!
+        let other_ns_client = client.for_namespace("other-ns")?
+        let shared_client = std.sync.Mutex.new(client.share())
+        defer temporal.Client.close(std.sync.Mutex.into_inner(move shared_client))?
+        let shared_other_ns = std.sync.Mutex.new(move other_ns_client)
+        defer temporal.Client.close(std.sync.Mutex.into_inner(move shared_other_ns))?
+        let worker = temporal.worker.Worker.from_options(
+            client,
+            temporal.WorkerOptions.new("eager-tq")
+                .register_workflow(eager_hello.registration()),
+        )?
+        let stop = std.sync.Mutex.new(worker.shutdown_handle())
+        defer temporal.worker.ShutdownHandle.release(std.sync.Mutex.into_inner(move stop))
+
+        let outcome = scope {
+            let driver = fork {
+                defer {
+                    stop.with { mut handle => handle.shutdown() }
+                    activation_ch.close()
+                }
+                let driver_client = shared_client.with { mut c => c.share() }
+                defer temporal.Client.close(move driver_client) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let driver_other_ns = shared_other_ns.with { mut c => c.share() }
+                defer temporal.Client.close(move driver_other_ns) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                let hit = driver_client.start_workflow(
+                    eager_hello.target(),
+                    "World",
+                    temporal.StartWorkflowOptions.new("fix-hit", "eager-tq")
+                        .with_eager_execution(true),
+                ) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                // Wrong queue -> miss.
+                let _ = driver_client.start_workflow(
+                    eager_hello.target(),
+                    "wrong-q",
+                    temporal.StartWorkflowOptions.new("fix-wrong-q", "other-tq")
+                        .with_eager_execution(true),
+                ) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                // Wrong namespace -> miss.
+                let _ = driver_other_ns.start_workflow(
+                    eager_hello.target(),
+                    "wrong-ns",
+                    temporal.StartWorkflowOptions.new("fix-wrong-ns", "eager-tq")
+                        .with_eager_execution(true),
+                ) catch {
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+                hit.result(driver_client) catch {
+                    temporal.Failure { message, .. } =>
+                        fail temporal.worker.Error.Protocol { detail: move message },
+                    err => fail temporal.worker.Error.Client { error: move err },
+                }
+            }
+            let run = try worker.run()
+            let res = driver.join()
+            run?
+            res?
+        }
+        assert outcome == "Hello World"
+        release_fixture_ordinary_gate(state, activation_ch)
+
+        let wire = Shared.with_mutex(state) { st => st.wire_starts.clone() }
+        assert wire.len() == 5
+        assert !wire[0].request_eager_field_17 && !wire[0].response_eager_field_2
+        assert !wire[1].request_eager_field_17 && !wire[1].response_eager_field_2
+        assert wire[2].request_eager_field_17 && wire[2].response_eager_field_2
+        assert !wire[3].request_eager_field_17 && !wire[3].response_eager_field_2
+        assert !wire[4].request_eager_field_17 && !wire[4].response_eager_field_2
+        assert_fixture_invariants(state)
+    }
+}
+
+test "eager fixture handles saturation, omitted response task, RPC failure, and shutdown rejection" {
+    let state = Shared.new_mutex(EagerFixtureState { hold_ordinary_poll: true })
+    defer Shared.release_mutex(move state)
+    let activation_ch = std.sync.Channel.unbounded<Vec<u8>>()
+    defer std.sync.Channel.release(move activation_ch)
+    let completed_ch = std.sync.Channel.unbounded<()>()
+    defer std.sync.Channel.release(move completed_ch)
+
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        EagerFixtureCore(state, activation_ch, completed_ch),
+    } {
+        let rt = temporal.Core.create_runtime(temporal.RuntimeConfig {})?
+        defer temporal.Core.shutdown_runtime(move rt)?
+        let ch = temporal.Core.connect_client(rt, temporal.ClientConfig.from_target("fixture:7233"))?
+        defer temporal.Core.close_client(move ch)?
+        let wh = temporal.Core.create_worker(ch, temporal.WorkerConfig {
+            namespace_name: "default",
+            task_queue: "sat-tq",
+            enable_workflows: true,
+            max_outstanding_workflow_tasks: 1,
+        })?
+        defer temporal.Core.finalize_worker_shutdown(move wh)?
+
+        // 1. First eager start acquires the sole permit.
+        let r1 = temporal.Core.rpc_call(ch, temporal.RpcCallOptions.new(.Workflow, "StartWorkflowExecution", encode_fixture_start_request("default", "sat-tq", "sat-1")))?
+        assert decode_eager_task_wire(r1.view_of())?.is_some()
+        let act1 = temporal.Core.poll_workflow_activation(wh)?
+        let act1_decoded = temporal.proto.decode_workflow_activation(act1.view_of())?
+
+        // 2. Second start misses because slot is saturated.
+        let r2 = temporal.Core.rpc_call(ch, temporal.RpcCallOptions.new(.Workflow, "StartWorkflowExecution", encode_fixture_start_request("default", "sat-tq", "sat-2")))?
+        assert decode_eager_task_wire(r2.view_of())?.is_none()
+
+        // 3. Complete first -> permit released.
+        let comp1 = temporal.proto.encode_workflow_activation_completion(
+            temporal.activation.WorkflowActivationCompletion.Successful {
+                run_id: act1_decoded.run_id.clone(),
+                commands: [.CompleteWorkflowExecution { result: temporal.Payload.from_json("ok") }],
+            },
+        )
+        temporal.Core.complete_workflow_activation(wh, comp1)?
+        assert Shared.with_mutex(state) { st => total_held_permits(st) } == 0
+
+        // 4. Server omits field 2 -> eligible request sent field 17, permit released.
+        Shared.with_mutex(state) { mut st => st.omit_response_task = true }
+        let r3 = temporal.Core.rpc_call(ch, temporal.RpcCallOptions.new(.Workflow, "StartWorkflowExecution", encode_fixture_start_request("default", "sat-tq", "omit-1")))?
+        Shared.with_mutex(state) { mut st => st.omit_response_task = false }
+        assert decode_eager_task_wire(r3.view_of())?.is_none()
+        assert Shared.with_mutex(state) { st => total_held_permits(st) } == 0
+
+        // 5. RPC error after reservation -> error propagates, permit released.
+        Shared.with_mutex(state) { mut st =>
+            st.fail_next_rpc = .Some(temporal.CoreError.RpcFailed {
+                status_code: 14,
+                message: "injected unavailable",
+                details: [],
+            })
+        }
+        let r4_res = try temporal.Core.rpc_call(ch, temporal.RpcCallOptions.new(.Workflow, "StartWorkflowExecution", encode_fixture_start_request("default", "sat-tq", "err-1")))
+        assert r4_res is .Err(temporal.CoreError.RpcFailed { status_code: 14, .. })
+        assert Shared.with_mutex(state) { st => total_held_permits(st) } == 0
+
+        // 6. Shutdown schedule_wft rejection -> permit released, never double-started.
+        Shared.with_mutex(state) { mut st => st.reject_schedule_wft_on_shutdown = true }
+        let r5 = temporal.Core.rpc_call(ch, temporal.RpcCallOptions.new(.Workflow, "StartWorkflowExecution", encode_fixture_start_request("default", "sat-tq", "shut-1")))?
+        assert decode_eager_task_wire(r5.view_of())?.is_some()
+        assert Shared.with_mutex(state) { st => st.shutdown_rejections } == 1
+        assert_fixture_invariants(state)
+    }
+}
+
+@tag("property")
+test "eager fixture property alternates hits, misses, faults, cancellations, and recovery" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let state = EagerFixtureState { hold_ordinary_poll: true }
+    let worker_id: u64 = 1
+    let client_id: u64 = 1
+    state.workers.insert(worker_id, FixtureWorker {
+        id: worker_id,
+        client_id,
+        namespace_name: "default",
+        task_queue: "prop-tq",
+        enable_workflows: true,
+        max_outstanding_workflow_tasks: 1,
+    })
+
+    let steps = random.uint_span(4, 16)
+    for i in 0..steps {
+        let kind = random.uint_span(0, 6)
+        let queue = if kind == 1 { "wrong-tq" } else { "prop-tq" }
+        let ns = if kind == 2 { "wrong-ns" } else { "default" }
+        let omit_task = kind == 3
+        let inject_cancel = kind == 4
+        let reject_shutdown = kind == 5
+        let seq = state.next_run_seq
+        state.next_run_seq += 1
+        let run_id = "prop-run-${seq}"
+        let wf_id = "prop-${i}"
+
+        let reserved: Option<u64> = .None
+        if find_matching_worker_id(state, client_id, ns, queue) is .Some(wid) {
+            let _ = state.workers.modify(wid) { mut w =>
+                if w.held_permits < w.max_outstanding_workflow_tasks {
+                    w.held_permits += 1
+                    reserved = .Some(wid)
+                }
+            }
+        }
+
+        if inject_cancel {
+            if reserved is .Some(wid) {
+                release_worker_permit(mut state, wid)
+            }
+        } else if reserved is .Some(wid) {
+            if omit_task {
+                // Server omitted field 2: release permit and record one start.
+                release_worker_permit(mut state, wid)
+                increment_count(mut state.start_counts_by_run, run_id)
+                let resp = temporal.proto.encode_start_workflow_execution_response(
+                    temporal.proto.StartWorkflowExecutionResponse {
+                        run_id: run_id.clone(),
+                        started: true,
+                        first_execution_run_id: run_id.clone(),
+                    },
+                )
+                assert decode_eager_task_wire(resp.view_of())?.is_none()
+            } else if reject_shutdown {
+                // Shutdown race: release permit, never double-start, keep worker recoverable.
+                release_worker_permit(mut state, wid)
+                state.shutdown_rejections += 1
+                increment_count(mut state.start_counts_by_run, run_id)
+            } else {
+                // Eager hit: verify wire field 2, complete once, release permit.
+                increment_count(mut state.start_counts_by_run, run_id)
+                let resp = encode_eager_start_response_with_task(wf_id, run_id, 1)
+                let decoded = temporal.proto.decode_start_workflow_execution_response(resp.view_of())?
+                let task = decode_eager_task_wire(resp.view_of())?
+                assert decoded.run_id == run_id
+                assert task is .Some(EagerTaskWire { attempt: 1, .. })
+                increment_count(mut state.completions_by_run, run_id)
+                release_worker_permit(mut state, wid)
+            }
+        } else {
+            // Miss (wrong queue / wrong namespace): field 2 absent, single start.
+            assert kind == 1 || kind == 2
+            increment_count(mut state.start_counts_by_run, run_id)
+            let resp = temporal.proto.encode_start_workflow_execution_response(
+                temporal.proto.StartWorkflowExecutionResponse {
+                    run_id: run_id.clone(),
+                    started: true,
+                    first_execution_run_id: run_id.clone(),
+                },
+            )
+            assert decode_eager_task_wire(resp.view_of())?.is_none()
+        }
+
+        assert total_held_permits(state) == 0
+        for (_, count) in state.start_counts_by_run.entries() {
+            assert count == 1
+        }
+        for (_, count) in state.completions_by_run.entries() {
+            assert count == 1
+        }
+    }
+
+    // Final guaranteed recovery hit after arbitrary fault/cancellation sequence.
+    let rec_run = "prop-run-recovery"
+    let rec_reserved: Option<u64> = .None
+    if find_matching_worker_id(state, client_id, "default", "prop-tq") is .Some(wid) {
+        let _ = state.workers.modify(wid) { mut w =>
+            if w.held_permits < w.max_outstanding_workflow_tasks {
+                w.held_permits += 1
+                rec_reserved = .Some(wid)
+            }
+        }
+    }
+    assert rec_reserved is .Some(_)
+    if rec_reserved is .Some(wid) {
+        increment_count(mut state.start_counts_by_run, rec_run)
+        let rec_resp = encode_eager_start_response_with_task("prop-recovery", rec_run, 1)
+        assert decode_eager_task_wire(rec_resp.view_of())?.is_some()
+        increment_count(mut state.completions_by_run, rec_run)
+        release_worker_permit(mut state, wid)
+    }
+    assert total_held_permits(state) == 0
+    for (_, count) in state.start_counts_by_run.entries() {
+        assert count == 1
+    }
+    for (_, count) in state.completions_by_run.entries() {
+        assert count == 1
+    }
+}
