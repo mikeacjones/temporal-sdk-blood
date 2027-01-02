@@ -1,0 +1,680 @@
+/// Worker-boundary and sticky-cache eviction replay tests for Event Groups:
+/// 1. Stateful `@derive(temporal.Workflow)` (`versioning_behavior: .Pinned`) through
+///    `Worker.from_options` + `Core.MemoryShared`, decoding captured
+///    `complete_workflow_activation` wire bytes to verify field-`101`
+///    `command_event_group_markers`, `versioning_behavior == .Pinned`, validator
+///    rejection, `SignalChannel` isolation, and zero marker leakage to main flow.
+/// 2. Capacity-1 sticky-cache eviction (`max_cached_workflows: 1`, A -> B -> A)
+///    proving `drive_sticky_run` prior-turn replay preserves command order and
+///    resumed handler origins without resubmitting replayed completions.
+namespace temporal.worker
+
+priv struct WorkerEgState {
+    pub sig_done: bool = false
+    pub upd_done: bool = false
+    pub ch_value: str = ""
+    pub upd_value: str = ""
+}
+
+@derive(Copy)
+priv struct WorkerEgStats {
+    pub carrier_spawns: u64 = 0
+    pub replay_turns_seen: u64 = 0
+}
+
+@derive(temporal.Workflow)
+@temporal.Workflow(versioning_behavior: .Pinned)
+priv service WorkerEgFlow {
+    @temporal.Init
+    fn init() -> WorkerEgState
+
+    fn run(state: temporal.workflow.State<WorkerEgState>) -> str
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn sig_work(state: temporal.workflow.State<WorkerEgState>, payload: str)
+        fails { temporal.Failure }
+
+    @temporal.Update(validator: "validate_upd_work")
+    fn upd_work(state: temporal.workflow.State<WorkerEgState>, payload: str) -> str
+        fails { temporal.Failure }
+
+    fn validate_upd_work(_state: WorkerEgState, payload: str)
+        fails { temporal.Failure }
+}
+
+priv fn set_worker_eg_ch_value(
+    state: temporal.workflow.State<WorkerEgState>,
+    move value: str,
+) {
+    state.write { mut s =>
+        s.ch_value = move value
+    }
+}
+
+priv fn wait_worker_eg_handlers(
+    state: temporal.workflow.State<WorkerEgState>,
+) needs { temporal.workflow.Workflow } fails { temporal.Failure } {
+    temporal.workflow.wait_condition { =>
+        state.read { s => s.sig_done && s.upd_done }
+    }?
+}
+
+priv fn run_worker_eg_main(
+    state: temporal.workflow.State<WorkerEgState>,
+) -> str needs { temporal.workflow.Workflow } fails { temporal.Failure } {
+    let ch = temporal.workflow.SignalChannel.new<str>("chan_only")
+    temporal.workflow.with_event_group(
+        temporal.workflow.EventGroup { id: "main-grp", label: .Some("Main") },
+    ) { =>
+        let t1 = temporal.workflow.start_timer(std.time.seconds(10))
+        t1.wait()?
+        let received = ch.receive()?
+        set_worker_eg_ch_value(state, move received)
+        let t2 = temporal.workflow.start_timer(std.time.seconds(1))
+        t2.wait()?
+        wait_worker_eg_handlers(state)?
+    }?
+    // Main flow after exiting explicit group and after handlers finished:
+    // must carry ZERO markers (no leak from main-grp, signal, or update).
+    let t_post = temporal.workflow.start_timer(std.time.seconds(2))
+    t_post.wait()?
+    state.read { s => "${s.ch_value}|${s.upd_value}" }
+}
+
+priv fn run_worker_eg_sig(
+    state: temporal.workflow.State<WorkerEgState>,
+) needs { temporal.workflow.Workflow } fails { temporal.Failure } {
+    temporal.workflow.with_event_group(
+        temporal.workflow.EventGroup { id: "sig-lbl", label: .Some("SigLbl") },
+    ) { =>
+        let before = temporal.workflow.start_timer(std.time.seconds(3))
+        before.wait()?
+        let after = temporal.workflow.start_timer(std.time.seconds(4))
+        after.wait()?
+    }?
+    state.write { mut s =>
+        s.sig_done = true
+    }
+}
+
+priv fn run_worker_eg_upd(
+    state: temporal.workflow.State<WorkerEgState>,
+    payload: str,
+) -> str needs { temporal.workflow.Workflow } fails { temporal.Failure } {
+    temporal.workflow.with_event_group(
+        temporal.workflow.EventGroup { id: "upd-lbl", label: .Some("UpdLbl") },
+    ) { =>
+        let before = temporal.workflow.start_timer(std.time.seconds(5))
+        before.wait()?
+        let after = temporal.workflow.start_timer(std.time.seconds(6))
+        after.wait()?
+    }?
+    let result = "upd:${payload}"
+    state.write { mut s =>
+        s.upd_done = true
+        s.upd_value = result.clone()
+    }
+    move result
+}
+
+priv layer WorkerEgFlowLive: WorkerEgFlow
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init() -> WorkerEgState {
+        WorkerEgState {}
+    }
+
+    fn run(state: temporal.workflow.State<WorkerEgState>) -> str
+        fails { temporal.Failure }
+    {
+        run_worker_eg_main(state)?
+    }
+
+    fn sig_work(state: temporal.workflow.State<WorkerEgState>, _payload: str)
+        fails { temporal.Failure }
+    {
+        run_worker_eg_sig(state)?
+    }
+
+    fn upd_work(state: temporal.workflow.State<WorkerEgState>, payload: str) -> str
+        fails { temporal.Failure }
+    {
+        run_worker_eg_upd(state, payload)?
+    }
+
+    fn validate_upd_work(_state: WorkerEgState, payload: str)
+        fails { temporal.Failure }
+    {
+        if payload == "reject" {
+            fail temporal.Failure.non_retryable("rejected update payload", "BadUpdate")
+        }
+    }
+}
+
+priv fn serve_worker_eg_flow(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { WorkerEgFlowLive } { WorkerEgFlow.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { WorkerEgFlowLive, WorkerEgFlow.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), WorkerEgFlowLive } {
+                        WorkerEgFlow.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+priv fn make_worker_eg_label(id: str, label: str) -> temporal.activation.EventGroupMarker {
+    .Label { id: id.clone(), label: .Some(temporal.Payload.from_json(label)) }
+}
+
+priv fn assert_worker_eg_markers_eq(
+    actual: Vec<temporal.activation.EventGroupMarker>,
+    expected: Vec<temporal.activation.EventGroupMarker>,
+) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn encode_worker_eg_init(run_id: str, workflow_id: str, ts_ms: u64) -> Vec<u8> {
+    temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: ts_ms,
+        is_replaying: false,
+        history_length: 3,
+        jobs: [
+            .InitializeWorkflow {
+                workflow_type: "WorkerEgFlow",
+                workflow_id: workflow_id.clone(),
+                arguments: [],
+                randomness_seed: 7,
+                headers: Map.new(),
+            },
+        ],
+    })
+}
+
+priv fn encode_worker_eg_signal(
+    run_id: str,
+    signal_name: str,
+    payload: str,
+    originating_event_id: i64,
+    ts_ms: u64,
+    history_len: u32,
+) -> Vec<u8> {
+    temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: ts_ms,
+        is_replaying: false,
+        history_length: history_len,
+        jobs: [
+            .SignalWorkflow {
+                signal_name: signal_name.clone(),
+                input: [temporal.Payload.from_json(payload)],
+                headers: Map.new(),
+                identity: "caller",
+                originating_event_id,
+            },
+        ],
+    })
+}
+
+priv fn encode_worker_eg_update_batch(
+    run_id: str,
+    jobs: Vec<temporal.activation.ActivationJob>,
+    ts_ms: u64,
+    history_len: u32,
+) -> Vec<u8> {
+    temporal.proto.encode_workflow_activation(temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms: ts_ms,
+        is_replaying: false,
+        history_length: history_len,
+        jobs: jobs.clone(),
+    })
+}
+
+priv fn run_worker_eg_scenario(
+    task_queue: str,
+    max_cached_workflows: u64,
+    move activations: Vec<Vec<u8>>,
+    expected_completions: u64,
+) -> Vec<Vec<u8>>
+    needs { std.tasks.Tasks }
+    fails { Error, temporal.ClientError, temporal.CoreError }
+{
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    let captured: Vec<Vec<u8>> = provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+
+        let worker_config = temporal.WorkerConfig {
+            task_queue: task_queue.clone(),
+            max_cached_workflows,
+            deadlock_timeout: temporal.ZERO_DURATION,
+            enable_remote_activities: false,
+            enable_local_activities: false,
+        }
+        let worker = Worker.from_options(
+            client,
+            temporal.WorkerOptions.from_config(move worker_config)
+                .register_workflow(WorkerEgFlow.registration(serve_worker_eg_flow)),
+        )?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+
+        let enq_res: Result<(), temporal.CoreError> = try {
+            for wire in move activations {
+                control.enqueue_workflow_activation(wid, move wire)?
+            }
+        }
+        match move enq_res {
+            .Ok(()) => {},
+            .Err(err) => {
+                ShutdownHandle.release(move shut)
+                let _ = try { worker.close()? }
+                fail move err
+            },
+        }
+
+        let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+        match handoff.send((control.share(), move shut)) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let (c, s) = move item
+                temporal.MemoryCoreControl.release(move c)
+                ShutdownHandle.release(move s)
+            },
+        }
+
+        let (run_res, comps): (Result<(), Error>, Vec<Vec<u8>>) = scope {
+            let stopper = fork {
+                let snap: Vec<Vec<u8>> = []
+                if try { handoff.recv()? } is .Ok((ctrl, s)) {
+                    defer temporal.MemoryCoreControl.release(move ctrl)
+                    defer ShutdownHandle.release(move s)
+                    wait_until_completions(ctrl, wid, expected_completions, true)
+                    snap = ctrl.workflow_completions(wid)
+                    s.shutdown()
+                }
+                move snap
+            }
+            let r = try { worker.run()? }
+            let sc = stopper.join_ok()
+            (move r, move sc)
+        }
+
+        std.sync.Channel.close_drain(move handoff) { move item =>
+            let (c, s) = move item
+            temporal.MemoryCoreControl.release(move c)
+            ShutdownHandle.release(move s)
+        }
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+        move comps
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+    move captured
+}
+
+priv fn decode_eg_completion(
+    wire: Vec<u8>,
+) -> (
+    str,
+    temporal.VersioningBehavior,
+    Vec<temporal.activation.WorkflowCommand>,
+    Map<u64, Vec<temporal.activation.EventGroupMarker>>,
+)
+    fails { temporal.PayloadError }
+{
+    let decoded = temporal.proto.decode_workflow_activation_completion(wire.view_of())?
+    match move decoded {
+        .Successful { run_id, commands, versioning_behavior, command_event_group_markers } => {
+            (move run_id, versioning_behavior, move commands, move command_event_group_markers)
+        },
+        .Failed { failure, .. } => {
+            assert false
+            let _ = failure
+            ("", .Unspecified, [], Map.new())
+        },
+    }
+}
+
+priv fn timer_seq_of(cmd: temporal.activation.WorkflowCommand) -> u32 {
+    match cmd {
+        .StartTimer { seq, .. } => seq,
+        _ => {
+            assert false
+            0
+        },
+    }
+}
+
+test "worker boundary preserves field-101 event group markers and Pinned versioning across multi-turn park" {
+    let activations: Vec<Vec<u8>> = [
+        // Turn 0: Initialize -> parks on timer 1 inside [main-grp].
+        encode_worker_eg_init("weg-run-1", "weg-wf-1", 1_000),
+        // Turn 1: Fire timer 1 -> waits on SignalChannel("chan_only").
+        encode_fire_timer_activation("weg-run-1", 1, 2_000, 6),
+        // Turn 2: Deliver "chan_only" signal (originating_event_id = 55) -> emits timer 2 with ONLY [main-grp].
+        encode_worker_eg_signal("weg-run-1", "chan_only", "hi", 55, 2_500, 8),
+        // Turn 3: Fire timer 2 -> parks on wait_condition(sig_done && upd_done).
+        encode_fire_timer_activation("weg-run-1", 2, 3_000, 11),
+        // Turn 4: Signal handler starts (event 66) -> emits timer 3 BEFORE park.
+        encode_worker_eg_signal("weg-run-1", "sig_work", "s1", 66, 3_500, 13),
+        // Turn 5: Fire timer 3 -> signal handler resumes AFTER park, emits timer 4.
+        encode_fire_timer_activation("weg-run-1", 3, 4_000, 16),
+        // Turn 6: Fire timer 4 -> signal handler finishes.
+        encode_fire_timer_activation("weg-run-1", 4, 5_000, 19),
+        // Turn 7: Rejected update + accepted update (distinct id vs protocol_instance_id) -> emits timer 5 BEFORE park.
+        encode_worker_eg_update_batch(
+            "weg-run-1",
+            [
+                .DoUpdate {
+                    id: "upd-rej-1",
+                    protocol_instance_id: "proto-rej-1",
+                    name: "upd_work",
+                    input: [temporal.Payload.from_json("reject")],
+                    headers: Map.new(),
+                    run_validator: true,
+                },
+                .DoUpdate {
+                    id: "upd-ok-1",
+                    protocol_instance_id: "proto-ok-1",
+                    name: "upd_work",
+                    input: [temporal.Payload.from_json("ok")],
+                    headers: Map.new(),
+                    run_validator: false,
+                },
+            ],
+            5_500,
+            22,
+        ),
+        // Turn 8: Fire timer 5 -> update handler resumes AFTER park, emits timer 6.
+        encode_fire_timer_activation("weg-run-1", 5, 6_000, 25),
+        // Turn 9: Fire timer 6 -> update completes (empty markers), main exits main-grp and emits ungrouped timer 7!
+        encode_fire_timer_activation("weg-run-1", 6, 7_000, 28),
+        // Turn 10: Fire timer 7 -> workflow completes.
+        encode_fire_timer_activation("weg-run-1", 7, 8_000, 31),
+        // Turn 11: Evict.
+        encode_evict_activation("weg-run-1", 9_000),
+    ]
+
+    let comps = provide { std.tasks.PoolTasks } {
+        run_worker_eg_scenario("weg-boundary-tq", 4, move activations, 12)?
+    }
+    assert comps.len() == 12
+
+    // Turn 0: timer 1 in [main-grp], Pinned.
+    let (r0, vb0, c0, m0) = decode_eg_completion(comps[0].clone())?
+    assert r0 == "weg-run-1"
+    assert vb0 == .Pinned
+    assert c0.len() == 1
+    assert timer_seq_of(c0[0]) == 1
+    assert_worker_eg_markers_eq(m0.get_cloned(0u64) ?? [], [make_worker_eg_label("main-grp", "Main")])
+
+    // Turn 1: waiting on SignalChannel -> no commands.
+    let (_r1, vb1, c1, m1) = decode_eg_completion(comps[1].clone())?
+    assert vb1 == .Pinned
+    assert c1.is_empty()
+    assert m1.is_empty()
+
+    // Turn 2: SignalChannel delivery MUST NOT attach InboundEvent(55).
+    let (_r2, vb2, c2, m2) = decode_eg_completion(comps[2].clone())?
+    assert vb2 == .Pinned
+    assert c2.len() == 1
+    assert timer_seq_of(c2[0]) == 2
+    assert_worker_eg_markers_eq(m2.get_cloned(0u64) ?? [], [make_worker_eg_label("main-grp", "Main")])
+
+    // Turn 3: waiting on condition -> no commands.
+    let (_r3, vb3, c3, m3) = decode_eg_completion(comps[3].clone())?
+    assert vb3 == .Pinned
+    assert c3.is_empty()
+    assert m3.is_empty()
+
+    // Turn 4: signal handler timer 3 BEFORE park has [InboundEvent(66), sig-lbl].
+    let (_r4, vb4, c4, m4) = decode_eg_completion(comps[4].clone())?
+    assert vb4 == .Pinned
+    assert c4.len() == 1
+    assert timer_seq_of(c4[0]) == 3
+    assert_worker_eg_markers_eq(
+        m4.get_cloned(0u64) ?? [],
+        [
+            .InboundEvent { inbound_event_id: 66 },
+            make_worker_eg_label("sig-lbl", "SigLbl"),
+        ],
+    )
+
+    // Turn 5: signal handler timer 4 AFTER park retains [InboundEvent(66), sig-lbl].
+    let (_r5, vb5, c5, m5) = decode_eg_completion(comps[5].clone())?
+    assert vb5 == .Pinned
+    assert c5.len() == 1
+    assert timer_seq_of(c5[0]) == 4
+    assert_worker_eg_markers_eq(
+        m5.get_cloned(0u64) ?? [],
+        [
+            .InboundEvent { inbound_event_id: 66 },
+            make_worker_eg_label("sig-lbl", "SigLbl"),
+        ],
+    )
+
+    // Turn 6: signal handler completes cleanly.
+    let (_r6, vb6, c6, m6) = decode_eg_completion(comps[6].clone())?
+    assert vb6 == .Pinned
+    assert c6.is_empty()
+    assert m6.is_empty()
+
+    // Turn 7: Rejected(empty), Accepted(empty), StartTimer(5) with [InboundUpdate("upd-ok-1"), upd-lbl].
+    let (_r7, vb7, c7, m7) = decode_eg_completion(comps[7].clone())?
+    assert vb7 == .Pinned
+    assert c7.len() == 3
+    assert c7[0] is .UpdateResponse { protocol_instance_id: "proto-rej-1", response: .Rejected { .. } }
+    assert c7[1] is .UpdateResponse { protocol_instance_id: "proto-ok-1", response: .Accepted }
+    assert timer_seq_of(c7[2]) == 5
+    assert (m7.get_cloned(0u64) ?? []).is_empty()
+    assert (m7.get_cloned(1u64) ?? []).is_empty()
+    assert_worker_eg_markers_eq(
+        m7.get_cloned(2u64) ?? [],
+        [
+            .InboundUpdate { inbound_update_id: "upd-ok-1" },
+            make_worker_eg_label("upd-lbl", "UpdLbl"),
+        ],
+    )
+
+    // Turn 8: update handler timer 6 AFTER park retains [InboundUpdate("upd-ok-1"), upd-lbl].
+    let (_r8, vb8, c8, m8) = decode_eg_completion(comps[8].clone())?
+    assert vb8 == .Pinned
+    assert c8.len() == 1
+    assert timer_seq_of(c8[0]) == 6
+    assert_worker_eg_markers_eq(
+        m8.get_cloned(0u64) ?? [],
+        [
+            .InboundUpdate { inbound_update_id: "upd-ok-1" },
+            make_worker_eg_label("upd-lbl", "UpdLbl"),
+        ],
+    )
+
+    // Turn 9: UpdateResponse.Completed (empty markers) + post-handler ungrouped main timer 7 (EMPTY markers).
+    let (_r9, vb9, c9, m9) = decode_eg_completion(comps[9].clone())?
+    assert vb9 == .Pinned
+    assert c9.len() == 2
+    assert c9[0] is .UpdateResponse { protocol_instance_id: "proto-ok-1", response: .Completed { .. } }
+    assert timer_seq_of(c9[1]) == 7
+    assert m9.is_empty()
+
+    // Turn 10: Workflow completion carries empty markers and Pinned versioning.
+    let (_r10, vb10, c10, m10) = decode_eg_completion(comps[10].clone())?
+    assert vb10 == .Pinned
+    assert c10.len() == 1
+    assert c10[0] is .CompleteWorkflowExecution { .. }
+    assert m10.is_empty()
+    provide { temporal.DataServices } {
+        let .CompleteWorkflowExecution { result } = c10[0] else {
+            assert false
+            return
+        }
+        assert temporal.DataConverter.default().from_payload<str>(.Unspecified, result.clone())? == "hi|upd:ok"
+    }
+
+    // Turn 11: Eviction completion is empty.
+    let (_r11, _vb11, c11, m11) = decode_eg_completion(comps[11].clone())?
+    assert c11.is_empty()
+    assert m11.is_empty()
+}
+
+test "worker sticky cache capacity-1 eviction replays prior turns without losing handler origins or resubmitting completions" {
+    // Interleave run A and run B with max_cached_workflows: 1 so every run switch
+    // forces eviction + replay_prior_turns on a fresh Engine in drive_sticky_run.
+    let activations: Vec<Vec<u8>> = [
+        // 0: Init A -> timer 1 [main-grp].
+        encode_worker_eg_init("weg-ev-A", "weg-ev-wf-A", 1_000),
+        // 1: Fire A timer 1 -> waits on SignalChannel.
+        encode_fire_timer_activation("weg-ev-A", 1, 1_500, 6),
+        // 2: Deliver A chan_only (event 88) -> timer 2 [main-grp] (NO InboundEvent(88)).
+        encode_worker_eg_signal("weg-ev-A", "chan_only", "a-ch", 88, 2_000, 8),
+        // 3: Fire A timer 2 -> parks on wait_condition.
+        encode_fire_timer_activation("weg-ev-A", 2, 2_500, 11),
+        // 4: Signal A sig_work (event 77) -> timer 3 BEFORE park [InboundEvent(77), sig-lbl].
+        encode_worker_eg_signal("weg-ev-A", "sig_work", "sA", 77, 3_000, 13),
+        // 5: Init B -> evicts A!
+        encode_worker_eg_init("weg-ev-B", "weg-ev-wf-B", 3_500),
+        // 6: Fire A timer 3 -> replays A (turns 0..4, zero resubmitted completions!), emits timer 4 [InboundEvent(77), sig-lbl].
+        encode_fire_timer_activation("weg-ev-A", 3, 4_000, 16),
+        // 7: Fire A timer 4 -> signal finishes.
+        encode_fire_timer_activation("weg-ev-A", 4, 4_500, 19),
+        // 8: Update A upd_work (id="upd-ev-A", proto="proto-ev-A", run_validator=false) -> timer 5 [InboundUpdate("upd-ev-A"), upd-lbl].
+        encode_worker_eg_update_batch(
+            "weg-ev-A",
+            [
+                .DoUpdate {
+                    id: "upd-ev-A",
+                    protocol_instance_id: "proto-ev-A",
+                    name: "upd_work",
+                    input: [temporal.Payload.from_json("go")],
+                    headers: Map.new(),
+                    run_validator: false,
+                },
+            ],
+            5_000,
+            22,
+        ),
+        // 9: Fire B timer 1 -> evicts A again while upd_work is parked!
+        encode_fire_timer_activation("weg-ev-B", 1, 5_500, 6),
+        // 10: Fire A timer 5 -> replays A (turns 0..8, zero resubmitted completions!), update resumes AFTER park, emits timer 6 [InboundUpdate("upd-ev-A"), upd-lbl].
+        encode_fire_timer_activation("weg-ev-A", 5, 6_000, 25),
+        // 11: Fire A timer 6 -> update Completed (empty), main emits ungrouped timer 7 (empty).
+        encode_fire_timer_activation("weg-ev-A", 6, 6_500, 28),
+        // 12: Fire A timer 7 -> A completes.
+        encode_fire_timer_activation("weg-ev-A", 7, 7_000, 31),
+        // 13..14: Evict A and B.
+        encode_evict_activation("weg-ev-A", 7_500),
+        encode_evict_activation("weg-ev-B", 7_600),
+    ]
+
+    let comps = provide { std.tasks.PoolTasks } {
+        run_worker_eg_scenario("weg-evict-tq", 1, move activations, 15)?
+    }
+    // Strictly one completion per inbound activation: zero resubmitted completions for replayed turns.
+    assert comps.len() == 15
+
+    // Activation 2 (chan_only): only [main-grp].
+    let (r2, vb2, c2, m2) = decode_eg_completion(comps[2].clone())?
+    assert r2 == "weg-ev-A" && vb2 == .Pinned && timer_seq_of(c2[0]) == 2
+    assert_worker_eg_markers_eq(m2.get_cloned(0u64) ?? [], [make_worker_eg_label("main-grp", "Main")])
+
+    // Activation 4 (sig_work before eviction): timer 3 [InboundEvent(77), sig-lbl].
+    let (r4, vb4, c4, m4) = decode_eg_completion(comps[4].clone())?
+    assert r4 == "weg-ev-A" && vb4 == .Pinned && timer_seq_of(c4[0]) == 3
+    assert_worker_eg_markers_eq(
+        m4.get_cloned(0u64) ?? [],
+        [
+            .InboundEvent { inbound_event_id: 77 },
+            make_worker_eg_label("sig-lbl", "SigLbl"),
+        ],
+    )
+
+    // Activation 5 (B init): timer 1 [main-grp].
+    let (r5, vb5, c5, m5) = decode_eg_completion(comps[5].clone())?
+    assert r5 == "weg-ev-B" && vb5 == .Pinned && timer_seq_of(c5[0]) == 1
+    assert_worker_eg_markers_eq(m5.get_cloned(0u64) ?? [], [make_worker_eg_label("main-grp", "Main")])
+
+    // Activation 6 (A resumed after eviction replay!): timer 4 preserves [InboundEvent(77), sig-lbl].
+    let (r6, vb6, c6, m6) = decode_eg_completion(comps[6].clone())?
+    assert r6 == "weg-ev-A" && vb6 == .Pinned && timer_seq_of(c6[0]) == 4
+    assert_worker_eg_markers_eq(
+        m6.get_cloned(0u64) ?? [],
+        [
+            .InboundEvent { inbound_event_id: 77 },
+            make_worker_eg_label("sig-lbl", "SigLbl"),
+        ],
+    )
+
+    // Activation 8 (A update before second eviction): Accepted (empty), timer 5 [InboundUpdate("upd-ev-A"), upd-lbl].
+    let (r8, vb8, c8, m8) = decode_eg_completion(comps[8].clone())?
+    assert r8 == "weg-ev-A" && vb8 == .Pinned && c8.len() == 2
+    assert c8[0] is .UpdateResponse { protocol_instance_id: "proto-ev-A", response: .Accepted }
+    assert timer_seq_of(c8[1]) == 5
+    assert (m8.get_cloned(0u64) ?? []).is_empty()
+    assert_worker_eg_markers_eq(
+        m8.get_cloned(1u64) ?? [],
+        [
+            .InboundUpdate { inbound_update_id: "upd-ev-A" },
+            make_worker_eg_label("upd-lbl", "UpdLbl"),
+        ],
+    )
+
+    // Activation 10 (A update resumed after second eviction replay!): timer 6 preserves [InboundUpdate("upd-ev-A"), upd-lbl].
+    let (r10, vb10, c10, m10) = decode_eg_completion(comps[10].clone())?
+    assert r10 == "weg-ev-A" && vb10 == .Pinned && timer_seq_of(c10[0]) == 6
+    assert_worker_eg_markers_eq(
+        m10.get_cloned(0u64) ?? [],
+        [
+            .InboundUpdate { inbound_update_id: "upd-ev-A" },
+            make_worker_eg_label("upd-lbl", "UpdLbl"),
+        ],
+    )
+
+    // Activation 11: Completed (empty) + main ungrouped timer 7 (empty).
+    let (r11, vb11, c11, m11) = decode_eg_completion(comps[11].clone())?
+    assert r11 == "weg-ev-A" && vb11 == .Pinned && c11.len() == 2
+    assert c11[0] is .UpdateResponse { protocol_instance_id: "proto-ev-A", response: .Completed { .. } }
+    assert timer_seq_of(c11[1]) == 7
+    assert m11.is_empty()
+
+    // Activation 12: A completes with expected value and empty markers.
+    let (r12, vb12, c12, m12) = decode_eg_completion(comps[12].clone())?
+    assert r12 == "weg-ev-A" && vb12 == .Pinned && c12.len() == 1
+    assert c12[0] is .CompleteWorkflowExecution { .. }
+    assert m12.is_empty()
+    provide { temporal.DataServices } {
+        let .CompleteWorkflowExecution { result } = c12[0] else {
+            assert false
+            return
+        }
+        assert temporal.DataConverter.default().from_payload<str>(.Unspecified, result.clone())? == "a-ch|upd:go"
+    }
+}
