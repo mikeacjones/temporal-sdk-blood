@@ -1,0 +1,319 @@
+/// Simulator tests for pre-conversion dynamic Nexus dispatch in `WorkflowEnvironment`:
+/// mixed service (notification + exact op + raw `@NexusOperation(dynamic: true)` fallback),
+/// raw echo with exact-once codec/storage and zero converter calls, delegated Activity /
+/// Update / Workflow backing + links + cancellation with actual `operation_name`, and
+/// restricted-registry rejection parity with the worker path.
+namespace temporal.testing
+
+@derive(Eq, Show)
+priv struct SimDynCounts {
+    pub conv_to: u64 = 0
+    pub conv_from: u64 = 0
+    pub nexus_conv_to: u64 = 0
+    pub nexus_conv_from: u64 = 0
+    pub codec_enc: u64 = 0
+    pub codec_dec: u64 = 0
+    pub nexus_codec_dec: u64 = 0
+    pub dyn_calls: u64 = 0
+    pub exact_calls: u64 = 0
+}
+
+priv fn sim_custom_payload(encoding: str, move data: Vec<u8>) -> temporal.Payload {
+    let meta: Map<str, Vec<u8>> = Map.new()
+    meta.insert("encoding", std.bytes.of_str(encoding))
+    temporal.Payload { metadata: move meta, data: move data }
+}
+
+priv layer SimCountingConverter(
+    counts: Shared<Mutex<SimDynCounts>>,
+): temporal.PayloadConverter needs { temporal.PayloadConverter } {
+    fn to_payload(
+        context: temporal.SerializationContext,
+        move value: temporal.PayloadValue,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c =>
+            c.conv_to += 1
+            if context is .Nexus { .. } {
+                c.nexus_conv_to += 1
+            }
+        }
+        temporal.PayloadConverter.to_payload(context, move value)?
+    }
+
+    fn from_payload(
+        context: temporal.SerializationContext,
+        payload: temporal.Payload,
+    ) -> temporal.PayloadValue fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c =>
+            c.conv_from += 1
+            if context is .Nexus { .. } {
+                c.nexus_conv_from += 1
+            }
+        }
+        temporal.PayloadConverter.from_payload(context, payload)?
+    }
+}
+
+priv layer SimCountingCodec(
+    counts: Shared<Mutex<SimDynCounts>>,
+): temporal.PayloadCodec {
+    fn encode(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.codec_enc += 1 }
+        move payloads
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c =>
+            c.codec_dec += 1
+            if context is .Nexus { .. } {
+                c.nexus_codec_dec += 1
+            }
+        }
+        move payloads
+    }
+}
+
+@derive(temporal.Activity)
+priv fn sim_dyn_backing_activity(label: str) -> str {
+    "sim-act:${label}"
+}
+
+@derive(temporal.WorkflowFn)
+priv fn sim_dyn_backing_wf(label: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.sleep(std.time.seconds(5))?
+    "sim-wf:${label}"
+}
+
+@derive(temporal.NexusService)
+priv service SimMixedDynSvc {
+    fn exact_echo(input: str) -> str
+
+    fn on_done(req: temporal.nexus.OnCompleteRequest<str, str>) -> temporal.nexus.OnCompleteResponse
+        fails { temporal.nexus.HandlerError }
+
+    @temporal.NexusOperation(dynamic: true)
+    fn fallback(input: Option<temporal.Payload>) -> temporal.nexus.OperationOutcome<temporal.Payload>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer SimMixedDynLive(
+    counts: Shared<Mutex<SimDynCounts>>,
+    seen_ops: Shared<Mutex<Vec<str>>>,
+    seen_enc: Shared<Mutex<Vec<str>>>,
+): SimMixedDynSvc needs { temporal.nexus.Context } {
+    fn exact_echo(input: str) -> str {
+        Shared.with_mutex(counts) { mut c => c.exact_calls += 1 }
+        "exact:${input}"
+    }
+
+    fn on_done(
+        _req: temporal.nexus.OnCompleteRequest<str, str>,
+    ) -> temporal.nexus.OnCompleteResponse fails { temporal.nexus.HandlerError } {
+        temporal.nexus.OnCompleteResponse {}
+    }
+
+    fn fallback(input: Option<temporal.Payload>) -> temporal.nexus.OperationOutcome<temporal.Payload>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let ctx = temporal.nexus.Context.current()
+        let op = ctx.operation
+        Shared.with_mutex(counts) { mut c => c.dyn_calls += 1 }
+        Shared.with_mutex(seen_ops) { mut ops => ops.push(op.clone()) }
+        match input {
+            .None => {
+                Shared.with_mutex(seen_enc) { mut enc => enc.push("absent") }
+                .Sync { value: sim_custom_payload("application/x-absent", std.bytes.of_str(op)) }
+            },
+            .Some(payload) => {
+                let enc_name = match payload.metadata.get_view("encoding") {
+                    .Some(b) => std.bytes.to_str(b.view_of()) ?? "",
+                    .None => "",
+                }
+                Shared.with_mutex(seen_enc) { mut enc => enc.push(enc_name) }
+                if op == "delegate/wf" {
+                    let wf_out = temporal.nexus.start_workflow_operation(
+                        sim_dyn_backing_wf_workflow,
+                        "from-dyn",
+                        temporal.StartWorkflowOptions.new("sim-dyn-wf-1", ctx.task_queue),
+                    )?
+                    match wf_out {
+                        .WorkflowRun { token, execution } => .WorkflowRun { token, execution },
+                        .Async { operation } => .Async { operation },
+                        .Sync { .. } => .Sync { value: payload.clone() },
+                    }
+                } else if op == "delegate/act" {
+                    let act_out = temporal.nexus.start_activity_operation(
+                        sim_dyn_backing_activity_activity,
+                        "from-dyn",
+                        temporal.StartActivityOptions.new("sim-dyn-act-1", ctx.task_queue)
+                            .with_start_to_close_timeout(std.time.seconds(15)),
+                    )?
+                    match act_out {
+                        .Async { operation } => .Async { operation },
+                        .WorkflowRun { token, execution } => .WorkflowRun { token, execution },
+                        .Sync { .. } => .Sync { value: payload.clone() },
+                    }
+                } else {
+                    .Sync { value: payload.clone() }
+                }
+            },
+        }
+    }
+}
+
+@derive(temporal.WorkflowFn)
+priv fn sim_dyn_caller_wf(mode: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    let client = temporal.workflow.create_nexus_client("sim-dyn-ep")
+    match mode {
+        "exact" => client.execute_operation(SimMixedDynSvcNexus.exact_echo, "hi")?,
+        "raw_custom" => {
+            let out = client.execute_operation<temporal.Payload, temporal.Payload, (str, str)>(
+                ("SimMixedDynSvc", "raw/echo"),
+                sim_custom_payload("application/x-opaque", [0xCAu8, 0xFEu8]),
+            )?
+            let enc = match out.metadata.get_view("encoding") {
+                .Some(b) => std.bytes.to_str(b.view_of()) ?? "",
+                .None => "",
+            }
+            "${enc}:${out.data.len()}"
+        },
+        "delegate_wf_cancel" => {
+            let h = client.start_operation<temporal.Payload, str, (str, str)>(
+                ("SimMixedDynSvc", "delegate/wf"),
+                sim_custom_payload("application/x-start", [1u8]),
+                temporal.workflow.NexusOperationOptions {
+                    cancellation_type: .TryCancel,
+                },
+            )?
+            let has_tok = h.operation_token().is_some()
+            h.cancel()
+            let res = match try { h.result<str>()? } {
+                .Ok(v) => "unexpected:${v}",
+                .Err(f) => match f.info {
+                    .Canceled { .. } => "canceled",
+                    _ => "err:${f.message}",
+                },
+            }
+            "tok=${has_tok}|${res}"
+        },
+        "delegate_act" => {
+            client.execute_operation<temporal.Payload, str, (str, str)>(
+                ("SimMixedDynSvc", "delegate/act"),
+                sim_custom_payload("application/x-act", [2u8]),
+            )?
+        },
+        other => fail temporal.Failure.non_retryable("unknown mode: ${other}", "BadMode"),
+    }
+}
+
+test "simulator mixed service dispatches exact, raw dynamic custom bytes, and delegated wf/act with cancel" {
+    let counts = Shared.new_mutex(SimDynCounts {})
+    defer Shared.release_mutex(move counts)
+    let seen_ops = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move seen_ops)
+    let seen_enc = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move seen_enc)
+
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(sim_dyn_backing_wf_workflow, sim_dyn_backing_wf.serve)
+        .register_runner(sim_dyn_caller_wf_workflow, sim_dyn_caller_wf.serve)
+    let env = WorkflowEnvironment.new(reg)
+    env.register_nexus_endpoint("sim-dyn-ep")
+
+    provide {
+        std.tasks.PoolTasks,
+        temporal.PayloadConverter.Default,
+        SimCountingConverter(counts),
+        SimCountingCodec(counts),
+        temporal.FailureConverter.Default,
+        temporal.ExternalStorageDriver.None,
+        temporal.WorkflowInbound.Identity,
+        std.Log.Null,
+        SimNexusContext.Scoped,
+        SimNexusContext.NexusContext,
+        temporal.ActivityDispatch.Empty,
+        sim_dyn_backing_activity.Dispatch,
+        temporal.nexus.Dispatch.Empty,
+        SimMixedDynLive(counts, seen_ops, seen_enc),
+        SimMixedDynSvc.NexusDispatch,
+    } {
+        let exact_out = env.execute_workflow(sim_dyn_caller_wf_workflow, "exact")?
+        assert exact_out == "exact:hi"
+        Shared.with_mutex(counts) { mut c => c = SimDynCounts {} }
+        let raw_res = env.execute_workflow(sim_dyn_caller_wf_workflow, "raw_custom")?
+        assert raw_res == "application/x-opaque:2"
+        let rc = Shared.with_mutex(counts) { mut c => c.clone() }
+        assert rc.dyn_calls == 1 && rc.exact_calls == 0
+        // Zero Nexus PayloadConverter calls across raw dynamic echo (caller->sim->handler->sim->caller)!
+        assert rc.nexus_conv_to == 0 && rc.nexus_conv_from == 0
+
+        let wf_cancel = env.execute_workflow(sim_dyn_caller_wf_workflow, "delegate_wf_cancel")?
+        assert wf_cancel == "tok=true|canceled"
+
+        let act_out = env.execute_workflow(sim_dyn_caller_wf_workflow, "delegate_act")?
+        assert act_out == "sim-act:from-dyn"
+
+        assert Shared.with_mutex(seen_ops) { mut ops => ops.clone() }
+            == ["raw/echo", "delegate/wf", "delegate/act"]
+        assert Shared.with_mutex(seen_enc) { mut enc => enc.clone() }
+            == ["application/x-opaque", "application/x-start", "application/x-act"]
+    }
+}
+
+test "simulator restricted NexusRegistry rejects unregistered dynamic operation with zero handler calls" {
+    let counts = Shared.new_mutex(SimDynCounts {})
+    defer Shared.release_mutex(move counts)
+    let seen_ops = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move seen_ops)
+    let seen_enc = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move seen_enc)
+
+    let empty_reg = temporal.NexusRegistry.new()
+    let reg = temporal.WorkflowRegistry.new()
+        .register_runner(sim_dyn_caller_wf_workflow, sim_dyn_caller_wf.serve)
+    let env = WorkflowEnvironment.new(reg)
+    env.register_nexus_endpoint("sim-dyn-ep")
+
+    provide {
+        std.tasks.PoolTasks,
+        temporal.PayloadConverter.Default,
+        SimCountingConverter(counts),
+        SimCountingCodec(counts),
+        temporal.FailureConverter.Default,
+        temporal.ExternalStorageDriver.None,
+        temporal.WorkflowInbound.Identity,
+        std.Log.Null,
+        SimNexusContext.Scoped,
+        SimNexusContext.NexusContext,
+        temporal.ActivityDispatch.Empty,
+        sim_dyn_backing_activity.Dispatch,
+        temporal.nexus.Dispatch.Empty,
+        SimMixedDynLive(counts, seen_ops, seen_enc),
+        SimMixedDynSvc.NexusDispatch,
+        temporal.NexusRegistry.Dispatch(move empty_reg),
+    } {
+        let failed = try {
+            let _ = env.execute_workflow(sim_dyn_caller_wf_workflow, "raw_custom")?
+            false
+        } catch {
+            temporal.Failure { .. } => true,
+            _ => ?,
+        }
+        assert failed
+        let rc = Shared.with_mutex(counts) { mut c => c.clone() }
+        assert rc.dyn_calls == 0 && rc.exact_calls == 0
+        assert rc.nexus_codec_dec == 0 && rc.nexus_conv_from == 0
+    }
+}

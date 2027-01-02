@@ -1,0 +1,399 @@
+/// Pure-VM unit and `std.Tape` property tests for pre-conversion dynamic Nexus
+/// routing, `decode_dynamic_nexus_input`, exact-once codec/storage counts, zero
+/// `PayloadConverter` calls on the raw path, and `TracingNexusDispatchLayer` spans.
+///
+/// 100% pure VM: ZERO `TestServices`, ZERO `PoolTasks`, ZERO `Channel`/`Sink`/`Receiver`, ZERO `fork`.
+namespace temporal
+
+@derive(Copy, Eq, Show)
+priv struct DynDispatchCounts {
+    pub conv_to: u64 = 0
+    pub conv_from: u64 = 0
+    pub codec_enc: u64 = 0
+    pub codec_dec: u64 = 0
+    pub store_calls: u64 = 0
+    pub retrieve_calls: u64 = 0
+    pub dyn_calls: u64 = 0
+    pub exact_calls: u64 = 0
+}
+
+priv layer CountingConverter(counts: Shared<Mutex<DynDispatchCounts>>): PayloadConverter
+    needs { PayloadConverter }
+{
+    fn to_payload(context: SerializationContext, move value: PayloadValue) -> Payload fails { PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.conv_to += 1 }
+        PayloadConverter.to_payload(context, move value)?
+    }
+
+    fn from_payload(context: SerializationContext, payload: Payload) -> PayloadValue fails { PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.conv_from += 1 }
+        PayloadConverter.from_payload(context, payload)?
+    }
+}
+
+priv layer CountingCodec(counts: Shared<Mutex<DynDispatchCounts>>): PayloadCodec {
+    fn encode(_context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.codec_enc += 1 }
+        let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+        for p in move payloads {
+            let meta = p.metadata.clone()
+            let orig = meta.get_cloned("encoding") ?? []
+            meta.insert("orig-encoding", orig)
+            meta.insert("encoding", std.bytes.of_str("binary/test-encoded"))
+            out.push(Payload { metadata: move meta, data: p.data.clone() })
+        }
+        move out
+    }
+
+    fn decode(_context: SerializationContext, move payloads: Vec<Payload>) -> Vec<Payload> fails { PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.codec_dec += 1 }
+        let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+        for p in move payloads {
+            let meta = p.metadata.clone()
+            if meta.get_cloned("orig-encoding") is .Some(orig) {
+                meta.insert("encoding", orig)
+                let _ = meta.remove("orig-encoding")
+            }
+            out.push(Payload { metadata: move meta, data: p.data.clone() })
+        }
+        move out
+    }
+}
+
+priv fn custom_payload(encoding: str, move data: Vec<u8>) -> Payload {
+    let meta: Map<str, Vec<u8>> = Map.new()
+    meta.insert("encoding", std.bytes.of_str(encoding))
+    Payload { metadata: move meta, data: move data }
+}
+
+priv layer CountingStorage(
+    counts: Shared<Mutex<DynDispatchCounts>>,
+    blobs: Shared<Mutex<Map<str, Payload>>>,
+): ExternalStorageDriver {
+    fn driver_name() -> str { "mem-dyn-test" }
+
+    fn store(
+        _context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<ExternalStorageClaim> fails { ExternalStorageError } {
+        Shared.with_mutex(counts) { mut c => c.store_calls += 1 }
+        let claims: Vec<ExternalStorageClaim> = Vec.with_capacity(payloads.len())
+        Shared.with_mutex(blobs) { mut store_map =>
+            let idx: u64 = 0
+            for p in move payloads {
+                let key = "k-${store_map.len()}-${idx}"
+                store_map.insert(key.clone(), move p)
+                let cd: Map<str, str> = Map.new()
+                cd.insert("key", move key)
+                claims.push(ExternalStorageClaim { claim_data: move cd })
+                idx += 1
+            }
+        }
+        move claims
+    }
+
+    fn retrieve(
+        _context: SerializationContext,
+        claims: Vec<ExternalStorageClaim>,
+    ) -> Vec<Payload> fails { ExternalStorageError } {
+        Shared.with_mutex(counts) { mut c => c.retrieve_calls += 1 }
+        let out: Vec<Payload> = Vec.with_capacity(claims.len())
+        Shared.with_mutex(blobs) { mut store_map =>
+            for claim in claims {
+                let .Some(key) = claim.claim_data.get_cloned("key") else {
+                    fail ExternalStorageError.RetrieveFailed { driver: "mem-dyn-test", detail: "missing claim key" }
+                }
+                let .Some(p) = store_map.get_cloned(key) else {
+                    fail ExternalStorageError.RetrieveFailed { driver: "mem-dyn-test", detail: "missing stored blob" }
+                }
+                out.push(move p)
+            }
+        }
+        move out
+    }
+}
+
+@derive(NexusService)
+priv service RawOneParamSvc {
+    fn exact(input: str) -> str
+
+    @NexusOperation(dynamic: true)
+    fn fallback(input: Option<Payload>) -> Payload fails { nexus.HandlerError }
+}
+
+priv layer RawOneParamLive(
+    counts: Shared<Mutex<DynDispatchCounts>>,
+    seen_op: Shared<Mutex<str>>,
+    seen_absent: Shared<Mutex<bool>>,
+    seen_encoding: Shared<Mutex<str>>,
+): RawOneParamSvc needs { nexus.Context } {
+    fn exact(input: str) -> str {
+        Shared.with_mutex(counts) { mut c => c.exact_calls += 1 }
+        "exact:${input}"
+    }
+
+    fn fallback(input: Option<Payload>) -> Payload fails { nexus.HandlerError } {
+        let op = nexus.Context.current().operation
+        Shared.with_mutex(counts) { mut c => c.dyn_calls += 1 }
+        Shared.with_mutex(seen_op) { mut s => s = op.clone() }
+        match input {
+            .None => {
+                Shared.with_mutex(seen_absent) { mut a => a = true }
+                Shared.with_mutex(seen_encoding) { mut e => e = "" }
+                custom_payload("application/x-was-absent", std.bytes.of_str(op))
+            },
+            .Some(payload) => {
+                Shared.with_mutex(seen_absent) { mut a => a = false }
+                let enc = match payload.metadata.get_view("encoding") {
+                    .Some(b) => std.bytes.to_str(b.view_of()) ?? "",
+                    .None => "",
+                }
+                Shared.with_mutex(seen_encoding) { mut e => e = enc }
+                payload.clone()
+            },
+        }
+    }
+}
+
+@derive(NexusService)
+priv service RawTwoParamSvc {
+    @NexusOperation(dynamic: true)
+    fn fallback(operation: str, input: Option<Payload>) -> Payload fails { nexus.HandlerError }
+}
+
+priv layer RawTwoParamLive: RawTwoParamSvc {
+    fn fallback(operation: str, input: Option<Payload>) -> Payload fails { nexus.HandlerError } {
+        match input {
+            .None => custom_payload("application/x-none-op", std.bytes.of_str(operation)),
+            .Some(payload) => payload.clone(),
+        }
+    }
+}
+
+@derive(NexusService)
+priv service MixedNotifDynamicSvc {
+    fn exact_op(input: str) -> str
+
+    fn on_done(req: nexus.OnCompleteRequest<str, str>) -> nexus.OnCompleteResponse
+        fails { nexus.HandlerError }
+
+    @NexusOperation(dynamic: true)
+    fn catch_all(operation: str, input: Option<Payload>) -> Payload fails { nexus.HandlerError }
+}
+
+priv layer MixedNotifDynamicLive: MixedNotifDynamicSvc {
+    fn exact_op(input: str) -> str {
+        "exact:${input}"
+    }
+
+    fn on_done(_req: nexus.OnCompleteRequest<str, str>) -> nexus.OnCompleteResponse
+        fails { nexus.HandlerError }
+    {
+        nexus.OnCompleteResponse {}
+    }
+
+    fn catch_all(operation: str, input: Option<Payload>) -> Payload fails { nexus.HandlerError } {
+        match input {
+            .None => custom_payload("application/x-empty", std.bytes.of_str(operation)),
+            .Some(p) => p.clone(),
+        }
+    }
+}
+
+priv fn make_raw_test_payload(payload_state: u64) -> Option<Payload> {
+    match payload_state {
+        0 => .None,
+        1 => .Some(Payload.null()),
+        2 => .Some(custom_payload("application/x-opaque", [0xFFu8, 0x00u8, 0xABu8])),
+        _ => .Some(Payload.from_json("hello-dynamic")),
+    }
+}
+
+@tag("property")
+test "dynamic Nexus pre-conversion route precedence, counts, absent vs null, and tracing"(
+    _seed: u64,
+    mut tape: std.Tape,
+) {
+    let svc_idx = tape.pick(3) // 0=Mixed, 1=RawOneParam, 2=Unknown
+    let op_idx = tape.pick(4) // 0=on_done, 1=exact_op/exact, 2=dyn/a, 3=dyn/b
+    let payload_state = tape.pick(4) // 0=absent, 1=null, 2=custom, 3=json
+    let use_storage = tape.bool()
+
+    let service_name = match svc_idx {
+        0 => "MixedNotifDynamicSvc",
+        1 => "RawOneParamSvc",
+        _ => "UnknownSvc",
+    }
+    let operation_name = match (svc_idx, op_idx) {
+        (0, 0) => "on_done",
+        (0, 1) => "exact_op",
+        (1, 1) => "exact",
+        (_, 2) => "dyn/alpha",
+        _ => "dyn/beta",
+    }
+
+    let expected_route: NexusRoute = match (svc_idx, op_idx) {
+        (0, 0) => .Notification,
+        (0, 1) => .Exact,
+        (1, 1) => .Exact,
+        (0, _) => .Dynamic,
+        (1, _) => .Dynamic,
+        _ => .NotFound,
+    }
+
+    let counts = Shared.new_mutex(DynDispatchCounts {})
+    defer Shared.release_mutex(move counts)
+    let blobs = Shared.new_mutex<Map<str, Payload>>(Map.new())
+    defer Shared.release_mutex(move blobs)
+    let seen_op = Shared.new_mutex("")
+    defer Shared.release_mutex(move seen_op)
+    let seen_absent = Shared.new_mutex(false)
+    defer Shared.release_mutex(move seen_absent)
+    let seen_encoding = Shared.new_mutex("")
+    defer Shared.release_mutex(move seen_encoding)
+    let tracer = tracing.MemoryTracer.new()
+    defer tracing.MemoryTracer.release(move tracer)
+
+    let converter = if use_storage {
+        DataConverter.default()
+            .with_external_storage(ExternalStorageConfig.default().with_payload_size_threshold(1))
+    } else {
+        DataConverter.default()
+    }
+
+    let op_ctx = nexus.OperationContext {
+        endpoint: "dyn-ep",
+        namespace_name: "default",
+        task_queue: "dyn-tq",
+        service: service_name.clone(),
+        operation: operation_name.clone(),
+        request_id: "req-1",
+        headers: Map.new(),
+        callback_url: "",
+        callback_headers: Map.new(),
+        links: [],
+    }
+    let raw_input = make_raw_test_payload(payload_state)
+
+    provide {
+        PayloadConverter.Default,
+        CountingConverter(counts),
+        CountingCodec(counts),
+        CountingStorage(counts, blobs),
+        FailureConverter.Default,
+        std.Log.Null,
+        tracing.Tracer.Memory(tracer),
+        nexus.Context.Static(op_ctx, false),
+        nexus.Dispatch.Empty,
+        MixedNotifDynamicLive,
+        MixedNotifDynamicSvc.NexusDispatch,
+        RawOneParamLive(counts, seen_op, seen_absent, seen_encoding),
+        RawOneParamSvc.NexusDispatch,
+        tracing.TracingNexusDispatchLayer,
+    } {
+        let resolved = nexus.Dispatch.resolve_start_route(service_name, operation_name)
+        assert resolved == expected_route
+
+        match resolved {
+            .NotFound => {
+                // Unknown service fails with 0 codec, 0 storage, 0 converter, 0 handler calls.
+                let is_not_found = try {
+                    let _ = nexus.Dispatch.dispatch_dynamic(op_ctx, raw_input)?
+                    false
+                } catch {
+                    nexus.HandlerError { error_type: .NotFound, .. } => true,
+                    _ => ?,
+                }
+                assert is_not_found
+                let c = Shared.with_mutex(counts) { mut st => st }
+                assert c.codec_enc == 0 && c.codec_dec == 0
+                assert c.store_calls == 0 && c.retrieve_calls == 0
+                assert c.conv_to == 0 && c.conv_from == 0
+                assert c.dyn_calls == 0 && c.exact_calls == 0
+            },
+            .Dynamic => {
+                let wire_in: Option<Payload> = match raw_input {
+                    .None => .None,
+                    .Some(p) => .Some(converter.to_payload(op_ctx.serialization_context(true), p)?),
+                }
+                // Reset counters to measure ONLY the inbound dynamic dispatch pass.
+                Shared.with_mutex(counts) { mut st =>
+                    st = DynDispatchCounts {}
+                }
+                let decoded = decode_dynamic_nexus_input(converter, op_ctx, wire_in)?
+                let outcome = nexus.Dispatch.dispatch_dynamic(op_ctx, decoded)?
+                assert outcome is .Sync { value: .Raw { .. }, .. }
+                let c = Shared.with_mutex(counts) { mut st => st }
+                assert c.conv_to == 0 && c.conv_from == 0
+                if payload_state == 0 {
+                    assert c.codec_dec == 0 && c.retrieve_calls == 0
+                } else {
+                    assert c.codec_dec == 1
+                    let expected_retrieve: u64 = if use_storage { 1 } else { 0 }
+                    assert c.retrieve_calls == expected_retrieve
+                }
+                if svc_idx == 1 {
+                    assert Shared.with_mutex(seen_op) { mut s => s.clone() } == operation_name
+                    assert Shared.with_mutex(seen_absent) { mut a => a } == (payload_state == 0)
+                    let expected_enc = match payload_state {
+                        0 => "",
+                        1 => "binary/null",
+                        2 => "application/x-opaque",
+                        _ => "json/plain",
+                    }
+                    assert Shared.with_mutex(seen_encoding) { mut e => e.clone() } == expected_enc
+                }
+                let _: Option<()> = try {
+                    nexus.Dispatch.dispatch_cancel(service_name, operation_name, "bad-tok")?
+                }
+                let spans = tracer.spans()
+                assert spans.len() == 2
+                assert spans[0].name == "StartNexusOperation:${service_name}/${operation_name}"
+                assert spans[1].name == "CancelNexusOperation:${service_name}/${operation_name}"
+            },
+            .Notification | .Exact => {
+                assert resolved.is_notification() == (svc_idx == 0 && op_idx == 0)
+            },
+        }
+    }
+}
+
+test "dynamic Nexus 2-param raw fallback preserves operation name and absent vs null" {
+    let op_ctx = nexus.OperationContext {
+        endpoint: "ep",
+        namespace_name: "default",
+        task_queue: "tq",
+        service: "RawTwoParamSvc",
+        operation: "custom/verb",
+        request_id: "r1",
+        headers: Map.new(),
+        callback_url: "",
+        callback_headers: Map.new(),
+        links: [],
+    }
+    provide {
+        nexus.Context.Static(op_ctx, false),
+        nexus.Dispatch.Empty,
+        RawTwoParamLive,
+        RawTwoParamSvc.NexusDispatch,
+    } {
+        assert nexus.Dispatch.resolve_start_route("RawTwoParamSvc", "custom/verb") == .Dynamic
+        let absent_out = nexus.Dispatch.dispatch_dynamic(op_ctx, .None)?
+        match absent_out {
+            .Sync { value: .Raw { payload }, .. } => {
+                assert payload.metadata.get_view("encoding") is .Some(b)
+                    && (std.bytes.to_str(b.view_of()) ?? "") == "application/x-none-op"
+                assert (std.bytes.to_str(payload.data.view_of()) ?? "") == "custom/verb"
+            },
+            other => fail nexus.HandlerError.internal("unexpected: ${std.text.show(other)}"),
+        }
+        let null_out = nexus.Dispatch.dispatch_dynamic(op_ctx, .Some(Payload.null()))?
+        match null_out {
+            .Sync { value: .Raw { payload }, .. } => {
+                assert payload.metadata.get_view("encoding") is .Some(b)
+                    && (std.bytes.to_str(b.view_of()) ?? "") == "binary/null"
+            },
+            other => fail nexus.HandlerError.internal("unexpected: ${std.text.show(other)}"),
+        }
+    }
+}

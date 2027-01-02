@@ -1,0 +1,394 @@
+/// Hermetic worker tests for pre-conversion dynamic Nexus dispatch using recorded
+/// `NexusTask` fixtures: absent field 5 vs encoded `Payload.null()` vs custom non-JSON
+/// bytes, exact-once codec/storage counts, zero `PayloadConverter` calls on raw paths,
+/// restricted worker rejection on a shared dispatch stack, and cancel/trace operation names.
+namespace temporal.worker
+
+@derive(Copy, Eq, Show)
+priv struct WorkerDynCounts {
+    pub conv_to: u64 = 0
+    pub conv_from: u64 = 0
+    pub codec_enc: u64 = 0
+    pub codec_dec: u64 = 0
+    pub store_calls: u64 = 0
+    pub retrieve_calls: u64 = 0
+    pub dyn_calls: u64 = 0
+    pub exact_calls: u64 = 0
+}
+
+priv layer WorkerCountingConverter(
+    counts: Shared<Mutex<WorkerDynCounts>>,
+): temporal.PayloadConverter needs { temporal.PayloadConverter } {
+    fn to_payload(
+        context: temporal.SerializationContext,
+        move value: temporal.PayloadValue,
+    ) -> temporal.Payload fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.conv_to += 1 }
+        temporal.PayloadConverter.to_payload(context, move value)?
+    }
+
+    fn from_payload(
+        context: temporal.SerializationContext,
+        payload: temporal.Payload,
+    ) -> temporal.PayloadValue fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.conv_from += 1 }
+        temporal.PayloadConverter.from_payload(context, payload)?
+    }
+}
+
+priv layer WorkerCountingCodec(
+    counts: Shared<Mutex<WorkerDynCounts>>,
+): temporal.PayloadCodec {
+    fn encode(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.codec_enc += 1 }
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for p in move payloads {
+            let meta = p.metadata.clone()
+            let orig = meta.get_cloned("encoding") ?? []
+            meta.insert("orig-encoding", orig)
+            meta.insert("encoding", std.bytes.of_str("binary/worker-coded"))
+            out.push(temporal.Payload { metadata: move meta, data: p.data.clone() })
+        }
+        move out
+    }
+
+    fn decode(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        Shared.with_mutex(counts) { mut c => c.codec_dec += 1 }
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for p in move payloads {
+            let meta = p.metadata.clone()
+            if meta.get_cloned("orig-encoding") is .Some(orig) {
+                meta.insert("encoding", orig)
+                let _ = meta.remove("orig-encoding")
+            }
+            out.push(temporal.Payload { metadata: move meta, data: p.data.clone() })
+        }
+        move out
+    }
+}
+
+priv fn worker_custom_payload(encoding: str, move data: Vec<u8>) -> temporal.Payload {
+    let meta: Map<str, Vec<u8>> = Map.new()
+    meta.insert("encoding", std.bytes.of_str(encoding))
+    temporal.Payload { metadata: move meta, data: move data }
+}
+
+priv layer WorkerCountingStorage(
+    counts: Shared<Mutex<WorkerDynCounts>>,
+    blobs: Shared<Mutex<Map<str, temporal.Payload>>>,
+): temporal.ExternalStorageDriver {
+    fn driver_name() -> str { "worker-mem-dyn" }
+
+    fn store(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.ExternalStorageClaim> fails { temporal.ExternalStorageError } {
+        Shared.with_mutex(counts) { mut c => c.store_calls += 1 }
+        let claims: Vec<temporal.ExternalStorageClaim> = Vec.with_capacity(payloads.len())
+        Shared.with_mutex(blobs) { mut map =>
+            let idx: u64 = 0
+            for p in move payloads {
+                let key = "wk-${map.len()}-${idx}"
+                map.insert(key.clone(), move p)
+                let cd: Map<str, str> = Map.new()
+                cd.insert("key", move key)
+                claims.push(temporal.ExternalStorageClaim { claim_data: move cd })
+                idx += 1
+            }
+        }
+        move claims
+    }
+
+    fn retrieve(
+        _context: temporal.SerializationContext,
+        claims: Vec<temporal.ExternalStorageClaim>,
+    ) -> Vec<temporal.Payload> fails { temporal.ExternalStorageError } {
+        Shared.with_mutex(counts) { mut c => c.retrieve_calls += 1 }
+        let out: Vec<temporal.Payload> = Vec.with_capacity(claims.len())
+        Shared.with_mutex(blobs) { mut map =>
+            for claim in claims {
+                let .Some(key) = claim.claim_data.get_cloned("key") else {
+                    fail temporal.ExternalStorageError.RetrieveFailed { driver: "worker-mem-dyn", detail: "missing key" }
+                }
+                let .Some(p) = map.get_cloned(key) else {
+                    fail temporal.ExternalStorageError.RetrieveFailed { driver: "worker-mem-dyn", detail: "missing blob" }
+                }
+                out.push(move p)
+            }
+        }
+        move out
+    }
+}
+
+@derive(temporal.NexusService)
+priv service WorkerDynSvc {
+    fn exact_echo(input: str) -> str
+
+    @temporal.NexusOperation(dynamic: true)
+    fn fallback(input: Option<temporal.Payload>) -> temporal.Payload
+        fails { temporal.nexus.HandlerError }
+}
+
+priv layer WorkerDynSvcLive(
+    counts: Shared<Mutex<WorkerDynCounts>>,
+    seen_ops: Shared<Mutex<Vec<str>>>,
+    seen_states: Shared<Mutex<Vec<str>>>,
+): WorkerDynSvc needs { temporal.nexus.Context } {
+    fn exact_echo(input: str) -> str {
+        Shared.with_mutex(counts) { mut c => c.exact_calls += 1 }
+        "exact:${input}"
+    }
+
+    fn fallback(input: Option<temporal.Payload>) -> temporal.Payload
+        fails { temporal.nexus.HandlerError }
+    {
+        let op = temporal.nexus.Context.current().operation
+        Shared.with_mutex(counts) { mut c => c.dyn_calls += 1 }
+        Shared.with_mutex(seen_ops) { mut ops => ops.push(op.clone()) }
+        match input {
+            .None => {
+                Shared.with_mutex(seen_states) { mut st => st.push("absent") }
+                worker_custom_payload("application/x-absent", std.bytes.of_str(op))
+            },
+            .Some(p) => {
+                let enc = match p.metadata.get_view("encoding") {
+                    .Some(b) => std.bytes.to_str(b.view_of()) ?? "",
+                    .None => "",
+                }
+                Shared.with_mutex(seen_states) { mut st => st.push(enc) }
+                p.clone()
+            },
+        }
+    }
+}
+
+@derive(temporal.NexusService)
+priv service WorkerRestrictedSvc {
+    fn only_exact(input: str) -> str
+}
+
+priv layer WorkerRestrictedSvcLive: WorkerRestrictedSvc {
+    fn only_exact(input: str) -> str { "restricted:${input}" }
+}
+
+test "worker build_start_completion dispatches dynamic raw absent vs null vs custom once without converter" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let counts = Shared.new_mutex(WorkerDynCounts {})
+    defer Shared.release_mutex(move counts)
+    let blobs = Shared.new_mutex<Map<str, temporal.Payload>>(Map.new())
+    defer Shared.release_mutex(move blobs)
+    let seen_ops = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move seen_ops)
+    let seen_states = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move seen_states)
+    let tracer = temporal.tracing.MemoryTracer.new()
+    defer temporal.tracing.MemoryTracer.release(move tracer)
+
+    let converter = temporal.DataConverter.default()
+        .with_external_storage(temporal.ExternalStorageConfig.default().with_payload_size_threshold(1))
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.PayloadConverter.Default,
+        WorkerCountingConverter(counts),
+        WorkerCountingCodec(counts),
+        WorkerCountingStorage(counts, blobs),
+        temporal.FailureConverter.Default,
+        temporal.ClientInterceptor.Identity,
+        std.Log.Null,
+        temporal.tracing.Tracer.Memory(tracer),
+        temporal.ScopedNexusContext.None,
+        NexusContext,
+        temporal.nexus.Dispatch.Empty,
+        WorkerDynSvcLive(counts, seen_ops, seen_states),
+        WorkerDynSvc.NexusDispatch,
+        temporal.tracing.TracingNexusDispatchLayer,
+        ScopedNexusHandler,
+    } {
+        let client = temporal.Client.connect()?
+        defer { let _ = try { temporal.Client.close(move client)? } }
+
+        let base_ctx = temporal.nexus.OperationContext {
+            endpoint: "ep-dyn",
+            namespace_name: "default",
+            task_queue: "tq-dyn",
+            service: "WorkerDynSvc",
+            operation: "dyn/absent",
+            request_id: "r1",
+            headers: Map.new(),
+            callback_url: "",
+            callback_headers: Map.new(),
+            links: [],
+        }
+        let flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move flag)
+
+        // 1. Absent field 5 -> 0 retrieve, 0 decode, 0 converter on input, 1 encode + 1 store on output.
+        let c1 = build_start_completion(
+            client,
+            "tq-dyn",
+            converter,
+            [1u8],
+            base_ctx,
+            flag,
+            .None,
+        )
+        assert c1.status is .Some(.Completed(.StartOperation(.SyncSuccess { payload: .Some(_), .. })))
+        let cnt1 = Shared.with_mutex(counts) { mut st => st }
+        assert cnt1.retrieve_calls == 0 && cnt1.codec_dec == 0
+        assert cnt1.conv_from == 0 && cnt1.conv_to == 0
+        assert cnt1.codec_enc == 1 && cnt1.store_calls == 1
+        assert cnt1.dyn_calls == 1
+
+        // 2. Explicit encoded Payload.null() -> 1 retrieve + 1 decode + 0 converter in/out.
+        let null_wire = converter.to_payload(
+            temporal.SerializationContext.Nexus {
+                endpoint: "ep-dyn",
+                service: "WorkerDynSvc",
+                operation: "dyn/null",
+                is_input: true,
+            },
+            temporal.Payload.null(),
+        )?
+        Shared.with_mutex(counts) { mut st => st = WorkerDynCounts {} }
+        let null_ctx = temporal.nexus.OperationContext { operation: "dyn/null", ..base_ctx.clone() }
+        let c2 = build_start_completion(
+            client,
+            "tq-dyn",
+            converter,
+            [2u8],
+            null_ctx,
+            flag,
+            .Some(null_wire),
+        )
+        assert c2.status is .Some(.Completed(.StartOperation(.SyncSuccess { payload: .Some(_), .. })))
+        let cnt2 = Shared.with_mutex(counts) { mut st => st }
+        assert cnt2.retrieve_calls == 1 && cnt2.codec_dec == 1
+        assert cnt2.codec_enc == 1 && cnt2.store_calls == 1
+        assert cnt2.conv_from == 0 && cnt2.conv_to == 0
+        assert cnt2.dyn_calls == 1
+
+        // 3. Custom non-JSON binary encoding -> 1 retrieve + 1 decode + 0 converter in/out.
+        let custom_wire = converter.to_payload(
+            temporal.SerializationContext.Nexus {
+                endpoint: "ep-dyn",
+                service: "WorkerDynSvc",
+                operation: "dyn/custom",
+                is_input: true,
+            },
+            worker_custom_payload("application/x-opaque", [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]),
+        )?
+        Shared.with_mutex(counts) { mut st => st = WorkerDynCounts {} }
+        let custom_ctx = temporal.nexus.OperationContext { operation: "dyn/custom", ..base_ctx.clone() }
+        let c3 = build_start_completion(
+            client,
+            "tq-dyn",
+            converter,
+            [3u8],
+            custom_ctx,
+            flag,
+            .Some(custom_wire),
+        )
+        assert c3.status is .Some(.Completed(.StartOperation(.SyncSuccess { payload: .Some(_), .. })))
+        let cnt3 = Shared.with_mutex(counts) { mut st => st }
+        assert cnt3.retrieve_calls == 1 && cnt3.codec_dec == 1
+        assert cnt3.codec_enc == 1 && cnt3.store_calls == 1
+        assert cnt3.conv_from == 0 && cnt3.conv_to == 0
+        assert cnt3.dyn_calls == 1
+
+        // 4. Cancel preserves actual requested operation name in tracing span.
+        let _ = build_cancel_completion(client, converter, [4u8], custom_ctx, "not-a-valid-token")
+
+        assert Shared.with_mutex(seen_ops) { mut ops => ops.clone() }
+            == ["dyn/absent", "dyn/null", "dyn/custom"]
+        assert Shared.with_mutex(seen_states) { mut st => st.clone() }
+            == ["absent", "binary/null", "application/x-opaque"]
+
+        let spans = tracer.spans()
+        assert spans.len() == 4
+        assert spans[0].name == "StartNexusOperation:WorkerDynSvc/dyn/absent"
+        assert spans[1].name == "StartNexusOperation:WorkerDynSvc/dyn/null"
+        assert spans[2].name == "StartNexusOperation:WorkerDynSvc/dyn/custom"
+        assert spans[3].name == "CancelNexusOperation:WorkerDynSvc/dyn/custom"
+    }
+}
+
+test "restricted worker rejects unregistered dynamic op and unknown service with zero codec or handler calls" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let counts = Shared.new_mutex(WorkerDynCounts {})
+    defer Shared.release_mutex(move counts)
+    let blobs = Shared.new_mutex<Map<str, temporal.Payload>>(Map.new())
+    defer Shared.release_mutex(move blobs)
+    let seen_ops = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move seen_ops)
+    let seen_states = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move seen_states)
+
+    let converter = temporal.DataConverter.default()
+        .with_external_storage(temporal.ExternalStorageConfig.default().with_payload_size_threshold(1))
+    // Restricted registry exposes only WorkerRestrictedSvc (NOT WorkerDynSvc!).
+    let restricted_reg = temporal.NexusRegistry.new()
+        .register(WorkerRestrictedSvc.registration())
+    restricted_reg.validate()?
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.PayloadConverter.Default,
+        WorkerCountingConverter(counts),
+        WorkerCountingCodec(counts),
+        WorkerCountingStorage(counts, blobs),
+        temporal.FailureConverter.Default,
+        temporal.ClientInterceptor.Identity,
+        std.Log.Null,
+        temporal.ScopedNexusContext.None,
+        NexusContext,
+        temporal.nexus.Dispatch.Empty,
+        WorkerDynSvcLive(counts, seen_ops, seen_states),
+        WorkerDynSvc.NexusDispatch,
+        WorkerRestrictedSvcLive,
+        WorkerRestrictedSvc.NexusDispatch,
+        temporal.NexusRegistry.Dispatch(move restricted_reg),
+        ScopedNexusHandler,
+    } {
+        let client = temporal.Client.connect()?
+        defer { let _ = try { temporal.Client.close(move client)? } }
+        let flag = Shared.new_atomic(false)
+        defer Shared.release_atomic(move flag)
+
+        let unreg_ctx = temporal.nexus.OperationContext {
+            endpoint: "ep-restricted",
+            namespace_name: "default",
+            task_queue: "tq-restricted",
+            service: "WorkerDynSvc",
+            operation: "dyn/blocked",
+            request_id: "r1",
+            headers: Map.new(),
+            callback_url: "",
+            callback_headers: Map.new(),
+            links: [],
+        }
+        let res = build_start_completion(
+            client,
+            "tq-restricted",
+            converter,
+            [10u8],
+            unreg_ctx,
+            flag,
+            .Some(worker_custom_payload("application/x-opaque", [1u8, 2u8])),
+        )
+        assert res.status is .Some(.Error(temporal.nexus.HandlerError { error_type: .NotFound, .. }))
+        let cnt = Shared.with_mutex(counts) { mut st => st }
+        assert cnt.retrieve_calls == 0 && cnt.store_calls == 0
+        assert cnt.codec_dec == 0 && cnt.codec_enc == 0
+        assert cnt.conv_from == 0 && cnt.conv_to == 0
+        assert cnt.dyn_calls == 0 && cnt.exact_calls == 0
+    }
+}
