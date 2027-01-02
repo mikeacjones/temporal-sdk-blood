@@ -1,0 +1,614 @@
+/// Scoped Nexus synchronous workflow messaging state and [[Client]] RPC adapters
+/// (`SignalWorkflowExecution`, `SignalWithStartWorkflowExecution`, `QueryWorkflow`).
+///
+/// Enforces at-most-one successful signal/signal-with-start per Nexus invocation,
+/// permits repeatable queries, aggregates server-returned links in call order without
+/// synthesizing absent links, and exposes unsupported query links explicitly.
+namespace temporal
+
+/// Policy controlling how absent `QueryWorkflowResponse.link` backlinks are handled.
+@derive(Copy, Eq, Hash, Show)
+pub enum QueryLinkPolicy {
+    BestEffort,
+    RequireLink,
+}
+
+/// Observed server support for `QueryWorkflowResponse.link` within a Nexus invocation.
+@derive(Copy, Eq, Hash, Show)
+pub enum QueryLinkSupport {
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+@derive(Copy, Eq, Show)
+priv enum SignalSlotPhase {
+    Open,
+    Sending,
+    Signaled,
+}
+
+priv struct NexusMessagingPhaseState {
+    signal_phase: SignalSlotPhase = .Open
+    links: Vec<temporal.nexus.Link> = []
+    query_link_support: QueryLinkSupport = .Unknown
+}
+
+/// Opaque per-invocation messaging state tracking the signal-once guard, ordered
+/// server-returned links, and observed query-link support.
+pub linear struct NexusMessagingState {
+    priv state: Shared<Mutex<NexusMessagingPhaseState>>
+}
+
+/// Allocate a fresh [[NexusMessagingState]] in the initial `Open` phase.
+pub fn NexusMessagingState.new() -> NexusMessagingState {
+    NexusMessagingState {
+        state: Shared.new_mutex(NexusMessagingPhaseState {}),
+    }
+}
+
+/// Return a shared handle referring to the same underlying messaging state mutex.
+pub fn NexusMessagingState.share(
+    state: view NexusMessagingState,
+) -> NexusMessagingState {
+    NexusMessagingState {
+        state: state.state.share(),
+    }
+}
+
+/// Release one reference to a [[NexusMessagingState]].
+pub fn NexusMessagingState.release(move state: NexusMessagingState) {
+    let NexusMessagingState { state: inner } = move state
+    Shared.release_mutex(move inner)
+}
+
+/// Return all server-returned links recorded during this invocation in call order.
+pub fn NexusMessagingState.links(
+    state: view NexusMessagingState,
+) -> Vec<temporal.nexus.Link> {
+    Shared.with_mutex(state.state) { mut inner =>
+        inner.links.clone()
+    }
+}
+
+/// Return whether a signal or signal-with-start has already succeeded in this invocation.
+pub fn NexusMessagingState.has_signaled(state: view NexusMessagingState) -> bool {
+    Shared.with_mutex(state.state) { mut inner =>
+        inner.signal_phase == .Signaled
+    }
+}
+
+/// Return the observed server support for `QueryWorkflowResponse.link`.
+pub fn NexusMessagingState.query_link_support(
+    state: view NexusMessagingState,
+) -> QueryLinkSupport {
+    Shared.with_mutex(state.state) { mut inner =>
+        inner.query_link_support
+    }
+}
+
+/// Parameters for sending a Nexus-scoped `SignalWorkflowExecution` RPC.
+pub struct NexusSignalParams {
+    pub workflow_id: str
+    pub run_id: str = ""
+    pub signal_name: str
+    pub input: Vec<PayloadValue> = []
+    pub options: SignalWorkflowOptions = SignalWorkflowOptions.default()
+    pub links: Vec<temporal.nexus.Link> = []
+}
+
+/// Parameters for sending a Nexus-scoped `SignalWithStartWorkflowExecution` RPC.
+pub struct NexusSignalWithStartParams {
+    pub workflow_type: str
+    pub workflow_input: Vec<PayloadValue> = []
+    pub start_options: StartWorkflowOptions
+    pub signal_name: str
+    pub signal_input: Vec<PayloadValue> = []
+    pub links: Vec<temporal.nexus.Link> = []
+}
+
+/// Parameters for sending a Nexus-scoped `QueryWorkflow` RPC.
+pub struct NexusQueryParams {
+    pub workflow_id: str
+    pub run_id: str = ""
+    pub query_name: str
+    pub input: Vec<PayloadValue> = []
+    pub options: QueryWorkflowOptions = QueryWorkflowOptions.default()
+    pub link_policy: QueryLinkPolicy = .BestEffort
+}
+
+priv fn claim_signal_slot(
+    state: view NexusMessagingState,
+) fails { temporal.nexus.HandlerError } {
+    Shared.with_mutex(state.state) { mut inner =>
+        match inner.signal_phase {
+            .Open => inner.signal_phase = .Sending,
+            .Sending => fail temporal.nexus.HandlerError.bad_request(
+                "a signal or signal-with-start is already in flight for this Nexus invocation",
+            ),
+            .Signaled => fail temporal.nexus.HandlerError.bad_request(
+                "at most one signal or signal-with-start is allowed per Nexus invocation",
+            ),
+        }
+    }
+}
+
+priv fn release_signal_slot(state: view NexusMessagingState) {
+    Shared.with_mutex(state.state) { mut inner =>
+        if inner.signal_phase == .Sending {
+            inner.signal_phase = .Open
+        }
+    }
+}
+
+priv fn complete_signal_slot(
+    state: view NexusMessagingState,
+    move link: Option<temporal.nexus.Link>,
+) {
+    Shared.with_mutex(state.state) { mut inner =>
+        inner.signal_phase = .Signaled
+        if move link is .Some(server_link) {
+            inner.links.push(move server_link)
+        }
+    }
+}
+
+priv fn record_query_link(
+    state: view NexusMessagingState,
+    move link: Option<temporal.nexus.Link>,
+    link_policy: QueryLinkPolicy,
+) fails { temporal.nexus.HandlerError } {
+    let missing_required = Shared.with_mutex(state.state) { mut inner =>
+        match move link {
+            .Some(server_link) => {
+                inner.query_link_support = .Supported
+                inner.links.push(move server_link)
+                false
+            },
+            .None => {
+                inner.query_link_support = .Unsupported
+                link_policy == .RequireLink
+            },
+        }
+    }
+    if missing_required {
+        fail temporal.nexus.HandlerError.not_implemented(
+            "configured Temporal server does not support query links",
+        )
+    }
+}
+
+priv fn map_nexus_message_client_error(
+    operation: str,
+    move error: ClientError,
+) -> temporal.nexus.HandlerError {
+    match move error {
+        .QueryRejected { status } => temporal.nexus.HandlerError.bad_request(
+            "query rejected for workflow status ${std.text.show(status)}",
+        ),
+        .QueryFailed { message, .. } => temporal.nexus.HandlerError.bad_request(message),
+        .InvalidConfig { detail } => temporal.nexus.HandlerError.bad_request(detail),
+        .Payload(err) => temporal.nexus.HandlerError.bad_request(
+            "failed to convert Nexus ${operation} payload: ${std.text.show(err)}",
+        ),
+        .WorkflowNotFound { message, .. } => temporal.nexus.HandlerError.not_found(message),
+        .WorkflowAlreadyStarted { workflow_id, .. } => temporal.nexus.HandlerError.bad_request(
+            "workflow '${workflow_id}' already started",
+        ),
+        .Core(CoreError.InvalidConfig { detail }) => temporal.nexus.HandlerError.bad_request(detail),
+        .Core(CoreError.RpcFailed { status_code, message, .. }) =>
+            map_grpc_status_to_handler_error(status_code.to_i32(), message),
+        other => temporal.nexus.HandlerError.internal(
+            "${operation} failed for Nexus operation: ${std.text.show(other)}",
+        ),
+    }
+}
+
+priv fn prepare_nexus_caller_links(
+    links: Vec<temporal.nexus.Link>,
+) -> Vec<temporal.proto.CommonLink> fails { temporal.nexus.HandlerError } {
+    let caller_links = temporal.nexus.filter_caller_links(links)
+    match try { temporal.proto.checked_common_links(caller_links)? } {
+        .Ok(parsed) => move parsed,
+        .Err(err) => fail temporal.nexus.HandlerError.bad_request(
+            "invalid Nexus caller link: ${std.text.show(err)}",
+        ),
+    }
+}
+
+priv fn prepare_nexus_signal_request_bytes(
+    client: Client,
+    params: NexusSignalParams,
+) -> Vec<u8>
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError }
+{
+    if params.workflow_id.is_empty() {
+        fail temporal.nexus.HandlerError.bad_request("workflow_id must not be empty")
+    }
+    if params.signal_name.is_empty() {
+        fail temporal.nexus.HandlerError.bad_request("signal_name must not be empty")
+    }
+    match try validate_rpc_options(params.options.rpc_options) {
+        .Ok(()) => {},
+        .Err(err) => fail map_nexus_message_client_error("SignalWorkflowExecution", move err),
+    }
+    let checked_links = prepare_nexus_caller_links(params.links)?
+    let snapshot = read_state_snapshot(client.state)
+    let context = workflow_serialization_context(client.namespace_name, params.workflow_id, "")
+    let encoded_args = match try {
+        encode_data_for_client<Arguments>(
+            snapshot.data_converter,
+            context,
+            Arguments.from_values(params.input.clone()),
+        )?
+    } {
+        .Ok(payloads) => move payloads,
+        .Err(err) => fail map_nexus_message_client_error("SignalWorkflowExecution", move err),
+    }
+    let request = build_signal_workflow_request(
+        client.namespace_name,
+        WorkflowExecution {
+            workflow_id: params.workflow_id.clone(),
+            run_id: params.run_id.clone(),
+        },
+        snapshot.identity,
+        params.signal_name,
+        move encoded_args,
+        params.options,
+        resolve_request_id(params.options.request_id),
+        move checked_links,
+    )
+    temporal.proto.encode_signal_workflow_execution_request(request)
+}
+
+/// Send a Nexus-scoped `SignalWorkflowExecution` RPC guarded by `state`.
+///
+/// Permits at most one successful signal or signal-with-start per invocation;
+/// pre-send validation failures and transient/RPC errors release the slot so retries
+/// can proceed.
+pub fn Client.nexus_signal_workflow_with_state(
+    client: Client,
+    params: NexusSignalParams,
+    state: view NexusMessagingState,
+) -> temporal.nexus.OperationReply
+    needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError }
+{
+    claim_signal_slot(state)?
+    let prepared: Result<Vec<u8>, temporal.nexus.HandlerError> = try {
+        prepare_nexus_signal_request_bytes(client, params)?
+    }
+    let request_bytes = match move prepared {
+        .Ok(bytes) => move bytes,
+        .Err(err) => {
+            release_signal_slot(state)
+            fail move err
+        },
+    }
+    let rpc_res: Result<Vec<u8>, ClientError> = try {
+        invoke_state_rpc(
+            client.state,
+            .Workflow,
+            "SignalWorkflowExecution",
+            move request_bytes,
+            params.options.rpc_options,
+            params.workflow_id,
+            params.run_id,
+            false,
+        )?
+    }
+    let response_bytes = match move rpc_res {
+        .Ok(bytes) => move bytes,
+        .Err(err) => {
+            release_signal_slot(state)
+            fail map_nexus_message_client_error("SignalWorkflowExecution", move err)
+        },
+    }
+    let response = match try {
+        temporal.proto.decode_signal_workflow_execution_response(response_bytes.view_of())?
+    } {
+        .Ok(resp) => move resp,
+        .Err(err) => {
+            release_signal_slot(state)
+            fail temporal.nexus.HandlerError.internal(
+                "failed to decode SignalWorkflowExecutionResponse: ${std.text.show(err)}",
+            )
+        },
+    }
+    let server_link: Option<temporal.nexus.Link> = match move response.link {
+        .Some(common_link) => .Some(common_link.to_nexus_link()),
+        .None => .None,
+    }
+    complete_signal_slot(state, server_link.clone())
+    .Signal { link: move server_link }
+}
+
+priv fn prepare_nexus_signal_with_start_request_bytes(
+    client: Client,
+    params: NexusSignalWithStartParams,
+) -> Vec<u8>
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError }
+{
+    match try validate_start_options(params.workflow_type, params.start_options) {
+        .Ok(()) => {},
+        .Err(err) =>
+            fail map_nexus_message_client_error("SignalWithStartWorkflowExecution", move err),
+    }
+    if params.signal_name.is_empty() {
+        fail temporal.nexus.HandlerError.bad_request("signal_name must not be empty")
+    }
+    let checked_links = prepare_nexus_caller_links(params.links)?
+    let snapshot = read_state_snapshot(client.state)
+    let context = workflow_serialization_context(
+        client.namespace_name,
+        params.start_options.workflow_id,
+        params.workflow_type,
+    )
+    let encoded_workflow_args = match try {
+        encode_data_for_client<Arguments>(
+            snapshot.data_converter,
+            context,
+            Arguments.from_values(params.workflow_input.clone()),
+        )?
+    } {
+        .Ok(payloads) => move payloads,
+        .Err(err) =>
+            fail map_nexus_message_client_error("SignalWithStartWorkflowExecution", move err),
+    }
+    let encoded_signal_args = match try {
+        encode_data_for_client<Arguments>(
+            snapshot.data_converter,
+            context,
+            Arguments.from_values(params.signal_input.clone()),
+        )?
+    } {
+        .Ok(payloads) => move payloads,
+        .Err(err) =>
+            fail map_nexus_message_client_error("SignalWithStartWorkflowExecution", move err),
+    }
+    let encoded_memo = match try {
+        encode_memo_map(snapshot.data_converter, context, params.start_options.memo)?
+    } {
+        .Ok(memo) => move memo,
+        .Err(err) =>
+            fail map_nexus_message_client_error("SignalWithStartWorkflowExecution", move err),
+    }
+    let encoded_user_metadata = match try {
+        encode_client_user_metadata(
+            snapshot.data_converter,
+            context,
+            params.start_options.static_summary,
+            params.start_options.static_details,
+        )?
+    } {
+        .Ok(meta) => move meta,
+        .Err(err) =>
+            fail map_nexus_message_client_error("SignalWithStartWorkflowExecution", move err),
+    }
+    let request = build_signal_with_start_workflow_request(
+        client.namespace_name,
+        snapshot.identity,
+        params.workflow_type,
+        params.start_options,
+        move encoded_workflow_args,
+        move encoded_memo,
+        move encoded_user_metadata,
+        params.signal_name,
+        move encoded_signal_args,
+        resolve_request_id(params.start_options.request_id),
+        move checked_links,
+    )
+    temporal.proto.encode_signal_with_start_workflow_execution_request(request)
+}
+
+/// Send a Nexus-scoped `SignalWithStartWorkflowExecution` RPC guarded by `state`.
+///
+/// Shares the signal-once slot with [[Client.nexus_signal_workflow_with_state]],
+/// propagates checked caller links at field `24`, and records any server-returned
+/// `signal_link` (field `3`) without synthesizing absent links.
+pub fn Client.nexus_signal_with_start_workflow_with_state(
+    client: Client,
+    params: NexusSignalWithStartParams,
+    state: view NexusMessagingState,
+) -> temporal.nexus.OperationReply
+    needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError }
+{
+    claim_signal_slot(state)?
+    let prepared: Result<Vec<u8>, temporal.nexus.HandlerError> = try {
+        prepare_nexus_signal_with_start_request_bytes(client, params)?
+    }
+    let request_bytes = match move prepared {
+        .Ok(bytes) => move bytes,
+        .Err(err) => {
+            release_signal_slot(state)
+            fail move err
+        },
+    }
+    let rpc_res: Result<Vec<u8>, ClientError> = try {
+        invoke_state_rpc(
+            client.state,
+            .Workflow,
+            "SignalWithStartWorkflowExecution",
+            move request_bytes,
+            params.start_options.rpc_options,
+            params.start_options.workflow_id,
+            "",
+            true,
+        )?
+    }
+    let response_bytes = match move rpc_res {
+        .Ok(bytes) => move bytes,
+        .Err(err) => {
+            release_signal_slot(state)
+            fail map_nexus_message_client_error("SignalWithStartWorkflowExecution", move err)
+        },
+    }
+    let response = match try {
+        temporal.proto.decode_signal_with_start_workflow_execution_response(
+            response_bytes.view_of(),
+        )?
+    } {
+        .Ok(resp) => move resp,
+        .Err(err) => {
+            release_signal_slot(state)
+            fail temporal.nexus.HandlerError.internal(
+                "failed to decode SignalWithStartWorkflowExecutionResponse: ${std.text.show(err)}",
+            )
+        },
+    }
+    let server_link: Option<temporal.nexus.Link> = match move response.signal_link {
+        .Some(common_link) => .Some(common_link.to_nexus_link()),
+        .None => .None,
+    }
+    complete_signal_slot(state, server_link.clone())
+    .SignalWithStart {
+        execution: WorkflowExecution {
+            workflow_id: params.start_options.workflow_id.clone(),
+            run_id: move response.run_id,
+        },
+        link: move server_link,
+    }
+}
+
+/// Send a Nexus-scoped `QueryWorkflow` RPC tracked by `state`.
+///
+/// Queries never claim the signal-once slot and may repeat arbitrarily before or after
+/// a signal. Absent server backlinks mark `state.query_link_support()` as `.Unsupported`
+/// and fail explicitly with `NOT_IMPLEMENTED` when `params.link_policy == .RequireLink`.
+pub fn Client.nexus_query_workflow_with_state(
+    client: Client,
+    params: NexusQueryParams,
+    state: view NexusMessagingState,
+) -> temporal.nexus.OperationReply
+    needs { Core, PayloadConverter, PayloadCodec, FailureConverter, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError, Failure }
+{
+    if params.workflow_id.is_empty() {
+        fail temporal.nexus.HandlerError.bad_request("workflow_id must not be empty")
+    }
+    if params.query_name.is_empty() {
+        fail temporal.nexus.HandlerError.bad_request("query_name must not be empty")
+    }
+    match try validate_rpc_options(params.options.rpc_options) {
+        .Ok(()) => {},
+        .Err(err) => fail map_nexus_message_client_error("QueryWorkflow", move err),
+    }
+    let snapshot = read_state_snapshot(client.state)
+    let context = workflow_serialization_context(client.namespace_name, params.workflow_id, "")
+    let encoded_args = match try {
+        encode_data_for_client<Arguments>(
+            snapshot.data_converter,
+            context,
+            Arguments.from_values(params.input.clone()),
+        )?
+    } {
+        .Ok(payloads) => move payloads,
+        .Err(err) => fail map_nexus_message_client_error("QueryWorkflow", move err),
+    }
+    let request = build_query_workflow_request(
+        client.namespace_name,
+        WorkflowExecution {
+            workflow_id: params.workflow_id.clone(),
+            run_id: params.run_id.clone(),
+        },
+        params.query_name,
+        move encoded_args,
+        params.options,
+    )
+    let request_bytes = temporal.proto.encode_query_workflow_request(request)
+    let rpc_res: Result<Vec<u8>, ClientError> = try {
+        invoke_state_rpc(
+            client.state,
+            .Workflow,
+            "QueryWorkflow",
+            move request_bytes,
+            params.options.rpc_options,
+            params.workflow_id,
+            params.run_id,
+            false,
+        )?
+    }
+    let response_bytes = match move rpc_res {
+        .Ok(bytes) => move bytes,
+        .Err(err) => {
+            let decoded_err = match try {
+                decode_query_error(snapshot.data_converter, context, move err)?
+            } {
+                .Ok(client_err) => move client_err,
+                .Err(decode_failure) =>
+                    fail map_nexus_message_client_error("QueryWorkflow", move decode_failure),
+            }
+            match move decoded_err {
+                .QueryFailed { message, failure } => match move failure {
+                    .Some(decoded_failure) => fail move decoded_failure,
+                    .None => fail temporal.nexus.HandlerError.bad_request(message),
+                },
+                other => fail map_nexus_message_client_error("QueryWorkflow", move other),
+            }
+        },
+    }
+    let response = match try {
+        temporal.proto.decode_query_workflow_response(response_bytes.view_of())?
+    } {
+        .Ok(resp) => move resp,
+        .Err(err) => fail temporal.nexus.HandlerError.internal(
+            "failed to decode QueryWorkflowResponse: ${std.text.show(err)}",
+        ),
+    }
+    if response.query_rejected is .Some(rejected) {
+        fail temporal.nexus.HandlerError.bad_request(
+            "query rejected for workflow status ${std.text.show(rejected.status)}",
+        )
+    }
+    let decoded_res: Result<(PayloadValue, Option<Payload>), PayloadError> = try {
+        let retrieved = try {
+            snapshot.data_converter.retrieve_external_payloads(
+                context,
+                move response.query_result,
+            )?
+        } catch {
+            err => fail map_external_storage_error(err),
+        }
+        let decoded = PayloadCodec.decode(context, move retrieved)?
+        let raw_payload: Option<Payload> = if decoded.len() == 1 {
+            .Some(decoded[0].clone())
+        } else {
+            .None
+        }
+        let value: PayloadValue = if decoded.is_empty() {
+            .Null
+        } else if decoded.len() == 1 {
+            match try { from_payloads(context, decoded)? } {
+                .Ok(values) => if values.is_empty() { .Null } else { values[0].clone() },
+                .Err(err) => match raw_payload.clone() {
+                    .Some(raw) => .Raw { payload: move raw },
+                    .None => fail move err,
+                },
+            }
+        } else {
+            fail PayloadError.InvalidJson {
+                detail: "expected at most 1 query result payload, got ${decoded.len()}",
+            }
+        }
+        (move value, move raw_payload)
+    }
+    let (result, raw_payload) = match move decoded_res {
+        .Ok(pair) => move pair,
+        .Err(err) => fail temporal.nexus.HandlerError.internal(
+            "failed to decode QueryWorkflowResponse payload: ${std.text.show(err)}",
+        ),
+    }
+    let server_link: Option<temporal.nexus.Link> = match move response.link {
+        .Some(common_link) => .Some(common_link.to_nexus_link()),
+        .None => .None,
+    }
+    record_query_link(state, server_link.clone(), params.link_policy)?
+    .Query {
+        result: move result,
+        raw_payload: move raw_payload,
+        link: move server_link,
+    }
+}
