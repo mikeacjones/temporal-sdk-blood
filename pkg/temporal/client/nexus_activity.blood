@@ -1,0 +1,253 @@
+/// Worker-facing Nexus standalone Activity-start adapter reusing the canonical
+/// [[Client]] `StartActivityExecution` validation, conversion, metadata, and RPC
+/// pipeline while enforcing at-most-one invocation backing via
+/// [[OperationInvocationState]].
+namespace temporal
+
+priv fn seal_indeterminate_activity(
+    invocation: view OperationInvocationState,
+    attempt: u64,
+    context: str,
+) needs { std.Log } {
+    match try { finish_invocation(invocation, .Activity, attempt, false)? } {
+        .Ok(()) => {},
+        .Err(state_err) => std.Log.warn(
+            "failed to seal Nexus activity backing (${context}): ${state_err.message}",
+        ),
+    }
+}
+
+priv fn map_nexus_activity_client_error(move error: ClientError) -> temporal.nexus.HandlerError {
+    match move error {
+        .InvalidConfig { detail } => temporal.nexus.HandlerError.bad_request(detail),
+        .Payload(err) => temporal.nexus.HandlerError.bad_request(
+            "failed to encode Nexus activity request: ${std.text.show(err)}",
+        ),
+        .Core(CoreError.InvalidConfig { detail }) => temporal.nexus.HandlerError.bad_request(detail),
+        .Core(CoreError.RpcFailed { status_code, message, .. }) =>
+            map_grpc_status_to_handler_error(status_code.to_i32(), message),
+        other => temporal.nexus.HandlerError.internal(
+            "StartActivityExecution failed for Nexus operation: ${std.text.show(other)}",
+        ),
+    }
+}
+
+priv fn prepare_nexus_activity_start_request(
+    client: Client,
+    activity_type: str,
+    input: Vec<PayloadValue>,
+    options: StartActivityOptions,
+    callback_url: str,
+    callback_headers: Map<str, str>,
+    links: Vec<temporal.nexus.Link>,
+    propagated_context: Option<PropagatedNexusSerializationContext> = .None,
+) -> Vec<u8>
+    needs { PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError }
+{
+    let caller_links = temporal.nexus.filter_caller_links(links)
+    let callbacks: Vec<temporal.proto.NexusCompletionCallback> = []
+    let top_level_links: Vec<temporal.proto.CommonLink> = []
+    if !callback_url.is_empty() {
+        let completion_callback = temporal.nexus.CompletionCallback.nexus(
+            callback_url,
+            callback_headers,
+            caller_links,
+        )
+        let checked_callback = match try {
+            temporal.proto.NexusCompletionCallback.from_completion_callback(completion_callback)?
+        } {
+            .Ok(callback) => move callback,
+            .Err(err) => fail temporal.nexus.HandlerError.bad_request(
+                "invalid Nexus callback or caller link: ${std.text.show(err)}",
+            ),
+        }
+        callbacks.push(move checked_callback)
+    } else {
+        let checked_links = match try {
+            temporal.proto.checked_common_links(caller_links)?
+        } {
+            .Ok(parsed) => move parsed,
+            .Err(err) => fail temporal.nexus.HandlerError.bad_request(
+                "invalid Nexus caller link: ${std.text.show(err)}",
+            ),
+        }
+        top_level_links = move checked_links
+    }
+    let has_callbacks = !callbacks.is_empty()
+    let has_top_level_links = !top_level_links.is_empty()
+    let on_conflict_options: Option<NexusConflictOptions> =
+        if options.id_conflict_policy == .UseExisting {
+            .Some(NexusConflictOptions {
+                attach_request_id: true,
+                attach_completion_callbacks: has_callbacks,
+                attach_links: has_top_level_links,
+            })
+        } else {
+            .None
+        }
+    let request = match try {
+        prepare_encoded_start_activity_request(
+            client,
+            activity_type,
+            input.clone(),
+            options,
+            move callbacks,
+            move top_level_links,
+            on_conflict_options,
+            propagated_context,
+        )?
+    } {
+        .Ok(req) => move req,
+        .Err(err) => fail map_nexus_activity_client_error(move err),
+    }
+    temporal.proto.encode_start_activity_execution_request(request)
+}
+
+/// Start a standalone Temporal activity backing a Nexus operation guarded by the
+/// invocation's opaque [[OperationInvocationState]].
+///
+/// Claims the `.Activity` backing before request preparation, releases only on
+/// proven pre-send failure, transitions to `Sending` before `StartActivityExecution`,
+/// seals to `Started` with the actionable `.Activity { run_id: .Some(run_id) }` token
+/// on success, and seals to `Indeterminate` on any post-send RPC, decode, empty
+/// `run_id`, or token-encoding error.
+///
+/// Caller links are attached to the completion callback (field `19`) when
+/// `callback_url` is non-empty (omitting them from top-level field `20` to avoid
+/// duplication), or placed in top-level field `20` when no callback is present.
+/// Field `24` (eager activity execution) is intentionally omitted.
+pub fn Client.start_nexus_activity_with_state(
+    client: Client,
+    activity_type: str,
+    input: Vec<PayloadValue>,
+    options: StartActivityOptions,
+    callback_url: str,
+    callback_headers: Map<str, str>,
+    links: Vec<temporal.nexus.Link>,
+    invocation: view OperationInvocationState,
+    propagated_context: Option<PropagatedNexusSerializationContext> = .None,
+) -> temporal.nexus.OperationReply
+    needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError }
+{
+    let attempt = claim_invocation(invocation, .Activity)?
+    let prepared: Result<Vec<u8>, temporal.nexus.HandlerError> = try {
+        prepare_nexus_activity_start_request(
+            client,
+            activity_type,
+            input,
+            options,
+            callback_url,
+            callback_headers,
+            links,
+            propagated_context,
+        )?
+    }
+    let request_bytes = match move prepared {
+        .Ok(bytes) => move bytes,
+        .Err(err) => {
+            match try { release_unsent_invocation(invocation, .Activity, attempt)? } {
+                .Ok(()) => {},
+                .Err(state_err) => std.Log.warn(
+                    "failed to release unsent Nexus activity backing: ${state_err.message}",
+                ),
+            }
+            fail move err
+        },
+    }
+    match try { mark_invocation_sending(invocation, .Activity, attempt)? } {
+        .Ok(()) => {},
+        .Err(err) => fail move err,
+    }
+    let rpc_res: Result<Vec<u8>, ClientError> = try {
+        invoke_state_rpc(
+            client.state,
+            .Workflow,
+            "StartActivityExecution",
+            move request_bytes,
+            options.rpc_options,
+            "",
+            "",
+            false,
+        )?
+    }
+    let response_bytes = match move rpc_res {
+        .Ok(bytes) => move bytes,
+        .Err(err) => {
+            seal_indeterminate_activity(invocation, attempt, "RPC error")
+            fail map_nexus_activity_client_error(move err)
+        },
+    }
+    let response = match try {
+        temporal.proto.decode_start_activity_execution_response(response_bytes.view_of())?
+    } {
+        .Ok(resp) => move resp,
+        .Err(err) => {
+            seal_indeterminate_activity(invocation, attempt, "response decode error")
+            fail temporal.nexus.HandlerError.internal(
+                "failed to decode StartActivityExecutionResponse: ${std.text.show(err)}",
+            )
+        },
+    }
+    if response.run_id.is_empty() {
+        seal_indeterminate_activity(invocation, attempt, "missing run_id")
+        fail temporal.nexus.HandlerError.non_retryable(
+            .Internal,
+            "StartActivityExecutionResponse missing run_id",
+        )
+    }
+    let started_token_res = try {
+        temporal.nexus.OperationToken.encode(.Activity {
+            namespace_name: client.namespace_name.clone(),
+            activity_id: options.activity_id.clone(),
+            run_id: .Some(response.run_id.clone()),
+        })?
+    }
+    let started_token = match move started_token_res {
+        .Ok(tok) => move tok,
+        .Err(err) => {
+            seal_indeterminate_activity(invocation, attempt, "token encode error")
+            fail move err
+        },
+    }
+    finish_invocation(invocation, .Activity, attempt, true, .Some(started_token))?
+    let reply_link: Option<temporal.nexus.Link> = match move response.link {
+        .Some(common_link) => .Some(common_link.to_nexus_link()),
+        .None => .None,
+    }
+    .Activity {
+        activity_id: options.activity_id.clone(),
+        run_id: move response.run_id,
+        link: move reply_link,
+    }
+}
+
+/// Start a standalone Temporal activity backing a Nexus operation with a fresh
+/// per-call [[OperationInvocationState]].
+pub fn Client.start_nexus_activity(
+    client: Client,
+    activity_type: str,
+    input: Vec<PayloadValue>,
+    options: StartActivityOptions,
+    callback_url: str,
+    callback_headers: Map<str, str>,
+    links: Vec<temporal.nexus.Link>,
+    propagated_context: Option<PropagatedNexusSerializationContext> = .None,
+) -> temporal.nexus.OperationReply
+    needs { Core, PayloadConverter, PayloadCodec, ExternalStorageDriver, std.Log }
+    fails { temporal.nexus.HandlerError }
+{
+    let invocation = OperationInvocationState.new()
+    defer OperationInvocationState.release(move invocation)
+    client.start_nexus_activity_with_state(
+        activity_type,
+        input,
+        options,
+        callback_url,
+        callback_headers,
+        links,
+        invocation,
+        propagated_context,
+    )?
+}

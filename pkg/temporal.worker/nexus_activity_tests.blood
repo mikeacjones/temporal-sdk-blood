@@ -1,0 +1,423 @@
+/// Worker-level tests for Activity-backed Nexus operation starts, `LiveNexusContext`
+/// / `ScopedNexusHandler` integration, kind-based cancellation routing, and
+/// `temporal.nexus.Dispatch.{cancel_workflow, cancel_activity}` overrides (#37).
+namespace temporal.worker
+
+@derive(temporal.NexusService)
+priv service ActivityBackedSvc {
+    fn run_job(job_key: str) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer ActivityBackedSvcLive: ActivityBackedSvc needs { temporal.nexus.Context } {
+    fn run_job(job_key: str) -> temporal.nexus.OperationOutcome<str>
+        fails { temporal.nexus.HandlerError, temporal.Failure }
+    {
+        let act_ref = temporal.ActivityRef.new<str, str>("ExecuteJob")
+        temporal.nexus.start_activity_operation(
+            act_ref,
+            job_key.clone(),
+            temporal.StartActivityOptions.new("act-${job_key}", "")
+                .with_start_to_close_timeout(std.time.seconds(30)),
+        )?
+    }
+}
+
+priv layer TestCancelOverride(
+    decision: temporal.nexus.CancelDecision,
+    calls: Shared<Mutex<Vec<str>>>,
+): temporal.nexus.Dispatch needs { temporal.nexus.Dispatch } {
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        temporal.nexus.Dispatch.dispatch_start(service_name, operation_name, input)?
+    }
+
+    fn dispatch_cancel(
+        service_name: str,
+        operation_name: str,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        temporal.nexus.Dispatch.dispatch_cancel(service_name, operation_name, operation_token)?
+    }
+
+    fn cancel_workflow(
+        service_name: str,
+        operation_name: str,
+        workflow_id: str,
+    ) -> temporal.nexus.CancelDecision fails { temporal.nexus.HandlerError, temporal.Failure } {
+        Shared.with_mutex(calls) { mut log =>
+            log.push("wf:${service_name}/${operation_name}:${workflow_id}")
+        }
+        decision
+    }
+
+    fn cancel_activity(
+        service_name: str,
+        operation_name: str,
+        activity_id: str,
+        run_id: str,
+    ) -> temporal.nexus.CancelDecision fails { temporal.nexus.HandlerError, temporal.Failure } {
+        Shared.with_mutex(calls) { mut log =>
+            log.push("act:${service_name}/${operation_name}:${activity_id}:${run_id}")
+        }
+        decision
+    }
+}
+
+priv layer RejectingCancelDispatchOverride: temporal.nexus.Dispatch needs { temporal.nexus.Dispatch } {
+    fn dispatch_start(
+        service_name: str,
+        operation_name: str,
+        input: temporal.PayloadValue,
+    ) -> temporal.nexus.DispatchOutcome
+        fails { temporal.nexus.HandlerError, temporal.Failure, temporal.PayloadError }
+    {
+        temporal.nexus.Dispatch.dispatch_start(service_name, operation_name, input)?
+    }
+
+    fn dispatch_cancel(
+        service_name: str,
+        operation_name: str,
+        operation_token: str,
+    ) fails { temporal.nexus.HandlerError, temporal.Failure } {
+        temporal.nexus.Dispatch.dispatch_cancel(service_name, operation_name, operation_token)?
+    }
+
+    fn cancel_workflow(
+        _service_name: str,
+        _operation_name: str,
+        _workflow_id: str,
+    ) -> temporal.nexus.CancelDecision fails { temporal.nexus.HandlerError, temporal.Failure } {
+        fail temporal.nexus.HandlerError.unavailable("override rejected wf cancel")
+    }
+
+    fn cancel_activity(
+        _service_name: str,
+        _operation_name: str,
+        _activity_id: str,
+        _run_id: str,
+    ) -> temporal.nexus.CancelDecision fails { temporal.nexus.HandlerError, temporal.Failure } {
+        fail temporal.nexus.HandlerError.unavailable("override rejected act cancel")
+    }
+}
+
+test "nexus37_worker_starts_activity_backed_nexus_operation_and_honors_cancel" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+        temporal.ScopedActivityContext.None,
+        temporal.ScopedNexusContext.None,
+        temporal.ActivityDispatch.Empty,
+        temporal.nexus.Dispatch.Empty,
+        NexusContext,
+        ActivityBackedSvcLive,
+        ActivityBackedSvc.NexusDispatch,
+    } {
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.from_target("127.0.0.1:7233").with_namespace("act-ns"),
+        )?
+        defer close_client_quiet(move client)
+
+        // 1. Pre-canceled task aborts before StartActivityExecution RPC.
+        let canceled_flag = Shared.new_atomic(true)
+        defer Shared.release_atomic(move canceled_flag)
+        let canceled_ctx = temporal.nexus.OperationContext {
+            endpoint: "jobs-ep",
+            namespace_name: "act-ns",
+            task_queue: "jobs-tq",
+            service: "ActivityBackedSvc",
+            operation: "run_job",
+            request_id: "job-req-canceled",
+            ..temporal.nexus.OperationContext.empty()
+        }
+        let aborted = try {
+            provide { LiveNexusContext(client, "jobs-tq", canceled_ctx, canceled_flag) } {
+                let act_ref = temporal.ActivityRef.new<str, str>("ExecuteJob")
+                let _ = temporal.nexus.start_activity_operation(
+                    act_ref,
+                    "canceled",
+                    temporal.StartActivityOptions.new("act-canceled", "")
+                        .with_start_to_close_timeout(std.time.seconds(10)),
+                )?
+                false
+            }
+        } catch {
+            temporal.Failure { info: .Canceled { .. }, .. } => true,
+            _ => ?,
+        }
+        assert aborted
+        assert control.recorded_rpc_calls().is_empty()
+
+        // 2. Full Worker poller runs StartOperation -> StartActivityExecution and
+        //    CancelOperation -> RequestCancelActivityExecution (0 workflow RPCs).
+        let expected_token = temporal.nexus.OperationToken.encode(.Activity {
+            namespace_name: "act-ns",
+            activity_id: "act-77",
+            run_id: .Some("act-run-77"),
+        })?
+        let worker = Worker.from_options(
+            client,
+            temporal.WorkerOptions.new("jobs-tq")
+                .register_nexus_service(ActivityBackedSvc.registration()),
+        )?
+        control.script_rpc_response(
+            .Workflow,
+            "StartActivityExecution",
+            temporal.proto.encode_start_activity_execution_response(
+                temporal.proto.StartActivityExecutionResponse {
+                    run_id: "act-run-77",
+                    started: true,
+                },
+            ),
+        )
+        control.script_rpc_response(.Workflow, "RequestCancelActivityExecution", [])
+
+        let start_task = temporal.proto.encode_nexus_task(temporal.proto.NexusTask {
+            endpoint: "jobs-ep",
+            variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                task_token: [1u8],
+                request: .Some(temporal.proto.NexusRequest {
+                    header: Map.new(),
+                    endpoint: "jobs-ep",
+                    variant: .Some(.StartOperation(temporal.proto.NexusStartOperationRequest {
+                        service: "ActivityBackedSvc",
+                        operation: "run_job",
+                        request_id: "job-req-77",
+                        payload: .Some(temporal.Payload.from_json("77")),
+                        callback: "https://nexus.example/cb",
+                        callback_header: Map.new(),
+                    })),
+                }),
+            })),
+        })
+        let cancel_task = temporal.proto.encode_nexus_task(temporal.proto.NexusTask {
+            endpoint: "jobs-ep",
+            variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                task_token: [2u8],
+                request: .Some(temporal.proto.NexusRequest {
+                    header: Map.new(),
+                    endpoint: "jobs-ep",
+                    variant: .Some(.CancelOperation(temporal.proto.NexusCancelOperationRequest {
+                        service: "ActivityBackedSvc",
+                        operation: "run_job",
+                        operation_token: expected_token.clone(),
+                    })),
+                }),
+            })),
+        })
+        match try control.enqueue_nexus_task(worker.core_worker_id(), move start_task) {
+            .Ok(()) => {},
+            .Err(err) => {
+                worker.close()?
+                fail move err
+            },
+        }
+        match try control.enqueue_nexus_task(worker.core_worker_id(), move cancel_task) {
+            .Ok(()) => {},
+            .Err(err) => {
+                worker.close()?
+                fail move err
+            },
+        }
+        let completions = run_to_completions(move worker, control, 2)?
+        assert completions.len() == 2
+
+        let start_comp = temporal.proto.decode_nexus_task_completion(completions[0].view_of())?
+        assert match start_comp.status {
+            .Some(.Completed(.StartOperation(.AsyncSuccess { operation_token, .. }))) =>
+                operation_token == expected_token,
+            _ => false,
+        }
+        let cancel_comp = temporal.proto.decode_nexus_task_completion(completions[1].view_of())?
+        assert cancel_comp.status == .Some(.Completed(.CancelOperation))
+
+        let calls = control.recorded_rpc_calls()
+        assert calls.len() == 2
+        assert calls[0].rpc == "StartActivityExecution"
+        let start_req = temporal.proto.decode_start_activity_execution_request(
+            calls[0].request_bytes.view_of(),
+        )?
+        assert start_req.activity_id == "act-77"
+        assert start_req.task_queue == .Some(temporal.TaskQueue { name: "jobs-tq", kind: .Normal })
+        assert start_req.request_id == "job-req-77"
+
+        assert calls[1].rpc == "RequestCancelActivityExecution"
+        let cancel_req = temporal.proto.decode_activity_execution_control_request(
+            calls[1].request_bytes.view_of(),
+        )?
+        assert cancel_req.namespace_name == "act-ns"
+        assert cancel_req.activity_id == "act-77"
+        assert cancel_req.run_id == "act-run-77"
+    }
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+}
+
+test "nexus37_cancel_routing_override_and_not_found_semantics" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        temporal.nexus.Context.Empty,
+        ActivityBackedSvcLive,
+    } {
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.from_target("127.0.0.1:7233").with_namespace("act-ns"),
+        )?
+        defer close_client_quiet(move client)
+        let converter = temporal.DataConverter.default()
+        let cancel_ctx = temporal.nexus.OperationContext {
+            endpoint: "jobs-ep",
+            namespace_name: "act-ns",
+            task_queue: "jobs-tq",
+            service: "ActivityBackedSvc",
+            operation: "run_job",
+            ..temporal.nexus.OperationContext.empty()
+        }
+
+        let wf_tok = temporal.nexus.OperationToken.encode(.Workflow {
+            namespace_name: "act-ns",
+            workflow_id: "wf-9",
+        })?
+        let act_tok = temporal.nexus.OperationToken.encode(.Activity {
+            namespace_name: "act-ns",
+            activity_id: "act-9",
+            run_id: .Some("run-9"),
+        })?
+        let act_cb_tok = temporal.nexus.OperationToken.encode(.Activity {
+            namespace_name: "act-ns",
+            activity_id: "act-9",
+            run_id: .None,
+        })?
+        let upd_tok = temporal.nexus.OperationToken.encode(.Update {
+            namespace_name: "act-ns",
+            workflow_id: "wf-9",
+            run_id: "run-9",
+            update_id: "upd-9",
+        })?
+        let foreign_act_tok = temporal.nexus.OperationToken.encode(.Activity {
+            namespace_name: "other-ns",
+            activity_id: "act-9",
+            run_id: .Some("run-9"),
+        })?
+
+        // 1. Callback-only Activity, Update, and foreign-namespace tokens emit 0 RPCs
+        //    and NEVER call the stacked Dispatch cancel override underneath NexusDispatch.
+        let override_log = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move override_log)
+        let reg = temporal.NexusRegistry.new()
+            .register(ActivityBackedSvc.registration())
+        reg.validate()?
+        provide {
+            temporal.nexus.Dispatch.Empty,
+            TestCancelOverride(.Handled, override_log),
+            ActivityBackedSvc.NexusDispatch,
+            temporal.NexusRegistry.Dispatch(move reg),
+            NexusHandler.FromDispatch,
+        } {
+            for bad_tok in [act_cb_tok, upd_tok, foreign_act_tok] {
+                let comp = build_cancel_completion(client, converter, [1u8], cancel_ctx, bad_tok)
+                assert_cancel_rejected(control, comp, .BadRequest)
+            }
+            assert control.recorded_rpc_calls().is_empty()
+            assert Shared.with_mutex(override_log) { mut log => log.is_empty() }
+
+            // 2. Handled override stacked underneath {Service}.NexusDispatch and
+            //    NexusRegistry.Dispatch skips default RPCs for both Workflow and Activity tokens.
+            let wf_handled = build_cancel_completion(client, converter, [2u8], cancel_ctx, wf_tok)
+            assert wf_handled.status == .Some(.Completed(.CancelOperation))
+            let act_handled = build_cancel_completion(client, converter, [3u8], cancel_ctx, act_tok)
+            assert act_handled.status == .Some(.Completed(.CancelOperation))
+            assert control.recorded_rpc_calls().is_empty()
+            let recorded = Shared.with_mutex(override_log) { mut log => log.clone() }
+            assert recorded == [
+                "wf:ActivityBackedSvc/run_job:wf-9",
+                "act:ActivityBackedSvc/run_job:act-9:run-9",
+            ]
+        }
+
+        // 3. Override returning HandlerError fails closed with 0 RPCs.
+        provide {
+            temporal.nexus.Dispatch.Empty,
+            RejectingCancelDispatchOverride,
+            ActivityBackedSvc.NexusDispatch,
+            NexusHandler.FromDispatch,
+        } {
+            let wf_err = build_cancel_completion(client, converter, [4u8], cancel_ctx, wf_tok)
+            assert_cancel_rejected(control, wf_err, .Unavailable)
+            let act_err = build_cancel_completion(client, converter, [5u8], cancel_ctx, act_tok)
+            assert_cancel_rejected(control, act_err, .Unavailable)
+            assert control.recorded_rpc_calls().is_empty()
+        }
+
+        // 4. Default override routes strictly by kind (Workflow -> RequestCancelWorkflowExecution
+        //    with empty run_id; Activity -> RequestCancelActivityExecution with exact run_id).
+        let default_log = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move default_log)
+        provide {
+            temporal.nexus.Dispatch.Empty,
+            TestCancelOverride(.Default, default_log),
+            ActivityBackedSvc.NexusDispatch,
+            NexusHandler.FromDispatch,
+        } {
+            control.script_rpc_response(.Workflow, "RequestCancelWorkflowExecution", [])
+            let wf_ok = build_cancel_completion(client, converter, [6u8], cancel_ctx, wf_tok)
+            assert wf_ok.status == .Some(.Completed(.CancelOperation))
+
+            // Bare gRPC NOT_FOUND (status 5) on RequestCancelActivityExecution is idempotent.
+            control.script_rpc_error(
+                .Workflow,
+                "RequestCancelActivityExecution",
+                temporal.CoreError.RpcFailed { status_code: 5, message: "activity not found", details: [] },
+            )
+            let act_nf_ok = build_cancel_completion(client, converter, [7u8], cancel_ctx, act_tok)
+            assert act_nf_ok.status == .Some(.Completed(.CancelOperation))
+
+            // NamespaceNotFound (status 5 + TYPE_URL_NAMESPACE_NOT_FOUND) MUST NOT be swallowed.
+            let ns_nf_payload = temporal.proto.encode_namespace_not_found_failure(
+                temporal.proto.NamespaceNotFoundFailure { namespace_name: "act-ns" },
+            )
+            let ns_nf_details = temporal.proto.encode_rpc_status(temporal.proto.RpcStatus {
+                code: 5i32,
+                message: "namespace not found",
+                details: [temporal.proto.ProtoAny {
+                    type_url: temporal.proto.TYPE_URL_NAMESPACE_NOT_FOUND,
+                    value: move ns_nf_payload,
+                }],
+            })
+            control.script_rpc_error(
+                .Workflow,
+                "RequestCancelActivityExecution",
+                temporal.CoreError.RpcFailed {
+                    status_code: 5,
+                    message: "namespace not found",
+                    details: move ns_nf_details,
+                },
+            )
+            let act_ns_err = build_cancel_completion(client, converter, [8u8], cancel_ctx, act_tok)
+            assert match act_ns_err.status {
+                .Some(.Error(err)) => err.error_type == .NotFound,
+                _ => false,
+            }
+
+            let rpc_calls = control.recorded_rpc_calls()
+            assert rpc_calls.len() == 3
+            assert rpc_calls[0].rpc == "RequestCancelWorkflowExecution"
+            assert rpc_calls[1].rpc == "RequestCancelActivityExecution"
+            assert rpc_calls[2].rpc == "RequestCancelActivityExecution"
+        }
+    }
+    assert control.allocated_client_count() == 0
+    assert control.allocated_runtime_count() == 0
+}

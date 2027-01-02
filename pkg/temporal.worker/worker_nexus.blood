@@ -4,30 +4,46 @@
 /// `CancelOperation`, `CancelNexusTask` (`AckCancel`), and graceful shutdown.
 namespace temporal.worker
 
+priv fn is_activity_not_found_error(err: temporal.ClientError) -> bool {
+    match err {
+        .Core(.RpcFailed { status_code: 5u32, details, .. }) => {
+            if !details.is_empty() {
+                if (try temporal.proto.decode_rpc_status(details.view_of())) is .Ok(rpc_status) {
+                    for detail in rpc_status.details {
+                        if detail.type_url == temporal.proto.TYPE_URL_NAMESPACE_NOT_FOUND {
+                            return false
+                        }
+                    }
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
 /// Validate and dispatch `CancelOperation` through [[temporal.nexus.Dispatch]] before
-/// issuing `WorkflowService.RequestCancelWorkflowExecution` for the decoded canonical
-/// [[temporal.nexus.OperationToken.Workflow]] with an empty run ID.
-///
-/// Rejects non-workflow token kinds (Activity and Update, even though Update carries a
-/// workflow ID), malformed tokens, and namespace mismatches before issuing any RPC.
+/// routing cancellation strictly by the decoded [[temporal.nexus.OperationToken]] kind:
+/// - `.Workflow`: consults [[temporal.nexus.Dispatch.cancel_workflow]], then issues
+///   chain-scoped `RequestCancelWorkflowExecution` (empty run ID; `WorkflowNotFound` is idempotent).
+/// - `.Activity { run_id: .Some(run_id), .. }`: consults
+///   [[temporal.nexus.Dispatch.cancel_activity]], then issues
+///   `RequestCancelActivityExecution` (gRPC `NOT_FOUND` excluding `NamespaceNotFound` is idempotent).
+/// - `.Activity { run_id: .None, .. }` and `.Update`: rejected with `BAD_REQUEST` (0 RPCs, no override).
 pub fn dispatch_and_cancel_nexus_operation(
     client: temporal.Client,
     context: temporal.nexus.OperationContext,
     operation_token: str,
-) needs { temporal.Core, temporal.ClientInterceptor, temporal.nexus.Dispatch }
+) needs {
+    temporal.Core,
+    temporal.ClientInterceptor,
+    temporal.nexus.Dispatch,
+}
     fails { temporal.nexus.HandlerError, temporal.Failure }
 {
     temporal.nexus.Dispatch.dispatch_cancel(context.service, context.operation, operation_token)?
     let decoded = temporal.nexus.OperationToken.decode(operation_token)?
-    let (token_namespace, workflow_id) = match move decoded {
-        .Workflow { namespace_name, workflow_id } => (move namespace_name, move workflow_id),
-        .Activity { .. } => fail temporal.nexus.HandlerError.bad_request(
-            "operation token kind 'activity' is not valid for workflow cancellation route '${context.service}/${context.operation}'",
-        ),
-        .Update { .. } => fail temporal.nexus.HandlerError.bad_request(
-            "operation token kind 'update' is not valid for workflow cancellation route '${context.service}/${context.operation}'",
-        ),
-    }
+    let token_namespace = decoded.namespace_name()
     let serving_namespace = client.namespace_name()
     if !context.namespace_name.is_empty() && token_namespace != context.namespace_name {
         fail temporal.nexus.HandlerError.bad_request(
@@ -39,17 +55,62 @@ pub fn dispatch_and_cancel_nexus_operation(
             "operation token namespace '${token_namespace}' does not match serving namespace '${serving_namespace}'",
         )
     }
-    let cancel_res: Result<(), temporal.ClientError> = try {
-        let handle = client.get_workflow_handle(workflow_id, "")?
-        handle.cancel(client, "nexus operation canceled")?
-    }
-    match move cancel_res {
-        .Ok(()) => {},
-        .Err(temporal.ClientError.WorkflowNotFound { .. }) => {},
-        .Err(temporal.ClientError.InvalidConfig { detail }) =>
-            fail temporal.nexus.HandlerError.bad_request(detail),
-        .Err(err) => fail temporal.nexus.HandlerError.internal(
-            "failed to cancel Nexus workflow run: ${std.text.show(err)}",
+    match move decoded {
+        .Workflow { workflow_id, .. } => {
+            if temporal.nexus.Dispatch.cancel_workflow(
+                context.service,
+                context.operation,
+                workflow_id,
+            )? is .Handled {
+                return
+            }
+            let cancel_res: Result<(), temporal.ClientError> = try {
+                let handle = client.get_workflow_handle(workflow_id, "")?
+                handle.cancel(client, "nexus operation canceled")?
+            }
+            match move cancel_res {
+                .Ok(()) => {},
+                .Err(temporal.ClientError.WorkflowNotFound { .. }) => {},
+                .Err(temporal.ClientError.InvalidConfig { detail }) =>
+                    fail temporal.nexus.HandlerError.bad_request(detail),
+                .Err(err) => fail temporal.nexus.HandlerError.internal(
+                    "failed to cancel Nexus workflow run: ${std.text.show(err)}",
+                ),
+            }
+        },
+        .Activity { activity_id, run_id: .Some(run_id), .. } => {
+            if temporal.nexus.Dispatch.cancel_activity(
+                context.service,
+                context.operation,
+                activity_id,
+                run_id,
+            )? is .Handled {
+                return
+            }
+            let cancel_res: Result<(), temporal.ClientError> = try {
+                let handle = client.get_activity_handle(activity_id, run_id)?
+                handle.cancel(client, "nexus operation canceled")?
+            }
+            match move cancel_res {
+                .Ok(()) => {},
+                .Err(err) if is_activity_not_found_error(err) => {},
+                .Err(temporal.ClientError.InvalidConfig { detail }) =>
+                    fail temporal.nexus.HandlerError.bad_request(detail),
+                .Err(temporal.ClientError.Core(temporal.CoreError.RpcFailed {
+                    status_code: 5u32,
+                    message,
+                    ..
+                })) => fail temporal.nexus.HandlerError.non_retryable(.NotFound, message),
+                .Err(err) => fail temporal.nexus.HandlerError.internal(
+                    "failed to cancel Nexus activity execution: ${std.text.show(err)}",
+                ),
+            }
+        },
+        .Activity { run_id: .None, .. } => fail temporal.nexus.HandlerError.bad_request(
+            "callback-only activity operation token is not valid for cancellation route '${context.service}/${context.operation}'",
+        ),
+        .Update { .. } => fail temporal.nexus.HandlerError.bad_request(
+            "operation token kind 'update' is not valid for cancellation route '${context.service}/${context.operation}'",
         ),
     }
 }
@@ -127,9 +188,43 @@ priv fn invoke_live_nexus_request(
             )?
             .WorkflowRun { execution: move execution }
         },
-        .StartActivity { .. } => fail temporal.nexus.HandlerError.not_implemented(
-            "Nexus operation backing 'StartActivity' is not yet implemented",
-        ),
+        .StartActivity {
+            activity_type,
+            input,
+            options,
+            callback_url,
+            callback_headers,
+            links,
+        } => {
+            let is_canceled = Shared.with(canceled) { fl => fl.load(.SeqCst) }
+            if is_canceled {
+                fail temporal.Failure.canceled("Nexus operation canceled before activity start")
+            }
+            let resolved_tq = if options.task_queue.is_empty() {
+                default_task_queue.clone()
+            } else {
+                options.task_queue.clone()
+            }
+            if resolved_tq.is_empty() {
+                fail temporal.nexus.HandlerError.bad_request(
+                    "activity task_queue must not be empty",
+                )
+            }
+            let effective_options = temporal.StartActivityOptions {
+                task_queue: move resolved_tq,
+                ..options.clone()
+            }
+            client.start_nexus_activity_with_state(
+                activity_type,
+                input,
+                effective_options,
+                callback_url,
+                callback_headers,
+                links,
+                invocation,
+                propagated_context,
+            )?
+        },
         .StartUpdate {
             workflow_id,
             run_id,
