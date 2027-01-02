@@ -1,0 +1,796 @@
+/// Tests for implicit handler event-group scoping on generated static & dynamic
+/// `@derive(temporal.Workflow)` handlers:
+/// - parked main -> signal A -> update B -> resume A -> resume main
+/// - distinct Update `id` vs `protocol_instance_id` and `run_validator: false` replay
+/// - negative cases (zero signal ID, empty update ID, unknown signal + `SignalChannel`
+///   read, Query, rejected validator, returned handler)
+/// - handler cancellation & failure restoration and eviction producing zero commands
+/// - Continue-As-New inside a signal handler capturing `[InboundEvent, ...labels]`
+/// - external storage offload preserving full marker vectors & field-101 wire round-trip
+namespace temporal.workflow
+
+priv struct GroupState {
+    pub done: bool = false
+    pub sig_done: bool = false
+    pub log: Vec<str> = []
+}
+
+@derive(temporal.Workflow)
+pub service GroupFlow {
+    @temporal.Init
+    fn init() -> GroupState
+
+    fn run(state: State<GroupState>) -> str fails { temporal.Failure }
+
+    @temporal.Signal
+    fn sig_a(state: State<GroupState>, payload: str) fails { temporal.Failure }
+
+    @temporal.Signal
+    fn sig_can(mut state: GroupState, payload: str) fails { temporal.Failure }
+
+    @temporal.Update(validator: "validate_upd_b")
+    fn upd_b(mut state: GroupState, payload: str) -> str fails { temporal.Failure }
+
+    fn validate_upd_b(_state: GroupState, payload: str) fails { temporal.Failure }
+
+    @temporal.Query
+    fn status(state: GroupState) -> u64
+
+    @temporal.Signal(dynamic: true)
+    fn on_any_signal(mut state: GroupState, name: str, _args: temporal.Arguments)
+        fails { temporal.Failure }
+
+    @temporal.Update(dynamic: true)
+    fn on_any_update(mut state: GroupState, name: str, _args: temporal.Arguments) -> temporal.PayloadValue
+        fails { temporal.Failure }
+}
+
+priv fn run_main_group() needs { Workflow } fails { temporal.Failure } {
+    with_event_group(EventGroup { id: "main-grp", label: .Some("Main") }) { =>
+        let ch = SignalChannel.new<str>("chan_only")
+        let t1 = start_timer(std.time.seconds(10))
+        t1.wait()?
+        let _ = ch.try_receive()?
+        let t_after_ch = start_timer(std.time.seconds(1))
+        t_after_ch.wait()?
+    }?
+}
+
+priv fn run_sig_a(state: State<GroupState>, payload: str) needs { Workflow } fails { temporal.Failure } {
+    if payload == "fail" {
+        let _ = with_event_group(EventGroup { id: "sig-err", label: .Some("SigErr") }) { =>
+            let _ = start_timer(std.time.seconds(1))
+            fail temporal.Failure.application("sig boom", "SigBoom")
+        }?
+    }
+    with_event_group(EventGroup { id: "sig-lbl", label: .Some("SigLbl") }) { =>
+        let t = start_timer(std.time.seconds(2))
+        t.wait()?
+        let _ = start_timer(std.time.seconds(3))
+        state.write { mut s =>
+            s.sig_done = true
+            s.log.push("sig_a")
+        }
+    }?
+}
+
+priv fn run_sig_can(payload: str) needs { Workflow } fails { temporal.Failure } {
+    with_event_group(EventGroup { id: "can-lbl", label: .Some("CanLbl") }) { =>
+        let _: () = continue_as_new<str, ()>(payload, ContinueAsNewOptions {})?
+    }?
+}
+
+priv fn run_upd_b(mut state: GroupState, payload: str) -> str needs { Workflow } fails { temporal.Failure } {
+    if payload == "fail" {
+        let _ = with_event_group(EventGroup { id: "upd-err", label: .Some("UpdErr") }) { =>
+            let _ = start_timer(std.time.seconds(1))
+            fail temporal.Failure.application("upd boom", "UpdBoom")
+        }?
+    }
+    if payload == "cancel" {
+        with_cancel_scope { scope =>
+            let h = start_timer(std.time.seconds(30))
+            scope.cancel()
+            let _ = try h.wait()
+        }
+    } else {
+        with_event_group(EventGroup { id: "upd-lbl", label: .Some("UpdLbl") }) { =>
+            let _ = start_timer(std.time.seconds(4))
+        }?
+    }
+    state.log.push("upd_b")
+    "b:${payload}"
+}
+
+priv fn run_dyn_sig(mut state: GroupState, name: str) needs { Workflow } fails { temporal.Failure } {
+    with_event_group(EventGroup { id: "dyn-sig", label: .Some("DynSig") }) { =>
+        let _ = start_timer(std.time.seconds(5))
+    }?
+    state.log.push("dyn_sig:${name}")
+}
+
+priv fn run_dyn_upd(mut state: GroupState, name: str) -> temporal.PayloadValue needs { Workflow } fails { temporal.Failure } {
+    with_event_group(EventGroup { id: "dyn-upd", label: .Some("DynUpd") }) { =>
+        let _ = start_timer(std.time.seconds(6))
+    }?
+    state.log.push("dyn_upd:${name}")
+    temporal.Data.to_payload_value<str>("dyn:${name}")
+}
+
+priv layer GroupFlowLive: GroupFlow needs { Workflow, View } {
+    fn init() -> GroupState {
+        GroupState {}
+    }
+
+    fn run(state: State<GroupState>) -> str fails { temporal.Failure } {
+        run_main_group()?
+        wait_condition { => state.read { s => s.done } }?
+        let t_final = start_timer(std.time.seconds(1))
+        t_final.wait()?
+        "ok"
+    }
+
+    fn sig_a(state: State<GroupState>, payload: str) fails { temporal.Failure } {
+        run_sig_a(state, payload)?
+    }
+
+    fn sig_can(mut _state: GroupState, payload: str) fails { temporal.Failure } {
+        run_sig_can(payload)?
+    }
+
+    fn upd_b(mut state: GroupState, payload: str) -> str fails { temporal.Failure } {
+        run_upd_b(mut state, payload)?
+    }
+
+    fn validate_upd_b(_state: GroupState, payload: str) fails { temporal.Failure } {
+        if payload == "reject" {
+            fail temporal.Failure.non_retryable("rejected", "BadUpdate")
+        }
+    }
+
+    fn status(state: GroupState) -> u64 {
+        state.log.len()
+    }
+
+    fn on_any_signal(mut state: GroupState, name: str, _args: temporal.Arguments)
+        fails { temporal.Failure }
+    {
+        run_dyn_sig(mut state, name)?
+    }
+
+    fn on_any_update(mut state: GroupState, name: str, _args: temporal.Arguments) -> temporal.PayloadValue
+        fails { temporal.Failure }
+    {
+        run_dyn_upd(mut state, name)?
+    }
+}
+
+priv fn serve_group_flow_session(move session: CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { GroupFlowLive } { GroupFlow.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { GroupFlowLive, GroupFlow.Handlers(wf_st, run_ref) } {
+                    provide { Workflow.WithHandlers(move wh_ref), GroupFlowLive } {
+                        GroupFlow.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@derive(temporal.Workflow)
+pub service UnmatchedSignalFlow {
+    @temporal.Init
+    fn init() -> GroupState
+
+    fn run(state: State<GroupState>) -> str fails { temporal.Failure }
+
+    @temporal.Signal
+    fn known(mut state: GroupState)
+}
+
+priv layer UnmatchedSignalFlowLive: UnmatchedSignalFlow needs { Workflow, View } {
+    fn init() -> GroupState {
+        GroupState {}
+    }
+
+    fn run(state: State<GroupState>) -> str fails { temporal.Failure } {
+        let ch = SignalChannel.new<str>("unknown_ch")
+        let _ = ch.receive()?
+        let t = start_timer(std.time.seconds(1))
+        t.wait()?
+        let _ = state.read { s => s.done }
+        "ok"
+    }
+
+    fn known(mut state: GroupState) {
+        state.done = true
+    }
+}
+
+priv fn serve_unmatched_session(move session: CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { UnmatchedSignalFlowLive } { UnmatchedSignalFlow.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { UnmatchedSignalFlowLive, UnmatchedSignalFlow.Handlers(wf_st, run_ref) } {
+                    provide { Workflow.WithHandlers(move wh_ref), UnmatchedSignalFlowLive } {
+                        UnmatchedSignalFlow.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+test "derived static handlers scope implicit origins across parked main -> signal A -> update B -> resume A -> main" {
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(sess) {
+                    serve_group_flow_session(move sess)
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            // Turn 1: Initialize -> main parks on timer 1 inside [main-grp].
+            let c1 = engine.activate(make_eg_init_activation("grp-run-1", "GroupFlow"))
+            let .Successful { commands: cmds1, command_event_group_markers: m1, .. } = c1 else {
+                assert false
+                return
+            }
+            assert cmds1.len() == 1
+            assert cmds1[0] is .StartTimer { seq: 1, .. }
+            assert_markers_eq(
+                round_trip_markers(m1.get_cloned(0u64) ?? [])?,
+                [expected_label_marker("main-grp", .Some("Main"))],
+            )
+
+            // Turn 2: Dispatch signal A (originating_event_id = 42) which yields on timer 2.
+            let c2 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-run-1",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [
+                    .SignalWorkflow {
+                        signal_name: "sig_a",
+                        input: [temporal.Payload.from_json("ok")],
+                        headers: Map.new(),
+                        identity: "caller",
+                        originating_event_id: 42,
+                    },
+                ],
+            })
+            let .Successful { commands: cmds2, command_event_group_markers: m2, .. } = c2 else {
+                assert false
+                return
+            }
+            assert cmds2.len() == 1
+            assert cmds2[0] is .StartTimer { seq: 2, .. }
+            assert_markers_eq(
+                round_trip_markers(m2.get_cloned(0u64) ?? [])?,
+                [
+                    .InboundEvent { inbound_event_id: 42 },
+                    expected_label_marker("sig-lbl", .Some("SigLbl")),
+                ],
+            )
+
+            // Turn 3: Fire timer 2 -> signal A resumes and emits timer 3 with [InboundEvent(42), sig-lbl], then exits.
+            let c3 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-run-1",
+                timestamp_ms: 3_000,
+                is_replaying: false,
+                jobs: [.FireTimer { seq: 2 }],
+            })
+            let .Successful { commands: cmds3, command_event_group_markers: m3, .. } = c3 else {
+                assert false
+                return
+            }
+            assert cmds3.len() == 1
+            assert cmds3[0] is .StartTimer { seq: 3, .. }
+            assert_markers_eq(
+                round_trip_markers(m3.get_cloned(0u64) ?? [])?,
+                [
+                    .InboundEvent { inbound_event_id: 42 },
+                    expected_label_marker("sig-lbl", .Some("SigLbl")),
+                ],
+            )
+
+            // Turn 4: While main is still parked, send:
+            //   - a rejected update (must NOT emit implicit origin on UpdateResponse.Rejected)
+            //   - accepted update B (id="upd-id-B" != protocol_instance_id="proto-B", run_validator=false)
+            //   - a query (must NOT emit implicit origin on RespondToQuery)
+            let c4 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-run-1",
+                timestamp_ms: 4_000,
+                is_replaying: false,
+                jobs: [
+                    .DoUpdate {
+                        id: "upd-id-rej",
+                        protocol_instance_id: "proto-rej",
+                        name: "upd_b",
+                        input: [temporal.Payload.from_json("reject")],
+                        headers: Map.new(),
+                        run_validator: true,
+                    },
+                    .DoUpdate {
+                        id: "upd-id-B",
+                        protocol_instance_id: "proto-B",
+                        name: "upd_b",
+                        input: [temporal.Payload.from_json("hello")],
+                        headers: Map.new(),
+                        run_validator: false,
+                    },
+                    .QueryWorkflow {
+                        query_id: "q-1",
+                        query_type: "status",
+                        arguments: [],
+                        headers: Map.new(),
+                    },
+                ],
+            })
+            let .Successful { commands: cmds4, command_event_group_markers: m4, .. } = c4 else {
+                assert false
+                return
+            }
+            // Commands: Rejected(upd-rej), Accepted(upd-B), StartTimer(4), Completed(upd-B), RespondToQuery(q-1)
+            assert cmds4.len() == 5
+            assert cmds4[0] is .UpdateResponse { response: .Rejected { .. }, .. }
+            assert cmds4[1] is .UpdateResponse { response: .Accepted, .. }
+            assert cmds4[2] is .StartTimer { seq: 4, .. }
+            assert cmds4[3] is .UpdateResponse { response: .Completed { .. }, .. }
+            assert cmds4[4] is .RespondToQuery { .. }
+            assert (m4.get_cloned(0u64) ?? []).is_empty()
+            assert (m4.get_cloned(1u64) ?? []).is_empty()
+            // Uses IncomingUpdate.id ("upd-id-B"), NOT protocol_instance_id ("proto-B")!
+            assert_markers_eq(
+                round_trip_markers(m4.get_cloned(2u64) ?? [])?,
+                [
+                    .InboundUpdate { inbound_update_id: "upd-id-B" },
+                    expected_label_marker("upd-lbl", .Some("UpdLbl")),
+                ],
+            )
+            assert (m4.get_cloned(3u64) ?? []).is_empty()
+            assert (m4.get_cloned(4u64) ?? []).is_empty()
+
+            // Turn 5: Fire timer 1 -> main resumes inside [main-grp] (no leaked origins or handler labels).
+            // Evict cleanly afterward to confirm zero commands on RemoveFromCache.
+            let c5 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-run-1",
+                timestamp_ms: 12_000,
+                is_replaying: false,
+                jobs: [.FireTimer { seq: 1 }],
+            })
+            let .Successful { commands: cmds5, command_event_group_markers: m5, .. } = c5 else {
+                assert false
+                return
+            }
+            assert cmds5.len() == 1
+            assert_markers_eq(
+                round_trip_markers(m5.get_cloned(0u64) ?? [])?,
+                [expected_label_marker("main-grp", .Some("Main"))],
+            )
+
+            let evict = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-run-1",
+                timestamp_ms: 13_000,
+                is_replaying: false,
+                jobs: [.RemoveFromCache { message: "evict", reason: .CacheFull }],
+            })
+            let .Successful { commands: evict_cmds, .. } = evict else {
+                assert false
+                return
+            }
+            assert evict_cmds.is_empty()
+        }
+    }
+}
+
+test "derived dynamic handlers, cancellation, failure recovery, and missing IDs scope markers cleanly" {
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(sess) {
+                    serve_group_flow_session(move sess)
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let _ = engine.activate(make_eg_init_activation("grp-dyn-1", "GroupFlow"))
+
+            // Dynamic signal with ID 77, dynamic signal with missing ID 0,
+            // dynamic update with ID "dyn-upd-7", dynamic update with empty ID "",
+            // plus static update with cancel and static update that fails.
+            let c2 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-dyn-1",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [
+                    make_eg_signal_job("custom_sig", 77),
+                    make_eg_signal_job("zero_sig", 0),
+                    make_eg_update_job("dyn-upd-7", "proto-d7", "custom_upd", false),
+                    make_eg_update_job("", "proto-empty", "custom_upd", false),
+                    .DoUpdate {
+                        id: "upd-cancel-8",
+                        protocol_instance_id: "proto-c8",
+                        name: "upd_b",
+                        input: [temporal.Payload.from_json("cancel")],
+                        headers: Map.new(),
+                        run_validator: true,
+                    },
+                    .DoUpdate {
+                        id: "upd-fail-9",
+                        protocol_instance_id: "proto-f9",
+                        name: "upd_b",
+                        input: [temporal.Payload.from_json("fail")],
+                        headers: Map.new(),
+                        run_validator: true,
+                    },
+                ],
+            })
+            let .Successful { commands, command_event_group_markers: markers, .. } = c2 else {
+                assert false
+                return
+            }
+            // Verify every StartTimer / CancelTimer marker vector in order:
+            // cmd 0: dynamic signal 77 -> [InboundEvent(77), dyn-sig]
+            assert_markers_eq(
+                markers.get_cloned(0u64) ?? [],
+                [
+                    .InboundEvent { inbound_event_id: 77 },
+                    expected_label_marker("dyn-sig", .Some("DynSig")),
+                ],
+            )
+            // cmd 1: dynamic signal 0 -> [dyn-sig] (NO implicit origin)
+            assert_markers_eq(
+                markers.get_cloned(1u64) ?? [],
+                [expected_label_marker("dyn-sig", .Some("DynSig"))],
+            )
+            // cmd 2: Accepted(dyn-upd-7), cmd 3: timer -> [InboundUpdate("dyn-upd-7"), dyn-upd], cmd 4: Completed
+            assert (markers.get_cloned(2u64) ?? []).is_empty()
+            assert_markers_eq(
+                markers.get_cloned(3u64) ?? [],
+                [
+                    .InboundUpdate { inbound_update_id: "dyn-upd-7" },
+                    expected_label_marker("dyn-upd", .Some("DynUpd")),
+                ],
+            )
+            assert (markers.get_cloned(4u64) ?? []).is_empty()
+            // cmd 5: Accepted(proto-empty), cmd 6: timer -> [dyn-upd] (NO implicit origin), cmd 7: Completed
+            assert (markers.get_cloned(5u64) ?? []).is_empty()
+            assert_markers_eq(
+                markers.get_cloned(6u64) ?? [],
+                [expected_label_marker("dyn-upd", .Some("DynUpd"))],
+            )
+            assert (markers.get_cloned(7u64) ?? []).is_empty()
+            // cmd 8: Accepted(upd-cancel-8), cmd 9: StartTimer, cmd 10: CancelTimer (both retain InboundUpdate)
+            assert (markers.get_cloned(8u64) ?? []).is_empty()
+            assert_markers_eq(
+                markers.get_cloned(9u64) ?? [],
+                [.InboundUpdate { inbound_update_id: "upd-cancel-8" }],
+            )
+            assert commands[10] is .CancelTimer { .. }
+            assert_markers_eq(
+                markers.get_cloned(10u64) ?? [],
+                [.InboundUpdate { inbound_update_id: "upd-cancel-8" }],
+            )
+            assert (markers.get_cloned(11u64) ?? []).is_empty()
+            // cmd 12: Accepted(upd-fail-9), cmd 13: StartTimer -> [InboundUpdate("upd-fail-9"), upd-err], cmd 14: Rejected
+            assert (markers.get_cloned(12u64) ?? []).is_empty()
+            assert_markers_eq(
+                markers.get_cloned(13u64) ?? [],
+                [
+                    .InboundUpdate { inbound_update_id: "upd-fail-9" },
+                    expected_label_marker("upd-err", .Some("UpdErr")),
+                ],
+            )
+            assert commands[14] is .UpdateResponse { response: .Rejected { .. }, .. }
+            assert (markers.get_cloned(14u64) ?? []).is_empty()
+
+            // Main workflow resumes cleanly with only [main-grp].
+            let c3 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-dyn-1",
+                timestamp_ms: 12_000,
+                is_replaying: false,
+                jobs: [.FireTimer { seq: 1 }],
+            })
+            let .Successful { command_event_group_markers: m3, .. } = c3 else {
+                assert false
+                return
+            }
+            assert_markers_eq(
+                m3.get_cloned(0u64) ?? [],
+                [expected_label_marker("main-grp", .Some("Main"))],
+            )
+            let _ = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-dyn-1",
+                timestamp_ms: 13_000,
+                is_replaying: false,
+                jobs: [.RemoveFromCache { message: "done", reason: .CacheFull }],
+            })
+        }
+    }
+}
+
+test "unmatched signal read through SignalChannel emits no implicit event group marker" {
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(sess) {
+                    serve_unmatched_session(move sess)
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let _ = engine.activate(make_eg_init_activation("grp-unm-1", "UnmatchedSignalFlow"))
+            let c2 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-unm-1",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [
+                    .SignalWorkflow {
+                        signal_name: "unknown_ch",
+                        input: [temporal.Payload.from_json("msg")],
+                        headers: Map.new(),
+                        identity: "caller",
+                        originating_event_id: 55,
+                    },
+                ],
+            })
+            let .Successful { commands, command_event_group_markers, .. } = c2 else {
+                assert false
+                return
+            }
+            assert commands.len() == 1
+            assert commands[0] is .StartTimer { .. }
+            assert command_event_group_markers.is_empty()
+            let _ = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-unm-1",
+                timestamp_ms: 3_000,
+                is_replaying: false,
+                jobs: [.RemoveFromCache { message: "done", reason: .CacheFull }],
+            })
+        }
+    }
+}
+
+test "ContinueAsNew inside derived signal handler captures [InboundEvent, label] and successor starts clean" {
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let task = fork {
+                if try { take_carrier(handoff)? } is .Ok(sess) {
+                    serve_group_flow_session(move sess)
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+
+            let _ = engine.activate(make_eg_init_activation("grp-can-1", "GroupFlow"))
+            let c2 = engine.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-can-1",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [
+                    .SignalWorkflow {
+                        signal_name: "sig_can",
+                        input: [temporal.Payload.from_json("next-state")],
+                        headers: Map.new(),
+                        identity: "caller",
+                        originating_event_id: 88,
+                    },
+                ],
+            })
+            let .Successful { commands, command_event_group_markers, .. } = c2 else {
+                assert false
+                return
+            }
+            assert commands.len() == 1
+            assert commands[0] is .ContinueAsNewWorkflowExecution { .. }
+            assert_markers_eq(
+                round_trip_markers(command_event_group_markers.get_cloned(0u64) ?? [])?,
+                [
+                    .InboundEvent { inbound_event_id: 88 },
+                    expected_label_marker("can-lbl", .Some("CanLbl")),
+                ],
+            )
+        }
+
+        // Successor run starts clean with only its own explicit group.
+        let (engine2, handoff2) = Engine.new()
+        defer Engine.close(move engine2)
+        defer release_carrier_handoff(move handoff2)
+
+        scope {
+            let task2 = fork {
+                if try { take_carrier(handoff2)? } is .Ok(sess) {
+                    serve_group_flow_session(move sess)
+                }
+            }
+            defer std.tasks.Task.join_ok(move task2)
+
+            let sc1 = engine2.activate(make_eg_init_activation("grp-can-2", "GroupFlow"))
+            let .Successful { command_event_group_markers: sm1, .. } = sc1 else {
+                assert false
+                return
+            }
+            assert_markers_eq(
+                sm1.get_cloned(0u64) ?? [],
+                [expected_label_marker("main-grp", .Some("Main"))],
+            )
+            let _ = engine2.activate(temporal.activation.WorkflowActivation {
+                run_id: "grp-can-2",
+                timestamp_ms: 2_000,
+                is_replaying: false,
+                jobs: [.RemoveFromCache { message: "done", reason: .CacheFull }],
+            })
+        }
+    }
+}
+
+test "external storage offload preserves implicit and explicit event group markers at unchanged indices" {
+    let store = temporal.MemoryExternalStore.new()
+    defer temporal.MemoryExternalStore.release(move store)
+
+    let converter = temporal.DataConverter.default().with_external_storage(
+        temporal.ExternalStorageConfig.default().with_payload_size_threshold(16),
+    )
+    let config = EngineConfig {
+        data_converter: converter,
+        ..EngineConfig.default()
+    }
+
+    provide {
+        std.tasks.PoolTasks,
+        temporal.DataServices,
+    } {
+        provide { temporal.ExternalStorageDriver.WithMemoryStore(store) } {
+            let (engine, handoff) = Engine.new(config)
+            defer Engine.close(move engine)
+            defer release_carrier_handoff(move handoff)
+
+            scope {
+                let task = fork {
+                    if try { take_carrier(handoff)? } is .Ok(sess) {
+                        serve_group_flow_session(move sess)
+                    }
+                }
+                defer std.tasks.Task.join_ok(move task)
+
+                let _ = engine.activate_with_storage(make_eg_init_activation("grp-ext-1", "GroupFlow"))
+                let large_arg = "0123456789abcdefghijklmnopqrstuvwxyz-large"
+                let c2 = engine.activate_with_storage(temporal.activation.WorkflowActivation {
+                    run_id: "grp-ext-1",
+                    timestamp_ms: 2_000,
+                    is_replaying: false,
+                    jobs: [
+                        .SignalWorkflow {
+                            signal_name: "sig_a",
+                            input: [temporal.Payload.from_json(large_arg)],
+                            headers: Map.new(),
+                            identity: "caller",
+                            originating_event_id: 91,
+                        },
+                    ],
+                })
+                let .Successful { commands: sig_cmds, command_event_group_markers: sig_markers, .. } = c2 else {
+                    assert false
+                    return
+                }
+                assert sig_cmds.len() == 1
+                assert sig_cmds[0] is .StartTimer { .. }
+                assert_markers_eq(
+                    round_trip_markers(sig_markers.get_cloned(0u64) ?? [])?,
+                    [
+                        .InboundEvent { inbound_event_id: 91 },
+                        expected_label_marker("sig-lbl", .Some("SigLbl")),
+                    ],
+                )
+
+                // Turn 3: Fire timer 2 so sig_a completes and returns to main's handler loop.
+                let c3_resume = engine.activate_with_storage(temporal.activation.WorkflowActivation {
+                    run_id: "grp-ext-1",
+                    timestamp_ms: 2_500,
+                    is_replaying: false,
+                    jobs: [.FireTimer { seq: 2 }],
+                })
+                let .Successful { commands: res_cmds, command_event_group_markers: res_markers, .. } = c3_resume else {
+                    assert false
+                    return
+                }
+                assert res_cmds.len() == 1
+                assert_markers_eq(
+                    round_trip_markers(res_markers.get_cloned(0u64) ?? [])?,
+                    [
+                        .InboundEvent { inbound_event_id: 91 },
+                        expected_label_marker("sig-lbl", .Some("SigLbl")),
+                    ],
+                )
+
+                // Turn 4: Dispatch upd_b with large input -> Completed payload is offloaded while markers stay intact.
+                let c4 = engine.activate_with_storage(temporal.activation.WorkflowActivation {
+                    run_id: "grp-ext-1",
+                    timestamp_ms: 3_000,
+                    is_replaying: false,
+                    jobs: [
+                        .DoUpdate {
+                            id: "ext-upd-1",
+                            protocol_instance_id: "ext-proto-1",
+                            name: "upd_b",
+                            input: [temporal.Payload.from_json(large_arg)],
+                            headers: Map.new(),
+                            run_validator: true,
+                        },
+                    ],
+                })
+                let .Successful { commands: upd_cmds, command_event_group_markers: upd_markers, .. } = c4 else {
+                    assert false
+                    return
+                }
+                // cmd 0: Accepted, cmd 1: upd_b timer, cmd 2: Completed (offloaded!)
+                assert upd_cmds.len() == 3
+                match upd_cmds[2] {
+                    .UpdateResponse { response: .Completed { result }, .. } => {
+                        assert !result.external_payloads.is_empty()
+                    },
+                    _ => assert false,
+                }
+                assert (upd_markers.get_cloned(0u64) ?? []).is_empty()
+                assert_markers_eq(
+                    round_trip_markers(upd_markers.get_cloned(1u64) ?? [])?,
+                    [
+                        .InboundUpdate { inbound_update_id: "ext-upd-1" },
+                        expected_label_marker("upd-lbl", .Some("UpdLbl")),
+                    ],
+                )
+                assert (upd_markers.get_cloned(2u64) ?? []).is_empty()
+                let _ = engine.activate_with_storage(temporal.activation.WorkflowActivation {
+                    run_id: "grp-ext-1",
+                    timestamp_ms: 4_000,
+                    is_replaying: false,
+                    jobs: [.RemoveFromCache { message: "done", reason: .CacheFull }],
+                })
+            }
+        }
+    }
+}
