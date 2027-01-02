@@ -1,0 +1,377 @@
+/// Live dev-server subprocess E2E tests for Cloud Run Worker Pools:
+/// - Builds the staged `scripts/serverless/cloud_run_main.blood` binary via
+///   `scripts/serverless/cloud-run-entrypoint.sh --build-only`
+/// - Launches it via `cloud-run-entrypoint.sh --run` against a real dev server
+/// - Waits for deployment registration and routing convergence
+/// - Starts `cloud_run_sample_workflow`, waits until the activity reports started
+///   in stderr logs (blocked in `wait_for_worker_shutdown()`), sends `SIGTERM`
+///   plus duplicate `SIGTERM` mid-activity, and verifies bounded graceful exit,
+///   shutdown logs, workflow completion, `DescribeWorkflowExecution.versioning_info`,
+///   and `WorkflowTaskCompleted` history attributes
+/// - Verifies invalid deployment/versioning configuration exits non-zero cleanly
+namespace temporal.integration
+
+priv fn build_cloud_run_subprocess_binary(output_dir: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, temporal.ClientError }
+{
+    std.sys.Fs.make_dir_all(output_dir)?
+    let bin_path = "${output_dir}/cloud-run-worker"
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "scripts/serverless/cloud-run-entrypoint.sh")
+    std.sys.arg(mut cmd, "--build-only")
+    std.sys.arg(mut cmd, bin_path)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+        fail temporal.ClientError.UnexpectedResponse {
+            rpc: "cloud-run-entrypoint.sh --build-only",
+            detail: "failed building staged Cloud Run worker binary (exit=${std.text.show(out.status)}): ${out.stderr}",
+        }
+    }
+    move bin_path
+}
+
+priv fn make_cloud_run_child_env(
+    target_url: str,
+    task_queue: str,
+    deployment_name: str,
+    build_id: str,
+    instance_id: str,
+    versioning_behavior: str,
+    wait_for_shutdown: bool,
+) -> Vec<str> needs { std.sys.Env } {
+    let host_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let env: Vec<str> = [
+        "PATH=${host_path}",
+        "TEMPORAL_ADDRESS=${target_url}",
+        "TEMPORAL_NAMESPACE=default",
+        "TEMPORAL_TASK_QUEUE=${task_queue}",
+        "TEMPORAL_DEPLOYMENT_NAME=${deployment_name}",
+        "TEMPORAL_BUILD_ID=${build_id}",
+        "TEMPORAL_VERSIONING_BEHAVIOR=${versioning_behavior}",
+        "CLOUD_RUN_INSTANCE_ID=${instance_id}",
+        "CLOUD_RUN_METADATA_ENDPOINT=http://127.0.0.1:9",
+    ]
+    if wait_for_shutdown {
+        env.push("CLOUD_RUN_WAIT_FOR_SHUTDOWN=1")
+    }
+    move env
+}
+
+priv fn wait_for_stderr_marker(
+    mut child: std.sys.IoChild,
+    mut stderr_acc: std.bytes.Bytes,
+    marker: str,
+    max_attempts: u64 = 160,
+) -> bool
+    fails { std.sys.IoError }
+{
+    for _ in 0..max_attempts {
+        match try child.read_stderr_within(mut stderr_acc, 100_000_000u64) {
+            .Ok(0) => {
+                let text = match try std.text.from_utf8_slice(stderr_acc.view_of()) {
+                    .Ok(decoded) => move decoded,
+                    .Err(_) => "",
+                }
+                return text.contains(marker)
+            },
+            .Ok(_) => {
+                let text = match try std.text.from_utf8_slice(stderr_acc.view_of()) {
+                    .Ok(decoded) => move decoded,
+                    .Err(_) => "",
+                }
+                if text.contains(marker) {
+                    return true
+                }
+            },
+            .Err(err) => {
+                if err.kind != .TimedOut {
+                    fail err.clone()
+                }
+                if child.try_wait()? is .Some(_) {
+                    let text = match try std.text.from_utf8_slice(stderr_acc.view_of()) {
+                        .Ok(decoded) => move decoded,
+                        .Err(_) => "",
+                    }
+                    return text.contains(marker)
+                }
+            },
+        }
+    }
+    false
+}
+
+@tag("live-server", "core-ffi")
+test "cloud_run_worker_pool_subprocess_sigterm_drain_routing_and_invalid_version" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, temporal.core.Runtime } {
+        let unique = std.sync.next_unique_id()
+        let tmp_dir = "/tmp/temporal-blood-cloud-run-live-${unique}"
+        defer {
+            let _ = try std.sys.Fs.remove_tree(tmp_dir)
+        }
+        let bin_path = build_cloud_run_subprocess_binary(tmp_dir)?
+
+        run_with_live_deployment_target { target_url =>
+            // 1. Negative test: invalid TEMPORAL_VERSIONING_BEHAVIOR exits non-zero promptly.
+            {
+                let bad_cmd = std.sys.command("bash")
+                std.sys.arg(mut bad_cmd, "scripts/serverless/cloud-run-entrypoint.sh")
+                std.sys.arg(mut bad_cmd, "--run")
+                std.sys.arg(mut bad_cmd, bin_path)
+                bad_cmd.env = .Some(make_cloud_run_child_env(
+                    target_url,
+                    "cloud-run-bad-tq-${unique}",
+                    "cloud-run-bad-${unique}",
+                    "rev-bad",
+                    "cr-bad-${unique}",
+                    "bogus_behavior",
+                    false,
+                ))
+                let bad_child = std.sys.spawn_io(
+                    bad_cmd,
+                    std.sys.SpawnOptions {
+                        stdin: .Null,
+                        stdout: .Capture,
+                        stderr: .Capture,
+                        own_group: false,
+                        reset_sigpipe: false,
+                        detached: false,
+                    },
+                )?
+                let bad_wait = try bad_child.wait_within(5_000_000_000u64)
+                let bad_exited = match move bad_wait {
+                    .Ok(opt) => opt,
+                    .Err(err) => {
+                        std.sys.IoChild.abort(move bad_child)
+                        fail err.clone()
+                    },
+                }
+                let bad_out = match move bad_exited {
+                    .Some(_) => std.sys.IoChild.close(move bad_child)?,
+                    .None => {
+                        std.sys.IoChild.abort(move bad_child)
+                        assert false
+                        return
+                    },
+                }
+                assert bad_out.status != (std.sys.Exit.Code { code: 0u8 })
+                assert bad_out.stderr.contains("cloud_run worker config error")
+            }
+
+            // 2. Positive test: spawn staged entrypoint, converge routing, trigger duplicate
+            // SIGTERM mid-activity, verify bounded graceful exit, logs, completion, and history.
+            let task_queue = "cloud-run-live-tq-${unique}"
+            let deployment_name = "cloud-run-live-${unique}"
+            let build_id = "rev-1"
+            let instance_id = "cr-live-${unique}"
+            let version = temporal.WorkerDeploymentVersion {
+                deployment_name: deployment_name.clone(),
+                build_id: build_id.clone(),
+            }
+            let wf_id = "cloud-run-wf-${unique}"
+
+            let client = temporal.Client.connect(temporal.ClientConfig.from_target(target_url))?
+            defer {
+                let _ = try { temporal.Client.close(move client)? }
+            }
+
+            let cmd = std.sys.command("bash")
+            std.sys.arg(mut cmd, "scripts/serverless/cloud-run-entrypoint.sh")
+            std.sys.arg(mut cmd, "--run")
+            std.sys.arg(mut cmd, bin_path)
+            cmd.env = .Some(make_cloud_run_child_env(
+                target_url,
+                task_queue,
+                deployment_name,
+                build_id,
+                instance_id,
+                "auto_upgrade",
+                true,
+            ))
+
+            let child = std.sys.spawn_io(
+                cmd,
+                std.sys.SpawnOptions {
+                    stdin: .Null,
+                    stdout: .Capture,
+                    stderr: .Capture,
+                    own_group: false,
+                    reset_sigpipe: false,
+                    detached: false,
+                },
+            )?
+            let stderr_acc = std.bytes.Bytes.new()
+
+            let reg_res = try wait_for_deployment_registered(client, version)
+            let registered = match move reg_res {
+                .Ok(desc) => move desc,
+                .Err(err) => {
+                    std.sys.IoChild.abort(move child)
+                    fail err.clone()
+                },
+            }
+            let set_res = try client.set_worker_deployment_current_version(
+                version,
+                temporal.SetDeploymentVersionOptions {
+                    conflict_token: registered.conflict_token.clone(),
+                },
+            )
+            match move set_res {
+                .Ok(_) => {},
+                .Err(err) => {
+                    std.sys.IoChild.abort(move child)
+                    fail err.clone()
+                },
+            }
+            let conv_res = try wait_for_routing_converged(client, version)
+            match move conv_res {
+                .Ok(_) => {},
+                .Err(err) => {
+                    std.sys.IoChild.abort(move child)
+                    fail err.clone()
+                },
+            }
+
+            let start_res = try client.start_workflow(
+                "cloud_run_sample_workflow",
+                "order-77",
+                temporal.StartWorkflowOptions.new(wf_id, task_queue)
+                    .with_execution_timeout(std.time.seconds(45)),
+            )
+            let handle = match move start_res {
+                .Ok(h) => move h,
+                .Err(err) => {
+                    std.sys.IoChild.abort(move child)
+                    fail err.clone()
+                },
+            }
+
+            let started_res = try wait_for_stderr_marker(
+                mut child,
+                mut stderr_acc,
+                "cloud_run activity started; waiting for worker shutdown",
+            )
+            let saw_activity_started = match move started_res {
+                .Ok(found) => found,
+                .Err(err) => {
+                    std.sys.IoChild.abort(move child)
+                    fail err.clone()
+                },
+            }
+            if !saw_activity_started {
+                std.sys.IoChild.abort(move child)
+                assert false
+                return
+            }
+
+            // Send SIGTERM + duplicate SIGTERM directly to the exec'd worker PID.
+            let child_pid = child.pid().to_u64()
+            let _ = try std.sys.Process.kill(child_pid, std.os.SIGTERM)
+            let _ = try std.sys.Process.kill(child_pid, std.os.SIGTERM)
+
+            // Cloud Run allows 10s between SIGTERM and SIGKILL; assert exit within 8s.
+            let wait_res = try child.wait_within(8_000_000_000u64)
+            let exited_opt = match move wait_res {
+                .Ok(opt) => opt,
+                .Err(err) => {
+                    std.sys.IoChild.abort(move child)
+                    fail err.clone()
+                },
+            }
+            if exited_opt.is_none() {
+                std.sys.IoChild.abort(move child)
+                assert false
+                return
+            }
+            let out = std.sys.IoChild.close(move child)?
+            let full_stderr = match try std.text.from_utf8_slice(stderr_acc.view_of()) {
+                .Ok(text) => move text,
+                .Err(_) => "",
+            }
+            full_stderr.push(out.stderr)
+
+            assert out.status == (std.sys.Exit.Code { code: 0u8 })
+            assert full_stderr.contains("cloud_run worker starting")
+            assert full_stderr.contains("identity=cloud-run-${instance_id}")
+            assert full_stderr.contains("cloud_run worker polling")
+            assert full_stderr.contains("cloud_run activity started; waiting for worker shutdown")
+            assert full_stderr.contains("cloud_run worker shutdown requested")
+            assert full_stderr.contains("cloud_run activity observed worker shutdown; completing")
+            assert full_stderr.contains("cloud_run worker drained")
+
+            // Once the first worker exits after completing the in-flight activity, Temporal
+            // schedules the follow-up Workflow Task on the task queue. Start a replacement
+            // worker instance for the same version to finish the workflow (matching real
+            // Cloud Run Worker Pool rollover semantics).
+            let rep_instance_id = "cr-live-rep-${unique}"
+            let rep_cmd = std.sys.command("bash")
+            std.sys.arg(mut rep_cmd, "scripts/serverless/cloud-run-entrypoint.sh")
+            std.sys.arg(mut rep_cmd, "--run")
+            std.sys.arg(mut rep_cmd, bin_path)
+            rep_cmd.env = .Some(make_cloud_run_child_env(
+                target_url,
+                task_queue,
+                deployment_name,
+                build_id,
+                rep_instance_id,
+                "auto_upgrade",
+                false,
+            ))
+            let rep_child = std.sys.spawn_io(
+                rep_cmd,
+                std.sys.SpawnOptions {
+                    stdin: .Null,
+                    stdout: .Capture,
+                    stderr: .Capture,
+                    own_group: false,
+                    reset_sigpipe: false,
+                    detached: false,
+                },
+            )?
+            let wf_res: Option<str> = try handle.result(client)
+            let rep_pid = rep_child.pid().to_u64()
+            let _ = try std.sys.Process.kill(rep_pid, std.os.SIGTERM)
+            let rep_wait = try rep_child.wait_within(8_000_000_000u64)
+            let rep_exited = match move rep_wait {
+                .Ok(opt) => opt,
+                .Err(err) => {
+                    std.sys.IoChild.abort(move rep_child)
+                    fail err.clone()
+                },
+            }
+            if rep_exited.is_none() {
+                std.sys.IoChild.abort(move rep_child)
+                assert false
+                return
+            }
+            let rep_out = std.sys.IoChild.close(move rep_child)?
+            assert rep_out.status == (std.sys.Exit.Code { code: 0u8 })
+            assert rep_out.stderr.contains("identity=cloud-run-${rep_instance_id}")
+            assert rep_out.stderr.contains("cloud_run worker drained")
+
+            assert wf_res == .Some("drained:order-77")
+
+            let wf_desc = handle.describe(client)?
+            let .Some(wf_info) = wf_desc.info else {
+                assert false
+                return
+            }
+            let .Some(vinfo) = wf_info.versioning_info else {
+                assert false
+                return
+            }
+            assert vinfo.behavior == .AutoUpgrade
+            assert vinfo.deployment_version == .Some(version.clone())
+
+            let events = handle.fetch_history(client)?
+            let wft = extract_wft_completed_versioning(events)?
+            assert !wft.is_empty()
+            for entry in wft {
+                assert entry.versioning_behavior == .AutoUpgrade
+                assert entry.deployment_version == .Some(version.clone())
+            }
+        }?
+    }
+}

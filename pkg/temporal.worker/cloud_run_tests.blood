@@ -1,0 +1,485 @@
+/// Unit, concurrency, and `@tag("property")` `std.Tape` tests for Cloud Run Worker
+/// Pool configuration and lifecycle (`pkg/temporal.worker/cloud_run.blood`).
+namespace temporal.worker
+
+priv fn cloud_run_deployment(
+    deployment_name: str = "cloud-run-orders",
+    build_id: str = "rev-0001",
+    behavior: temporal.VersioningBehavior = .AutoUpgrade,
+) -> temporal.DeploymentOptions {
+    temporal.DeploymentOptions {
+        version: temporal.WorkerDeploymentVersion {
+            deployment_name: deployment_name.clone(),
+            build_id: build_id.clone(),
+        },
+        use_worker_versioning: true,
+        default_versioning_behavior: behavior,
+    }
+}
+
+priv fn make_cloud_run_base_config(
+    behavior: temporal.VersioningBehavior = .AutoUpgrade,
+    graceful: std.time.Duration = CLOUD_RUN_DEFAULT_GRACEFUL_SHUTDOWN_PERIOD,
+) -> temporal.WorkerConfig {
+    temporal.WorkerConfig {
+        namespace_name: "prod",
+        task_queue: "orders-pool-tq",
+        max_cached_workflows: 40,
+        max_outstanding_workflow_tasks: 12,
+        max_outstanding_activities: 6,
+        max_outstanding_local_activities: 4,
+        graceful_shutdown_period: graceful,
+        workflow_task_poller_behavior: .SimpleMaximum { maximum: 3 },
+        activity_task_poller_behavior: .SimpleMaximum { maximum: 2 },
+        disable_eager_activity_execution: false,
+        max_eager_activity_reservations_per_workflow_task: 7,
+        deployment_options: .Some(cloud_run_deployment("cloud-run-orders", "rev-0001", behavior)),
+        tuner: .Some(temporal.WorkerTuner.fixed_size(12, 6, 4, 1)),
+    }
+}
+
+priv fn repeat_ascii(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(ch)
+    }
+    move out
+}
+
+priv fn is_cloud_run_id_char_valid(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z')
+        || (byte >= 'A' && byte <= 'Z')
+        || (byte >= '0' && byte <= '9')
+        || byte == '-'
+        || byte == '_'
+        || byte == '.'
+}
+
+priv fn expect_cloud_run_invalid_config<T>(
+    result: Result<T, temporal.CoreError>,
+    expected_substring: str,
+) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(temporal.CoreError.InvalidConfig { detail }) => assert detail.contains(expected_substring),
+        .Err(_) => assert false,
+    }
+}
+
+priv fn plugin_mutate_cloud_run_build(
+    move config: temporal.WorkerConfig,
+) -> Result<temporal.WorkerConfig, temporal.CoreError> {
+    .Ok(temporal.WorkerConfig {
+        deployment_options: .Some(cloud_run_deployment("cloud-run-orders", "rev-mutated")),
+        ..config
+    })
+}
+
+@derive(temporal.Activity)
+priv fn cloud_run_test_ping(value: str) -> str {
+    "cloud-run:${value}"
+}
+
+test "cloud_run_config enforces bounded stable identity and preserves worker pool options" {
+    let base = make_cloud_run_base_config(.AutoUpgrade, CLOUD_RUN_DEFAULT_GRACEFUL_SHUTDOWN_PERIOD)
+    let first = cloud_run_config(base.clone(), "00abc-123_XYZ.1")?
+    let second = cloud_run_config(base.clone(), "00abc-123_XYZ.1")?
+    let other = cloud_run_config(base.clone(), "00abc-123_XYZ.2")?
+
+    assert first.identity_override == "cloud-run-00abc-123_XYZ.1"
+    assert first.identity_override == second.identity_override
+    assert first.identity_override != other.identity_override
+    assert first.identity_override.len() <= CLOUD_RUN_MAX_IDENTITY_BYTES
+    assert !first.disable_eager_activity_execution
+    assert first.effective_eager_activity_reservations() == 7
+    assert first.max_cached_workflows == 40
+    assert first.max_outstanding_workflow_tasks == 12
+    assert first.max_outstanding_activities == 6
+    assert first.max_outstanding_local_activities == 4
+    assert first.workflow_task_poller_behavior == .SimpleMaximum { maximum: 3 }
+    assert first.activity_task_poller_behavior == .SimpleMaximum { maximum: 2 }
+    assert first.graceful_shutdown_period == std.time.seconds(5)
+    assert first.tuner == .Some(temporal.WorkerTuner.fixed_size(12, 6, 4, 1))
+
+    // Pinned behavior and zero graceful_shutdown_period remain allowed (no Lambda budget).
+    let pinned_zero = cloud_run_config(
+        make_cloud_run_base_config(.Pinned, temporal.ZERO_DURATION),
+        repeat_ascii("a", CLOUD_RUN_MAX_INSTANCE_ID_BYTES),
+    )?
+    assert pinned_zero.identity_override.len() == CLOUD_RUN_IDENTITY_PREFIX.len() + CLOUD_RUN_MAX_INSTANCE_ID_BYTES
+    assert pinned_zero.graceful_shutdown_period == temporal.ZERO_DURATION
+    assert pinned_zero.deployment_options == .Some(cloud_run_deployment("cloud-run-orders", "rev-0001", .Pinned))
+}
+
+test "cloud_run_config rejects invalid instance IDs and invalid serverless configs" {
+    let base = make_cloud_run_base_config()
+    expect_cloud_run_invalid_config(try cloud_run_config(base.clone(), ""), "blank")
+    expect_cloud_run_invalid_config(try cloud_run_config(base.clone(), "   "), "blank")
+    expect_cloud_run_invalid_config(
+        try cloud_run_config(base.clone(), repeat_ascii("x", CLOUD_RUN_MAX_INSTANCE_ID_BYTES + 1)),
+        "exceeds maximum",
+    )
+    expect_cloud_run_invalid_config(try cloud_run_config(base.clone(), "bad\rid"), "invalid byte")
+    expect_cloud_run_invalid_config(try cloud_run_config(base.clone(), "bad\nid"), "invalid byte")
+    expect_cloud_run_invalid_config(try cloud_run_config(base.clone(), "bad\0id"), "invalid byte")
+    expect_cloud_run_invalid_config(try cloud_run_config(base.clone(), "bad id"), "invalid byte")
+    expect_cloud_run_invalid_config(try cloud_run_config(base.clone(), "bad/id"), "invalid byte")
+
+    // Missing deployment_options.
+    expect_cloud_run_invalid_config(
+        try cloud_run_config(
+            temporal.WorkerConfig {
+                deployment_options: .None,
+                ..base.clone()
+            },
+            "inst-1",
+        ),
+        "deployment_options",
+    )
+    // Blank namespace, task_queue, deployment_name, build_id.
+    expect_cloud_run_invalid_config(
+        try cloud_run_config(temporal.WorkerConfig { namespace_name: " ", ..base.clone() }, "inst-1"),
+        "namespace_name",
+    )
+    expect_cloud_run_invalid_config(
+        try cloud_run_config(temporal.WorkerConfig { task_queue: " ", ..base.clone() }, "inst-1"),
+        "task_queue",
+    )
+    expect_cloud_run_invalid_config(
+        try cloud_run_config(
+            temporal.WorkerConfig {
+                deployment_options: .Some(cloud_run_deployment("", "rev-1")),
+                ..base.clone()
+            },
+            "inst-1",
+        ),
+        "deployment_name",
+    )
+    expect_cloud_run_invalid_config(
+        try cloud_run_config(
+            temporal.WorkerConfig {
+                deployment_options: .Some(cloud_run_deployment("svc", "")),
+                ..base.clone()
+            },
+            "inst-1",
+        ),
+        "build_id",
+    )
+    // Disabled worker versioning and Unspecified behavior.
+    expect_cloud_run_invalid_config(
+        try cloud_run_config(
+            temporal.WorkerConfig {
+                deployment_options: .Some(temporal.DeploymentOptions {
+                    version: temporal.WorkerDeploymentVersion {
+                        deployment_name: "svc",
+                        build_id: "rev-1",
+                    },
+                    use_worker_versioning: false,
+                    default_versioning_behavior: .AutoUpgrade,
+                }),
+                ..base.clone()
+            },
+            "inst-1",
+        ),
+        "use_worker_versioning",
+    )
+    expect_cloud_run_invalid_config(
+        try cloud_run_config(
+            temporal.WorkerConfig {
+                deployment_options: .Some(cloud_run_deployment("svc", "rev-1", .Unspecified)),
+                ..base.clone()
+            },
+            "inst-1",
+        ),
+        "Pinned or AutoUpgrade",
+    )
+}
+
+test "cloud_run Worker.from_options_for_worker_pool enforces target post-plugin and leaks zero handles" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.default().with_namespace("prod"),
+        )?
+        defer close_client_quiet(move client)
+
+        let target = temporal.ServerlessTarget {
+            namespace_name: "prod",
+            task_queue: "orders-pool-tq",
+            version: temporal.WorkerDeploymentVersion {
+                deployment_name: "cloud-run-orders",
+                build_id: "rev-0001",
+            },
+        }
+
+        // Plugin mutating build_id is rejected before any Core worker is allocated.
+        let bad_config = cloud_run_config(make_cloud_run_base_config(), "inst-reject")?
+        let bad_options = temporal.WorkerOptions.from_config(move bad_config)
+            .with_plugin(temporal.WorkerPlugin.new(
+                temporal.PluginInfo.new("mutate-build", "1.0.0"),
+                plugin_mutate_cloud_run_build,
+            ))
+            .register_activity(cloud_run_test_ping.registration())
+        let rejected = match try {
+            let w = Worker.from_options_for_worker_pool(client, move bad_options, .Some(target.clone()))?
+            RegisteredWorker.close(move w)?
+        } {
+            .Err(.InvalidConfig { detail }) => detail.contains("build_id"),
+            _ => false,
+        }
+        assert rejected
+        assert control.allocated_worker_count() == 0
+
+        // Valid worker preserves identity and eager reservations in Core.
+        let good_config = cloud_run_config(make_cloud_run_base_config(), "inst-good-1")?
+        let good_options = temporal.WorkerOptions.from_config(move good_config)
+            .register_activity(cloud_run_test_ping.registration())
+        let worker = Worker.from_options_for_worker_pool(client, move good_options, .Some(target))?
+        let wid = worker.core_worker_id()
+        assert worker.config().identity_override == "cloud-run-inst-good-1"
+        assert worker.config().effective_eager_activity_reservations() == 7
+        assert control.worker_config(wid) == .Some(worker.config())
+        RegisteredWorker.close(move worker)?
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+}
+
+test "cloud_run duplicate ShutdownHandle.shutdown during active activity drains cleanly without leaks" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        WorkerTestActivityHandler,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.default().with_namespace("prod"),
+        )?
+        defer close_client_quiet(move client)
+
+        let config = cloud_run_config(
+            make_cloud_run_base_config(.AutoUpgrade, std.time.millis(100)),
+            "inst-drain-1",
+        )?
+        let worker = Worker.new_for_worker_pool(client, config)?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+        let shut_dup = shut.share()
+
+        let enq_res = try {
+            control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                task_token: [42u8],
+                activity_id: "cloud-run-drain-act",
+                activity_type: WorkerBillingActivities.wait_shutdown.name,
+                input: [temporal.Payload.from_json("go")],
+            }))?
+        }
+        match move enq_res {
+            .Ok(()) => {},
+            .Err(err) => {
+                ShutdownHandle.release(move shut)
+                ShutdownHandle.release(move shut_dup)
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+
+        let ctrl_ch = std.sync.Channel.new<temporal.MemoryCoreControl>(1)
+        let shut_ch = std.sync.Channel.new<ShutdownHandle>(1)
+        let dup_ch = std.sync.Channel.new<ShutdownHandle>(1)
+        match ctrl_ch.send(control.share()) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => temporal.MemoryCoreControl.release(move item),
+        }
+        match shut_ch.send(move shut) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+        }
+        match dup_ch.send(move shut_dup) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+        }
+
+        // Retain observer handle so completions stay inspectable after run returns.
+        let tmp = temporal.WorkerHandle.from_raw(wid)
+        let obs_res = try { temporal.Core.share_worker(tmp)? }
+        let _ = temporal.WorkerHandle.into_raw(move tmp)
+        let obs = match move obs_res {
+            .Ok(handle) => move handle,
+            .Err(err) => {
+                std.sync.Channel.close_drain(move ctrl_ch) { move c => temporal.MemoryCoreControl.release(move c) }
+                std.sync.Channel.close_drain(move shut_ch) { move h => ShutdownHandle.release(move h) }
+                std.sync.Channel.close_drain(move dup_ch) { move h => ShutdownHandle.release(move h) }
+                let _ = try { Worker.close(move worker)? }
+                fail move err
+            },
+        }
+        defer release_shared_worker(move obs)
+
+        let run_res: Result<(), Error> = scope {
+            let killer = fork {
+                if try { ctrl_ch.recv()? } is .Ok(ctrl) {
+                    defer temporal.MemoryCoreControl.release(move ctrl)
+                    wait_until_heartbeats(ctrl, wid, 1)
+                }
+                if try { shut_ch.recv()? } is .Ok(h1) {
+                    defer ShutdownHandle.release(move h1)
+                    h1.shutdown()
+                    h1.shutdown()
+                    assert h1.is_shutdown()
+                }
+                if try { dup_ch.recv()? } is .Ok(h2) {
+                    defer ShutdownHandle.release(move h2)
+                    assert h2.is_shutdown()
+                    h2.shutdown()
+                }
+            }
+            let r = try { worker.run_with_handler()? }
+            killer.join_ok()
+            move r
+        }
+
+        std.sync.Channel.close_drain(move ctrl_ch) { move c => temporal.MemoryCoreControl.release(move c) }
+        std.sync.Channel.close_drain(move shut_ch) { move h => ShutdownHandle.release(move h) }
+        std.sync.Channel.close_drain(move dup_ch) { move h => ShutdownHandle.release(move h) }
+
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+        let comps = control.activity_completions(wid)
+        assert comps.len() == 1
+        let decoded = temporal.proto.decode_activity_task_completion(comps[0].view_of())?
+        assert decoded.result is .Completed { .. }
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+}
+
+@tag("property")
+test "cloud_run identity formatting satisfies bounded ASCII invariant for arbitrary inputs"(seed: u64, mut t: std.Tape) {
+    let raw = t.utf8(160)
+    let base = make_cloud_run_base_config()
+    match try format_cloud_run_identity(raw) {
+        .Ok(identity) => {
+            assert identity.starts_with(CLOUD_RUN_IDENTITY_PREFIX)
+            assert identity.len() <= CLOUD_RUN_MAX_IDENTITY_BYTES
+            let suffix = identity[CLOUD_RUN_IDENTITY_PREFIX.len()..identity.len()]
+            assert !suffix.trim_view().is_empty()
+            assert suffix.len() <= CLOUD_RUN_MAX_INSTANCE_ID_BYTES
+            let bytes: [u8] = suffix
+            for byte in bytes {
+                assert is_cloud_run_id_char_valid(byte)
+            }
+            let cfg = cloud_run_config(move base, raw)?
+            assert cfg.identity_override == identity
+        },
+        .Err(temporal.CoreError.InvalidConfig { detail }) => {
+            assert !detail.is_empty()
+        },
+        .Err(_) => assert false,
+    }
+}
+
+priv fn run_cloud_run_shutdown_race_case(
+    grace_ms: u64,
+    dup_calls: u64,
+    enqueue_act: bool,
+) needs { std.tasks.Tasks, std.test.Asserts } fails { temporal.CoreError, temporal.ClientError, Error } {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.DataServices,
+        WorkerTestActivityHandler,
+    } {
+        let client = temporal.Client.connect(
+            temporal.ClientConfig.default().with_namespace("prod"),
+        )?
+        defer close_client_quiet(move client)
+
+        let config = cloud_run_config(
+            make_cloud_run_base_config(.AutoUpgrade, temporal.duration_from_ms(grace_ms)),
+            "race-inst-${grace_ms}-${dup_calls}",
+        )?
+        let worker = Worker.new_for_worker_pool(client, config)?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+        if enqueue_act {
+            let enq_res = try {
+                control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                    task_token: [7u8],
+                    activity_id: "race-act",
+                    activity_type: WorkerBillingActivities.wait_shutdown.name,
+                    input: [temporal.Payload.from_json("go")],
+                }))?
+            }
+            match move enq_res {
+                .Ok(()) => {},
+                .Err(err) => {
+                    ShutdownHandle.release(move shut)
+                    let _ = try { Worker.close(move worker)? }
+                    fail move err
+                },
+            }
+        }
+
+        let shut_ch = std.sync.Channel.new<ShutdownHandle>(1)
+        match shut_ch.send(move shut) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => ShutdownHandle.release(move item),
+        }
+
+        let run_res: Result<(), Error> = scope {
+            let trigger = fork {
+                if try { shut_ch.recv()? } is .Ok(handle) {
+                    defer ShutdownHandle.release(move handle)
+                    for _ in 0..dup_calls {
+                        handle.shutdown()
+                    }
+                    assert handle.is_shutdown()
+                }
+            }
+            let r = try { worker.run_with_handler()? }
+            trigger.join_ok()
+            move r
+        }
+        std.sync.Channel.close_drain(move shut_ch) { move h => ShutdownHandle.release(move h) }
+
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+    }
+
+    assert control.allocated_worker_count() == 0
+    assert control.allocated_client_count() == 0
+}
+
+test "cloud_run shutdown races with duplicate shutdown calls leak zero Core handles" {
+    let grace_cases: [u64; 3] = [0u64, 10u64, 40u64]
+    let dup_cases: [u64; 3] = [1u64, 3u64, 5u64]
+    let activity_cases: [bool; 2] = [false, true]
+
+    provide { std.tasks.PoolTasks } {
+        for grace_ms in grace_cases {
+            for dup_calls in dup_cases {
+                for enqueue_act in activity_cases {
+                    run_cloud_run_shutdown_race_case(grace_ms, dup_calls, enqueue_act)?
+                }
+            }
+        }
+    }
+}

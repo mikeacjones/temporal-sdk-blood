@@ -1,0 +1,393 @@
+/// Runnable Cloud Run Worker Pool entrypoint staged by
+/// `scripts/serverless/cloud-run-entrypoint.sh`.
+///
+/// Lifecycle:
+/// 1. Open `std.sys.Signals` (`SIGTERM`, `SIGINT`) on the main thread BEFORE
+///    `temporal.core.Runtime` or any `PoolTasks` worker threads spawn.
+/// 2. Load client config from env and Cloud Run worker config (env + metadata +
+///    bounded fallback identity) with observable stderr logging (`std.Log`).
+/// 3. Validate via `temporal.worker.cloud_run_config` and construct the worker
+///    with `temporal.worker.Worker.from_options_for_worker_pool`.
+/// 4. Supervise termination signals on the main thread; trigger idempotent
+///    `ShutdownHandle.shutdown()`, drain in-flight tasks, release all handles,
+///    and exit cleanly with zero leaked resources.
+namespace serverless.cloud_run
+
+priv layer CloudRunStderrLog: std.Log needs { std.sys.Stdio } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool {
+        true
+    }
+
+    fn emit(
+        level: std.log.Level,
+        target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        let line = "[${level.as_str()}] ${target}: ${msg}"
+        for field in fields {
+            let owned = std.log.OwnedField.from_field(field)
+            line.push(" ${std.text.show(owned)}")
+        }
+        std.sys.Stdio.eprintln(line)
+    }
+
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+@derive(temporal.Activities)
+pub service CloudRunWork {
+    /// Process one Cloud Run Worker Pool task item.
+    ///
+    /// When `CLOUD_RUN_WAIT_FOR_SHUTDOWN=1` is set (used by live graceful-shutdown
+    /// verification), records a `"started"` heartbeat and waits for worker shutdown
+    /// before completing so termination hits an active in-flight activity.
+    fn process_item(input: str) -> str
+}
+
+priv layer CloudRunWorkLive(wait_for_shutdown: bool): CloudRunWork needs { temporal.activity.Activity, std.Log } {
+    fn process_item(input: str) -> str {
+        if wait_for_shutdown {
+            std.Log.info("cloud_run activity started; waiting for worker shutdown")
+            temporal.activity.heartbeat("started")
+            temporal.activity.wait_for_worker_shutdown()
+            std.Log.info("cloud_run activity observed worker shutdown; completing")
+            return "drained:${input}"
+        }
+        "processed:${input}"
+    }
+}
+
+@derive(temporal.Workflow)
+pub fn cloud_run_sample_workflow(input: str) -> str
+    needs { temporal.workflow.Workflow }
+    fails { temporal.Failure }
+{
+    temporal.workflow.execute_activity(
+        CloudRunWorkActivities.process_item,
+        input,
+        temporal.workflow.ActivityOptions {
+            start_to_close_timeout: std.time.seconds(60),
+            heartbeat_timeout: std.time.seconds(20),
+        },
+    )?
+}
+
+priv fn drain_ready_channel(move ch: std.sync.Channel<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>) {
+    std.sync.Channel.close_drain(move ch) { move item =>
+        if move item is .Ok(handle) {
+            temporal.worker.ShutdownHandle.release(move handle)
+        }
+    }
+}
+
+priv fn send_ready_error(
+    tx: view std.sync.Sink<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+    move err: temporal.worker.Error,
+) {
+    match tx.send(.Err(move err)) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            if move item is .Ok(handle) {
+                temporal.worker.ShutdownHandle.release(move handle)
+            }
+        },
+    }
+}
+
+priv fn resolve_metadata_endpoint() -> str needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("CLOUD_RUN_METADATA_ENDPOINT") ?? "").trim()
+    if !raw.is_empty() {
+        move raw
+    } else {
+        temporal.env.CLOUD_RUN_DEFAULT_METADATA_ENDPOINT
+    }
+}
+
+priv fn resolve_fallback_seed() -> str needs { std.sys.Env, std.sys.Process } {
+    let env_fb = (std.sys.Env.var("CLOUD_RUN_FALLBACK_ID") ?? "").trim()
+    if !env_fb.is_empty() {
+        move env_fb
+    } else {
+        "local-${std.sys.Process.pid()}"
+    }
+}
+
+priv fn run_worker_task(
+    client_config: temporal.ClientConfig,
+    worker_config: temporal.WorkerConfig,
+    target: temporal.ServerlessTarget,
+    ready_tx: view std.sync.Sink<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>,
+    stop_tx: view std.sync.Sink<()>,
+) -> Result<(), temporal.worker.Error>
+    needs {
+        temporal.worker.WorkerEffects,
+        temporal.ScopedActivityContext,
+        temporal.ScopedNexusContext,
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.ClientInterceptor,
+    }
+{
+    defer {
+        let _ = stop_tx.send(())
+    }
+    match try { temporal.Client.connect(client_config.clone())? } {
+        .Ok(client) => {
+            defer {
+                let _ = try { temporal.Client.close(move client)? }
+            }
+            let options = temporal.WorkerOptions.from_config(worker_config.clone())
+                .register_workflow(cloud_run_sample_workflow.registration())
+                .register_activities(CloudRunWork.registration())
+            match try {
+                temporal.worker.Worker.from_options_for_worker_pool(
+                    client,
+                    move options,
+                    .Some(target.clone()),
+                )?
+            } {
+                .Ok(worker) => {
+                    let shut = worker.shutdown_handle()
+                    match ready_tx.send(.Ok(move shut)) {
+                        .Ok(()) => {
+                            std.Log.info(
+                                "cloud_run worker polling identity=${worker_config.identity_override} task_queue=${target.task_queue} deployment=${target.version.deployment_name} build_id=${target.version.build_id}",
+                            )
+                            try temporal.worker.RegisteredWorker.run(move worker)
+                        },
+                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                            if move item is .Ok(handle) {
+                                temporal.worker.ShutdownHandle.release(move handle)
+                            }
+                            try temporal.worker.RegisteredWorker.close(move worker)
+                        },
+                    }
+                },
+                .Err(err) => {
+                    send_ready_error(ready_tx, err.clone())
+                    .Err(move err)
+                },
+            }
+        },
+        .Err(err) => {
+            let wrapped = temporal.worker.Error.Client { error: move err }
+            send_ready_error(ready_tx, wrapped.clone())
+            .Err(move wrapped)
+        },
+    }
+}
+
+priv fn run_worker_supervised(
+    watcher: std.sys.SignalWatcher,
+    client_config: temporal.ClientConfig,
+    worker_config: temporal.WorkerConfig,
+    target: temporal.ServerlessTarget,
+    instance_id: str,
+)
+    needs {
+        temporal.worker.WorkerEffects,
+        temporal.ScopedActivityContext,
+        temporal.ScopedNexusContext,
+        temporal.ActivityDispatch,
+        temporal.nexus.Dispatch,
+        temporal.ClientInterceptor,
+        std.sys.Signals,
+    }
+    fails { temporal.ClientError, temporal.worker.Error, std.sys.IoError }
+{
+    std.Log.info(
+        "cloud_run worker starting identity=${worker_config.identity_override} instance_id=${instance_id} namespace=${target.namespace_name} task_queue=${target.task_queue} deployment=${target.version.deployment_name} build_id=${target.version.build_id}",
+    )
+
+    let ready_ch = std.sync.Channel.new<Result<temporal.worker.ShutdownHandle, temporal.worker.Error>>(1)
+    let ready_tx = ready_ch.sink()
+    defer drain_ready_channel(move ready_ch)
+    defer std.sync.Sink.release(move ready_tx)
+
+    let stop_ch = std.sync.Channel.new<()>(1)
+    let stop_tx = stop_ch.sink()
+    defer std.sync.Channel.close_drain(move stop_ch) { move _ => {} }
+    defer std.sync.Sink.release(move stop_tx)
+
+    let worker_res: Result<(), temporal.worker.Error> = scope {
+        let worker_task = fork {
+            run_worker_task(
+                client_config.clone(),
+                worker_config.clone(),
+                target.clone(),
+                ready_tx,
+                stop_tx,
+            )
+        }
+
+        let shut = match try { ready_ch.recv()? } {
+            .Ok(.Ok(s)) => move s,
+            .Ok(.Err(err)) => {
+                let _ = worker_task.join_ok()
+                fail move err
+            },
+            .Err(_) => {
+                let _ = worker_task.join_ok()
+                fail temporal.worker.Error.Shutdown {
+                    detail: "cloud_run worker task exited before reporting readiness",
+                }
+            },
+        }
+
+        let sig_res = try temporal.env.wait_for_termination_signal(watcher, stop_ch, 50_000_000u64)
+        match move sig_res {
+            .Ok(.Some(sig)) => {
+                std.Log.info("cloud_run worker shutdown requested signal=${std.text.show(sig)} identity=${worker_config.identity_override}")
+            },
+            .Ok(.None) => {
+                std.Log.info("cloud_run worker exited independently identity=${worker_config.identity_override}")
+            },
+            .Err(err) => {
+                std.Log.warn("cloud_run signal watcher error: ${err.kind.message()}; requesting shutdown")
+            },
+        }
+        shut.shutdown()
+        temporal.worker.ShutdownHandle.release(move shut)
+        worker_task.join_ok()
+    }
+
+    match move worker_res {
+        .Ok(()) => {
+            std.Log.info("cloud_run worker drained identity=${worker_config.identity_override}")
+        },
+        .Err(err) => {
+            std.Log.error("cloud_run worker failed: ${std.text.show(err)}")
+            fail move err
+        },
+    }
+}
+
+pub fn main()
+    fails {
+        std.sys.IoError,
+        temporal.EnvConfigError,
+        temporal.CoreError,
+        temporal.ClientError,
+        temporal.worker.Error,
+    }
+{
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        CloudRunStderrLog,
+    } {
+        // Open signal watcher BEFORE temporal.core.Runtime or worker threads spawn
+        // so Linux threads inherit the blocked signal mask.
+        let watcher = std.sys.Signals.open([.Term, .Int])?
+        defer {
+            let _ = try std.sys.SignalWatcher.close(move watcher)
+        }
+
+        let (client_config, worker_config, target, instance_id) = provide {
+            std.sys.SystemFs,
+            std.sys.Net.Live,
+            std.sys.Poll.Live,
+            std.sys.Dns.Live,
+        } {
+            let metadata_endpoint = resolve_metadata_endpoint()
+            let fallback_seed = resolve_fallback_seed()
+
+            provide {
+                temporal.env.System,
+                temporal.SecretResolver.None,
+                temporal.env.CloudRunMetadata.Http(
+                    metadata_endpoint,
+                    temporal.env.CLOUD_RUN_DEFAULT_METADATA_TIMEOUT_NS,
+                ),
+            } {
+                let client_config = try {
+                    temporal.load_client_config_from_env()?
+                } catch {
+                    temporal.EnvConfigError.ProfileNotFound { profile } => {
+                        std.Log.error("cloud_run client config error: profile not found '${profile}'")
+                        fail temporal.EnvConfigError.ProfileNotFound { profile: move profile }
+                    },
+                    temporal.EnvConfigError.InvalidConfig { detail } => {
+                        std.Log.error("cloud_run client config error: ${detail}")
+                        fail temporal.EnvConfigError.InvalidConfig { detail: move detail }
+                    },
+                    temporal.EnvConfigError.ParseError { line, detail } => {
+                        std.Log.error("cloud_run client config parse error at line ${line}: ${detail}")
+                        fail temporal.EnvConfigError.ParseError { line, detail: move detail }
+                    },
+                    temporal.EnvConfigError.IoError { path, detail } => {
+                        std.Log.error("cloud_run client config io error for '${path}': ${detail}")
+                        fail temporal.EnvConfigError.IoError { path: move path, detail: move detail }
+                    },
+                    temporal.CoreError.InvalidConfig { detail } => {
+                        std.Log.error("cloud_run client core config error: ${detail}")
+                        fail temporal.CoreError.InvalidConfig { detail: detail.clone() }
+                    },
+                    _ => ?,
+                }
+                let (raw_worker_config, target, instance_id) = try {
+                    temporal.env.load_cloud_run_worker_config(
+                        client_config.namespace_name,
+                        fallback_seed,
+                    )?
+                } catch {
+                    temporal.CoreError.InvalidConfig { detail } => {
+                        std.Log.error("cloud_run worker config error: ${detail}")
+                        fail temporal.CoreError.InvalidConfig { detail: detail.clone() }
+                    },
+                    temporal.EnvConfigError.InvalidConfig { detail } => {
+                        std.Log.error("cloud_run worker env error: ${detail}")
+                        fail temporal.EnvConfigError.InvalidConfig { detail: move detail }
+                    },
+                    temporal.EnvConfigError.IoError { path, detail } => {
+                        std.Log.error("cloud_run worker io error for '${path}': ${detail}")
+                        fail temporal.EnvConfigError.IoError { path: move path, detail: move detail }
+                    },
+                    _ => ?,
+                }
+                let worker_config = match try {
+                    temporal.worker.cloud_run_config(move raw_worker_config, instance_id)?
+                } {
+                    .Ok(c) => move c,
+                    .Err(err) => {
+                        std.Log.error("cloud_run validation error: ${std.text.show(err)}")
+                        fail move err
+                    },
+                }
+                (move client_config, move worker_config, move target, move instance_id)
+            }
+        }
+
+        let wait_for_shutdown = (std.sys.Env.var("CLOUD_RUN_WAIT_FOR_SHUTDOWN") ?? "") == "1"
+
+        provide { temporal.core.Runtime } {
+            provide { CloudRunStderrLog, temporal.worker.ActivityContext } {
+                provide { CloudRunWorkLive(wait_for_shutdown), CloudRunWork.Dispatch } {
+                    run_worker_supervised(
+                        watcher,
+                        client_config,
+                        worker_config,
+                        target,
+                        instance_id,
+                    )?
+                }
+            }
+        }
+    }
+}
