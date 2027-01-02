@@ -1,0 +1,225 @@
+/// Tests for `WorkflowEnvironment.deliver_nexus_notification` and
+/// `WorkflowEnvironment.deliver_recorded_nexus_task` with `SimNexusContext` bound.
+namespace temporal.testing
+
+priv struct SimRecordedNotif {
+    pub request: temporal.nexus.OnCompleteRequest<i64, str>
+    pub endpoint: str
+    pub request_id: str
+    pub headers: Map<str, str>
+    pub links: Vec<temporal.nexus.Link>
+}
+
+@derive(temporal.NexusService)
+priv service SimNotifyService {
+    fn on_done(
+        request: temporal.nexus.OnCompleteRequest<i64, str>,
+    ) -> temporal.nexus.OnCompleteResponse fails { temporal.nexus.HandlerError, temporal.Failure }
+}
+
+priv layer SimNotifyServiceLive(
+    seen: Shared<Mutex<Vec<SimRecordedNotif>>>,
+    fail_mode: Shared<Mutex<bool>>,
+): SimNotifyService needs { temporal.nexus.Context } {
+    fn on_done(
+        request: temporal.nexus.OnCompleteRequest<i64, str>,
+    ) -> temporal.nexus.OnCompleteResponse fails { temporal.nexus.HandlerError, temporal.Failure } {
+        if (Shared.with_mutex(fail_mode) { f => f }) {
+            fail temporal.nexus.HandlerError.unavailable("try again later")
+        }
+        let ctx = temporal.nexus.Context.current()
+        Shared.with_mutex(seen) { mut list =>
+            list.push(SimRecordedNotif {
+                request: request.clone(),
+                endpoint: ctx.endpoint.clone(),
+                request_id: ctx.request_id.clone(),
+                headers: ctx.headers.clone(),
+                links: ctx.links.clone(),
+            })
+        }
+        temporal.nexus.OnCompleteResponse {}
+    }
+}
+
+test "WorkflowEnvironment delivers notification payloads with SimNexusContext and overrides" {
+    let seen = Shared.new_mutex<Vec<SimRecordedNotif>>([])
+    defer Shared.release_mutex(move seen)
+    let fail_mode = Shared.new_mutex<bool>(false)
+    defer Shared.release_mutex(move fail_mode)
+
+    let link = temporal.nexus.Link {
+        url: "temporal:///namespaces/sim/workflows/w1/r1/history",
+        link_type: temporal.proto.COMMON_LINK_TYPE_WORKFLOW_EVENT,
+    }
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-sim-key", "sim-val")
+
+    let custom_res_ctx = temporal.SerializationContext.Nexus {
+        endpoint: "custom-ep",
+        service: "SimNotifyService",
+        operation: "on_done",
+        is_input: false,
+    }
+    let custom_src_ctx = temporal.SerializationContext.Workflow {
+        namespace_name: "sim",
+        workflow_id: "origin-wf",
+        workflow_type: "OriginWorkflow",
+    }
+
+    provide {
+        TestServices,
+        SimNotifyServiceLive(seen, fail_mode),
+        SimNotifyService.NexusDispatch,
+    } {
+        let env = WorkflowEnvironment.new(temporal.WorkflowRegistry.new())
+        let dc = temporal.DataConverter.default()
+        let envelope = temporal.nexus.OnCompleteRequest.encode<i64, str>(
+            dc,
+            custom_res_ctx,
+            custom_src_ctx,
+            temporal.nexus.OnCompleteRequest {
+                result: .Success(55i64),
+                source_context: .Some("origin-ctx"),
+            },
+        )?
+
+        let comp = env.deliver_nexus_notification(
+            SimNotifyServiceNexus.on_done.service_name,
+            SimNotifyServiceNexus.on_done.operation_name,
+            move envelope,
+            "sim-ep",
+            headers,
+            [link.clone()],
+            "req-sim-1",
+            [10u8, 20u8],
+            .Some(custom_res_ctx.clone()),
+            .Some(custom_src_ctx.clone()),
+        )
+        assert comp.task_token == [10u8, 20u8]
+        let .Some(.Completed(.StartOperation(.SyncSuccess { payload: .Some(ack), .. }))) = comp.status else {
+            assert false
+            return
+        }
+        assert temporal.nexus.OnCompleteResponse.from_payload(ack)? == temporal.nexus.OnCompleteResponse {}
+
+        // Recorded CancelTask returns AckCancel.
+        let cancel_comp = env.deliver_recorded_nexus_task(temporal.proto.NexusTask {
+            endpoint: "sim-ep",
+            variant: .Some(.CancelTask(temporal.proto.CancelNexusTask {
+                task_token: [30u8],
+                reason: .WorkerShutdown,
+            })),
+            request_deadline: .None,
+        })
+        assert cancel_comp.task_token == [30u8]
+        assert cancel_comp.status is .Some(.AckCancel)
+
+        // Recorded CancelOperation is rejected with BAD_REQUEST.
+        let cancel_op_comp = env.deliver_recorded_nexus_task(temporal.proto.NexusTask {
+            endpoint: "sim-ep",
+            variant: .Some(.Task(temporal.proto.PollNexusTaskQueueResponse {
+                task_token: [40u8],
+                request: .Some(temporal.proto.NexusRequest {
+                    endpoint: "sim-ep",
+                    header: Map.new(),
+                    variant: .Some(.CancelOperation(temporal.proto.NexusCancelOperationRequest {
+                        service: "SimNotifyService",
+                        operation: "on_done",
+                        operation_id: "",
+                        operation_token: "tok",
+                    })),
+                    temporal_failure_responses: false,
+                }),
+                poller_group_id: "",
+            })),
+            request_deadline: .None,
+        })
+        assert cancel_op_comp.status is .Some(.Error(temporal.nexus.HandlerError { error_type: .BadRequest, .. }))
+
+        // Handler error never acknowledges.
+        Shared.with_mutex(fail_mode) { mut f => f = true }
+        let err_env = temporal.nexus.OnCompleteRequest.encode<i64, str>(
+            dc,
+            custom_res_ctx,
+            custom_src_ctx,
+            temporal.nexus.OnCompleteRequest {
+                result: .Success(56i64),
+                source_context: .None,
+            },
+        )?
+        let err_comp = env.deliver_nexus_notification(
+            "SimNotifyService",
+            "on_done",
+            move err_env,
+            "",
+            Map.new(),
+            [],
+            "sim-notif-err",
+            [],
+            .Some(custom_res_ctx.clone()),
+            .Some(custom_src_ctx.clone()),
+        )
+        assert err_comp.status is .Some(.Error(temporal.nexus.HandlerError { error_type: .Unavailable, .. }))
+    }
+
+    assert Shared.with_mutex(seen) { list => list.len() } == 1
+    assert Shared.with_mutex(seen) { list => list[0].endpoint.clone() } == "sim-ep"
+    assert Shared.with_mutex(seen) { list => list[0].request_id.clone() } == "req-sim-1"
+    assert Shared.with_mutex(seen) { list => list[0].headers.get_cloned("x-sim-key") } == .Some("sim-val")
+    assert Shared.with_mutex(seen) { list => list[0].links.clone() } == [link]
+}
+
+@tag("property")
+test "WorkflowEnvironment notification delivery preserves envelopes across random outcomes" (_seed: u64, mut random: std.Tape) {
+    let seen = Shared.new_mutex<Vec<SimRecordedNotif>>([])
+    defer Shared.release_mutex(move seen)
+    let fail_mode = Shared.new_mutex<bool>(false)
+    defer Shared.release_mutex(move fail_mode)
+
+    let value = random.pick_any().to_i64()
+    let is_ok = random.pick(2) == 0
+    let has_src = random.pick(2) == 1
+    let expected = temporal.nexus.OnCompleteRequest {
+        result: if is_ok {
+            .Success(value)
+        } else {
+            .Failure(temporal.Failure.application("err-${value}", "SimErr"))
+        },
+        source_context: if has_src { .Some("ctx-${value}") } else { .None },
+    }
+
+    provide {
+        TestServices,
+        SimNotifyServiceLive(seen, fail_mode),
+        SimNotifyService.NexusDispatch,
+    } {
+        let env = WorkflowEnvironment.new(temporal.WorkflowRegistry.new())
+        let dc = temporal.DataConverter.default()
+        let res_ctx = temporal.SerializationContext.Nexus {
+            endpoint: "prop-ep",
+            service: "SimNotifyService",
+            operation: "on_done",
+            is_input: false,
+        }
+        let src_ctx = temporal.SerializationContext.Nexus {
+            endpoint: "prop-ep",
+            service: "SimNotifyService",
+            operation: "on_done",
+            is_input: true,
+        }
+        let envelope = temporal.nexus.OnCompleteRequest.encode<i64, str>(
+            dc,
+            res_ctx,
+            src_ctx,
+            expected,
+        )?
+        let comp = env.deliver_nexus_notification(
+            "SimNotifyService",
+            "on_done",
+            move envelope,
+            "prop-ep",
+        )
+        assert comp.status is .Some(.Completed(.StartOperation(.SyncSuccess { .. })))
+    }
+    assert Shared.with_mutex(seen) { list => list[0].request.clone() } == expected
+}
