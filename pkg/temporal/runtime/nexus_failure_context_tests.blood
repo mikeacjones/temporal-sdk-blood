@@ -1,0 +1,522 @@
+/// Runtime tests for Issue #19 (PR-21): per-sequence Nexus failure context decoding,
+/// context removal strictly after terminal decode succeeds, System Nexus isolation,
+/// immutable pass-1 external storage resolution, and single-pass codec/storage counts.
+namespace temporal.workflow
+
+priv fn nfc_format_context(context: temporal.SerializationContext) -> str {
+    match context {
+        .Unspecified => "unspecified",
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            "wf:${namespace_name}:${workflow_id}:${workflow_type}"
+        },
+        .Activity { activity_id, activity_type, .. } => {
+            "act:${activity_id}:${activity_type}"
+        },
+        .Nexus { endpoint, service, operation, is_input } => {
+            "nx:${endpoint}:${service}:${operation}:${is_input}"
+        },
+    }
+}
+
+priv fn nfc_meta_str(payload: temporal.Payload, key: str) -> str fails { temporal.PayloadError } {
+    let .Some(raw) = payload.metadata.get_view(key) else {
+        return ""
+    }
+    try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => fail temporal.PayloadError.InvalidUtf8,
+    }
+}
+
+priv struct NfcCodecStats {
+    pub encodes: u64 = 0
+    pub decodes: u64 = 0
+    pub decode_contexts: Vec<str> = []
+}
+
+priv layer NfcStrictCodec(
+    stats: Shared<Mutex<NfcCodecStats>>,
+): temporal.PayloadCodec {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        if context is .Unspecified {
+            fail temporal.PayloadError.CodecError {
+                codec: "NfcStrictCodec",
+                detail: "unexpected Unspecified context on encode",
+            }
+        }
+        let tag = nfc_format_context(context)
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            if payload.encoding()? == .Some("binary/nfc-bound") {
+                fail temporal.PayloadError.CodecError {
+                    codec: "NfcStrictCodec",
+                    detail: "refusing double encode under ${tag}",
+                }
+            }
+            let meta: Map<str, Vec<u8>> = Map.new()
+            meta.insert("encoding", std.bytes.of_str("binary/nfc-bound"))
+            meta.insert("x-nfc-ctx", std.bytes.of_str(tag))
+            out.push(temporal.Payload {
+                metadata: move meta,
+                data: temporal.proto.encode_payload(payload),
+            })
+        }
+        Shared.with_mutex(stats) { mut s =>
+            s.encodes = s.encodes + out.len()
+        }
+        move out
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        if context is .Unspecified {
+            fail temporal.PayloadError.CodecError {
+                codec: "NfcStrictCodec",
+                detail: "unexpected Unspecified context on decode",
+            }
+        }
+        let expected = nfc_format_context(context)
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let actual = nfc_meta_str(payload, "x-nfc-ctx")?
+            if actual.is_empty() {
+                fail temporal.PayloadError.CodecError {
+                    codec: "NfcStrictCodec",
+                    detail: "missing x-nfc-ctx for ${expected}",
+                }
+            }
+            if actual != expected {
+                fail temporal.PayloadError.CodecError {
+                    codec: "NfcStrictCodec",
+                    detail: "context mismatch: expected ${expected}, got ${actual}",
+                }
+            }
+            out.push(temporal.proto.decode_payload(payload.data.view_of())?)
+        }
+        Shared.with_mutex(stats) { mut s =>
+            s.decodes = s.decodes + out.len()
+            s.decode_contexts.push(expected)
+        }
+        move out
+    }
+}
+
+priv fn nfc_make_run_state() -> Shared<Mutex<RunState>> {
+    let state = Shared.new_mutex(RunState.new(EngineConfig.default()))
+    Shared.with_mutex(state) { mut run =>
+        run.info = Info {
+            workflow_id: "wf-nfc-1",
+            run_id: "run-nfc-1",
+            workflow_type: "CallerWf",
+            namespace_name: "default",
+            task_queue: "nfc-tq",
+        }
+        run.nexus.operations.insert(1u32, NexusOperationTracker {
+            seq: 1u32,
+            owner_scope_id: 0u32,
+            cancellation_type: .WaitCancellationCompleted,
+            cancel_sent: false,
+            start_resolved: .None,
+            result_resolved: .None,
+        })
+        run.nexus.operations.insert(2u32, NexusOperationTracker {
+            seq: 2u32,
+            owner_scope_id: 0u32,
+            cancellation_type: .WaitCancellationCompleted,
+            cancel_sent: false,
+            start_resolved: .None,
+            result_resolved: .None,
+        })
+    }
+    move state
+}
+
+priv fn nfc_make_contexts() -> (EngineCodecContexts, temporal.SerializationContext, temporal.SerializationContext) {
+    let ctx1 = temporal.SerializationContext.Nexus {
+        endpoint: "ep-a",
+        service: "SvcA",
+        operation: "opA",
+        is_input: false,
+    }
+    let ctx2 = temporal.SerializationContext.Nexus {
+        endpoint: "ep-b",
+        service: "SvcB",
+        operation: "opB",
+        is_input: false,
+    }
+    let contexts = new_engine_codec_contexts()
+    contexts.nexus.insert(1u32, ctx1.clone())
+    contexts.nexus.insert(2u32, ctx2.clone())
+    (move contexts, move ctx1, move ctx2)
+}
+
+priv fn nfc_nested_failure(label: str, kind: str) -> temporal.Failure {
+    let leaf = temporal.Failure.non_retryable("leaf-${label}", "LeafErr")
+        .with_stack_trace("leaf-stack-${label}")
+        .with_details([temporal.Payload.from_json("leaf-detail-${label}")])
+    let outer = match kind {
+        "cancel" => temporal.Failure.canceled("outer-${label}")
+            .with_details([temporal.Payload.from_json("outer-detail-${label}")]),
+        "timeout" => temporal.Failure.timeout("outer-${label}", .ScheduleToClose),
+        _ => temporal.Failure.application("outer-${label}", "OuterErr")
+            .with_details([temporal.Payload.from_json("outer-detail-${label}")]),
+    }
+    outer
+        .with_stack_trace("outer-stack-${label}")
+        .with_cause(move leaf)
+}
+
+priv fn nfc_result_of(
+    run: RunState,
+    seq: u32,
+) -> Option<Result<temporal.PayloadValue, temporal.Failure>> {
+    match run.nexus.operations.get_view(seq) {
+        .Some(t) => t.result_resolved.clone(),
+        .None => .None,
+    }
+}
+
+@tag("property")
+test "nexus19 interleaved sequence contexts decode independently and clean up only after terminal decode" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let stats = Shared.new_mutex(NfcCodecStats {})
+    defer Shared.release_mutex(move stats)
+
+    provide { temporal.DataServices } {
+        provide {
+            temporal.FailureConverter.WithEncodedAttributes,
+            NfcStrictCodec(stats),
+        } {
+            let converter = temporal.DataConverter.default()
+            let wf_ctx = temporal.SerializationContext.Workflow {
+                namespace_name: "default",
+                workflow_id: "wf-nfc-1",
+                workflow_type: "CallerWf",
+            }
+            let (contexts, ctx1, ctx2) = nfc_make_contexts()
+            let state = nfc_make_run_state()
+            defer Shared.release_mutex(move state)
+
+            let mode1 = random.pick(4)
+            let mode2 = random.pick(3)
+            let first_is_one = random.bool()
+            let send_unknown = random.bool()
+            let send_dup = random.bool()
+
+            let fail1_raw = match mode1 {
+                0 => nfc_nested_failure("s1-start", "app"),
+                1 => nfc_nested_failure("s1-fail", "app"),
+                2 => nfc_nested_failure("s1-cancel", "cancel"),
+                _ => nfc_nested_failure("s1-timeout", "timeout"),
+            }
+            let fail1_wire = converter.encode_failure(ctx1, fail1_raw)?
+
+            let fail2_raw = match mode2 {
+                0 => nfc_nested_failure("s2-start", "app"),
+                1 => nfc_nested_failure("s2-cancel", "cancel"),
+                _ => nfc_nested_failure("s2-timeout", "timeout"),
+            }
+            let fail2_wire = converter.encode_failure(ctx2, fail2_raw)?
+
+            let jobs: Vec<temporal.activation.ActivationJob> = []
+            if send_unknown {
+                let unknown_wire = converter.encode_failure(
+                    wf_ctx,
+                    temporal.Failure.application("unknown-seq", "UnknownErr"),
+                )?
+                jobs.push(.ResolveNexusOperation {
+                    seq: 99u32,
+                    result: .Failed { failure: move unknown_wire },
+                })
+            }
+
+            // Non-terminal start for seq 2 keeps seq 2 context registered.
+            if mode2 != 0 {
+                jobs.push(.ResolveNexusOperationStart {
+                    seq: 2u32,
+                    status: .OperationToken { token: "tok-2" },
+                })
+            }
+
+            let job1: temporal.activation.ActivationJob = match mode1 {
+                0 => .ResolveNexusOperationStart {
+                    seq: 1u32,
+                    status: .Failed { failure: fail1_wire.clone() },
+                },
+                1 => .ResolveNexusOperation {
+                    seq: 1u32,
+                    result: .Failed { failure: fail1_wire.clone() },
+                },
+                2 => .ResolveNexusOperation {
+                    seq: 1u32,
+                    result: .Cancelled { failure: fail1_wire.clone() },
+                },
+                _ => .ResolveNexusOperation {
+                    seq: 1u32,
+                    result: .TimedOut { failure: fail1_wire.clone() },
+                },
+            }
+            let job2: temporal.activation.ActivationJob = match mode2 {
+                0 => .ResolveNexusOperationStart {
+                    seq: 2u32,
+                    status: .Failed { failure: fail2_wire.clone() },
+                },
+                1 => .ResolveNexusOperation {
+                    seq: 2u32,
+                    result: .Cancelled { failure: fail2_wire.clone() },
+                },
+                _ => .ResolveNexusOperation {
+                    seq: 2u32,
+                    result: .TimedOut { failure: fail2_wire.clone() },
+                },
+            }
+
+            if first_is_one {
+                jobs.push(move job1)
+                jobs.push(move job2)
+            } else {
+                jobs.push(move job2)
+                jobs.push(move job1)
+            }
+
+            let _ = apply_activation_jobs(
+                state,
+                mut contexts,
+                temporal.activation.WorkflowActivation {
+                    run_id: "run-nfc-1",
+                    timestamp_ms: 1_000,
+                    is_replaying: false,
+                    jobs: move jobs,
+                },
+            )?
+
+            // Both sequences reached terminal decoded state, so both contexts were removed.
+            assert !contexts.nexus.contains(1u32)
+            assert !contexts.nexus.contains(2u32)
+            assert contexts.nexus.is_empty()
+
+            // Duplicate resolution for seq 1 falls back to workflow context and never mutates seq 1 or seq 2.
+            if send_dup {
+                let dup_wire = converter.encode_failure(
+                    wf_ctx,
+                    temporal.Failure.application("dup-ignored", "DupErr"),
+                )?
+                let _ = apply_activation_jobs(
+                    state,
+                    mut contexts,
+                    temporal.activation.WorkflowActivation {
+                        run_id: "run-nfc-1",
+                        timestamp_ms: 1_500,
+                        is_replaying: false,
+                        jobs: [.ResolveNexusOperation {
+                            seq: 1u32,
+                            result: .Failed { failure: move dup_wire },
+                        }],
+                    },
+                )?
+            }
+
+            let (obs1, obs2) = Shared.with_mutex(state) { run =>
+                (nfc_result_of(run, 1u32), nfc_result_of(run, 2u32))
+            }
+            assert obs1 == .Some(.Err(fail1_raw))
+            assert obs2 == .Some(.Err(fail2_raw))
+
+            let snap = Shared.with_mutex(stats) { s => (s.encodes, s.decodes) }
+            assert snap.0 == snap.1
+        }
+    }
+}
+
+test "nexus19 decode failure retains pending context and non-terminal start retains system nexus routing" {
+    let stats = Shared.new_mutex(NfcCodecStats {})
+    defer Shared.release_mutex(move stats)
+
+    provide { temporal.DataServices } {
+        provide {
+            temporal.FailureConverter.WithEncodedAttributes,
+            NfcStrictCodec(stats),
+        } {
+            let converter = temporal.DataConverter.default()
+            let (contexts, ctx1, ctx2) = nfc_make_contexts()
+            contexts.system_nexus.insert(3u32)
+            let state = nfc_make_run_state()
+            defer Shared.release_mutex(move state)
+
+            Shared.with_mutex(state) { mut run =>
+                run.nexus.operations.insert(3u32, NexusOperationTracker {
+                    seq: 3u32,
+                    owner_scope_id: 0u32,
+                    cancellation_type: .WaitCancellationCompleted,
+                    cancel_sent: false,
+                    start_resolved: .None,
+                    result_resolved: .None,
+                })
+            }
+
+            // Wrong-context wire failure (encoded under ctx2, delivered on seq 1) fails decode
+            // and MUST NOT remove seq 1 or seq 2 from contexts.
+            let wrong_wire = converter.encode_failure(
+                ctx2,
+                temporal.Failure.application("wrong-seq", "WrongErr"),
+            )?
+            let failed = try {
+                let _ = apply_activation_jobs(
+                    state,
+                    mut contexts,
+                    temporal.activation.WorkflowActivation {
+                        run_id: "run-nfc-1",
+                        timestamp_ms: 2_000,
+                        is_replaying: false,
+                        jobs: [.ResolveNexusOperationStart {
+                            seq: 1u32,
+                            status: .Failed { failure: move wrong_wire },
+                        }],
+                    },
+                )?
+                false
+            } catch {
+                ActivationStepError.Codec { .. } => true,
+                _ => ?,
+            }
+            assert failed
+            assert contexts.nexus.contains(1u32)
+            assert contexts.nexus.contains(2u32)
+            assert contexts.system_nexus.contains(3u32)
+
+            // StartedSync on System Nexus seq 3 keeps system_nexus membership until ResolveNexusOperation.
+            let _ = apply_activation_jobs(
+                state,
+                mut contexts,
+                temporal.activation.WorkflowActivation {
+                    run_id: "run-nfc-1",
+                    timestamp_ms: 2_100,
+                    is_replaying: false,
+                    jobs: [.ResolveNexusOperationStart {
+                        seq: 3u32,
+                        status: .StartedSync,
+                    }],
+                },
+            )?
+            assert contexts.system_nexus.contains(3u32)
+
+            // Resolving seq 3 decodes the raw System Nexus protobuf response (bypassing NfcStrictCodec)
+            // and removes seq 3 from system_nexus AFTER decode succeeds.
+            let sws_bytes = temporal.proto.encode_signal_with_start_workflow_execution_response(
+                temporal.proto.SignalWithStartWorkflowExecutionResponse {
+                    run_id: "sys-run-42",
+                    started: true,
+                },
+            )
+            let _ = apply_activation_jobs(
+                state,
+                mut contexts,
+                temporal.activation.WorkflowActivation {
+                    run_id: "run-nfc-1",
+                    timestamp_ms: 2_200,
+                    is_replaying: false,
+                    jobs: [.ResolveNexusOperation {
+                        seq: 3u32,
+                        result: .Completed {
+                            result: temporal.Payload.proto_binary(
+                                "temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse",
+                                move sws_bytes,
+                            ),
+                        },
+                    }],
+                },
+            )?
+            assert !contexts.system_nexus.contains(3u32)
+            let sys_res = Shared.with_mutex(state) { run => nfc_result_of(run, 3u32) }
+            assert sys_res == .Some(.Ok(temporal.Data.to_payload_value<str>("sys-run-42")))
+
+            // Genuine ctx1 failed start now succeeds and removes seq 1, leaving seq 2 untouched.
+            let ok_wire1 = converter.encode_failure(ctx1, nfc_nested_failure("ok-1", "app"))?
+            let _ = apply_activation_jobs(
+                state,
+                mut contexts,
+                temporal.activation.WorkflowActivation {
+                    run_id: "run-nfc-1",
+                    timestamp_ms: 2_300,
+                    is_replaying: false,
+                    jobs: [.ResolveNexusOperationStart {
+                        seq: 1u32,
+                        status: .Failed { failure: move ok_wire1 },
+                    }],
+                },
+            )?
+            assert !contexts.nexus.contains(1u32)
+            assert contexts.nexus.contains(2u32)
+        }
+    }
+}
+
+test "nexus19 storage pass 1 stays immutable and codec/storage run once per payload" {
+    let store = temporal.MemoryExternalStore.with_name("nfc-mem")
+    defer temporal.MemoryExternalStore.release(move store)
+    let stats = Shared.new_mutex(NfcCodecStats {})
+    defer Shared.release_mutex(move stats)
+
+    provide { temporal.DataServices } {
+        provide {
+            temporal.FailureConverter.WithEncodedAttributes,
+            NfcStrictCodec(stats),
+            temporal.ExternalStorageDriver.MemoryShared(store.share_state()),
+        } {
+            let converter = temporal.DataConverter.default().with_external_storage(
+                temporal.ExternalStorageConfig.default().with_payload_size_threshold(1),
+            )
+            let (contexts, ctx1, _) = nfc_make_contexts()
+            let wf_ctx = temporal.SerializationContext.Workflow {
+                namespace_name: "default",
+                workflow_id: "wf-nfc-1",
+                workflow_type: "CallerWf",
+            }
+            let state = nfc_make_run_state()
+            defer Shared.release_mutex(move state)
+
+            let raw_failure = nfc_nested_failure("ext", "app")
+            let wire_failure = converter.encode_failure(ctx1, raw_failure)?
+            let activation = temporal.activation.WorkflowActivation {
+                run_id: "run-nfc-1",
+                timestamp_ms: 3_000,
+                is_replaying: false,
+                jobs: [.ResolveNexusOperationStart {
+                    seq: 1u32,
+                    status: .Failed { failure: move wire_failure },
+                }],
+            }
+            assert activation_has_external_storage_reference(activation)
+
+            let encodes_before = Shared.with_mutex(stats) { s => s.encodes }
+            let decodes_before = Shared.with_mutex(stats) { s => s.decodes }
+
+            // Pass 1 (immutable contexts) hydrates external payloads once and MUST keep seq 1 registered.
+            let resolved = retrieve_activation_external_payloads_with_contexts(
+                converter,
+                wf_ctx,
+                contexts,
+                move activation,
+            )?
+            assert contexts.nexus.contains(1u32)
+            let decodes_after_pass1 = Shared.with_mutex(stats) { s => s.decodes }
+            assert decodes_after_pass1 == 0
+
+            // Pass 2 decodes each payload exactly once under seq 1 context, then removes seq 1.
+            let _ = apply_activation_jobs(state, mut contexts, resolved)?
+            assert !contexts.nexus.contains(1u32)
+
+            let decodes_after_pass2 = Shared.with_mutex(stats) { s => s.decodes }
+            assert decodes_after_pass2 - decodes_before == encodes_before
+
+            let obs1 = Shared.with_mutex(state) { run => nfc_result_of(run, 1u32) }
+            assert obs1 == .Some(.Err(raw_failure))
+        }
+    }
+}
