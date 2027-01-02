@@ -1,0 +1,782 @@
+/// Deterministic carrier-level tests for Workflow Streams:
+/// - two outstanding polls woken by one publish (distinct `id` vs `protocol_instance_id`,
+///   propagated Nexus context isolation, main carrier unblocked, inner payload never hits codec)
+/// - Turn-1 signal/poll/query buffering before `open_stream` (stateful + standalone)
+/// - unattached workflows & unknown names retain exact previous dispatch
+/// - late Queries (`__temporal_workflow_stream_offset`, `__temporal_workflow_stream_poll`)
+///   after workflow completion emit only `RespondToQuery`
+namespace temporal.workflow
+
+// Canonical cross-SDK Base64 protobuf Payload fixture from `fixtures_tests.blood`: `"hi"` (`json/plain`).
+priv const TEST_STREAM_ITEM_HI: str = "ChYKCGVuY29kaW5nEgpqc29uL3BsYWluEgQiaGki"
+
+priv fn stream_test_publish_json(
+    topic: str,
+    base64_payload: str,
+    publisher_id: str,
+    sequence: i64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("topic", topic)
+    w.field_str("data", base64_payload)
+    w.end_object()
+    w.end_array()
+    w.field_str("publisher_id", publisher_id)
+    w.field_i64("sequence", sequence)
+    w.end_object()
+    w.finish()
+}
+
+priv fn stream_test_poll_json(topics: [str], from_offset: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("topics")
+    w.begin_array()
+    for t in topics {
+        w.str(t)
+    }
+    w.end_array()
+    w.field_i64("from_offset", from_offset)
+    w.end_object()
+    w.finish()
+}
+
+priv fn stream_test_raw_json_payload(json: str) -> temporal.Payload {
+    let meta: Map<str, Vec<u8>> = Map.new()
+    meta.insert("encoding", std.bytes.of_str("json/plain"))
+    temporal.Payload {
+        metadata: move meta,
+        data: std.bytes.of_str(json),
+    }
+}
+
+priv fn stream_test_publish_signal(
+    topic: str,
+    base64_payload: str,
+    publisher_id: str,
+    sequence: i64,
+) -> temporal.activation.ActivationJob {
+    let raw = stream_test_publish_json(topic, base64_payload, publisher_id, sequence)
+    .SignalWorkflow {
+        signal_name: temporal.STREAM_PUBLISH_SIGNAL,
+        input: [stream_test_raw_json_payload(raw)],
+        headers: Map.new(),
+        originating_event_id: 0,
+    }
+}
+
+priv fn stream_test_poll_update(
+    update_id: str,
+    protocol_instance_id: str,
+    topics: [str],
+    from_offset: i64,
+    run_validator: bool,
+    context: Option<temporal.PropagatedNexusSerializationContext> = .None,
+) -> temporal.activation.ActivationJob {
+    let raw = stream_test_poll_json(topics, from_offset)
+    .DoUpdate {
+        id: update_id.clone(),
+        protocol_instance_id: protocol_instance_id.clone(),
+        name: temporal.STREAM_POLL_UPDATE,
+        input: [stream_test_raw_json_payload(raw)],
+        headers: Map.new(),
+        run_validator,
+        propagated_nexus_serialization_context: context.clone(),
+    }
+}
+
+priv fn stream_test_offset_query(query_id: str) -> temporal.activation.ActivationJob {
+    .QueryWorkflow {
+        query_id: query_id.clone(),
+        query_type: temporal.STREAM_OFFSET_QUERY,
+        arguments: [],
+        headers: Map.new(),
+    }
+}
+
+priv fn stream_test_poll_query(
+    query_id: str,
+    topics: [str],
+    from_offset: i64,
+) -> temporal.activation.ActivationJob {
+    let raw = stream_test_poll_json(topics, from_offset)
+    .QueryWorkflow {
+        query_id: query_id.clone(),
+        query_type: temporal.STREAM_POLL_UPDATE,
+        arguments: [stream_test_raw_json_payload(raw)],
+        headers: Map.new(),
+    }
+}
+
+priv fn stream_test_init(workflow_id: str) -> temporal.activation.ActivationJob {
+    .InitializeWorkflow {
+        workflow_type: "StreamWf",
+        workflow_id: workflow_id.clone(),
+        arguments: [],
+        randomness_seed: 42,
+        headers: Map.new(),
+    }
+}
+
+priv fn stream_test_activation(
+    run_id: str,
+    timestamp_ms: u64,
+    is_replaying: bool,
+    move jobs: Vec<temporal.activation.ActivationJob>,
+) -> temporal.activation.WorkflowActivation {
+    temporal.activation.WorkflowActivation {
+        run_id: run_id.clone(),
+        timestamp_ms,
+        is_replaying,
+        jobs: move jobs,
+    }
+}
+
+priv fn stream_test_decode_poll_result_json(payload: temporal.Payload) -> std.json.Value {
+    let text = std.text.from_utf8_lossy(payload.data.view_of())
+    match try { std.json.decode<std.json.Value>(text)? } {
+        .Ok(val) => move val,
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn stream_test_json_item_count(val: std.json.Value) -> u64 {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "items" {
+                    if values[i] is .List { items } {
+                        return std.buf.len(items)
+                    }
+                }
+            }
+            0
+        },
+        _ => 0,
+    }
+}
+
+priv fn stream_test_json_next_offset(val: std.json.Value) -> i64 {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "next_offset" {
+                    return values[i].as_i64() ?? -1
+                }
+            }
+            -1
+        },
+        _ => -1,
+    }
+}
+
+priv fn stream_test_json_item_str_field(val: std.json.Value, index: u64, field: str) -> str {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "items" {
+                    if values[i] is .List { items } {
+                        if std.buf.view_of(items)[index] is .Object { keys: ik, values: iv } {
+                            for j in 0..ik.len() {
+                                if ik[j] == field {
+                                    if iv[j] is .Str { value } {
+                                        return value.clone()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+priv fn stream_test_json_item_offset(val: std.json.Value, index: u64) -> i64 {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "items" {
+                    if values[i] is .List { items } {
+                        if std.buf.view_of(items)[index] is .Object { keys: ik, values: iv } {
+                            for j in 0..ik.len() {
+                                if ik[j] == "offset" {
+                                    return iv[j].as_i64() ?? -1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            -1
+        },
+        _ => -1,
+    }
+}
+
+priv fn stream_test_release_codec_log(move log: Shared<Mutex<Vec<str>>>) {
+    Shared.release_mutex(move log)
+}
+
+priv layer RecordingCodec(move log: Shared<Mutex<Vec<str>>>): temporal.PayloadCodec {
+    defer stream_test_release_codec_log(move log)
+
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let label = match context {
+            .Nexus { endpoint, service, operation, is_input } => {
+                "nexus:${endpoint}:${service}:${operation}:${is_input}"
+            },
+            .Workflow { workflow_id, .. } => "workflow:${workflow_id}",
+            _ => "other",
+        }
+        Shared.with_mutex(log) { mut list =>
+            list.push(move label)
+        }
+        move payloads
+    }
+
+    fn decode(
+        _context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        move payloads
+    }
+}
+
+priv fn stream_test_release_seen(move seen: Shared<Mutex<Vec<str>>>) {
+    Shared.release_mutex(move seen)
+}
+
+priv layer DynamicCaptureHandlers(
+    move run_state: Shared<Mutex<RunState>>,
+    move seen: Shared<Mutex<Vec<str>>>,
+): MessageHandlers {
+    defer release_run_state(move run_state)
+    defer stream_test_release_seen(move seen)
+
+    fn drain_messages() fails { temporal.Failure, temporal.PayloadError } {
+        while true {
+            let .Some(sig) = pop_pending_signal(run_state) else {
+                break
+            }
+            Shared.with_mutex(seen) { mut list =>
+                list.push("sig:${sig.name}")
+            }
+        }
+        while true {
+            let .Some(upd) = pop_pending_update(run_state) else {
+                break
+            }
+            Shared.with_mutex(seen) { mut list =>
+                list.push("upd:${upd.name}")
+            }
+            accept_update(run_state, upd.protocol_instance_id)
+            complete_update(
+                run_state,
+                upd.protocol_instance_id,
+                temporal.Data.to_payload_value<str>("dyn-upd"),
+            )
+        }
+    }
+
+    fn drain_queries() fails { temporal.PayloadError } {
+        while true {
+            let .Some(q) = pop_pending_query(run_state) else {
+                break
+            }
+            Shared.with_mutex(seen) { mut list =>
+                list.push("qry:${q.query_type}")
+            }
+            respond_query_ok(
+                run_state,
+                q.query_id,
+                temporal.Data.to_payload_value<str>("dyn-qry"),
+            )
+        }
+    }
+}
+
+priv fn stream_test_update_counts(
+    commands: [temporal.activation.WorkflowCommand],
+) -> (u64, u64, u64) {
+    let accepted: u64 = 0
+    let completed: u64 = 0
+    let rejected: u64 = 0
+    for cmd in commands {
+        if cmd is .UpdateResponse { response, .. } {
+            match response {
+                .Accepted => accepted += 1,
+                .Completed { .. } => completed += 1,
+                .Rejected { .. } => rejected += 1,
+            }
+        }
+    }
+    (accepted, completed, rejected)
+}
+
+test "two outstanding polls wake on one publish with distinct ids, nexus contexts, and unblocked carrier" {
+    let codec_log = Shared.new_mutex<Vec<str>>([])
+    let codec_cap = codec_log.share()
+    defer Shared.release_mutex(move codec_log)
+
+    let finished_ch = std.sync.Channel.new<bool>(2)
+    let finished_tx = finished_ch.sink()
+    defer std.sync.Channel.release(move finished_ch)
+    defer std.sync.Sink.release(move finished_tx)
+
+    provide {
+        temporal.PayloadConverter.Default,
+        RecordingCodec(move codec_cap),
+        temporal.FailureConverter.Default,
+        temporal.WorkflowInbound.Identity,
+        temporal.ExternalStorageDriver.None,
+        std.Log.Null,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                let wf_tx = finished_tx.share()
+                defer std.sync.Sink.release(move wf_tx)
+                match try { take_carrier(handoff)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            serve_driver_fn(move driver) { _args =>
+                                let stream = try { open_stream()? } catch {
+                                    err => return .Failed { failure: move err },
+                                }
+                                try {
+                                    sleep(temporal.duration_from_ms(100))?
+                                } catch {
+                                    err => return .Failed { failure: move err },
+                                }
+                                let _ = wf_tx.send(all_handlers_finished())
+                                let topic = temporal.StreamTopic.new<str>("orders")
+                                try {
+                                    stream.publish(topic, "hi")?
+                                } catch {
+                                    err => return .Failed { failure: move err },
+                                }
+                                let _ = wf_tx.send(all_handlers_finished())
+                                .Ok { value: "done" }
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let ctx_a = temporal.PropagatedNexusSerializationContext {
+                endpoint: "ep-a",
+                service: "svc-a",
+                operation: "op-a",
+            }
+            let ctx_b = temporal.PropagatedNexusSerializationContext {
+                endpoint: "ep-b",
+                service: "svc-b",
+                operation: "op-b",
+            }
+
+            let c1 = engine.activate(stream_test_activation(
+                "run-1",
+                1000,
+                false,
+                [
+                    stream_test_init("wf-1"),
+                    stream_test_poll_update("upd-id-a", "proto-a", ["orders"], 0, true, .Some(ctx_a)),
+                    stream_test_poll_update("upd-id-b", "proto-b", [], 0, true, .Some(ctx_b)),
+                ],
+            ))
+            let .Successful { commands: cmds1, .. } = move c1 else {
+                assert false
+                return
+            }
+            let (acc1, comp1, rej1) = stream_test_update_counts(cmds1.view_of())
+            assert acc1 == 2
+            assert comp1 == 0
+            assert rej1 == 0
+
+            let codec_calls_t1 = Shared.with_mutex(codec_log) { mut list => list.len() }
+            assert codec_calls_t1 == 0
+
+            let c2 = engine.activate(stream_test_activation(
+                "run-1",
+                1100,
+                false,
+                [.FireTimer { seq: 1 }],
+            ))
+            let .Successful { commands: cmds2, .. } = move c2 else {
+                assert false
+                return
+            }
+            let (acc2, comp2, rej2) = stream_test_update_counts(cmds2.view_of())
+            assert acc2 == 0
+            assert comp2 == 2
+            assert rej2 == 0
+
+            assert !(try { finished_ch.recv()? } == .Ok(true))
+            assert try { finished_ch.recv()? } == .Ok(true)
+
+            let saw_proto_a = false
+            let saw_proto_b = false
+            for cmd in cmds2 {
+                if cmd is .UpdateResponse { protocol_instance_id, response: .Completed { result } } {
+                    let parsed = stream_test_decode_poll_result_json(result)
+                    assert stream_test_json_item_count(parsed) == 1
+                    assert stream_test_json_next_offset(parsed) == 1
+                    assert stream_test_json_item_str_field(parsed, 0, "topic") == "orders"
+                    assert stream_test_json_item_offset(parsed, 0) == 0
+                    assert stream_test_json_item_str_field(parsed, 0, "data") == TEST_STREAM_ITEM_HI
+                    if protocol_instance_id == "proto-a" {
+                        saw_proto_a = true
+                    } else if protocol_instance_id == "proto-b" {
+                        saw_proto_b = true
+                    }
+                }
+            }
+            assert saw_proto_a
+            assert saw_proto_b
+
+            let encoded_contexts = Shared.with_mutex(codec_log) { mut list => list.clone() }
+            assert encoded_contexts.len() == 3
+            assert encoded_contexts[0] == "nexus:ep-a:svc-a:op-a:false"
+            assert encoded_contexts[1] == "nexus:ep-b:svc-b:op-b:false"
+            assert encoded_contexts[2] == "workflow:wf-1"
+            let _ = try { carrier.join()? }
+        }
+    }
+}
+
+test "turn-1 buffering before open_stream works for stateful dynamic handlers and preserves non-stream signals" {
+    let seen = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move seen)
+
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                let seen_cap = seen.share()
+                match try { take_carrier(handoff)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        let run_st = driver.share_state()
+                        let wh_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                            DynamicCaptureHandlers(move run_st, move seen_cap),
+                        } {
+                            let started = start_workflow_context(move driver) { _args =>
+                                .Ok { value: 0u32 }
+                            }
+                            match move started {
+                                .Some(ctx) => {
+                                    provide { Workflow.WithHandlers(move wh_st) } {
+                                        let ready = prepare_workflow_finish(ctx)
+                                        assert ready
+                                        let outcome: HandlerOutcome<str> = try {
+                                            let _stream = open_stream()?
+                                            .Ok { value: "ok" }
+                                        } catch {
+                                            err => .Failed { failure: move err },
+                                        }
+                                        complete_workflow_finish(move ctx, move outcome)
+                                    }
+                                },
+                                .None => release_run_state(move wh_st),
+                            }
+                        }
+                    },
+                    .Err(_) => {
+                        Shared.release_mutex(move seen_cap)
+                    },
+                }
+            }
+
+            let c1 = engine.activate(stream_test_activation(
+                "run-buf",
+                1000,
+                false,
+                [
+                    stream_test_init("wf-buf"),
+                    .SignalWorkflow {
+                        signal_name: "user_sig",
+                        input: [],
+                        headers: Map.new(),
+                        originating_event_id: 0,
+                    },
+                    stream_test_publish_signal("orders", TEST_STREAM_ITEM_HI, "pub-1", 1),
+                    stream_test_poll_update("upd-t1", "proto-t1", ["orders"], 0, true),
+                    stream_test_offset_query("q-t1"),
+                ],
+            ))
+            let .Successful { commands, .. } = move c1 else {
+                assert false
+                return
+            }
+
+            let dyn_seen = Shared.with_mutex(seen) { mut list => list.clone() }
+            assert dyn_seen == ["sig:user_sig"]
+
+            let (acc, comp, rej) = stream_test_update_counts(commands.view_of())
+            assert acc == 1
+            assert comp == 1
+            assert rej == 0
+
+            let saw_offset = false
+            for cmd in commands {
+                if cmd is .RespondToQuery { query_id: "q-t1", result: .Succeeded { response } } {
+                    assert std.text.from_utf8_lossy(response.data.view_of()) == "1"
+                    saw_offset = true
+                }
+            }
+            assert saw_offset
+            let _ = try { carrier.join()? }
+        }
+    }
+}
+
+test "turn-1 buffering before open_stream works for standalone workflows" {
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                match try { take_carrier(handoff)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            serve_driver_fn(move driver) { _args =>
+                                let _stream = try { open_stream()? } catch {
+                                    err => return .Failed { failure: move err },
+                                }
+                                .Ok { value: "standalone" }
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let c1 = engine.activate(stream_test_activation(
+                "run-standalone-t1",
+                1000,
+                false,
+                [
+                    stream_test_init("wf-standalone-t1"),
+                    stream_test_publish_signal("orders", TEST_STREAM_ITEM_HI, "pub-1", 1),
+                    stream_test_poll_update("upd-st", "proto-st", ["orders"], 0, true),
+                    stream_test_offset_query("q-st"),
+                ],
+            ))
+            let .Successful { commands, .. } = move c1 else {
+                assert false
+                return
+            }
+            let (acc, comp, rej) = stream_test_update_counts(commands.view_of())
+            assert acc == 1
+            assert comp == 1
+            assert rej == 0
+            let saw_offset = false
+            for cmd in commands {
+                if cmd is .RespondToQuery { query_id: "q-st", result: .Succeeded { response } } {
+                    assert std.text.from_utf8_lossy(response.data.view_of()) == "1"
+                    saw_offset = true
+                }
+            }
+            assert saw_offset
+            let _ = try { carrier.join()? }
+        }
+    }
+}
+
+test "unattached stateful workflow restores turn-1 reserved stream messages to dynamic handlers" {
+    let seen = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move seen)
+
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                let seen_cap = seen.share()
+                match try { take_carrier(handoff)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        let run_st = driver.share_state()
+                        let wh_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                            DynamicCaptureHandlers(move run_st, move seen_cap),
+                        } {
+                            let started = start_workflow_context(move driver) { _args =>
+                                .Ok { value: 0u32 }
+                            }
+                            match move started {
+                                .Some(ctx) => {
+                                    provide { Workflow.WithHandlers(move wh_st) } {
+                                        let ready = prepare_workflow_finish(ctx)
+                                        assert ready
+                                        complete_workflow_finish(
+                                            move ctx,
+                                            HandlerOutcome.Ok { value: "unattached" },
+                                        )
+                                    }
+                                },
+                                .None => release_run_state(move wh_st),
+                            }
+                        }
+                    },
+                    .Err(_) => {
+                        Shared.release_mutex(move seen_cap)
+                    },
+                }
+            }
+
+            let c1 = engine.activate(stream_test_activation(
+                "run-unattached",
+                1000,
+                false,
+                [
+                    stream_test_init("wf-unattached"),
+                    stream_test_publish_signal("orders", TEST_STREAM_ITEM_HI, "pub-1", 1),
+                    stream_test_poll_update("upd-u", "proto-u", [], 0, true),
+                    stream_test_offset_query("q-u"),
+                ],
+            ))
+            assert c1 is .Successful { .. }
+
+            let dyn_seen = Shared.with_mutex(seen) { mut list => list.clone() }
+            assert dyn_seen == [
+                "sig:__temporal_workflow_stream_publish",
+                "upd:__temporal_workflow_stream_poll",
+                "qry:__temporal_workflow_stream_offset",
+            ]
+            let _ = try { carrier.join()? }
+        }
+    }
+}
+
+test "late stream queries after workflow completion emit only RespondToQuery" {
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        scope {
+            let carrier = fork {
+                match try { take_carrier(handoff)? } {
+                    .Ok(session) => {
+                        let (st, wake_rx, turn_tx, driver) = session.split()
+                        let view_st = driver.share_state()
+                        provide {
+                            Workflow.Live(move st, move wake_rx, move turn_tx),
+                            View.Live(move view_st),
+                        } {
+                            serve_driver_fn(move driver) { _args =>
+                                let stream = try { open_stream()? } catch {
+                                    err => return .Failed { failure: move err },
+                                }
+                                let topic = temporal.StreamTopic.new<str>("orders")
+                                try {
+                                    stream.publish(topic, "hi")?
+                                } catch {
+                                    err => return .Failed { failure: move err },
+                                }
+                                .Ok { value: "finished" }
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let c1 = engine.activate(stream_test_activation(
+                "run-late",
+                1000,
+                false,
+                [stream_test_init("wf-late")],
+            ))
+            assert c1 is .Successful { .. }
+            assert engine.is_finished()
+
+            let c2 = engine.activate(stream_test_activation(
+                "run-late",
+                2000,
+                false,
+                [
+                    stream_test_offset_query("q-offset"),
+                    stream_test_poll_query("q-poll", ["orders"], 0),
+                ],
+            ))
+            let .Successful { commands, .. } = move c2 else {
+                assert false
+                return
+            }
+            assert commands.len() == 2
+            for cmd in commands {
+                assert cmd is .RespondToQuery { .. }
+            }
+            if commands[0] is .RespondToQuery { query_id: "q-offset", result: .Succeeded { response } } {
+                assert std.text.from_utf8_lossy(response.data.view_of()) == "1"
+            } else {
+                assert false
+            }
+            if commands[1] is .RespondToQuery { query_id: "q-poll", result: .Succeeded { response } } {
+                let parsed = stream_test_decode_poll_result_json(response)
+                assert stream_test_json_item_count(parsed) == 1
+                assert stream_test_json_item_str_field(parsed, 0, "data") == TEST_STREAM_ITEM_HI
+                assert stream_test_json_next_offset(parsed) == 1
+            } else {
+                assert false
+            }
+            let _ = try { carrier.join()? }
+        }
+    }
+}

@@ -1,0 +1,497 @@
+/// Unit, replay-determinism, and `@tag("property")` `std.Tape` tests for Workflow Streams
+/// carrier runtime: filtered wakeups, `run_validator == false` acceptance, truncation
+/// while waiting, cancellation, eviction, read-only guard, `StreamAlreadyOpen`,
+/// `InvalidStreamTopic`, and `PayloadError` task-failure routing.
+namespace temporal.workflow
+
+test "filtered wakeups, truncation while waiting, cancellation, and run_validator=false" {
+    provide {
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let session = match try { take_carrier(handoff)? } {
+            .Ok(s) => move s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let (state, wake_rx, turn_tx, driver) = session.split()
+        defer CarrierDriver.release(move driver)
+        defer Shared.release_mutex(move state)
+        defer std.sync.Channel.release(move wake_rx)
+        defer std.sync.Sink.release(move turn_tx)
+
+        Shared.with_mutex(state) { mut run =>
+            run.info.workflow_id = "wf-unit"
+            run.info.run_id = "run-unit"
+            run.info.workflow_type = "StreamWf"
+            let _ = try { state_open_stream(mut run, .None)? } catch { _ => { assert false } }
+            run.ledger.apply_do_update("p-neg", false) catch { _ => { assert false } }
+            run.ledger.apply_do_update("p-orders", true) catch { _ => { assert false } }
+            run.ledger.apply_do_update("p-audit", false) catch { _ => { assert false } }
+            run.ledger.apply_do_update("p-all", true) catch { _ => { assert false } }
+
+            // Negative offset with run_validator=false accepts once then rejects.
+            handle_stream_poll_update_locked(
+                mut run,
+                IncomingUpdate {
+                    id: "u-neg",
+                    protocol_instance_id: "p-neg",
+                    name: temporal.STREAM_POLL_UPDATE,
+                    args: [temporal.PayloadValue.json_raw(stream_test_poll_json([], -1))],
+                    run_validator: false,
+                },
+            )
+            assert run.pending_commands.len() == 2
+            assert run.pending_commands[0].command is .UpdateResponse { outcome: .Accepted, .. }
+            assert run.pending_commands[1].command is .UpdateResponse { outcome: .Rejected { .. }, .. }
+            run.pending_commands = []
+
+            // Register three waiters: orders, audit (run_validator=false), and all topics at offset 1.
+            handle_stream_poll_update_locked(
+                mut run,
+                IncomingUpdate {
+                    id: "u-orders",
+                    protocol_instance_id: "p-orders",
+                    name: temporal.STREAM_POLL_UPDATE,
+                    args: [temporal.PayloadValue.json_raw(stream_test_poll_json(["orders"], 0))],
+                    run_validator: true,
+                },
+            )
+            handle_stream_poll_update_locked(
+                mut run,
+                IncomingUpdate {
+                    id: "u-audit",
+                    protocol_instance_id: "p-audit",
+                    name: temporal.STREAM_POLL_UPDATE,
+                    args: [temporal.PayloadValue.json_raw(stream_test_poll_json(["audit"], 0))],
+                    run_validator: false,
+                },
+            )
+            handle_stream_poll_update_locked(
+                mut run,
+                IncomingUpdate {
+                    id: "u-all",
+                    protocol_instance_id: "p-all",
+                    name: temporal.STREAM_POLL_UPDATE,
+                    args: [temporal.PayloadValue.json_raw(stream_test_poll_json([], 1))],
+                    run_validator: true,
+                },
+            )
+            assert run.active_handler_count == 3
+            assert run.stream.pending_polls.len() == 3
+            run.pending_commands = []
+
+            // Publish to "orders" at offset 0: wakes ONLY p-orders.
+            let _ = try {
+                state_stream_publish(mut run, 1, "orders", temporal.Data.to_payload_value<str>("hi"))?
+            } catch { _ => { assert false } }
+            assert run.stream.pending_polls.len() == 2
+            assert run.active_handler_count == 2
+            assert run.pending_commands.len() == 1
+            assert run.pending_commands[0].command is .UpdateResponse {
+                protocol_instance_id: "p-orders",
+                outcome: .Completed { .. },
+                ..
+            }
+            run.pending_commands = []
+
+            // Publish offset 1 ("other"): wakes p-all; p-audit stays pending.
+            let _ = try {
+                state_stream_publish(mut run, 1, "other", temporal.Data.to_payload_value<str>("hi"))?
+            } catch { _ => { assert false } }
+            assert run.stream.pending_polls.len() == 1
+            assert run.active_handler_count == 1
+            run.pending_commands = []
+
+            // Register a waiter with nonzero from_offset=1, then truncate up to 2:
+            // p-trunc is rejected with TruncatedOffset while p-audit (from_offset=0) stays pending.
+            run.ledger.apply_do_update("p-trunc", true) catch { _ => { assert false } }
+            handle_stream_poll_update_locked(
+                mut run,
+                IncomingUpdate {
+                    id: "u-trunc",
+                    protocol_instance_id: "p-trunc",
+                    name: temporal.STREAM_POLL_UPDATE,
+                    args: [temporal.PayloadValue.json_raw(stream_test_poll_json(["rare"], 1))],
+                    run_validator: true,
+                },
+            )
+            assert run.stream.pending_polls.len() == 2
+            assert run.active_handler_count == 2
+            run.pending_commands = []
+
+            let _ = try { state_stream_truncate(mut run, 2)? } catch { _ => { assert false } }
+            assert run.stream.pending_polls.len() == 1
+            assert run.active_handler_count == 1
+            assert run.pending_commands.len() == 1
+            if run.pending_commands[0].command is .UpdateResponse {
+                protocol_instance_id: "p-trunc",
+                outcome: .Rejected { failure },
+                ..
+            } {
+                assert failure.error_type() == temporal.STREAM_ERROR_TRUNCATED_OFFSET
+            } else {
+                assert false
+            }
+            run.pending_commands = []
+
+            // Cancellation rejects remaining pending poll (p-audit) and balances handler count.
+            run.workflow_canceled = true
+            run.cancel_reason = .Some("stop")
+            state_cancel_pending_stream_polls(mut run)
+            assert run.stream.pending_polls.is_empty()
+            assert run.active_handler_count == 0
+            assert run.pending_commands.len() == 1
+            if run.pending_commands[0].command is .UpdateResponse {
+                protocol_instance_id: "p-audit",
+                outcome: .Rejected { failure },
+                ..
+            } {
+                assert failure.is_canceled()
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "read-only guard, StreamAlreadyOpen, InvalidStreamTopic, eviction, and PayloadError task failure" {
+    provide {
+        temporal.DataServices,
+    } {
+        let (engine, handoff) = Engine.new()
+        defer Engine.close(move engine)
+        defer release_carrier_handoff(move handoff)
+
+        let session = match try { take_carrier(handoff)? } {
+            .Ok(s) => move s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let (state, wake_rx, turn_tx, driver) = session.split()
+        let state_check = state.share()
+        defer Shared.release_mutex(move state_check)
+
+        Shared.with_mutex(state) { mut run =>
+            // Read-only guard rejects open_stream.
+            run.handlers.in_read_only_callback = true
+            let ro_open_failed = try {
+                let _ = state_open_stream(mut run, .None)?
+                false
+            } catch {
+                temporal.Failure { .. } => true,
+                err => {
+                    let _ = std.text.show(err)
+                    false
+                },
+            }
+            assert ro_open_failed
+            assert run.handlers.read_only_violation.is_some()
+            run.handlers.in_read_only_callback = false
+            run.handlers.read_only_violation = .None
+
+            // First open succeeds; second fails with StreamAlreadyOpen.
+            let opened = try {
+                state_open_stream(mut run, .None)?
+            } catch {
+                temporal.Failure { message, .. } => {
+                    let _ = message
+                    0u32
+                },
+                err => {
+                    let _ = std.text.show(err)
+                    0u32
+                },
+            }
+            assert opened == 1u32
+            let reopened_type = try {
+                let _ = state_open_stream(mut run, .None)?
+                ""
+            } catch {
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                    temporal.Failure {
+                        message: move message,
+                        source: move source,
+                        stack_trace: move stack_trace,
+                        encoded_attributes: move encoded_attributes,
+                        cause: move cause,
+                        info: move info,
+                    }.error_type()
+                },
+                err => std.text.show(err),
+            }
+            assert reopened_type == "StreamAlreadyOpen"
+
+            // Read-only guard rejects publish.
+            run.handlers.in_read_only_callback = true
+            let ro_pub_failed = try {
+                state_stream_publish(mut run, 1, "t", temporal.Data.to_payload_value<str>("x"))?
+                false
+            } catch {
+                temporal.Failure { .. } => true,
+                err => {
+                    let _ = std.text.show(err)
+                    false
+                },
+            }
+            assert ro_pub_failed
+            run.handlers.in_read_only_callback = false
+            run.handlers.read_only_violation = .None
+
+            // Empty topic fails with InvalidStreamTopic.
+            let empty_topic_type = try {
+                state_stream_publish(mut run, 1, "", temporal.Data.to_payload_value<str>("x"))?
+                ""
+            } catch {
+                temporal.Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
+                    temporal.Failure {
+                        message: move message,
+                        source: move source,
+                        stack_trace: move stack_trace,
+                        encoded_attributes: move encoded_attributes,
+                        cause: move cause,
+                        info: move info,
+                    }.error_type()
+                },
+                err => std.text.show(err),
+            }
+            assert empty_topic_type == "InvalidStreamTopic"
+
+            // Malformed publish signal latches TaskFailure.
+            handle_stream_publish_signal_locked(
+                mut run,
+                IncomingSignal {
+                    name: temporal.STREAM_PUBLISH_SIGNAL,
+                    args: [temporal.PayloadValue.json_raw("{\"bad\":true}")],
+                },
+            )
+            assert run.pending_task_failure.is_some()
+        }
+
+        // Release direct session handles (closing turn_tx) so eviction does not wait on a carrier.
+        CarrierDriver.release(move driver)
+        Shared.release_mutex(move state)
+        std.sync.Channel.release(move wake_rx)
+        std.sync.Sink.close(turn_tx)
+        std.sync.Sink.release(move turn_tx)
+
+        // RemoveFromCache eviction clears stream state with zero commands emitted.
+        let evicted = engine.activate(stream_test_activation(
+            "run-evict",
+            1000,
+            false,
+            [.RemoveFromCache { message: "evict", reason: .CacheFull }],
+        ))
+        let .Successful { commands, .. } = move evicted else {
+            assert false
+            return
+        }
+        assert commands.is_empty()
+        Shared.with_mutex(state_check) { mut run =>
+            assert !run.stream.attached
+            assert run.stream.pending_polls.is_empty()
+        }
+    }
+}
+
+priv fn stream_test_run_replay_scenario(
+    is_replaying: bool,
+) -> Vec<temporal.activation.WorkflowCommand>
+    needs {
+        temporal.PayloadConverter,
+        temporal.PayloadCodec,
+        temporal.FailureConverter,
+        temporal.ExternalStorageDriver,
+        temporal.WorkflowInbound,
+        std.Log,
+        std.tasks.Tasks,
+    }
+{
+    let (engine, handoff) = Engine.new()
+    defer Engine.close(move engine)
+    defer release_carrier_handoff(move handoff)
+
+    let out: Vec<temporal.activation.WorkflowCommand> = []
+    scope {
+        let carrier = fork {
+            match try { take_carrier(handoff)? } {
+                .Ok(session) => {
+                    let (st, wake_rx, turn_tx, driver) = session.split()
+                    let view_st = driver.share_state()
+                    provide {
+                        Workflow.Live(move st, move wake_rx, move turn_tx),
+                        View.Live(move view_st),
+                    } {
+                        serve_driver_fn(move driver) { _args =>
+                            let _stream = try { open_stream()? } catch {
+                                err => return .Failed { failure: move err },
+                            }
+                            try {
+                                sleep(temporal.duration_from_ms(50))?
+                            } catch {
+                                err => return .Failed { failure: move err },
+                            }
+                            .Ok { value: "replayed" }
+                        }
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+
+        let c1 = engine.activate(stream_test_activation(
+            "run-replay",
+            1000,
+            is_replaying,
+            [
+                stream_test_init("wf-replay"),
+                stream_test_poll_update("u-r1", "p-r1", ["orders"], 0, true),
+            ],
+        ))
+        if c1 is .Successful { commands, .. } {
+            out.append_move(move commands)
+        }
+        let c2 = engine.activate(stream_test_activation(
+            "run-replay",
+            1020,
+            is_replaying,
+            [stream_test_publish_signal("orders", TEST_STREAM_ITEM_HI, "pub-r", 1)],
+        ))
+        if c2 is .Successful { commands, .. } {
+            out.append_move(move commands)
+        }
+        let c3 = engine.activate(stream_test_activation(
+            "run-replay",
+            1050,
+            is_replaying,
+            [.FireTimer { seq: 1 }],
+        ))
+        if c3 is .Successful { commands, .. } {
+            out.append_move(move commands)
+        }
+        let _ = try { carrier.join()? }
+    }
+    move out
+}
+
+test "stream handling emits identical ordered commands under live and replay activations" {
+    provide {
+        temporal.DataServices,
+        std.tasks.PoolTasks,
+    } {
+        let live_cmds = stream_test_run_replay_scenario(false)
+        let replay_cmds = stream_test_run_replay_scenario(true)
+        assert live_cmds == replay_cmds
+    }
+}
+
+@tag("property")
+test "property: stream poll acceptance, completion, handler accounting, and query purity invariants" (
+    _seed: u64,
+    mut tape: std.Tape,
+) {
+    let state = Shared.new_mutex(RunState.new(EngineConfig.default()))
+    defer Shared.release_mutex(move state)
+
+    Shared.with_mutex(state) { mut run =>
+        run.info.workflow_id = "wf-prop"
+        run.info.run_id = "run-prop"
+        run.info.workflow_type = "StreamWf"
+        let _ = try { state_open_stream(mut run, .None)? } catch { _ => { assert false } }
+
+        let accepted_ids: Set<str> = Set.new()
+        let terminal_ids: Set<str> = Set.new()
+        let next_poll: u64 = 0
+        let next_query: u64 = 0
+        let steps = tape.uint_span(1, 24)
+
+        for _ in 0..steps {
+            let op = tape.uint_span(0, 4)
+            run.pending_commands = []
+            if op == 0 {
+                let topic = if tape.bool() { "t-a" } else { "t-b" }
+                let _ = try {
+                    state_stream_publish(mut run, 1, topic, temporal.Data.to_payload_value<str>("hi"))?
+                } catch { _ => { assert false } }
+            } else if op == 1 {
+                let pid = "p-${next_poll}"
+                next_poll += 1
+                let run_val = tape.bool()
+                let filter: Vec<str> = match tape.uint_span(0, 2) {
+                    0 => [],
+                    1 => ["t-a"],
+                    _ => ["t-b"],
+                }
+                let end = temporal.stream_state_end_offset(run.stream.log)
+                let from_offset = if tape.bool() {
+                    0
+                } else {
+                    tape.uint_span(0, (end + 1).to_u64()).to_i64()
+                }
+                run.ledger.apply_do_update(pid, run_val) catch { _ => { assert false } }
+                handle_stream_poll_update_locked(
+                    mut run,
+                    IncomingUpdate {
+                        id: "id-${pid}",
+                        protocol_instance_id: pid,
+                        name: temporal.STREAM_POLL_UPDATE,
+                        args: [temporal.PayloadValue.json_raw(stream_test_poll_json(filter.view_of(), from_offset))],
+                        run_validator: run_val,
+                    },
+                )
+            } else if op == 2 {
+                let qid = "q-${next_query}"
+                next_query += 1
+                let handled = try_respond_stream_query_locked(
+                    mut run,
+                    IncomingQuery {
+                        query_id: qid,
+                        query_type: temporal.STREAM_OFFSET_QUERY,
+                        args: [],
+                    },
+                )
+                assert handled
+                for staged in run.pending_commands {
+                    assert staged.command is .RespondToQuery { .. }
+                }
+            } else if op == 3 {
+                let base = temporal.stream_state_base_offset(run.stream.log)
+                let end = temporal.stream_state_end_offset(run.stream.log)
+                if end > base {
+                    let target = base + tape.uint_span(0, (end - base).to_u64()).to_i64()
+                    let _ = try { state_stream_truncate(mut run, target)? } catch { _ => { assert false } }
+                }
+            } else {
+                let end = temporal.stream_state_end_offset(run.stream.log)
+                let base = temporal.stream_state_base_offset(run.stream.log)
+                assert end >= base
+            }
+
+            for staged in run.pending_commands {
+                if staged.command is .UpdateResponse { protocol_instance_id, outcome, .. } {
+                    match outcome {
+                        .Accepted => {
+                            assert !accepted_ids.contains(protocol_instance_id)
+                            accepted_ids.insert(protocol_instance_id.clone())
+                        },
+                        .Completed { .. } | .Rejected { .. } => {
+                            assert !terminal_ids.contains(protocol_instance_id)
+                            terminal_ids.insert(protocol_instance_id.clone())
+                        },
+                    }
+                }
+            }
+            assert run.active_handler_count == run.stream.pending_polls.len().to_u32()
+        }
+    }
+    assert Shared.with_mutex(state) { mut run =>
+        run.active_handler_count == run.stream.pending_polls.len().to_u32()
+    }
+}
