@@ -1,0 +1,683 @@
+/// Verified workflow-chain helpers for per-execution time skipping v2 (experimental).
+///
+/// Resolves a pinned workflow run to its `first_run_id`, follows only verified
+/// same-chain successors while rejecting cycles, reused workflow IDs, missing/mismatched
+/// `first_run_id`, and closed executions before mutation, issues at most one
+/// `UpdateWorkflowExecutionOptions` mutation per request, and polls
+/// `PollWorkflowExecutionTimeSkipping` while respecting outer scope cancellation and
+/// per-call `RpcOptions`. Never calls V1 `TestService` RPCs.
+namespace temporal.testing
+
+priv struct VerifiedChain {
+    first_run_id: str
+    current_run_id: str
+}
+
+priv fn check_not_cancelled() fails { temporal.ClientError } {
+    if std.tasks.scope_cancelled() {
+        fail temporal.ClientError.Core(.Cancelled)
+    }
+}
+
+priv fn require_pinned_handle(handle: temporal.WorkflowHandle) fails { temporal.ClientError } {
+    if handle.workflow_id().is_empty() {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "workflow_id must not be empty for time skipping v2 operations",
+        }
+    }
+    if handle.run_id().is_empty() {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "run_id must not be empty for time skipping v2 operations",
+        }
+    }
+}
+
+priv fn validate_testing_rpc_options(
+    options: temporal.RpcOptions,
+) fails { temporal.ClientError } {
+    try {
+        temporal.validate_ascii_headers(options.headers)?
+        temporal.validate_binary_headers(options.binary_headers)?
+    } catch {
+        err => match move err {
+            .InvalidConfig { detail } => fail temporal.ClientError.InvalidConfig { detail: move detail },
+            other => fail temporal.ClientError.Core(move other),
+        },
+    }
+    if options.timeout is .Some(duration) {
+        if !temporal.duration_is_positive(duration) {
+            fail temporal.ClientError.InvalidConfig {
+                detail: "rpc timeout must be > 0",
+            }
+        }
+    }
+}
+
+priv fn describe_run_info(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+    run_id: str,
+    options: temporal.RpcOptions,
+) -> temporal.WorkflowExecutionInfo needs { temporal.Core } fails { temporal.ClientError } {
+    check_not_cancelled()?
+    let desc = if handle.namespace_name() == client.namespace_name() {
+        let target = client.get_workflow_handle(
+            handle.workflow_id(),
+            run_id,
+            handle.first_execution_run_id(),
+        )?
+        target.describe(client, options)?
+    } else {
+        let req = temporal.proto.DescribeWorkflowExecutionRequest {
+            namespace_name: handle.namespace_name(),
+            execution: .Some(temporal.WorkflowExecution {
+                workflow_id: handle.workflow_id(),
+                run_id: run_id.clone(),
+            }),
+        }
+        let req_bytes = temporal.proto.encode_describe_workflow_execution_request(req)
+        let resp_bytes = client.call_workflow_service(
+            "DescribeWorkflowExecution",
+            move req_bytes,
+            options,
+        )?
+        try {
+            temporal.proto.decode_describe_workflow_execution_response(resp_bytes.view_of())?
+        } catch {
+            err => fail temporal.ClientError.Payload(move err),
+        }
+    }
+    match move desc.info {
+        .Some(info) => move info,
+        .None => fail temporal.ClientError.UnexpectedResponse {
+            rpc: "DescribeWorkflowExecution",
+            detail: "missing workflow_execution_info for workflow '${handle.workflow_id()}'",
+        },
+    }
+}
+
+priv fn validate_info_identity(
+    info: temporal.WorkflowExecutionInfo,
+    expected_workflow_id: str,
+    expected_run_id: str,
+    require_run_id: bool,
+) -> str fails { temporal.ClientError } {
+    let observed_run_id: str = match info.execution {
+        .Some(exec) => {
+            if !exec.workflow_id.is_empty() && exec.workflow_id != expected_workflow_id {
+                fail temporal.ClientError.UnexpectedResponse {
+                    rpc: "DescribeWorkflowExecution",
+                    detail: "workflow_id '${exec.workflow_id}' does not match expected '${expected_workflow_id}'",
+                }
+            }
+            if !expected_run_id.is_empty() && !exec.run_id.is_empty() && exec.run_id != expected_run_id {
+                fail temporal.ClientError.UnexpectedResponse {
+                    rpc: "DescribeWorkflowExecution",
+                    detail: "run_id '${exec.run_id}' does not match expected '${expected_run_id}'",
+                }
+            }
+            exec.run_id.clone()
+        }
+        .None => {
+            if require_run_id {
+                fail temporal.ClientError.UnexpectedResponse {
+                    rpc: "DescribeWorkflowExecution",
+                    detail: "missing execution metadata for workflow '${expected_workflow_id}'",
+                }
+            }
+            expected_run_id.clone()
+        }
+    }
+    if require_run_id && observed_run_id.is_empty() {
+        fail temporal.ClientError.UnexpectedResponse {
+            rpc: "DescribeWorkflowExecution",
+            detail: "missing run_id for workflow '${expected_workflow_id}'",
+        }
+    }
+    if info.first_run_id.is_empty() {
+        fail temporal.ClientError.UnexpectedResponse {
+            rpc: "DescribeWorkflowExecution",
+            detail: "missing first_run_id for workflow '${expected_workflow_id}'",
+        }
+    }
+    move observed_run_id
+}
+
+priv fn close_event_successor_run_id(
+    events: Vec<temporal.BinaryHistoryEvent>,
+) -> Option<str> {
+    for event in events {
+        match event.attributes {
+            .WorkflowExecutionContinuedAsNew { new_execution_run_id, .. } => {
+                if !new_execution_run_id.is_empty() {
+                    return .Some(new_execution_run_id.clone())
+                }
+            }
+            .WorkflowExecutionCompleted { new_execution_run_id, .. } => {
+                if !new_execution_run_id.is_empty() {
+                    return .Some(new_execution_run_id.clone())
+                }
+            }
+            .WorkflowExecutionFailed { new_execution_run_id, .. } => {
+                if !new_execution_run_id.is_empty() {
+                    return .Some(new_execution_run_id.clone())
+                }
+            }
+            .WorkflowExecutionTimedOut { new_execution_run_id, .. } => {
+                if !new_execution_run_id.is_empty() {
+                    return .Some(new_execution_run_id.clone())
+                }
+            }
+            .WorkflowExecutionCanceled { .. }
+            | .WorkflowExecutionTerminated { .. }
+            | .Other => {}
+        }
+    }
+    .None
+}
+
+priv fn find_successor_run_id(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+    run_id: str,
+    options: temporal.RpcOptions,
+) -> Option<str> needs { temporal.Core } fails { temporal.ClientError } {
+    let next_page_token: Vec<u8> = []
+    loop {
+        check_not_cancelled()?
+        let page = if handle.namespace_name() == client.namespace_name() {
+            let target = client.get_workflow_handle(
+                handle.workflow_id(),
+                run_id,
+                handle.first_execution_run_id(),
+            )?
+            target.fetch_history_page(
+                client,
+                temporal.FetchHistoryOptions {
+                    maximum_page_size: 100,
+                    next_page_token: move next_page_token,
+                    wait_new_event: false,
+                    filter_type: .CloseEvent,
+                    skip_archival: false,
+                    rpc_options: options.clone(),
+                },
+            )?
+        } else {
+            let req = temporal.proto.GetWorkflowExecutionHistoryRequest {
+                namespace_name: handle.namespace_name(),
+                execution: .Some(temporal.WorkflowExecution {
+                    workflow_id: handle.workflow_id(),
+                    run_id: run_id.clone(),
+                }),
+                maximum_page_size: 100,
+                next_page_token: move next_page_token,
+                wait_new_event: false,
+                history_event_filter_type: .CloseEvent,
+                skip_archival: false,
+            }
+            let req_bytes = temporal.proto.encode_get_workflow_execution_history_request(req)
+            let resp_bytes = client.call_workflow_service(
+                "GetWorkflowExecutionHistory",
+                move req_bytes,
+                options,
+            )?
+            let resp = try {
+                temporal.proto.decode_get_workflow_execution_history_response(resp_bytes.view_of())?
+            } catch {
+                err => fail temporal.ClientError.Payload(move err),
+            }
+            temporal.HistoryPage {
+                events: move resp.history,
+                next_page_token: move resp.next_page_token,
+                archived: resp.archived,
+            }
+        }
+        if move close_event_successor_run_id(page.events) is .Some(next_run) {
+            return .Some(move next_run)
+        }
+        if page.next_page_token.is_empty() {
+            return .None
+        }
+        next_page_token = move page.next_page_token
+    }
+}
+
+priv fn validate_same_chain(
+    actual_first_run_id: str,
+    chain_first_run_id: str,
+    handle: temporal.WorkflowHandle,
+    run_id: str,
+) fails { temporal.ClientError } {
+    if actual_first_run_id != chain_first_run_id {
+        fail temporal.ClientError.UnexpectedResponse {
+            rpc: "DescribeWorkflowExecution",
+            detail: "workflow '${handle.workflow_id()}' run '${run_id}' has first_run_id '${actual_first_run_id}' which does not match chain '${chain_first_run_id}'",
+        }
+    }
+}
+
+priv fn record_departure_and_check_cycle(
+    mut visited: Map<str, bool>,
+    departed_run_id: str,
+    next_run_id: str,
+    workflow_id: str,
+) fails { temporal.ClientError } {
+    visited.insert(departed_run_id.clone(), true)
+    if next_run_id == departed_run_id || visited.contains(next_run_id) {
+        fail temporal.ClientError.UnexpectedResponse {
+            rpc: "DescribeWorkflowExecution",
+            detail: "cycle detected in workflow '${workflow_id}' execution chain revisiting run '${next_run_id}'",
+        }
+    }
+}
+
+priv fn revalidate_latest_chain(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+    chain_first_run_id: str,
+    mut current_run_id: str,
+    mut visited: Map<str, bool>,
+    options: temporal.RpcOptions,
+) needs { temporal.Core } fails { temporal.ClientError } {
+    let latest_info = describe_run_info(client, handle, "", options)?
+    let latest_run_id = validate_info_identity(
+        latest_info,
+        handle.workflow_id(),
+        "",
+        true,
+    )?
+    validate_same_chain(
+        latest_info.first_run_id,
+        chain_first_run_id,
+        handle,
+        latest_run_id,
+    )?
+    if latest_run_id != current_run_id {
+        record_departure_and_check_cycle(
+            mut visited,
+            current_run_id,
+            latest_run_id,
+            handle.workflow_id(),
+        )?
+        current_run_id = move latest_run_id
+    }
+}
+
+priv fn resolve_verified_chain(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+    options: temporal.RpcOptions,
+    mut visited: Map<str, bool>,
+    require_open: bool,
+) -> VerifiedChain needs { temporal.Core } fails { temporal.ClientError } {
+    let pinned_info = describe_run_info(client, handle, handle.run_id(), options)?
+    let _ = validate_info_identity(pinned_info, handle.workflow_id(), handle.run_id(), false)?
+    let expected_first = handle.first_execution_run_id()
+    if !expected_first.is_empty() && pinned_info.first_run_id != expected_first {
+        fail temporal.ClientError.UnexpectedResponse {
+            rpc: "DescribeWorkflowExecution",
+            detail: "pinned run '${handle.run_id()}' has first_run_id '${pinned_info.first_run_id}' which does not match handle.first_execution_run_id '${expected_first}'",
+        }
+    }
+    let chain_first_run_id = pinned_info.first_run_id.clone()
+    let current_run_id = handle.run_id()
+    let current_info: Option<temporal.WorkflowExecutionInfo> = .Some(move pinned_info)
+
+    loop {
+        check_not_cancelled()?
+        let info = match std.mem.replace(mut current_info, .None) {
+            .Some(existing) => move existing,
+            .None => {
+                let fetched = describe_run_info(client, handle, current_run_id, options)?
+                let _ = validate_info_identity(
+                    fetched,
+                    handle.workflow_id(),
+                    current_run_id,
+                    false,
+                )?
+                validate_same_chain(
+                    fetched.first_run_id,
+                    chain_first_run_id,
+                    handle,
+                    current_run_id,
+                )?
+                move fetched
+            }
+        }
+        match info.status {
+            .Running => {
+                let latest_info = describe_run_info(client, handle, "", options)?
+                let latest_run_id = validate_info_identity(
+                    latest_info,
+                    handle.workflow_id(),
+                    "",
+                    true,
+                )?
+                validate_same_chain(
+                    latest_info.first_run_id,
+                    chain_first_run_id,
+                    handle,
+                    latest_run_id,
+                )?
+                if latest_run_id == current_run_id {
+                    if require_open && latest_info.status != .Running {
+                        current_info = .Some(move latest_info)
+                        continue
+                    }
+                    return VerifiedChain {
+                        first_run_id: move chain_first_run_id,
+                        current_run_id: move current_run_id,
+                    }
+                }
+                record_departure_and_check_cycle(
+                    mut visited,
+                    current_run_id,
+                    latest_run_id,
+                    handle.workflow_id(),
+                )?
+                current_run_id = move latest_run_id
+                current_info = .Some(move latest_info)
+            }
+            .ContinuedAsNew | .Completed | .Failed | .TimedOut => {
+                if !require_open {
+                    revalidate_latest_chain(
+                        client,
+                        handle,
+                        chain_first_run_id,
+                        mut current_run_id,
+                        mut visited,
+                        options,
+                    )?
+                    return VerifiedChain {
+                        first_run_id: move chain_first_run_id,
+                        current_run_id: move current_run_id,
+                    }
+                }
+                let successor = find_successor_run_id(client, handle, current_run_id, options)?
+                match move successor {
+                    .Some(next_run_id) => {
+                        record_departure_and_check_cycle(
+                            mut visited,
+                            current_run_id,
+                            next_run_id,
+                            handle.workflow_id(),
+                        )?
+                        current_run_id = move next_run_id
+                    }
+                    .None => {
+                        if info.status == .ContinuedAsNew {
+                            fail temporal.ClientError.UnexpectedResponse {
+                                rpc: "GetWorkflowExecutionHistory",
+                                detail: "continue-as-new run '${current_run_id}' missing successor new_execution_run_id",
+                            }
+                        }
+                        fail temporal.ClientError.UnexpectedResponse {
+                            rpc: "DescribeWorkflowExecution",
+                            detail: "workflow '${handle.workflow_id()}' run '${current_run_id}' is closed with status ${info.status}",
+                        }
+                    }
+                }
+            }
+            .Canceled | .Terminated | .Paused | .Unspecified => {
+                if require_open {
+                    fail temporal.ClientError.UnexpectedResponse {
+                        rpc: "DescribeWorkflowExecution",
+                        detail: "workflow '${handle.workflow_id()}' run '${current_run_id}' is not running (status ${info.status})",
+                    }
+                }
+                revalidate_latest_chain(
+                    client,
+                    handle,
+                    chain_first_run_id,
+                    mut current_run_id,
+                    mut visited,
+                    options,
+                )?
+                return VerifiedChain {
+                    first_run_id: move chain_first_run_id,
+                    current_run_id: move current_run_id,
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_time_skipping_on_run(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+    target_run_id: str,
+    first_run_id: str,
+    config: temporal.TimeSkippingConfig,
+    options: temporal.RpcOptions,
+) needs { temporal.Core } fails { temporal.ClientError } {
+    check_not_cancelled()?
+    if handle.namespace_name() == client.namespace_name() {
+        let pinned = client.get_workflow_handle(
+            handle.workflow_id(),
+            target_run_id,
+            first_run_id,
+        )?
+        pinned.set_time_skipping(client, .Some(config.clone()), options)?
+    } else {
+        let request = temporal.proto.UpdateWorkflowExecutionOptionsRequest {
+            namespace_name: handle.namespace_name(),
+            workflow_execution: .Some(temporal.WorkflowExecution {
+                workflow_id: handle.workflow_id(),
+                run_id: target_run_id.clone(),
+            }),
+            time_skipping_config: .Some(config.clone()),
+            update_mask_paths: ["time_skipping_config"],
+            identity: "",
+        }
+        let req_bytes = temporal.proto.encode_update_workflow_execution_options_request(request)
+        let resp_bytes = client.call_workflow_service(
+            "UpdateWorkflowExecutionOptions",
+            move req_bytes,
+            options,
+        )?
+        let _ = try {
+            temporal.proto.decode_update_workflow_execution_options_response(resp_bytes.view_of())?
+        } catch {
+            err => fail temporal.ClientError.Payload(move err),
+        }
+    }
+}
+
+priv fn poll_verified_chain(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+    id: str,
+    chain_first_run_id: str,
+    mut current_run_id: str,
+    mut visited: Map<str, bool>,
+    options: temporal.RpcOptions,
+) -> temporal.FastForwardResult needs { temporal.Core } fails { temporal.ClientError } {
+    let request = temporal.proto.PollWorkflowExecutionTimeSkippingRequest {
+        namespace_name: handle.namespace_name(),
+        workflow_execution: .Some(temporal.WorkflowExecution {
+            workflow_id: handle.workflow_id(),
+            run_id: "",
+        }),
+        fast_forward_id: id.clone(),
+    }
+    let request_bytes = temporal.proto.encode_poll_workflow_execution_time_skipping_request(request)
+    loop {
+        check_not_cancelled()?
+        let response_bytes = client.call_workflow_service(
+            "PollWorkflowExecutionTimeSkipping",
+            request_bytes.clone(),
+            options,
+        )?
+        let parsed = try {
+            temporal.proto.decode_poll_workflow_execution_time_skipping_response(
+                response_bytes.view_of(),
+            )?
+        } catch {
+            err => fail temporal.ClientError.Payload(move err),
+        }
+        if parsed.fast_forward_info is .Some(info) {
+            if !info.id.is_empty() && info.id != id {
+                fail temporal.ClientError.UnexpectedResponse {
+                    rpc: "PollWorkflowExecutionTimeSkipping",
+                    detail: "fast_forward_info.id '${info.id}' does not match requested id '${id}'",
+                }
+            }
+        }
+        match parsed.result {
+            .PollTimeout => {
+                revalidate_latest_chain(
+                    client,
+                    handle,
+                    chain_first_run_id,
+                    mut current_run_id,
+                    mut visited,
+                    options,
+                )?
+                continue
+            }
+            .Completed | .Failed | .Incomplete => {
+                revalidate_latest_chain(
+                    client,
+                    handle,
+                    chain_first_run_id,
+                    mut current_run_id,
+                    mut visited,
+                    options,
+                )?
+                check_not_cancelled()?
+                return move parsed
+            }
+        }
+    }
+}
+
+/// Generate a unique fast-forward identifier using Blood's monotonic unique ID counter.
+pub fn next_fast_forward_id(prefix: str = "ff") -> str {
+    let effective_prefix = if prefix.is_empty() { "ff" } else { prefix }
+    let seq = std.sync.next_unique_id()
+    "${effective_prefix}-${seq}"
+}
+
+/// Verify a pinned workflow execution chain, issue at most one fast-forward mutation,
+/// and poll until completion while revalidating the chain on poll timeouts and after
+/// polling finishes.
+///
+/// Always requires an explicit `run_id`, `options.retry == false`, and a valid
+/// `FastForwardConfig`. On a transport failure after mutation, never retries — the
+/// caller retains `config.id` and may resume via [[poll_fast_forward]].
+pub fn fast_forward(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+    config: temporal.FastForwardConfig,
+    options: temporal.RpcOptions = temporal.RpcOptions.default(),
+) -> temporal.FastForwardResult needs { temporal.Core } fails { temporal.ClientError } {
+    check_not_cancelled()?
+    require_pinned_handle(handle)?
+    validate_testing_rpc_options(options)?
+    if options.retry {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "rpc options retry must be false for fast_forward mutations",
+        }
+    }
+    let ts_config = temporal.TimeSkippingConfig {
+        enabled: true,
+        fast_forward_config: .Some(config.clone()),
+    }
+    ts_config.validate()?
+
+    let visited: Map<str, bool> = Map.new()
+    let verified = resolve_verified_chain(client, handle, options, mut visited, true)?
+    apply_time_skipping_on_run(
+        client,
+        handle,
+        verified.current_run_id,
+        verified.first_run_id,
+        ts_config,
+        options,
+    )?
+    poll_verified_chain(
+        client,
+        handle,
+        config.id,
+        verified.first_run_id,
+        mut verified.current_run_id,
+        mut visited,
+        options,
+    )?
+}
+
+/// Resume polling an in-flight fast-forward identified by `id` against a verified
+/// workflow chain without issuing any mutation RPC.
+pub fn poll_fast_forward(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+    id: str,
+    options: temporal.RpcOptions = temporal.RpcOptions.default(),
+) -> temporal.FastForwardResult needs { temporal.Core } fails { temporal.ClientError } {
+    check_not_cancelled()?
+    require_pinned_handle(handle)?
+    if id.is_empty() {
+        fail temporal.ClientError.InvalidConfig {
+            detail: "fast_forward id must not be empty",
+        }
+    }
+    validate_testing_rpc_options(options)?
+
+    let visited: Map<str, bool> = Map.new()
+    let verified = resolve_verified_chain(client, handle, options, mut visited, false)?
+    poll_verified_chain(
+        client,
+        handle,
+        id,
+        verified.first_run_id,
+        mut verified.current_run_id,
+        mut visited,
+        options,
+    )?
+}
+
+/// Verify a pinned open workflow execution chain and enable unbounded per-execution
+/// time skipping v2 (`enabled = true`, `fast_forward_config = .None`).
+pub fn enable_time_skipping(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+    options: temporal.RpcOptions = temporal.RpcOptions.default(),
+) needs { temporal.Core } fails { temporal.ClientError } {
+    check_not_cancelled()?
+    require_pinned_handle(handle)?
+    validate_testing_rpc_options(options)?
+
+    let visited: Map<str, bool> = Map.new()
+    let verified = resolve_verified_chain(client, handle, options, mut visited, true)?
+    apply_time_skipping_on_run(
+        client,
+        handle,
+        verified.current_run_id,
+        verified.first_run_id,
+        temporal.TimeSkippingConfig { enabled: true },
+        options,
+    )?
+}
+
+/// Verify a pinned open workflow execution chain and explicitly disable per-execution
+/// time skipping v2 (`enabled = false`).
+pub fn disable_time_skipping(
+    client: temporal.Client,
+    handle: temporal.WorkflowHandle,
+    options: temporal.RpcOptions = temporal.RpcOptions.default(),
+) needs { temporal.Core } fails { temporal.ClientError } {
+    check_not_cancelled()?
+    require_pinned_handle(handle)?
+    validate_testing_rpc_options(options)?
+
+    let visited: Map<str, bool> = Map.new()
+    let verified = resolve_verified_chain(client, handle, options, mut visited, true)?
+    apply_time_skipping_on_run(
+        client,
+        handle,
+        verified.current_run_id,
+        verified.first_run_id,
+        temporal.TimeSkippingConfig { enabled: false },
+        options,
+    )?
+}
