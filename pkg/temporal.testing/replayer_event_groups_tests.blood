@@ -1,6 +1,10 @@
-/// Replayer tests for explicit Event Groups (`with_event_group`):
-/// deterministic command annotations, ungrouped historical compatibility, and
-/// unchanged command sequencing.
+/// Replayer tests for explicit and inbound Event Groups:
+/// - deterministic command annotations on `with_event_group`
+/// - old history compatibility (zero signal ID, empty update ID, no `eventGroupMarkers` JSON)
+/// - current history replay (distinct `updateId` vs `protocolInstanceId`, `run_validator: false`,
+///   and `eventGroupMarkers` JSON) via both `Replayer.replay_history_json` and `Engine.replay_with_storage`
+/// - negative non-determinism control (`ReplayError.NonDeterminism`)
+/// - pure VM `std.Tape` property test over activation splits, IDs, validator rejection, and wire round-trip
 namespace temporal.testing
 
 priv fn event_groups_replay_history_json() -> str {
@@ -55,5 +59,875 @@ test "replayer replays workflow with_event_group against ungrouped history witho
         let replayer = Replayer.new(workflows)
         let report = replayer.replay_history_json(event_groups_replay_history_json())?
         assert report.turns_replayed == 2
+    }
+}
+
+// ============================================================================
+// Stateful inbound Event Group replay verification
+// ============================================================================
+
+priv struct EgInboundState {
+    pub sig_done: bool = false
+    pub upd_done: bool = false
+    pub ch_value: str = ""
+    pub upd_value: str = ""
+}
+
+@derive(temporal.Workflow)
+priv service EgInboundFlow {
+    @temporal.Init
+    fn init() -> EgInboundState
+
+    fn run(state: temporal.workflow.State<EgInboundState>) -> str
+        fails { temporal.Failure }
+
+    @temporal.Signal
+    fn sig_step(state: temporal.workflow.State<EgInboundState>, payload: str)
+        fails { temporal.Failure }
+
+    @temporal.Update(validator: "validate_upd_step")
+    fn upd_step(state: temporal.workflow.State<EgInboundState>, payload: str) -> str
+        fails { temporal.Failure }
+
+    fn validate_upd_step(_state: EgInboundState, payload: str)
+        fails { temporal.Failure }
+}
+
+priv fn run_eg_inbound_sig(
+    state: temporal.workflow.State<EgInboundState>,
+) needs { temporal.workflow.Workflow } fails { temporal.Failure } {
+    temporal.workflow.with_event_group(
+        temporal.workflow.EventGroup { id: "sig-grp", label: .Some("SigGrp") },
+    ) { =>
+        let t1 = temporal.workflow.start_timer(std.time.seconds(3))
+        t1.wait()?
+        let t2 = temporal.workflow.start_timer(std.time.seconds(4))
+        t2.wait()?
+    }?
+    state.write { mut s =>
+        s.sig_done = true
+    }
+}
+
+priv fn run_eg_inbound_upd(
+    state: temporal.workflow.State<EgInboundState>,
+    payload: str,
+) -> str needs { temporal.workflow.Workflow } fails { temporal.Failure } {
+    temporal.workflow.with_event_group(
+        temporal.workflow.EventGroup { id: "upd-grp", label: .Some("UpdGrp") },
+    ) { =>
+        let t1 = temporal.workflow.start_timer(std.time.seconds(5))
+        t1.wait()?
+    }?
+    let result = "ok:${payload}"
+    state.write { mut s =>
+        s.upd_done = true
+        s.upd_value = result.clone()
+    }
+    move result
+}
+
+priv layer EgInboundFlowLive: EgInboundFlow
+    needs { temporal.workflow.Workflow, temporal.workflow.View }
+{
+    fn init() -> EgInboundState {
+        EgInboundState {}
+    }
+
+    fn run(state: temporal.workflow.State<EgInboundState>) -> str
+        fails { temporal.Failure }
+    {
+        let ch = temporal.workflow.SignalChannel.new<str>("chan_only")
+        let received = ch.receive()?
+        state.write { mut s =>
+            s.ch_value = move received
+        }
+        let t_ch = temporal.workflow.start_timer(std.time.seconds(1))
+        t_ch.wait()?
+        temporal.workflow.wait_condition { =>
+            state.read { s => s.sig_done && s.upd_done }
+        }?
+        let t_post = temporal.workflow.start_timer(std.time.seconds(2))
+        t_post.wait()?
+        state.read { s => "${s.ch_value}:${s.upd_value}" }
+    }
+
+    fn sig_step(state: temporal.workflow.State<EgInboundState>, _payload: str)
+        fails { temporal.Failure }
+    {
+        run_eg_inbound_sig(state)?
+    }
+
+    fn upd_step(state: temporal.workflow.State<EgInboundState>, payload: str) -> str
+        fails { temporal.Failure }
+    {
+        run_eg_inbound_upd(state, payload)?
+    }
+
+    fn validate_upd_step(_state: EgInboundState, payload: str)
+        fails { temporal.Failure }
+    {
+        if payload == "reject" {
+            fail temporal.Failure.non_retryable("rejected", "BadUpdate")
+        }
+    }
+}
+
+priv fn serve_eg_inbound_flow(move session: temporal.workflow.CarrierSession) {
+    let (run_st, wake_rx, turn_tx, driver) = session.split()
+    let view_st = driver.share_state()
+    provide {
+        temporal.workflow.Workflow.Live(move run_st, move wake_rx, move turn_tx),
+        temporal.workflow.View.Live(move view_st),
+    } {
+        temporal.serve_stateful_driver(
+            move driver,
+            { move d => provide { EgInboundFlowLive } { EgInboundFlow.start(move d) } },
+            { move ctx, wf_st, run_ref, move wh_ref =>
+                provide { EgInboundFlowLive, EgInboundFlow.Handlers(wf_st, run_ref) } {
+                    provide { temporal.workflow.Workflow.WithHandlers(move wh_ref), EgInboundFlowLive } {
+                        EgInboundFlow.finish(move ctx)
+                    }
+                }
+            },
+        )
+    }
+}
+
+priv fn eg_inbound_registry() -> temporal.WorkflowRegistry {
+    temporal.WorkflowRegistry.new()
+        .register(EgInboundFlow.registration(serve_eg_inbound_flow))
+}
+
+priv fn eg_label_marker(id: str, label: str) -> temporal.activation.EventGroupMarker {
+    .Label { id: id.clone(), label: .Some(temporal.Payload.from_json(label)) }
+}
+
+priv fn assert_eg_markers_eq(
+    actual: Vec<temporal.activation.EventGroupMarker>,
+    expected: Vec<temporal.activation.EventGroupMarker>,
+) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn b64_json_str(value: str) -> str {
+    let raw: [u8] = "\"${value}\""
+    std.enc.base64_str(raw, .Standard)
+}
+
+priv fn current_inbound_history_json(mutate_timer_to_extra: bool = false) -> str {
+    let sig_ch_b64 = b64_json_str("ch-msg")
+    let sig_step_b64 = b64_json_str("s1")
+    let upd_rej_b64 = b64_json_str("reject")
+    let upd_ok_b64 = b64_json_str("u1")
+    let upd_res_b64 = b64_json_str("ok:u1")
+    let wf_res_b64 = b64_json_str("ch-msg:ok:u1")
+    let markers_sig = "[{\"inboundEvent\":{\"inboundEventId\":\"10\"}},{\"label\":{\"id\":\"sig-grp\"}}]"
+    let markers_upd = "[{\"inboundUpdate\":{\"inboundUpdateId\":\"upd-id-current\"}},{\"label\":{\"id\":\"upd-grp\"}}]"
+
+    // Turn 0: Initialize -> parks on SignalChannel("chan_only").
+    let e1 = "{\"eventId\":\"1\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_STARTED\",\"workflowExecutionStartedEventAttributes\":{\"workflowType\":{\"name\":\"EgInboundFlow\"},\"taskQueue\":{\"name\":\"eg-in-tq\"},\"workflowId\":\"eg-in-1\",\"originalExecutionRunId\":\"eg-in-run-1\",\"firstExecutionRunId\":\"eg-in-run-1\"}}"
+    let e2 = "{\"eventId\":\"2\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\",\"workflowTaskScheduledEventAttributes\":{}}"
+    let e3 = "{\"eventId\":\"3\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\",\"workflowTaskStartedEventAttributes\":{\"scheduledEventId\":\"2\"}}"
+    let e4 = "{\"eventId\":\"4\",\"eventTime\":\"2026-01-01T00:00:00Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\",\"workflowTaskCompletedEventAttributes\":{\"scheduledEventId\":\"2\",\"startedEventId\":\"3\"}}"
+    // Turn 1: Signal delivered to SignalChannel (event 5) -> Timer 1 (event 9, NO implicit marker).
+    let e5 = "{\"eventId\":\"5\",\"eventTime\":\"2026-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED\",\"workflowExecutionSignaledEventAttributes\":{\"signalName\":\"chan_only\",\"input\":{\"payloads\":[{\"metadata\":{\"encoding\":\"anNvbi9wbGFpbg==\"},\"data\":\"${sig_ch_b64}\"}]},\"identity\":\"caller\"}}"
+    let e6 = "{\"eventId\":\"6\",\"eventTime\":\"2026-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\",\"workflowTaskScheduledEventAttributes\":{}}"
+    let e7 = "{\"eventId\":\"7\",\"eventTime\":\"2026-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\",\"workflowTaskStartedEventAttributes\":{\"scheduledEventId\":\"6\"}}"
+    let e8 = "{\"eventId\":\"8\",\"eventTime\":\"2026-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\",\"workflowTaskCompletedEventAttributes\":{\"scheduledEventId\":\"6\",\"startedEventId\":\"7\"}}"
+    let e9 = "{\"eventId\":\"9\",\"eventTime\":\"2026-01-01T00:00:01Z\",\"eventType\":\"EVENT_TYPE_TIMER_STARTED\",\"timerStartedEventAttributes\":{\"timerId\":\"1\",\"startToFireTimeout\":\"1s\",\"workflowTaskCompletedEventId\":\"8\"}}"
+    // Turn 2: Dispatched signal handler (event 10) + Timer 1 fired -> Timer 2 before park (event 15).
+    let e10 = "{\"eventId\":\"10\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED\",\"workflowExecutionSignaledEventAttributes\":{\"signalName\":\"sig_step\",\"input\":{\"payloads\":[{\"metadata\":{\"encoding\":\"anNvbi9wbGFpbg==\"},\"data\":\"${sig_step_b64}\"}]},\"identity\":\"caller\"}}"
+    let e11 = "{\"eventId\":\"11\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_TIMER_FIRED\",\"timerFiredEventAttributes\":{\"timerId\":\"1\",\"startedEventId\":\"9\"}}"
+    let e12 = "{\"eventId\":\"12\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\",\"workflowTaskScheduledEventAttributes\":{}}"
+    let e13 = "{\"eventId\":\"13\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\",\"workflowTaskStartedEventAttributes\":{\"scheduledEventId\":\"12\"}}"
+    let e14 = "{\"eventId\":\"14\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\",\"workflowTaskCompletedEventAttributes\":{\"scheduledEventId\":\"12\",\"startedEventId\":\"13\"}}"
+    let e15 = "{\"eventId\":\"15\",\"eventTime\":\"2026-01-01T00:00:02Z\",\"eventType\":\"EVENT_TYPE_TIMER_STARTED\",\"eventGroupMarkers\":${markers_sig},\"timerStartedEventAttributes\":{\"timerId\":\"2\",\"startToFireTimeout\":\"3s\",\"workflowTaskCompletedEventId\":\"14\"}}"
+    // Turn 3: Fire timer 2 -> signal handler emits timer 3 after park (event 20).
+    let e16 = "{\"eventId\":\"16\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_TIMER_FIRED\",\"timerFiredEventAttributes\":{\"timerId\":\"2\",\"startedEventId\":\"15\"}}"
+    let e17 = "{\"eventId\":\"17\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\",\"workflowTaskScheduledEventAttributes\":{}}"
+    let e18 = "{\"eventId\":\"18\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\",\"workflowTaskStartedEventAttributes\":{\"scheduledEventId\":\"17\"}}"
+    let e19 = "{\"eventId\":\"19\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\",\"workflowTaskCompletedEventAttributes\":{\"scheduledEventId\":\"17\",\"startedEventId\":\"18\"}}"
+    let e20 = "{\"eventId\":\"20\",\"eventTime\":\"2026-01-01T00:00:05Z\",\"eventType\":\"EVENT_TYPE_TIMER_STARTED\",\"eventGroupMarkers\":${markers_sig},\"timerStartedEventAttributes\":{\"timerId\":\"3\",\"startToFireTimeout\":\"4s\",\"workflowTaskCompletedEventId\":\"19\"}}"
+    // Turn 4: Fire timer 3 -> signal handler exits; rejected + accepted updates (distinct updateId vs protocolInstanceId) -> timer 4 (event 27).
+    let e21 = "{\"eventId\":\"21\",\"eventTime\":\"2026-01-01T00:00:09Z\",\"eventType\":\"EVENT_TYPE_TIMER_FIRED\",\"timerFiredEventAttributes\":{\"timerId\":\"3\",\"startedEventId\":\"20\"}}"
+    let e22 = "{\"eventId\":\"22\",\"eventTime\":\"2026-01-01T00:00:09Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\",\"workflowTaskScheduledEventAttributes\":{}}"
+    let e23 = "{\"eventId\":\"23\",\"eventTime\":\"2026-01-01T00:00:09Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\",\"workflowTaskStartedEventAttributes\":{\"scheduledEventId\":\"22\"}}"
+    let e24 = "{\"eventId\":\"24\",\"eventTime\":\"2026-01-01T00:00:09Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\",\"workflowTaskCompletedEventAttributes\":{\"scheduledEventId\":\"22\",\"startedEventId\":\"23\"}}"
+    let e25 = if mutate_timer_to_extra {
+        "{\"eventId\":\"25\",\"eventTime\":\"2026-01-01T00:00:09Z\",\"eventType\":\"EVENT_TYPE_ACTIVITY_TASK_SCHEDULED\",\"activityTaskScheduledEventAttributes\":{\"activityId\":\"99\",\"activityType\":{\"name\":\"unexpected_act\"},\"taskQueue\":{\"name\":\"eg-in-tq\"},\"workflowTaskCompletedEventId\":\"24\"}}"
+    } else {
+        "{\"eventId\":\"25\",\"eventTime\":\"2026-01-01T00:00:09Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED\",\"workflowExecutionUpdateRejectedEventAttributes\":{\"protocolInstanceId\":\"proto-rej-current\",\"workflowTaskCompletedEventId\":\"24\",\"rejectedRequest\":{\"meta\":{\"updateId\":\"upd-rej-current\"},\"input\":{\"name\":\"upd_step\",\"args\":{\"payloads\":[{\"metadata\":{\"encoding\":\"anNvbi9wbGFpbg==\"},\"data\":\"${upd_rej_b64}\"}]}}},\"failure\":{\"message\":\"rejected\",\"applicationFailureInfo\":{\"type\":\"BadUpdate\",\"nonRetryable\":true}}}}"
+    }
+    let e26 = "{\"eventId\":\"26\",\"eventTime\":\"2026-01-01T00:00:09Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED\",\"workflowExecutionUpdateAcceptedEventAttributes\":{\"protocolInstanceId\":\"proto-current\",\"workflowTaskCompletedEventId\":\"24\",\"acceptedRequest\":{\"meta\":{\"updateId\":\"upd-id-current\"},\"input\":{\"name\":\"upd_step\",\"args\":{\"payloads\":[{\"metadata\":{\"encoding\":\"anNvbi9wbGFpbg==\"},\"data\":\"${upd_ok_b64}\"}]}}}}}"
+    let e27 = "{\"eventId\":\"27\",\"eventTime\":\"2026-01-01T00:00:09Z\",\"eventType\":\"EVENT_TYPE_TIMER_STARTED\",\"eventGroupMarkers\":${markers_upd},\"timerStartedEventAttributes\":{\"timerId\":\"4\",\"startToFireTimeout\":\"5s\",\"workflowTaskCompletedEventId\":\"24\"}}"
+    // Turn 5: Fire timer 4 -> update completes (empty), main emits ungrouped timer 5 (event 33).
+    let e28 = "{\"eventId\":\"28\",\"eventTime\":\"2026-01-01T00:00:14Z\",\"eventType\":\"EVENT_TYPE_TIMER_FIRED\",\"timerFiredEventAttributes\":{\"timerId\":\"4\",\"startedEventId\":\"27\"}}"
+    let e29 = "{\"eventId\":\"29\",\"eventTime\":\"2026-01-01T00:00:14Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\",\"workflowTaskScheduledEventAttributes\":{}}"
+    let e30 = "{\"eventId\":\"30\",\"eventTime\":\"2026-01-01T00:00:14Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\",\"workflowTaskStartedEventAttributes\":{\"scheduledEventId\":\"29\"}}"
+    let e31 = "{\"eventId\":\"31\",\"eventTime\":\"2026-01-01T00:00:14Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\",\"workflowTaskCompletedEventAttributes\":{\"scheduledEventId\":\"29\",\"startedEventId\":\"30\"}}"
+    let e32 = "{\"eventId\":\"32\",\"eventTime\":\"2026-01-01T00:00:14Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED\",\"workflowExecutionUpdateCompletedEventAttributes\":{\"meta\":{\"updateId\":\"upd-id-current\"},\"acceptedEventId\":\"26\",\"outcome\":{\"success\":{\"payloads\":[{\"metadata\":{\"encoding\":\"anNvbi9wbGFpbg==\"},\"data\":\"${upd_res_b64}\"}]}}}}"
+    let e33 = "{\"eventId\":\"33\",\"eventTime\":\"2026-01-01T00:00:14Z\",\"eventType\":\"EVENT_TYPE_TIMER_STARTED\",\"timerStartedEventAttributes\":{\"timerId\":\"5\",\"startToFireTimeout\":\"2s\",\"workflowTaskCompletedEventId\":\"31\"}}"
+    // Turn 6: Fire timer 5 -> workflow completes.
+    let e34 = "{\"eventId\":\"34\",\"eventTime\":\"2026-01-01T00:00:16Z\",\"eventType\":\"EVENT_TYPE_TIMER_FIRED\",\"timerFiredEventAttributes\":{\"timerId\":\"5\",\"startedEventId\":\"33\"}}"
+    let e35 = "{\"eventId\":\"35\",\"eventTime\":\"2026-01-01T00:00:16Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_SCHEDULED\",\"workflowTaskScheduledEventAttributes\":{}}"
+    let e36 = "{\"eventId\":\"36\",\"eventTime\":\"2026-01-01T00:00:16Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_STARTED\",\"workflowTaskStartedEventAttributes\":{\"scheduledEventId\":\"35\"}}"
+    let e37 = "{\"eventId\":\"37\",\"eventTime\":\"2026-01-01T00:00:16Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_TASK_COMPLETED\",\"workflowTaskCompletedEventAttributes\":{\"scheduledEventId\":\"35\",\"startedEventId\":\"36\"}}"
+    let e38 = "{\"eventId\":\"38\",\"eventTime\":\"2026-01-01T00:00:16Z\",\"eventType\":\"EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED\",\"workflowExecutionCompletedEventAttributes\":{\"workflowTaskCompletedEventId\":\"37\",\"result\":{\"payloads\":[{\"metadata\":{\"encoding\":\"anNvbi9wbGFpbg==\"},\"data\":\"${wf_res_b64}\"}]}}}"
+
+    "{\"events\":[${e1},${e2},${e3},${e4},${e5},${e6},${e7},${e8},${e9},${e10},${e11},${e12},${e13},${e14},${e15},${e16},${e17},${e18},${e19},${e20},${e21},${e22},${e23},${e24},${e25},${e26},${e27},${e28},${e29},${e30},${e31},${e32},${e33},${e34},${e35},${e36},${e37},${e38}]}"
+}
+
+priv fn build_old_history_turns() -> Vec<temporal.history.HistoryTurn> {
+    let t0 = temporal.history.HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: "eg-old-run-1",
+            timestamp_ms: 1_000,
+            is_replaying: true,
+            jobs: [
+                .InitializeWorkflow {
+                    workflow_type: "EgInboundFlow",
+                    workflow_id: "eg-old-wf-1",
+                    arguments: [],
+                    randomness_seed: 19,
+                    headers: Map.new(),
+                },
+            ],
+        },
+        expected_commands: [],
+    }
+    let t1 = temporal.history.HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: "eg-old-run-1",
+            timestamp_ms: 2_000,
+            is_replaying: true,
+            jobs: [
+                .SignalWorkflow {
+                    signal_name: "chan_only",
+                    input: [temporal.Payload.from_json("old-ch")],
+                    headers: Map.new(),
+                    identity: "",
+                    originating_event_id: 0,
+                },
+            ],
+        },
+        expected_commands: [
+            .StartTimer { seq: 1, start_to_fire_timeout_ms: 1_000 },
+        ],
+    }
+    let t2 = temporal.history.HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: "eg-old-run-1",
+            timestamp_ms: 3_000,
+            is_replaying: true,
+            jobs: [
+                .SignalWorkflow {
+                    signal_name: "sig_step",
+                    input: [temporal.Payload.from_json("old-s")],
+                    headers: Map.new(),
+                    identity: "",
+                    originating_event_id: 0,
+                },
+                .FireTimer { seq: 1 },
+            ],
+        },
+        expected_commands: [
+            .StartTimer { seq: 2, start_to_fire_timeout_ms: 3_000 },
+        ],
+    }
+    let t3 = temporal.history.HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: "eg-old-run-1",
+            timestamp_ms: 6_000,
+            is_replaying: true,
+            jobs: [.FireTimer { seq: 2 }],
+        },
+        expected_commands: [
+            .StartTimer { seq: 3, start_to_fire_timeout_ms: 4_000 },
+        ],
+    }
+    let t4 = temporal.history.HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: "eg-old-run-1",
+            timestamp_ms: 10_000,
+            is_replaying: true,
+            jobs: [
+                .DoUpdate {
+                    id: "",
+                    protocol_instance_id: "old-proto-1",
+                    name: "upd_step",
+                    input: [temporal.Payload.from_json("old-u")],
+                    headers: Map.new(),
+                    run_validator: false,
+                },
+                .FireTimer { seq: 3 },
+            ],
+        },
+        expected_commands: [
+            .UpdateResponse { protocol_instance_id: "old-proto-1", response: .Accepted },
+            .StartTimer { seq: 4, start_to_fire_timeout_ms: 5_000 },
+        ],
+    }
+    let t5 = temporal.history.HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: "eg-old-run-1",
+            timestamp_ms: 15_000,
+            is_replaying: true,
+            jobs: [.FireTimer { seq: 4 }],
+        },
+        expected_commands: [
+            .UpdateResponse {
+                protocol_instance_id: "old-proto-1",
+                response: .Completed { result: temporal.Payload.from_json("ok:old-u") },
+            },
+            .StartTimer { seq: 5, start_to_fire_timeout_ms: 2_000 },
+        ],
+    }
+    let t6 = temporal.history.HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: "eg-old-run-1",
+            timestamp_ms: 17_000,
+            is_replaying: true,
+            jobs: [.FireTimer { seq: 5 }],
+        },
+        expected_commands: [
+            .CompleteWorkflowExecution { result: temporal.Payload.from_json("old-ch:ok:old-u") },
+        ],
+    }
+    [move t0, move t1, move t2, move t3, move t4, move t5, move t6]
+}
+
+priv fn replay_turns_capturing_completions(
+    turns: Vec<temporal.history.HistoryTurn>,
+) -> Vec<temporal.activation.WorkflowActivationCompletion>
+    needs { std.tasks.Tasks }
+    fails { temporal.PayloadError }
+{
+    let out: Vec<temporal.activation.WorkflowActivationCompletion> = []
+    provide { temporal.DataServices } {
+        let (engine, handoff) = temporal.workflow.Engine.new()
+        defer temporal.workflow.Engine.close(move engine)
+        defer temporal.workflow.release_carrier_handoff(move handoff)
+        scope {
+            let task = fork {
+                if try { temporal.workflow.take_carrier(handoff)? } is .Ok(sess) {
+                    serve_eg_inbound_flow(move sess)
+                }
+            }
+            defer std.tasks.Task.join_ok(move task)
+            for turn in turns {
+                let act = temporal.activation.WorkflowActivation {
+                    is_replaying: true,
+                    ..turn.activation.clone()
+                }
+                let comp = engine.replay_with_storage(act)
+                let wire = temporal.proto.encode_workflow_activation_completion(comp)
+                out.push(temporal.proto.decode_workflow_activation_completion(wire.view_of())?)
+            }
+        }
+    }
+    move out
+}
+
+test "replayer replays old history without IDs and emits identical command order with zero implicit origins" {
+    let turns = build_old_history_turns()
+    provide { std.tasks.PoolTasks, temporal.DataServices } {
+        let report = Replayer.new(eg_inbound_registry()).replay_activations(turns)?
+        assert report.turns_replayed == 7
+        assert report.commands_matched == 8
+
+        let comps = replay_turns_capturing_completions(turns)?
+        assert comps.len() == 7
+
+        // Turn 1: timer 1 (SignalChannel) has ZERO markers.
+        let .Successful { command_event_group_markers: m1, .. } = comps[1] else {
+            assert false
+            return
+        }
+        assert m1.is_empty()
+
+        // Turn 2: timer 2 (sig_step, id=0) has ONLY explicit sig-grp.
+        let .Successful { command_event_group_markers: m2, .. } = comps[2] else {
+            assert false
+            return
+        }
+        assert_eg_markers_eq(m2.get_cloned(0u64) ?? [], [eg_label_marker("sig-grp", "SigGrp")])
+
+        // Turn 3: timer 3 (sig_step after park, id=0) has ONLY explicit sig-grp.
+        let .Successful { command_event_group_markers: m3, .. } = comps[3] else {
+            assert false
+            return
+        }
+        assert_eg_markers_eq(m3.get_cloned(0u64) ?? [], [eg_label_marker("sig-grp", "SigGrp")])
+
+        // Turn 4: Accepted (empty), timer 4 (upd_step, id="") has ONLY explicit upd-grp.
+        let .Successful { command_event_group_markers: m4, .. } = comps[4] else {
+            assert false
+            return
+        }
+        assert (m4.get_cloned(0u64) ?? []).is_empty()
+        assert_eg_markers_eq(m4.get_cloned(1u64) ?? [], [eg_label_marker("upd-grp", "UpdGrp")])
+
+        // Turn 5: Completed (empty) and ungrouped main timer 5 (empty).
+        let .Successful { command_event_group_markers: m5, .. } = comps[5] else {
+            assert false
+            return
+        }
+        assert m5.is_empty()
+
+        // Turn 6: CompleteWorkflowExecution (empty).
+        let .Successful { command_event_group_markers: m6, .. } = comps[6] else {
+            assert false
+            return
+        }
+        assert m6.is_empty()
+    }
+}
+
+test "replayer replays current history JSON with eventGroupMarkers and distinct update IDs" {
+    let history_json = current_inbound_history_json(false)
+    provide { std.tasks.PoolTasks, temporal.DataServices } {
+        let report = Replayer.new(eg_inbound_registry()).replay_history_json(history_json)?
+        assert report.turns_replayed == 7
+        assert report.commands_matched == 9
+
+        let translated = temporal.history.parse_history_json(history_json)?
+        let comps = replay_turns_capturing_completions(translated.turns)?
+        assert comps.len() == 7
+
+        // Turn 1: SignalChannel timer carries zero implicit origins.
+        let .Successful { commands: c1, command_event_group_markers: m1, .. } = comps[1] else {
+            assert false
+            return
+        }
+        assert c1.len() == 1
+        assert m1.is_empty()
+
+        // Turn 2: signal 10 timer 2 before park carries [InboundEvent(10), sig-grp].
+        let .Successful { commands: c2, command_event_group_markers: m2, .. } = comps[2] else {
+            assert false
+            return
+        }
+        assert c2.len() == 1
+        assert_eg_markers_eq(
+            m2.get_cloned(0u64) ?? [],
+            [.InboundEvent { inbound_event_id: 10 }, eg_label_marker("sig-grp", "SigGrp")],
+        )
+
+        // Turn 3: signal 10 timer 3 after park retains [InboundEvent(10), sig-grp].
+        let .Successful { commands: c3, command_event_group_markers: m3, .. } = comps[3] else {
+            assert false
+            return
+        }
+        assert c3.len() == 1
+        assert_eg_markers_eq(
+            m3.get_cloned(0u64) ?? [],
+            [.InboundEvent { inbound_event_id: 10 }, eg_label_marker("sig-grp", "SigGrp")],
+        )
+
+        // Turn 4: Rejected (empty), Accepted (empty), timer 4 ([InboundUpdate("upd-id-current"), upd-grp]).
+        let .Successful { commands: c4, command_event_group_markers: m4, .. } = comps[4] else {
+            assert false
+            return
+        }
+        assert c4.len() == 3
+        assert c4[0] is .UpdateResponse { protocol_instance_id: "proto-rej-current", response: .Rejected { .. } }
+        assert c4[1] is .UpdateResponse { protocol_instance_id: "proto-current", response: .Accepted }
+        assert (m4.get_cloned(0u64) ?? []).is_empty()
+        assert (m4.get_cloned(1u64) ?? []).is_empty()
+        assert_eg_markers_eq(
+            m4.get_cloned(2u64) ?? [],
+            [.InboundUpdate { inbound_update_id: "upd-id-current" }, eg_label_marker("upd-grp", "UpdGrp")],
+        )
+
+        // Turn 5: Completed (empty) + post-handler ungrouped main timer 5 (empty).
+        let .Successful { command_event_group_markers: m5, .. } = comps[5] else {
+            assert false
+            return
+        }
+        assert m5.is_empty()
+    }
+}
+
+test "replayer rejects mutated timer sequence with ReplayError.NonDeterminism" {
+    let mutated_json = current_inbound_history_json(true)
+    provide { std.tasks.PoolTasks, temporal.DataServices } {
+        let res = try Replayer.new(eg_inbound_registry()).replay_history_json(mutated_json)
+        assert res is .Err(.NonDeterminism { .. })
+    }
+}
+
+@tag("property")
+test "property: inbound event group replay completion wire round-trips, rejects emit zero markers, and main flow stays clean" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let sig_event_id: i64 = if random.pick(2) == 0 {
+        0
+    } else {
+        (random.pick(500) + 1).to_i64()
+    }
+    let upd_id: str = match random.pick(3) {
+        0 => "",
+        1 => "upd-prop-${random.pick(100)}",
+        _ => "proto-prop",
+    }
+    let has_sig_label = random.pick(2) == 1
+    let has_upd_label = random.pick(2) == 1
+    let include_rejected = random.pick(2) == 1
+    let rejected_before_accepted = random.pick(2) == 1
+    let split_update_and_post = random.pick(2) == 1
+
+    let sig_origin = temporal.workflow.signal_event_group_origin(sig_event_id)
+    let upd_origin = temporal.workflow.update_event_group_origin(upd_id)
+
+    let sig_markers: Vec<temporal.activation.EventGroupMarker> = []
+    if move sig_origin is .Some(origin) {
+        sig_markers.push(move origin)
+    }
+    if has_sig_label {
+        sig_markers.push(eg_label_marker("sig-grp", "SigGrp"))
+    }
+
+    let upd_markers: Vec<temporal.activation.EventGroupMarker> = []
+    if move upd_origin is .Some(origin) {
+        upd_markers.push(move origin)
+    }
+    if has_upd_label {
+        upd_markers.push(eg_label_marker("upd-grp", "UpdGrp"))
+    }
+
+    // Build signal-turn completion (before & after park) + wire round-trip.
+    let sig_marker_map: Map<u64, Vec<temporal.activation.EventGroupMarker>> = Map.new()
+    if !sig_markers.is_empty() {
+        sig_marker_map.insert(0u64, sig_markers.clone())
+        sig_marker_map.insert(1u64, sig_markers.clone())
+    }
+    let sig_comp = temporal.activation.WorkflowActivationCompletion.Successful {
+        run_id: "eg-prop-run",
+        commands: [
+            .StartTimer { seq: 2, start_to_fire_timeout_ms: 3_000 },
+            .StartTimer { seq: 3, start_to_fire_timeout_ms: 4_000 },
+        ],
+        command_event_group_markers: move sig_marker_map,
+    }
+    let sig_wire = temporal.proto.encode_workflow_activation_completion(sig_comp)
+    let .Successful { commands: ds_cmds, command_event_group_markers: ds_markers, .. } =
+        temporal.proto.decode_workflow_activation_completion(sig_wire.view_of())?
+    else {
+        assert false
+        return
+    }
+    assert ds_cmds.len() == 2
+    assert_eg_markers_eq(ds_markers.get_cloned(0u64) ?? [], sig_markers)
+    assert_eg_markers_eq(ds_markers.get_cloned(1u64) ?? [], sig_markers)
+
+    // Build update-turn completion with optional rejected update and optional split post-handler timer.
+    let upd_cmds: Vec<temporal.activation.WorkflowCommand> = []
+    let upd_marker_map: Map<u64, Vec<temporal.activation.EventGroupMarker>> = Map.new()
+    if include_rejected && rejected_before_accepted {
+        upd_cmds.push(.UpdateResponse {
+            protocol_instance_id: "proto-prop-rej",
+            response: .Rejected { failure: temporal.Failure.non_retryable("rejected", "BadUpdate") },
+        })
+    }
+    upd_cmds.push(.UpdateResponse { protocol_instance_id: "proto-prop", response: .Accepted })
+    let upd_timer_idx = upd_cmds.len()
+    upd_cmds.push(.StartTimer { seq: 4, start_to_fire_timeout_ms: 5_000 })
+    if !upd_markers.is_empty() {
+        upd_marker_map.insert(upd_timer_idx, upd_markers.clone())
+    }
+    if include_rejected && !rejected_before_accepted {
+        upd_cmds.push(.UpdateResponse {
+            protocol_instance_id: "proto-prop-rej",
+            response: .Rejected { failure: temporal.Failure.non_retryable("rejected", "BadUpdate") },
+        })
+    }
+    upd_cmds.push(.UpdateResponse {
+        protocol_instance_id: "proto-prop",
+        response: .Completed { result: temporal.Payload.from_json("ok:p-upd") },
+    })
+    if !split_update_and_post {
+        // Post-handler ungrouped main-flow timer MUST carry zero markers even in same turn.
+        upd_cmds.push(.StartTimer { seq: 5, start_to_fire_timeout_ms: 2_000 })
+    }
+
+    let upd_comp = temporal.activation.WorkflowActivationCompletion.Successful {
+        run_id: "eg-prop-run",
+        commands: move upd_cmds,
+        command_event_group_markers: move upd_marker_map,
+    }
+    let upd_wire = temporal.proto.encode_workflow_activation_completion(upd_comp)
+    let .Successful { commands: du_cmds, command_event_group_markers: du_markers, .. } =
+        temporal.proto.decode_workflow_activation_completion(upd_wire.view_of())?
+    else {
+        assert false
+        return
+    }
+    let expected_len = (if include_rejected { 1u64 } else { 0u64 })
+        + (if split_update_and_post { 3u64 } else { 4u64 })
+    assert du_cmds.len() == expected_len
+    for idx in 0..du_cmds.len() {
+        let actual_m = du_markers.get_cloned(idx) ?? []
+        match du_cmds[idx] {
+            .UpdateResponse { .. } => assert actual_m.is_empty(),
+            .StartTimer { seq: 4, .. } => assert_eg_markers_eq(actual_m, upd_markers),
+            .StartTimer { seq: 5, .. } => assert actual_m.is_empty(),
+            _ => assert false,
+        }
+    }
+
+    // Separate-turn post-handler command & completion emit zero field-101 bytes.
+    if split_update_and_post {
+        let post_wire = temporal.proto.encode_workflow_activation_completion(
+            .Successful {
+                run_id: "eg-prop-run",
+                commands: [
+                    .StartTimer { seq: 5, start_to_fire_timeout_ms: 2_000 },
+                    .CompleteWorkflowExecution { result: temporal.Payload.from_json("done") },
+                ],
+                command_event_group_markers: Map.new(),
+            },
+        )
+        let .Successful { command_event_group_markers: dp_markers, .. } =
+            temporal.proto.decode_workflow_activation_completion(post_wire.view_of())?
+        else {
+            assert false
+            return
+        }
+        assert dp_markers.is_empty()
+    }
+}
+
+test "inbound event group replay across activation splits, IDs, and validator rejection preserves command order" {
+    let cases: Vec<(i64, str, bool, bool, bool)> = [
+        (0, "", false, false, false),
+        (42, "upd-distinct-1", true, true, true),
+        (77, "proto-prop", true, false, true),
+    ]
+    for (sig_event_id, upd_id, include_rejected, split_fire_before_sig, rejected_before_accepted) in cases {
+        let ch_event_id: i64 = 15
+        let proto_id = "proto-prop"
+
+    let turns: Vec<temporal.history.HistoryTurn> = [
+        temporal.history.HistoryTurn {
+            activation: temporal.activation.WorkflowActivation {
+                run_id: "eg-prop-run",
+                timestamp_ms: 1_000,
+                is_replaying: true,
+                jobs: [
+                    .InitializeWorkflow {
+                        workflow_type: "EgInboundFlow",
+                        workflow_id: "eg-prop-wf",
+                        arguments: [],
+                        randomness_seed: 23,
+                        headers: Map.new(),
+                    },
+                ],
+            },
+            expected_commands: [],
+        },
+        temporal.history.HistoryTurn {
+            activation: temporal.activation.WorkflowActivation {
+                run_id: "eg-prop-run",
+                timestamp_ms: 2_000,
+                is_replaying: true,
+                jobs: [
+                    .SignalWorkflow {
+                        signal_name: "chan_only",
+                        input: [temporal.Payload.from_json("p-ch")],
+                        headers: Map.new(),
+                        identity: "caller",
+                        originating_event_id: ch_event_id,
+                    },
+                ],
+            },
+            expected_commands: [],
+        },
+    ]
+
+    if split_fire_before_sig {
+        turns.push(temporal.history.HistoryTurn {
+            activation: temporal.activation.WorkflowActivation {
+                run_id: "eg-prop-run",
+                timestamp_ms: 2_500,
+                is_replaying: true,
+                jobs: [.FireTimer { seq: 1 }],
+            },
+            expected_commands: [],
+        })
+        turns.push(temporal.history.HistoryTurn {
+            activation: temporal.activation.WorkflowActivation {
+                run_id: "eg-prop-run",
+                timestamp_ms: 3_000,
+                is_replaying: true,
+                jobs: [
+                    .SignalWorkflow {
+                        signal_name: "sig_step",
+                        input: [temporal.Payload.from_json("p-sig")],
+                        headers: Map.new(),
+                        identity: "caller",
+                        originating_event_id: sig_event_id,
+                    },
+                ],
+            },
+            expected_commands: [],
+        })
+    } else {
+        turns.push(temporal.history.HistoryTurn {
+            activation: temporal.activation.WorkflowActivation {
+                run_id: "eg-prop-run",
+                timestamp_ms: 3_000,
+                is_replaying: true,
+                jobs: [
+                    .SignalWorkflow {
+                        signal_name: "sig_step",
+                        input: [temporal.Payload.from_json("p-sig")],
+                        headers: Map.new(),
+                        identity: "caller",
+                        originating_event_id: sig_event_id,
+                    },
+                    .FireTimer { seq: 1 },
+                ],
+            },
+            expected_commands: [],
+        })
+    }
+
+    turns.push(temporal.history.HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: "eg-prop-run",
+            timestamp_ms: 6_000,
+            is_replaying: true,
+            jobs: [.FireTimer { seq: 2 }],
+        },
+        expected_commands: [],
+    })
+
+    let update_jobs: Vec<temporal.activation.ActivationJob> = []
+    let accepted_job = temporal.activation.ActivationJob.DoUpdate {
+        id: upd_id.clone(),
+        protocol_instance_id: proto_id,
+        name: "upd_step",
+        input: [temporal.Payload.from_json("p-upd")],
+        headers: Map.new(),
+        run_validator: false,
+    }
+    let rejected_job = temporal.activation.ActivationJob.DoUpdate {
+        id: "upd-prop-rej",
+        protocol_instance_id: "proto-prop-rej",
+        name: "upd_step",
+        input: [temporal.Payload.from_json("reject")],
+        headers: Map.new(),
+        run_validator: true,
+    }
+    if include_rejected && rejected_before_accepted {
+        update_jobs.push(move rejected_job)
+        update_jobs.push(move accepted_job)
+    } else if include_rejected {
+        update_jobs.push(move accepted_job)
+        update_jobs.push(move rejected_job)
+    } else {
+        update_jobs.push(move accepted_job)
+    }
+    update_jobs.push(.FireTimer { seq: 3 })
+
+    turns.push(temporal.history.HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: "eg-prop-run",
+            timestamp_ms: 10_000,
+            is_replaying: true,
+            jobs: move update_jobs,
+        },
+        expected_commands: [],
+    })
+    turns.push(temporal.history.HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: "eg-prop-run",
+            timestamp_ms: 15_000,
+            is_replaying: true,
+            jobs: [.FireTimer { seq: 4 }],
+        },
+        expected_commands: [],
+    })
+    turns.push(temporal.history.HistoryTurn {
+        activation: temporal.activation.WorkflowActivation {
+            run_id: "eg-prop-run",
+            timestamp_ms: 17_000,
+            is_replaying: true,
+            jobs: [.FireTimer { seq: 5 }],
+        },
+        expected_commands: [],
+    })
+
+    let comps = provide { std.tasks.PoolTasks, temporal.DataServices } {
+        replay_turns_capturing_completions(turns)?
+    }
+
+    let expected_sig_markers: Vec<temporal.activation.EventGroupMarker> = if sig_event_id == 0 {
+        [eg_label_marker("sig-grp", "SigGrp")]
+    } else {
+        [.InboundEvent { inbound_event_id: sig_event_id }, eg_label_marker("sig-grp", "SigGrp")]
+    }
+    let expected_upd_markers: Vec<temporal.activation.EventGroupMarker> = if upd_id.is_empty() {
+        [eg_label_marker("upd-grp", "UpdGrp")]
+    } else {
+        [.InboundUpdate { inbound_update_id: upd_id.clone() }, eg_label_marker("upd-grp", "UpdGrp")]
+    }
+
+    // SignalChannel timer carries zero implicit markers.
+    let .Successful { command_event_group_markers: m_ch, .. } = comps[1] else {
+        assert false
+        return
+    }
+    assert m_ch.is_empty()
+
+    let sig_turn_idx = if split_fire_before_sig { 3u64 } else { 2u64 }
+    let .Successful { command_event_group_markers: m_sig1, .. } = comps[sig_turn_idx] else {
+        assert false
+        return
+    }
+    assert_eg_markers_eq(m_sig1.get_cloned(0u64) ?? [], expected_sig_markers)
+
+    let .Successful { command_event_group_markers: m_sig2, .. } = comps[sig_turn_idx + 1] else {
+        assert false
+        return
+    }
+    assert_eg_markers_eq(m_sig2.get_cloned(0u64) ?? [], expected_sig_markers)
+
+    // Verify accepted/rejected responses carry zero markers while timer 4 carries exact expected markers.
+    let upd_turn_idx = sig_turn_idx + 2
+    let .Successful { commands: u_cmds, command_event_group_markers: u_markers, .. } = comps[upd_turn_idx] else {
+        assert false
+        return
+    }
+    let saw_timer_4 = false
+    for idx in 0..u_cmds.len() {
+        let m = u_markers.get_cloned(idx) ?? []
+        match u_cmds[idx] {
+            .UpdateResponse { .. } => assert m.is_empty(),
+            .StartTimer { seq: 4, .. } => {
+                saw_timer_4 = true
+                assert_eg_markers_eq(m, expected_upd_markers)
+            },
+            _ => assert false,
+        }
+    }
+    assert saw_timer_4
+
+    // Post-handler main flow and completion emit ZERO markers (zero leak).
+    let .Successful { command_event_group_markers: m_post, .. } = comps[upd_turn_idx + 1] else {
+        assert false
+        return
+    }
+    assert m_post.is_empty()
+    let .Successful { command_event_group_markers: m_done, .. } = comps[upd_turn_idx + 2] else {
+        assert false
+        return
+    }
+    assert m_done.is_empty()
     }
 }
