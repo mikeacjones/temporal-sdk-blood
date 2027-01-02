@@ -1,0 +1,383 @@
+/// Worker-lifetime custom slot callback service loop (`caps: [.Scheduler]`, zero FFI).
+///
+/// Reuses `temporal.SlotPolicyModel` for worker-scoped permit conservation,
+/// wakes pending FIFO reservations on `Release`, supports explicit-limit
+/// exact-context prefetching (default `0`, drained with `slot_info: .None` on
+/// exit), and refunds unused permits whenever Core reports `Cancelled`,
+/// `PollShutdown`, or `InvalidHandle`.
+namespace temporal.worker
+
+/// Configuration for [[serve_slot_requests_with_options]].
+@derive(Copy, Eq, Show)
+pub struct SlotServiceOptions {
+    /// Maximum pre-reserved permits cached per observed exact reserve context.
+    /// Defaults to `0` (no prefetching).
+    pub prefetch_limit: u64 = 0
+}
+
+/// Exact observed reserve context key so prefetching never conflates sticky vs
+/// non-sticky, task queue, worker identity, build ID, supplier name, or slot kind.
+@derive(Eq, Hash, Show)
+priv struct ExactReserveKey {
+    supplier_name: str
+    slot_kind: temporal.SlotKind
+    task_queue: str
+    worker_identity: str
+    worker_build_id: str
+    is_sticky: bool
+}
+
+priv fn exact_reserve_key(context: temporal.SlotReserveContext) -> ExactReserveKey {
+    ExactReserveKey {
+        supplier_name: context.supplier_name.clone(),
+        slot_kind: context.slot_kind,
+        task_queue: context.task_queue.clone(),
+        worker_identity: context.worker_identity.clone(),
+        worker_build_id: context.worker_build_id.clone(),
+        is_sticky: context.is_sticky,
+    }
+}
+
+priv fn route_key_of_context(context: temporal.SlotReserveContext) -> temporal.SlotPolicyKey {
+    temporal.SlotPolicyKey.new(context.supplier_name, context.slot_kind)
+}
+
+priv struct SlotServiceState {
+    prefetch_limit: u64
+    model: temporal.SlotPolicyModel
+    pending_order: Vec<u64>
+    pending_contexts: Map<u64, temporal.SlotReserveContext>
+    observed_keys: Vec<ExactReserveKey>
+    observed_contexts: Map<ExactReserveKey, temporal.SlotReserveContext>
+    prefetched: Map<ExactReserveKey, std.VecDeque<u64>>
+    shutting_down: bool
+}
+
+priv fn new_slot_service_state(options: SlotServiceOptions) -> SlotServiceState {
+    SlotServiceState {
+        prefetch_limit: options.prefetch_limit,
+        model: temporal.SlotPolicyModel.new(),
+        pending_order: [],
+        pending_contexts: Map.new(),
+        observed_keys: [],
+        observed_contexts: Map.new(),
+        prefetched: Map.new(),
+        shutting_down: false,
+    }
+}
+
+priv fn record_observed_context(
+    mut state: SlotServiceState,
+    key: ExactReserveKey,
+    context: temporal.SlotReserveContext,
+) {
+    if !state.observed_contexts.contains(key) {
+        state.observed_keys.push(key.clone())
+        state.observed_contexts.insert(key.clone(), context.clone())
+    }
+}
+
+priv fn remove_pending_id(mut queue: Vec<u64>, target: u64) {
+    let kept: Vec<u64> = []
+    for id in queue {
+        if id != target {
+            kept.push(id)
+        }
+    }
+    queue = move kept
+}
+
+priv fn pop_prefetched_permit(
+    mut state: SlotServiceState,
+    key: ExactReserveKey,
+) -> Option<u64> {
+    let popped: Option<u64> = .None
+    if state.prefetched.index_of_opt(key) is .Some(idx) {
+        state.prefetched.with_value_mut(idx) { mut queue =>
+            popped = queue.pop_front()
+        }
+    }
+    popped
+}
+
+priv fn prefetched_len(state: SlotServiceState, key: ExactReserveKey) -> u64 {
+    match state.prefetched.get_view(key) {
+        .Some(queue) => queue.len(),
+        .None => 0,
+    }
+}
+
+priv fn push_prefetched_permit(
+    mut state: SlotServiceState,
+    key: ExactReserveKey,
+    permit: u64,
+) {
+    let idx = state.prefetched.ensure(key.clone(), std.VecDeque.new())
+    state.prefetched.with_value_mut(idx) { mut queue =>
+        queue.push_back(permit)
+    }
+}
+
+priv fn has_pending_for_route(
+    state: SlotServiceState,
+    route_key: temporal.SlotPolicyKey,
+) -> bool {
+    for context in state.pending_contexts.values_view() {
+        if context.supplier_name == route_key.supplier_name
+            && context.slot_kind == route_key.slot_kind
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn refund_unused_permit(
+    mut state: SlotServiceState,
+    route_key: temporal.SlotPolicyKey,
+    permit: u64,
+) needs { temporal.SlotSupplierHandler } {
+    let release_context = temporal.SlotReleaseContext {
+        slot_info: .None,
+        slot_permit: permit,
+        supplier_name: route_key.supplier_name.clone(),
+        slot_kind: .Some(route_key.slot_kind),
+    }
+    if state.model.release(release_context) {
+        temporal.SlotSupplierHandler.release(release_context)
+    }
+}
+
+priv fn refill_prefetch_for_route(
+    mut state: SlotServiceState,
+    route_key: temporal.SlotPolicyKey,
+) needs { temporal.SlotSupplierHandler } {
+    if state.prefetch_limit == 0 || state.shutting_down {
+        return
+    }
+    if has_pending_for_route(state, route_key) {
+        return
+    }
+    for exact_key in state.observed_keys {
+        if exact_key.supplier_name != route_key.supplier_name
+            || exact_key.slot_kind != route_key.slot_kind
+        {
+            continue
+        }
+        let .Some(context) = state.observed_contexts.get_cloned(exact_key) else {
+            continue
+        }
+        while prefetched_len(state, exact_key) < state.prefetch_limit {
+            let attempt = temporal.SlotSupplierHandler.try_reserve(context)
+            match state.model.try_grant(route_key, attempt) {
+                .Some(permit) => push_prefetched_permit(mut state, exact_key, permit),
+                .None => break,
+            }
+        }
+    }
+}
+
+/// Reply to Core with a policy-issued `permit`, refunding it with `slot_info: .None`
+/// whenever Core refuses the reply. Returns `true` when the caller may continue
+/// waking additional FIFO waiters after a refund.
+priv fn send_slot_reply(
+    mut state: SlotServiceState,
+    worker: temporal.WorkerHandle,
+    request_id: u64,
+    route_key: temporal.SlotPolicyKey,
+    permit: u64,
+) -> bool needs { temporal.Core, temporal.SlotSupplierHandler } fails { temporal.CoreError } {
+    let outcome: Result<(), temporal.CoreError> = try {
+        temporal.Core.reply_slot_request(
+            worker,
+            temporal.SlotReply { request_id, permit_id: permit },
+        )?
+    }
+    match move outcome {
+        .Ok(()) => false,
+        .Err(temporal.CoreError.Cancelled) => {
+            refund_unused_permit(mut state, route_key, permit)
+            true
+        },
+        .Err(temporal.CoreError.PollShutdown) => {
+            refund_unused_permit(mut state, route_key, permit)
+            state.shutting_down = true
+            false
+        },
+        .Err(temporal.CoreError.InvalidHandle { .. }) => {
+            refund_unused_permit(mut state, route_key, permit)
+            false
+        },
+        .Err(other) => {
+            refund_unused_permit(mut state, route_key, permit)
+            fail move other
+        },
+    }
+}
+
+priv fn find_next_pending_for_route(
+    state: SlotServiceState,
+    route_key: temporal.SlotPolicyKey,
+) -> Option<(u64, temporal.SlotReserveContext)> {
+    for req_id in state.pending_order {
+        if state.pending_contexts.get_cloned(req_id) is .Some(context)
+            && context.supplier_name == route_key.supplier_name
+            && context.slot_kind == route_key.slot_kind
+        {
+            return .Some((req_id, move context))
+        }
+    }
+    .None
+}
+
+priv fn wake_pending_for_route(
+    mut state: SlotServiceState,
+    worker: temporal.WorkerHandle,
+    route_key: temporal.SlotPolicyKey,
+) needs { temporal.Core, temporal.SlotSupplierHandler } fails { temporal.CoreError } {
+    // Bounded by the initial pending count so a single Release never spins.
+    let budget = state.pending_order.len()
+    let step: u64 = 0
+    while step < budget && !state.shutting_down {
+        step += 1
+        let .Some((request_id, context)) = find_next_pending_for_route(state, route_key) else {
+            break
+        }
+        let attempt = temporal.SlotSupplierHandler.try_reserve(context)
+        match state.model.poll_async_reserve(request_id, attempt, false) {
+            .Granted { permit } => {
+                remove_pending_id(mut state.pending_order, request_id)
+                let _ = state.pending_contexts.remove(request_id)
+                let refunded = send_slot_reply(mut state, worker, request_id, route_key, permit)?
+                if !refunded {
+                    break
+                }
+            },
+            .Wait { .. } => break,
+            .Canceled { returned_permit } => {
+                remove_pending_id(mut state.pending_order, request_id)
+                let _ = state.pending_contexts.remove(request_id)
+                if returned_permit is .Some(permit) {
+                    refund_unused_permit(mut state, route_key, permit)
+                }
+            },
+        }
+    }
+}
+
+priv fn handle_reserve_request(
+    mut state: SlotServiceState,
+    worker: temporal.WorkerHandle,
+    request_id: u64,
+    context: temporal.SlotReserveContext,
+) needs { temporal.Core, temporal.SlotSupplierHandler } fails { temporal.CoreError } {
+    if request_id == 0 {
+        fail temporal.CoreError.InvalidConfig {
+            detail: "slot reserve request_id must be nonzero",
+        }
+    }
+    if state.pending_contexts.contains(request_id) {
+        return
+    }
+    let exact_key = exact_reserve_key(context)
+    let route_key = route_key_of_context(context)
+    record_observed_context(mut state, exact_key, context)
+
+    if pop_prefetched_permit(mut state, exact_key) is .Some(cached_permit) {
+        let refunded = send_slot_reply(mut state, worker, request_id, route_key, cached_permit)?
+        if refunded {
+            wake_pending_for_route(mut state, worker, route_key)?
+        }
+        refill_prefetch_for_route(mut state, route_key)
+        return
+    }
+
+    let attempt = temporal.SlotSupplierHandler.try_reserve(context)
+    match state.model.begin_async_reserve(request_id, context, attempt) {
+        .Granted { permit } => {
+            let refunded = send_slot_reply(mut state, worker, request_id, route_key, permit)?
+            if refunded {
+                wake_pending_for_route(mut state, worker, route_key)?
+            }
+            refill_prefetch_for_route(mut state, route_key)
+        },
+        .Wait { .. } => {
+            state.pending_order.push(request_id)
+            state.pending_contexts.insert(request_id, context.clone())
+        },
+        .Canceled { returned_permit } => {
+            if returned_permit is .Some(permit) {
+                refund_unused_permit(mut state, route_key, permit)
+            }
+        },
+    }
+}
+
+priv fn handle_slot_request(
+    mut state: SlotServiceState,
+    worker: temporal.WorkerHandle,
+    request: temporal.SlotRequest,
+) needs { temporal.Core, temporal.SlotSupplierHandler } fails { temporal.CoreError } {
+    match request {
+        .Reserve { request_id, context } => {
+            handle_reserve_request(mut state, worker, request_id, context)?
+        },
+        .CancelReserve { request_id, .. } => {
+            remove_pending_id(mut state.pending_order, request_id)
+            let _ = state.pending_contexts.remove(request_id)
+            let _ = state.model.cancel_async_reserve(request_id)
+        },
+        .MarkUsed { context } => {
+            if state.model.mark_used(context) {
+                temporal.SlotSupplierHandler.mark_used(context)
+            }
+        },
+        .Release { context } => {
+            let maybe_kind = context.effective_slot_kind()
+            if state.model.release(context) {
+                temporal.SlotSupplierHandler.release(context)
+                if maybe_kind is .Some(kind) {
+                    let route_key = temporal.SlotPolicyKey.new(context.supplier_name, kind)
+                    wake_pending_for_route(mut state, worker, route_key)?
+                    refill_prefetch_for_route(mut state, route_key)
+                }
+            }
+        },
+    }
+}
+
+/// Drain every remaining prefetched permit with `slot_info: .None` and clear all
+/// pending reservations so queues settle at zero on every exit path.
+priv fn drain_slot_service(mut state: SlotServiceState) needs { temporal.SlotSupplierHandler } {
+    for exact_key in state.observed_keys {
+        let route_key = temporal.SlotPolicyKey.new(exact_key.supplier_name, exact_key.slot_kind)
+        while pop_prefetched_permit(mut state, exact_key) is .Some(permit) {
+            refund_unused_permit(mut state, route_key, permit)
+        }
+    }
+    state.prefetched.clear()
+    for request_id in state.pending_order {
+        let _ = state.pending_contexts.remove(request_id)
+        let _ = state.model.cancel_async_reserve(request_id)
+    }
+    state.pending_order.clear()
+    state.pending_contexts.clear()
+}
+
+/// Serve custom slot supplier callbacks for `worker` until `Core.next_slot_request`
+/// returns `.None` (`PollShutdown`), with optional explicit-limit exact-context
+/// prefetching (default `0`, drained with `slot_info: .None` on exit).
+pub fn serve_slot_requests(
+    worker: temporal.WorkerHandle,
+    options: SlotServiceOptions = SlotServiceOptions {},
+) needs { temporal.Core, temporal.SlotSupplierHandler } fails { temporal.CoreError } {
+    let state = new_slot_service_state(options)
+    defer drain_slot_service(mut state)
+
+    while !state.shutting_down {
+        match temporal.Core.next_slot_request(worker)? {
+            .None => break,
+            .Some(request) => handle_slot_request(mut state, worker, request)?,
+        }
+    }
+}

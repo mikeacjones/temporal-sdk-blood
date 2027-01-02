@@ -1,0 +1,439 @@
+/// Strict v1 little-endian custom slot event wire decoder and `CoreLive`
+/// `next_slot_request` / `reply_slot_request` adapters backed by `slot_events.c`.
+namespace temporal.core
+
+const SLOT_EVENT_VERSION: u8 = 1u8
+
+const SLOT_EVENT_RESERVE: u8 = 1u8
+const SLOT_EVENT_CANCEL: u8 = 2u8
+const SLOT_EVENT_MARK_USED: u8 = 3u8
+const SLOT_EVENT_RELEASE: u8 = 4u8
+
+const SLOT_KIND_WORKFLOW: u8 = 0u8
+const SLOT_KIND_ACTIVITY: u8 = 1u8
+const SLOT_KIND_LOCAL_ACTIVITY: u8 = 2u8
+const SLOT_KIND_NEXUS: u8 = 3u8
+
+const SLOT_FLAG_IS_STICKY: u8 = 0x01u8
+const SLOT_FLAG_HAS_SLOT_INFO: u8 = 0x02u8
+const SLOT_FLAG_ALLOWED_MASK: u8 = 0x03u8
+
+const SLOT_REPLY_ACCEPTED: u8 = 1u8
+const SLOT_REPLY_CANCELED: u8 = 2u8
+const SLOT_REPLY_WORKER_CLOSED: u8 = 3u8
+
+const SLOT_EVENT_HEADER_BYTES: u64 = 20
+
+@derive(Copy)
+priv struct SlotEventCursor {
+    pos: u64
+}
+
+priv fn slot_read_u32_le(
+    bytes: [u8],
+    mut cursor: SlotEventCursor,
+) -> u64 fails { temporal.CoreError } {
+    if bytes.len() - cursor.pos < 4 {
+        fail temporal.CoreError.Internal { detail: "truncated slot event u32 field" }
+    }
+    let p = cursor.pos
+    let value = bytes[p].to_u64()
+        | (bytes[p + 1].to_u64() << 8)
+        | (bytes[p + 2].to_u64() << 16)
+        | (bytes[p + 3].to_u64() << 24)
+    cursor.pos = p + 4
+    value
+}
+
+priv fn slot_read_u64_le(bytes: [u8], pos: u64) -> u64 fails { temporal.CoreError } {
+    if bytes.len() - pos < 8 {
+        fail temporal.CoreError.Internal { detail: "truncated slot event u64 field" }
+    }
+    bytes[pos].to_u64()
+        | (bytes[pos + 1].to_u64() << 8)
+        | (bytes[pos + 2].to_u64() << 16)
+        | (bytes[pos + 3].to_u64() << 24)
+        | (bytes[pos + 4].to_u64() << 32)
+        | (bytes[pos + 5].to_u64() << 40)
+        | (bytes[pos + 6].to_u64() << 48)
+        | (bytes[pos + 7].to_u64() << 56)
+}
+
+priv fn slot_read_len_str(
+    bytes: [u8],
+    mut cursor: SlotEventCursor,
+) -> str fails { temporal.CoreError } {
+    let field_len = slot_read_u32_le(bytes, mut cursor)?
+    if bytes.len() - cursor.pos < field_len {
+        fail temporal.CoreError.Internal { detail: "truncated slot event string field" }
+    }
+    let start = cursor.pos
+    let end = start + field_len
+    cursor.pos = end
+    if field_len == 0 {
+        return ""
+    }
+    try {
+        std.text.from_utf8_slice(bytes[start..end])?
+    } catch {
+        std.Malformed { .. } => fail temporal.CoreError.Internal {
+            detail: "invalid utf-8 in slot event string field",
+        },
+    }
+}
+
+priv fn decode_slot_kind(code: u8) -> temporal.SlotKind fails { temporal.CoreError } {
+    match code {
+        SLOT_KIND_WORKFLOW => .Workflow,
+        SLOT_KIND_ACTIVITY => .Activity,
+        SLOT_KIND_LOCAL_ACTIVITY => .LocalActivity,
+        SLOT_KIND_NEXUS => .Nexus,
+        _ => fail temporal.CoreError.Internal {
+            detail: "unknown slot event kind: ${code}",
+        },
+    }
+}
+
+priv fn decode_slot_info(
+    slot_kind: temporal.SlotKind,
+    is_sticky: bool,
+    bytes: [u8],
+    mut cursor: SlotEventCursor,
+) -> temporal.SlotInfo fails { temporal.CoreError } {
+    if is_sticky && slot_kind != .Workflow {
+        fail temporal.CoreError.Internal {
+            detail: "is_sticky flag is only valid for workflow slot info",
+        }
+    }
+    match slot_kind {
+        .Workflow => {
+            let workflow_type = slot_read_len_str(bytes, mut cursor)?
+            temporal.SlotInfo.Workflow { workflow_type: move workflow_type, is_sticky }
+        },
+        .Activity => {
+            let activity_type = slot_read_len_str(bytes, mut cursor)?
+            temporal.SlotInfo.Activity { activity_type: move activity_type }
+        },
+        .LocalActivity => {
+            let activity_type = slot_read_len_str(bytes, mut cursor)?
+            temporal.SlotInfo.LocalActivity { activity_type: move activity_type }
+        },
+        .Nexus => {
+            let service = slot_read_len_str(bytes, mut cursor)?
+            let operation = slot_read_len_str(bytes, mut cursor)?
+            temporal.SlotInfo.Nexus { service: move service, operation: move operation }
+        },
+    }
+}
+
+priv fn ensure_no_trailing_bytes(bytes: [u8], cursor: SlotEventCursor) fails { temporal.CoreError } {
+    if cursor.pos != bytes.len() {
+        fail temporal.CoreError.Internal {
+            detail: "trailing bytes in slot event buffer",
+        }
+    }
+}
+
+/// Strictly decode a v1 little-endian custom slot event encoded by `slot_events.c`.
+///
+/// Rejects truncated headers/fields, unsupported versions, unknown event/kind/flag
+/// bits, forbidden zero or nonzero IDs, invalid UTF-8, and trailing bytes.
+priv fn decode_slot_request(bytes: [u8]) -> temporal.SlotRequest fails { temporal.CoreError } {
+    if bytes.len() < SLOT_EVENT_HEADER_BYTES {
+        fail temporal.CoreError.Internal {
+            detail: "truncated slot event header (${bytes.len()} bytes)",
+        }
+    }
+
+    let version = bytes[0]
+    if version != SLOT_EVENT_VERSION {
+        fail temporal.CoreError.Internal {
+            detail: "unsupported slot event protocol version: ${version}",
+        }
+    }
+
+    let event = bytes[1]
+    let slot_kind = decode_slot_kind(bytes[2])?
+    let flags = bytes[3]
+    if (flags & ~SLOT_FLAG_ALLOWED_MASK) != 0u8 {
+        fail temporal.CoreError.Internal {
+            detail: "unknown slot event flag bits: ${flags}",
+        }
+    }
+    let is_sticky = (flags & SLOT_FLAG_IS_STICKY) != 0u8
+    let has_slot_info = (flags & SLOT_FLAG_HAS_SLOT_INFO) != 0u8
+
+    let request_id = slot_read_u64_le(bytes, 4)?
+    let permit_id = slot_read_u64_le(bytes, 12)?
+
+    let cursor = SlotEventCursor { pos: SLOT_EVENT_HEADER_BYTES }
+    let supplier_name = slot_read_len_str(bytes, mut cursor)?
+
+    match event {
+        SLOT_EVENT_RESERVE => {
+            if request_id == 0 {
+                fail temporal.CoreError.Internal {
+                    detail: "slot reserve event missing request_id",
+                }
+            }
+            if permit_id != 0 {
+                fail temporal.CoreError.Internal {
+                    detail: "slot reserve event must have zero permit_id",
+                }
+            }
+            if has_slot_info {
+                fail temporal.CoreError.Internal {
+                    detail: "slot reserve event must not set has_slot_info",
+                }
+            }
+            let task_queue = slot_read_len_str(bytes, mut cursor)?
+            let worker_identity = slot_read_len_str(bytes, mut cursor)?
+            let worker_build_id = slot_read_len_str(bytes, mut cursor)?
+            ensure_no_trailing_bytes(bytes, cursor)?
+            temporal.SlotRequest.Reserve {
+                request_id,
+                context: temporal.SlotReserveContext {
+                    slot_kind,
+                    task_queue: move task_queue,
+                    worker_identity: move worker_identity,
+                    worker_build_id: move worker_build_id,
+                    is_sticky,
+                    supplier_name: move supplier_name,
+                },
+            }
+        },
+        SLOT_EVENT_CANCEL => {
+            if request_id == 0 {
+                fail temporal.CoreError.Internal {
+                    detail: "slot cancel event missing request_id",
+                }
+            }
+            if permit_id != 0 {
+                fail temporal.CoreError.Internal {
+                    detail: "slot cancel event must have zero permit_id",
+                }
+            }
+            if flags != 0u8 {
+                fail temporal.CoreError.Internal {
+                    detail: "slot cancel event must have zero flags",
+                }
+            }
+            ensure_no_trailing_bytes(bytes, cursor)?
+            temporal.SlotRequest.CancelReserve {
+                request_id,
+                supplier_name: move supplier_name,
+                slot_kind,
+            }
+        },
+        SLOT_EVENT_MARK_USED => {
+            if request_id != 0 {
+                fail temporal.CoreError.Internal {
+                    detail: "slot mark_used event must have zero request_id",
+                }
+            }
+            if permit_id == 0 {
+                fail temporal.CoreError.Internal {
+                    detail: "slot mark_used event missing permit_id",
+                }
+            }
+            if !has_slot_info {
+                fail temporal.CoreError.Internal {
+                    detail: "slot mark_used event missing slot_info",
+                }
+            }
+            let slot_info = decode_slot_info(slot_kind, is_sticky, bytes, mut cursor)?
+            ensure_no_trailing_bytes(bytes, cursor)?
+            temporal.SlotRequest.MarkUsed {
+                context: temporal.SlotMarkUsedContext {
+                    slot_info: move slot_info,
+                    slot_permit: permit_id,
+                    supplier_name: move supplier_name,
+                    slot_kind: .Some(slot_kind),
+                },
+            }
+        },
+        SLOT_EVENT_RELEASE => {
+            if request_id != 0 {
+                fail temporal.CoreError.Internal {
+                    detail: "slot release event must have zero request_id",
+                }
+            }
+            if permit_id == 0 {
+                fail temporal.CoreError.Internal {
+                    detail: "slot release event missing permit_id",
+                }
+            }
+            let slot_info: Option<temporal.SlotInfo> = if has_slot_info {
+                .Some(decode_slot_info(slot_kind, is_sticky, bytes, mut cursor)?)
+            } else {
+                if is_sticky {
+                    fail temporal.CoreError.Internal {
+                        detail: "slot release event without slot_info must not set is_sticky",
+                    }
+                }
+                .None
+            }
+            ensure_no_trailing_bytes(bytes, cursor)?
+            temporal.SlotRequest.Release {
+                context: temporal.SlotReleaseContext {
+                    slot_info: move slot_info,
+                    slot_permit: permit_id,
+                    supplier_name: move supplier_name,
+                    slot_kind: .Some(slot_kind),
+                },
+            }
+        },
+        _ => fail temporal.CoreError.Internal {
+            detail: "unknown slot event type: ${event}",
+        },
+    }
+}
+
+priv service SlotTransport {
+    fn slot_next(worker: u64, box_id: u64)
+    fn slot_reply(worker: u64, request_id: u64, permit_id: u64) -> u8
+    fn worker_release(worker: u64)
+    fn client_release(client: u64)
+    fn runtime_release(runtime: u64)
+}
+
+priv layer LiveSlotTransport: SlotTransport needs { CoreCBridge } {
+    fn slot_next(worker: u64, box_id: u64) {
+        CoreCBridge.slot_next(worker, box_id)
+    }
+
+    fn slot_reply(worker: u64, request_id: u64, permit_id: u64) -> u8 {
+        CoreCBridge.slot_reply(worker, request_id, permit_id)
+    }
+
+    fn worker_release(worker: u64) {
+        CoreCBridge.worker_release(worker)
+    }
+
+    fn client_release(client: u64) {
+        CoreCBridge.client_release(client)
+    }
+
+    fn runtime_release(runtime: u64) {
+        CoreCBridge.runtime_release(runtime)
+    }
+}
+
+priv fn run_slot_cleanup(cleanup: PendingCleanup) needs { SlotTransport } {
+    if cleanup.finalize_wake_box != 0 {
+        signal_box(cleanup.finalize_wake_box)
+    }
+    if cleanup.worker_raw != 0 {
+        SlotTransport.worker_release(cleanup.worker_raw)
+    }
+    if cleanup.client_raw != 0 {
+        SlotTransport.client_release(cleanup.client_raw)
+    }
+    if cleanup.runtime_raw != 0 {
+        SlotTransport.runtime_release(cleanup.runtime_raw)
+    }
+}
+
+priv fn release_worker_slot_ref_via(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker_id: u64,
+) needs { SlotTransport } {
+    let cleanup = Shared.with_mutex(registry) { mut state =>
+        release_worker_slot_ref_locked(mut state, worker_id)
+    }
+    run_slot_cleanup(cleanup)
+}
+
+priv fn live_next_slot_request_via(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+) -> Option<temporal.SlotRequest> needs { SlotTransport } fails { temporal.CoreError } {
+    let worker_id = worker.id()
+    let worker_raw = acquire_worker_slot_raw(registry, worker_id)?
+    defer release_worker_slot_ref_via(registry, worker_id)
+
+    let (ch, box_id) = alloc_callback_slot()?
+    SlotTransport.slot_next(worker_raw, box_id)
+    let result = await_slot_callback_result(move ch)?
+    match move result {
+        .PollShutdown => .None,
+        .BytesOk { bytes } => .Some(decode_slot_request(bytes)?),
+        .ErrorText { message } => fail temporal.CoreError.Internal { detail: move message },
+        _ => fail temporal.CoreError.Internal { detail: "unexpected slot_next callback result" },
+    }
+}
+
+priv fn await_slot_callback_result(
+    move ch: std.sync.Channel<CallbackResult>,
+) -> CallbackResult fails { temporal.CoreError } {
+    if std.tasks.scope_cancelled() {
+        std.sync.Channel.close(ch)
+        std.sync.Channel.release(move ch)
+        fail temporal.CoreError.Cancelled
+    }
+    let received: Result<CallbackResult, std.sync.ChannelClosed> = try std.sync.Channel.recv(ch)
+    match move received {
+        .Ok(result) => {
+            std.sync.Channel.release(move ch)
+            move result
+        },
+        .Err(_) => {
+            let was_cancelled = !ch.is_closed() || std.tasks.scope_cancelled()
+            std.sync.Channel.close(ch)
+            std.sync.Channel.release(move ch)
+            if was_cancelled {
+                fail temporal.CoreError.Cancelled
+            }
+            fail temporal.CoreError.ChannelClosed
+        },
+    }
+}
+
+priv fn live_reply_slot_request_via(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+    reply: temporal.SlotReply,
+) needs { SlotTransport } fails { temporal.CoreError } {
+    if reply.request_id == 0 || reply.permit_id == 0 {
+        fail temporal.CoreError.InvalidConfig {
+            detail: "slot reply request_id and permit_id must both be nonzero",
+        }
+    }
+    let worker_id = worker.id()
+    let worker_raw = acquire_worker_slot_raw(registry, worker_id)?
+    defer release_worker_slot_ref_via(registry, worker_id)
+
+    let status = SlotTransport.slot_reply(worker_raw, reply.request_id, reply.permit_id)
+    match status {
+        SLOT_REPLY_ACCEPTED => {},
+        SLOT_REPLY_CANCELED => fail temporal.CoreError.Cancelled,
+        SLOT_REPLY_WORKER_CLOSED => fail temporal.CoreError.PollShutdown,
+        _ => fail temporal.CoreError.InvalidHandle {
+            resource: "slot_request",
+            id: reply.request_id,
+        },
+    }
+}
+
+/// Wait for the next custom slot callback event on `worker`, allocating a fresh
+/// single-use callback sink per wait and holding only `slot_refs` so shutdown
+/// finalization can never deadlock behind this waiter.
+priv fn live_next_slot_request(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+) -> Option<temporal.SlotRequest> needs { CoreCBridge } fails { temporal.CoreError } {
+    provide { LiveSlotTransport } {
+        live_next_slot_request_via(registry, worker)?
+    }
+}
+
+/// Complete a pending `SlotRequest.Reserve` on `worker` with `reply`.
+priv fn live_reply_slot_request(
+    registry: view Shared<Mutex<LiveRegistry>>,
+    worker: temporal.WorkerHandle,
+    reply: temporal.SlotReply,
+) needs { CoreCBridge } fails { temporal.CoreError } {
+    provide { LiveSlotTransport } {
+        live_reply_slot_request_via(registry, worker, reply)?
+    }
+}
