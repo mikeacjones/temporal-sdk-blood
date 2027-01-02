@@ -189,3 +189,368 @@ test "worker activity dispatch forwards propagated_nexus_serialization_context i
         assert saw_some && saw_empty && saw_none
     }
 }
+
+priv fn wpc_format_context(context: temporal.SerializationContext) -> str {
+    match context {
+        .Unspecified => "unspecified",
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            "wf:${namespace_name}:${workflow_id}:${workflow_type}"
+        },
+        .Activity { activity_id, activity_type, .. } => {
+            "act:${activity_id}:${activity_type}"
+        },
+        .Nexus { endpoint, service, operation, is_input } => {
+            "nx:${endpoint}:${service}:${operation}:${is_input}"
+        },
+    }
+}
+
+priv fn wpc_meta_str(payload: temporal.Payload, key: str) -> str fails { temporal.PayloadError } {
+    let .Some(raw) = payload.metadata.get_view(key) else {
+        return ""
+    }
+    try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => fail temporal.PayloadError.InvalidUtf8,
+    }
+}
+
+priv struct WpcCodecStats {
+    pub encode_contexts: Vec<str> = []
+    pub decode_contexts: Vec<str> = []
+}
+
+priv layer WpcStrictCodec(
+    stats: Shared<Mutex<WpcCodecStats>>,
+): temporal.PayloadCodec {
+    fn encode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let tag = wpc_format_context(context)
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let meta: Map<str, Vec<u8>> = Map.new()
+            meta.insert("encoding", std.bytes.of_str("binary/wpc-bound"))
+            meta.insert("x-wpc-ctx", std.bytes.of_str(tag))
+            out.push(temporal.Payload {
+                metadata: move meta,
+                data: temporal.proto.encode_payload(payload),
+            })
+        }
+        Shared.with_mutex(stats) { mut s =>
+            s.encode_contexts.push(tag)
+        }
+        move out
+    }
+
+    fn decode(
+        context: temporal.SerializationContext,
+        move payloads: Vec<temporal.Payload>,
+    ) -> Vec<temporal.Payload> fails { temporal.PayloadError } {
+        let expected = wpc_format_context(context)
+        let out: Vec<temporal.Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let actual = wpc_meta_str(payload, "x-wpc-ctx")?
+            if actual != expected {
+                fail temporal.PayloadError.CodecError {
+                    codec: "WpcStrictCodec",
+                    detail: "context mismatch: expected ${expected}, got ${actual}",
+                }
+            }
+            out.push(temporal.proto.decode_payload(payload.data.view_of())?)
+        }
+        Shared.with_mutex(stats) { mut s =>
+            s.decode_contexts.push(expected)
+        }
+        move out
+    }
+}
+
+priv fn wpc_wrap_payload(context: temporal.SerializationContext, payload: temporal.Payload) -> temporal.Payload {
+    let meta: Map<str, Vec<u8>> = Map.new()
+    meta.insert("encoding", std.bytes.of_str("binary/wpc-bound"))
+    meta.insert("x-wpc-ctx", std.bytes.of_str(wpc_format_context(context)))
+    temporal.Payload {
+        metadata: move meta,
+        data: temporal.proto.encode_payload(payload),
+    }
+}
+
+priv layer WpcBehaviorHandler(
+    cancel_ready_tx: std.sync.Sink<()>,
+): ActivityHandler needs { temporal.DataServices } {
+    fn execute(
+        move session: temporal.activity.Session,
+        activity_type: str,
+        input: Vec<temporal.PayloadValue>,
+    ) -> temporal.PayloadValue fails { temporal.Failure, temporal.PayloadError } {
+        provide {
+            temporal.activity.Activity.Live(move session),
+        } {
+            let arg = temporal.Data.from_payload_value<str>(input[0])?
+            if arg == "ok" {
+                temporal.activity.heartbeat<str>("hb-out")
+                temporal.Data.to_payload_value<str>("res-${temporal.activity.info().heartbeat_details.len()}")
+            } else if arg == "fail" {
+                fail temporal.Failure.non_retryable("act-fail", "ActFail")
+                    .with_details([temporal.Payload.from_json("fail-detail")])
+            } else {
+                let _ = cancel_ready_tx.send(())
+                temporal.activity.wait_for_cancellation()
+                fail temporal.Failure.canceled("act-cancel")
+                    .with_details([temporal.Payload.from_json("cancel-detail")])
+            }
+        }
+    }
+}
+
+test "worker activity keeps input native Activity while heartbeats, retry heartbeat details, result, and failures use propagated Nexus output context" {
+    let control = temporal.MemoryCoreControl.new()
+    defer temporal.MemoryCoreControl.release(move control)
+    let stats = Shared.new_mutex(WpcCodecStats {})
+    defer Shared.release_mutex(move stats)
+
+    let prop = temporal.PropagatedNexusSerializationContext {
+        endpoint: "ep-act",
+        service: "svc-act",
+        operation: "op-act",
+    }
+    let nx_out = temporal.SerializationContext.Nexus {
+        endpoint: "ep-act",
+        service: "svc-act",
+        operation: "op-act",
+        is_input: false,
+    }
+    let native_ok = temporal.SerializationContext.Activity {
+        namespace_name: "default",
+        workflow_id: "",
+        workflow_type: "",
+        activity_id: "a-ok",
+        activity_type: "Behavior",
+        task_queue: "wpc-tq",
+        is_local: false,
+    }
+    let native_fail = temporal.SerializationContext.Activity {
+        namespace_name: "default",
+        workflow_id: "",
+        workflow_type: "",
+        activity_id: "a-fail",
+        activity_type: "Behavior",
+        task_queue: "wpc-tq",
+        is_local: false,
+    }
+    let native_cancel = temporal.SerializationContext.Activity {
+        namespace_name: "default",
+        workflow_id: "",
+        workflow_type: "",
+        activity_id: "a-cancel",
+        activity_type: "Behavior",
+        task_queue: "wpc-tq",
+        is_local: false,
+    }
+    let native_none = temporal.SerializationContext.Activity {
+        namespace_name: "default",
+        workflow_id: "",
+        workflow_type: "",
+        activity_id: "a-none",
+        activity_type: "Behavior",
+        task_queue: "wpc-tq",
+        is_local: false,
+    }
+
+    let cancel_ready_ch = std.sync.Channel.new<()>(1)
+    let cancel_ready_tx = cancel_ready_ch.sink()
+    defer std.sync.Sink.release(move cancel_ready_tx)
+    let cancel_ready_handoff = std.sync.Channel.new<std.sync.Channel<()>>(1)
+    match cancel_ready_handoff.send(move cancel_ready_ch) {
+        .Ok(()) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => std.sync.Channel.release(move item),
+    }
+    defer std.sync.Channel.close_drain(move cancel_ready_handoff) { move ch =>
+        std.sync.Channel.release(move ch)
+    }
+    let wpc_codec_stats = stats.share()
+    defer Shared.release_mutex(move wpc_codec_stats)
+    provide {
+        temporal.Core.MemoryShared(control.share_state()),
+        temporal.PayloadConverter.Default,
+        WpcStrictCodec(wpc_codec_stats),
+        temporal.FailureConverter.Default,
+        temporal.ExternalStorageDriver.None,
+        temporal.WorkflowInbound.Identity,
+        temporal.ClientInterceptor.Identity,
+        std.Log.Null,
+        WorkflowHandler.Empty,
+        WpcBehaviorHandler(cancel_ready_tx),
+        NexusHandler.Empty,
+        std.tasks.PoolTasks,
+    } {
+        let client = temporal.Client.connect()?
+        defer close_client_quiet(move client)
+        let worker = Worker.new(
+            client,
+            temporal.WorkerConfig {
+                task_queue: "wpc-tq",
+                enable_workflows: false,
+                graceful_shutdown_period: std.time.millis(200),
+            },
+        )?
+        let wid = worker.core_worker_id()
+        let shut = worker.shutdown_handle()
+
+        // 1. Success with propagated context, retry heartbeat details, and outbound heartbeat.
+        let enq_res: Result<(), temporal.CoreError> = try {
+            control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                task_token: [11u8],
+                workflow_namespace: "default",
+                activity_id: "a-ok",
+                activity_type: "Behavior",
+                input: [wpc_wrap_payload(native_ok, temporal.Payload.from_json("ok"))],
+                heartbeat_details: [wpc_wrap_payload(nx_out, temporal.Payload.from_json("prev-hb"))],
+                propagated_nexus_serialization_context: .Some(prop.clone()),
+            }))?
+            // 2. Failure with propagated context.
+            control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                task_token: [12u8],
+                workflow_namespace: "default",
+                activity_id: "a-fail",
+                activity_type: "Behavior",
+                input: [wpc_wrap_payload(native_fail, temporal.Payload.from_json("fail"))],
+                propagated_nexus_serialization_context: .Some(prop.clone()),
+            }))?
+            // 3. Cancellation with propagated context.
+            control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                task_token: [13u8],
+                workflow_namespace: "default",
+                activity_id: "a-cancel",
+                activity_type: "Behavior",
+                input: [wpc_wrap_payload(native_cancel, temporal.Payload.from_json("cancel"))],
+                propagated_nexus_serialization_context: .Some(prop.clone()),
+            }))?
+            // 4. Absent propagated context falls back to native Activity for result and heartbeat.
+            control.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Start {
+                task_token: [14u8],
+                workflow_namespace: "default",
+                activity_id: "a-none",
+                activity_type: "Behavior",
+                input: [wpc_wrap_payload(native_none, temporal.Payload.from_json("ok"))],
+                heartbeat_details: [wpc_wrap_payload(native_none, temporal.Payload.from_json("prev-hb-native"))],
+                propagated_nexus_serialization_context: .None,
+            }))?
+        }
+        assert enq_res is .Ok(())
+
+        let handoff = std.sync.Channel.new<(temporal.MemoryCoreControl, ShutdownHandle)>(1)
+        match handoff.send((control.share(), move shut)) {
+            .Ok(()) => {},
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let (ctl, sh) = move item
+                temporal.MemoryCoreControl.release(move ctl)
+                ShutdownHandle.release(move sh)
+            },
+        }
+        let (run_res, comps) = scope {
+            let stopper = fork {
+                let collected: Vec<Vec<u8>> = []
+                if try { handoff.recv()? } is .Ok((ctl, sh)) {
+                    defer temporal.MemoryCoreControl.release(move ctl)
+                    defer ShutdownHandle.release(move sh)
+                    if try { cancel_ready_handoff.recv()? } is .Ok(cr) {
+                        defer std.sync.Channel.release(move cr)
+                        let _ = try { cr.recv()? }
+                    }
+                    let _ = try {
+                        ctl.enqueue_activity_task(wid, temporal.proto.encode_activity_task(.Cancel {
+                            task_token: [13u8],
+                            reason: .Cancelled,
+                        }))?
+                    }
+                    wait_until_completions(ctl, wid, 4, false)
+                    collected = ctl.activity_completions(wid)
+                    let heartbeats = ctl.activity_heartbeats(wid)
+                    assert heartbeats.len() == 2
+                    let saw_hb_nexus = false
+                    let saw_hb_native = false
+                    for raw_hb in heartbeats {
+                        let hb = match try {
+                            temporal.proto.decode_activity_heartbeat(raw_hb.view_of())?
+                        } {
+                            .Ok(v) => move v,
+                            .Err(_) => {
+                                assert false
+                                break
+                            },
+                        }
+                        let ctx_tag = match try { wpc_meta_str(hb.details[0], "x-wpc-ctx")? } {
+                            .Ok(v) => move v,
+                            .Err(_) => "",
+                        }
+                        if hb.task_token == [11u8] {
+                            assert ctx_tag == "nx:ep-act:svc-act:op-act:false"
+                            saw_hb_nexus = true
+                        } else if hb.task_token == [14u8] {
+                            assert ctx_tag == "act:a-none:Behavior"
+                            saw_hb_native = true
+                        }
+                    }
+                    assert saw_hb_nexus && saw_hb_native
+                    sh.shutdown()
+                }
+                move collected
+            }
+            let r = try { worker.run_with_handlers()? }
+            let c = stopper.join_ok()
+            (move r, move c)
+        }
+        std.sync.Channel.close_drain(move handoff) { move item =>
+            let (ctl, sh) = move item
+            temporal.MemoryCoreControl.release(move ctl)
+            ShutdownHandle.release(move sh)
+        }
+        match move run_res {
+            .Ok(()) => {},
+            .Err(err) => fail move err,
+        }
+        assert comps.len() == 4
+        let saw_ok = false
+        let saw_fail = false
+        let saw_cancel = false
+        let saw_none = false
+        for raw in comps {
+            let dec = temporal.proto.decode_activity_task_completion(raw.view_of())?
+            if dec.task_token == [11u8] {
+                assert dec.result is .Completed { result: p }
+                    && wpc_meta_str(p, "x-wpc-ctx")? == "nx:ep-act:svc-act:op-act:false"
+                saw_ok = true
+            } else if dec.task_token == [12u8] {
+                assert dec.result is .Failed { failure: f }
+                    && f.info is .Application { details, .. }
+                    && details.len() == 1
+                    && wpc_meta_str(details[0], "x-wpc-ctx")? == "nx:ep-act:svc-act:op-act:false"
+                saw_fail = true
+            } else if dec.task_token == [13u8] {
+                assert dec.result is .Canceled { failure: f }
+                    && f.info is .Canceled { details }
+                    && details.len() == 1
+                    && wpc_meta_str(details[0], "x-wpc-ctx")? == "nx:ep-act:svc-act:op-act:false"
+                saw_cancel = true
+            } else if dec.task_token == [14u8] {
+                assert dec.result is .Completed { result: p }
+                    && wpc_meta_str(p, "x-wpc-ctx")? == "act:a-none:Behavior"
+                saw_none = true
+            }
+        }
+        assert saw_ok && saw_fail && saw_cancel && saw_none
+    }
+    let final_stats = Shared.with_mutex(stats) { s =>
+        (s.decode_contexts.clone(), s.encode_contexts.clone())
+    }
+    assert final_stats.0.contains("nx:ep-act:svc-act:op-act:false")
+    assert final_stats.0.contains("act:a-ok:Behavior")
+    assert final_stats.0.contains("act:a-fail:Behavior")
+    assert final_stats.0.contains("act:a-cancel:Behavior")
+    assert final_stats.0.contains("act:a-none:Behavior")
+    assert final_stats.1.contains("nx:ep-act:svc-act:op-act:false")
+    assert final_stats.1.contains("act:a-none:Behavior")
+}
+

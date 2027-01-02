@@ -1,0 +1,786 @@
+/// Wire, property, context-routing, and single-pass codec/storage tests for
+/// Issue #31 (PR-23): propagated Nexus serialization context on backing workflow,
+/// Update, Update-with-Start, and standalone Activity results and failures.
+namespace temporal
+
+priv fn nrc_format_context(context: SerializationContext) -> str {
+    match context {
+        .Unspecified => "unspecified",
+        .Workflow { namespace_name, workflow_id, workflow_type } => {
+            "wf:${namespace_name}:${workflow_id}:${workflow_type}"
+        },
+        .Activity { activity_id, activity_type, .. } => {
+            "act:${activity_id}:${activity_type}"
+        },
+        .Nexus { endpoint, service, operation, is_input } => {
+            "nx:${endpoint}:${service}:${operation}:${is_input}"
+        },
+    }
+}
+
+priv fn nrc_meta_str(payload: Payload, key: str) -> str fails { PayloadError } {
+    let .Some(raw) = payload.metadata.get_view(key) else {
+        return ""
+    }
+    try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => fail PayloadError.InvalidUtf8,
+    }
+}
+
+priv struct NrcCodecStats {
+    pub encode_calls: u64 = 0
+    pub decode_calls: u64 = 0
+    pub decode_contexts: Vec<str> = []
+    pub encode_contexts: Vec<str> = []
+}
+
+priv layer NrcStrictCodec(
+    stats: Shared<Mutex<NrcCodecStats>>,
+): PayloadCodec {
+    fn encode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let tag = nrc_format_context(context)
+        let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            if payload.encoding()? == .Some("binary/nrc-bound") {
+                fail PayloadError.CodecError {
+                    codec: "NrcStrictCodec",
+                    detail: "refusing double encode under ${tag}",
+                }
+            }
+            let meta: Map<str, Vec<u8>> = Map.new()
+            meta.insert("encoding", std.bytes.of_str("binary/nrc-bound"))
+            meta.insert("x-nrc-ctx", std.bytes.of_str(tag))
+            out.push(Payload {
+                metadata: move meta,
+                data: temporal.proto.encode_payload(payload),
+            })
+        }
+        Shared.with_mutex(stats) { mut s =>
+            s.encode_calls = s.encode_calls + 1
+            s.encode_contexts.push(tag)
+        }
+        move out
+    }
+
+    fn decode(
+        context: SerializationContext,
+        move payloads: Vec<Payload>,
+    ) -> Vec<Payload> fails { PayloadError } {
+        let expected = nrc_format_context(context)
+        let out: Vec<Payload> = Vec.with_capacity(payloads.len())
+        for payload in move payloads {
+            let actual = nrc_meta_str(payload, "x-nrc-ctx")?
+            if actual != expected {
+                fail PayloadError.CodecError {
+                    codec: "NrcStrictCodec",
+                    detail: "context mismatch: expected ${expected}, got ${actual}",
+                }
+            }
+            out.push(temporal.proto.decode_payload(payload.data.view_of())?)
+        }
+        Shared.with_mutex(stats) { mut s =>
+            s.decode_calls = s.decode_calls + 1
+            s.decode_contexts.push(expected)
+        }
+        move out
+    }
+}
+
+priv fn nrc_wrap_payload(context: SerializationContext, payload: Payload) -> Payload {
+    let meta: Map<str, Vec<u8>> = Map.new()
+    meta.insert("encoding", std.bytes.of_str("binary/nrc-bound"))
+    meta.insert("x-nrc-ctx", std.bytes.of_str(nrc_format_context(context)))
+    Payload {
+        metadata: move meta,
+        data: temporal.proto.encode_payload(payload),
+    }
+}
+
+priv fn nrc_wrap_failure(context: SerializationContext, message: str, err_type: str) -> Failure {
+    let raw = Failure.non_retryable(message, err_type)
+        .with_details([Payload.from_json("detail-${message}")])
+    let encoded_details: Vec<Payload> = []
+    match raw.info {
+        .Application { details, .. } => {
+            for d in details {
+                encoded_details.push(nrc_wrap_payload(context, d))
+            }
+        },
+        _ => {},
+    }
+    Failure.non_retryable(message, err_type).with_details(move encoded_details)
+}
+
+priv fn nrc_make_prop(
+    endpoint: str,
+    service: str,
+    operation: str,
+) -> PropagatedNexusSerializationContext {
+    PropagatedNexusSerializationContext {
+        endpoint: endpoint.clone(),
+        service: service.clone(),
+        operation: operation.clone(),
+    }
+}
+
+priv fn nrc_nexus_out(
+    endpoint: str,
+    service: str,
+    operation: str,
+) -> SerializationContext {
+    .Nexus {
+        endpoint: endpoint.clone(),
+        service: service.clone(),
+        operation: operation.clone(),
+        is_input: false,
+    }
+}
+
+priv fn nrc_completed_event(event_id: i64, move payload: Payload, new_run_id: str = "") -> BinaryHistoryEvent {
+    BinaryHistoryEvent {
+        event_id,
+        event_type: 2,
+        attributes: .WorkflowExecutionCompleted {
+            result: [move payload],
+            new_execution_run_id: new_run_id.clone(),
+        },
+    }
+}
+
+priv fn nrc_can_event(event_id: i64, new_run_id: str) -> BinaryHistoryEvent {
+    BinaryHistoryEvent {
+        event_id,
+        event_type: 10,
+        attributes: .WorkflowExecutionContinuedAsNew {
+            new_execution_run_id: new_run_id.clone(),
+            header: Map.new(),
+            memo: Map.new(),
+            search_attributes: Map.new(),
+        },
+    }
+}
+
+test "propagated nexus context wire round-trip, present-empty, absent, and malformed for all 4 response messages" {
+    let ctx = nrc_make_prop("ep-wire", "svc-wire", "op-wire")
+    let empty_ctx = PropagatedNexusSerializationContext {}
+
+    // 1. GetWorkflowExecutionHistoryResponse field 5.
+    let hist_wire = temporal.proto.encode_get_workflow_execution_history_response(
+        temporal.proto.GetWorkflowExecutionHistoryResponse {
+            propagated_nexus_serialization_context: .Some(ctx.clone()),
+        },
+    )
+    assert temporal.proto.decode_get_workflow_execution_history_response(hist_wire.view_of())?
+        .propagated_nexus_serialization_context == .Some(ctx.clone())
+    let hist_empty = temporal.proto.encode_get_workflow_execution_history_response(
+        temporal.proto.GetWorkflowExecutionHistoryResponse {
+            propagated_nexus_serialization_context: .Some(empty_ctx.clone()),
+        },
+    )
+    assert temporal.proto.decode_get_workflow_execution_history_response(hist_empty.view_of())?
+        .propagated_nexus_serialization_context == .Some(empty_ctx.clone())
+    assert temporal.proto.decode_get_workflow_execution_history_response([])?
+        .propagated_nexus_serialization_context == .None
+    // Field 5 with varint wire type (tag = (5 << 3) | 0 = 0x28).
+    let bad_hist: Result<temporal.proto.GetWorkflowExecutionHistoryResponse, PayloadError> =
+        try { temporal.proto.decode_get_workflow_execution_history_response([0x28u8, 0x01u8])? }
+    assert bad_hist is .Err(PayloadError.InvalidProtobuf { .. })
+
+    // 2. UpdateWorkflowExecutionResponse field 5 (also via ExecuteMultiOperationResponse).
+    let upd_wire = temporal.proto.encode_update_workflow_execution_response(
+        temporal.proto.UpdateWorkflowExecutionResponse {
+            stage: .Completed,
+            propagated_nexus_serialization_context: .Some(ctx.clone()),
+        },
+    )
+    assert temporal.proto.decode_update_workflow_execution_response(upd_wire.view_of())?
+        .propagated_nexus_serialization_context == .Some(ctx.clone())
+    let multi_wire = temporal.proto.encode_execute_multi_operation_response(
+        temporal.proto.ExecuteMultiOperationResponse {
+            responses: [
+                .StartWorkflow {
+                    response: temporal.proto.StartWorkflowExecutionResponse {
+                        run_id: "r1",
+                        started: true,
+                    },
+                },
+                .UpdateWorkflow {
+                    response: temporal.proto.UpdateWorkflowExecutionResponse {
+                        stage: .Accepted,
+                        propagated_nexus_serialization_context: .Some(ctx.clone()),
+                    },
+                },
+            ],
+        },
+    )
+    let multi_dec = temporal.proto.decode_execute_multi_operation_response(multi_wire.view_of())?
+    assert multi_dec.responses.len() == 2
+    assert multi_dec.responses[1] is .UpdateWorkflow {
+        response: temporal.proto.UpdateWorkflowExecutionResponse {
+            propagated_nexus_serialization_context: got_mctx,
+            ..
+        },
+    } && got_mctx == .Some(ctx.clone())
+    let upd_empty = temporal.proto.encode_update_workflow_execution_response(
+        temporal.proto.UpdateWorkflowExecutionResponse {
+            propagated_nexus_serialization_context: .Some(empty_ctx.clone()),
+        },
+    )
+    assert temporal.proto.decode_update_workflow_execution_response(upd_empty.view_of())?
+        .propagated_nexus_serialization_context == .Some(empty_ctx.clone())
+    assert temporal.proto.decode_update_workflow_execution_response([])?
+        .propagated_nexus_serialization_context == .None
+    let bad_upd: Result<temporal.proto.UpdateWorkflowExecutionResponse, PayloadError> =
+        try { temporal.proto.decode_update_workflow_execution_response([0x28u8, 0x01u8])? }
+    assert bad_upd is .Err(PayloadError.InvalidProtobuf { .. })
+
+    // 3. PollWorkflowExecutionUpdateResponse field 4.
+    let poll_upd_wire = temporal.proto.encode_poll_workflow_execution_update_response(
+        temporal.proto.PollWorkflowExecutionUpdateResponse {
+            stage: .Completed,
+            propagated_nexus_serialization_context: .Some(ctx.clone()),
+        },
+    )
+    assert temporal.proto.decode_poll_workflow_execution_update_response(poll_upd_wire.view_of())?
+        .propagated_nexus_serialization_context == .Some(ctx.clone())
+    let poll_upd_empty = temporal.proto.encode_poll_workflow_execution_update_response(
+        temporal.proto.PollWorkflowExecutionUpdateResponse {
+            propagated_nexus_serialization_context: .Some(empty_ctx.clone()),
+        },
+    )
+    assert temporal.proto.decode_poll_workflow_execution_update_response(poll_upd_empty.view_of())?
+        .propagated_nexus_serialization_context == .Some(empty_ctx.clone())
+    assert temporal.proto.decode_poll_workflow_execution_update_response([])?
+        .propagated_nexus_serialization_context == .None
+    // Field 4 with varint wire type (tag = (4 << 3) | 0 = 0x20).
+    let bad_poll_upd: Result<temporal.proto.PollWorkflowExecutionUpdateResponse, PayloadError> =
+        try { temporal.proto.decode_poll_workflow_execution_update_response([0x20u8, 0x01u8])? }
+    assert bad_poll_upd is .Err(PayloadError.InvalidProtobuf { .. })
+
+    // 4. PollActivityExecutionResponse field 3.
+    let poll_act_wire = temporal.proto.encode_poll_activity_execution_response(
+        temporal.proto.PollActivityExecutionResponse {
+            run_id: "sa-1",
+            propagated_nexus_serialization_context: .Some(ctx.clone()),
+        },
+    )
+    assert temporal.proto.decode_poll_activity_execution_response(poll_act_wire.view_of())?
+        .propagated_nexus_serialization_context == .Some(ctx.clone())
+    let poll_act_empty = temporal.proto.encode_poll_activity_execution_response(
+        temporal.proto.PollActivityExecutionResponse {
+            propagated_nexus_serialization_context: .Some(empty_ctx.clone()),
+        },
+    )
+    assert temporal.proto.decode_poll_activity_execution_response(poll_act_empty.view_of())?
+        .propagated_nexus_serialization_context == .Some(empty_ctx.clone())
+    assert temporal.proto.decode_poll_activity_execution_response([])?
+        .propagated_nexus_serialization_context == .None
+    // Field 3 with varint wire type (tag = (3 << 3) | 0 = 0x18).
+    let bad_poll_act: Result<temporal.proto.PollActivityExecutionResponse, PayloadError> =
+        try { temporal.proto.decode_poll_activity_execution_response([0x18u8, 0x01u8])? }
+    assert bad_poll_act is .Err(PayloadError.InvalidProtobuf { .. })
+}
+
+@tag("property")
+test "select_result_serialization_context property: absent/empty fall back; any populated field selects Nexus output"(
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    let has_ctx = random.uint_span(0, 1) == 1
+    let ep_nonempty = random.uint_span(0, 1) == 1
+    let svc_nonempty = random.uint_span(0, 1) == 1
+    let op_nonempty = random.uint_span(0, 1) == 1
+    let fallback: SerializationContext = .Workflow {
+        namespace_name: "ns-fb",
+        workflow_id: "wf-fb",
+        workflow_type: "WfFb",
+    }
+    let ep = if ep_nonempty { "ep-${random.uint_span(0, 10_000)}" } else { "" }
+    let svc = if svc_nonempty { "svc-${random.uint_span(0, 10_000)}" } else { "" }
+    let op = if op_nonempty { "op-${random.uint_span(0, 10_000)}" } else { "" }
+    let propagated: Option<PropagatedNexusSerializationContext> = if has_ctx {
+        .Some(PropagatedNexusSerializationContext {
+            endpoint: ep.clone(),
+            service: svc.clone(),
+            operation: op.clone(),
+        })
+    } else {
+        .None
+    }
+    let selected = select_result_serialization_context(propagated, fallback)
+    if has_ctx && (ep_nonempty || svc_nonempty || op_nonempty) {
+        assert selected == .Nexus {
+            endpoint: move ep,
+            service: move svc,
+            operation: move op,
+            is_input: false,
+        }
+    } else {
+        assert selected == fallback
+    }
+}
+
+test "workflow result retains propagated context across pagination, resets on follow_runs, and prefers server context over handle metadata" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    let stats = Shared.new_mutex(NrcCodecStats {})
+    defer Shared.release_mutex(move stats)
+
+    let prop1 = nrc_make_prop("ep-wf-1", "svc-wf-1", "op-wf-1")
+    let nx1 = nrc_nexus_out("ep-wf-1", "svc-wf-1", "op-wf-1")
+    let prop2 = nrc_make_prop("ep-wf-2", "svc-wf-2", "op-wf-2")
+    let nx2 = nrc_nexus_out("ep-wf-2", "svc-wf-2", "op-wf-2")
+    let native_wf = SerializationContext.Workflow {
+        namespace_name: "default",
+        workflow_id: "wf-follow-native",
+        workflow_type: "",
+    }
+
+    // Case A: Paginated history retains field 5 from page 1 to page 2.
+    control.script_rpc_response(
+        .Workflow,
+        "GetWorkflowExecutionHistory",
+        temporal.proto.encode_get_workflow_execution_history_response(
+            temporal.proto.GetWorkflowExecutionHistoryResponse {
+                history: [],
+                next_page_token: [1u8, 2u8],
+                propagated_nexus_serialization_context: .Some(prop1.clone()),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "GetWorkflowExecutionHistory",
+        temporal.proto.encode_get_workflow_execution_history_response(
+            temporal.proto.GetWorkflowExecutionHistoryResponse {
+                history: [nrc_completed_event(10, move nrc_wrap_payload(nx1, Payload.from_json("paged-ok")))],
+                next_page_token: [],
+                propagated_nexus_serialization_context: .None,
+            },
+        ),
+    )
+
+    // Case B: follow_runs resets context when run 1 continues to context-free run 2.
+    control.script_rpc_response(
+        .Workflow,
+        "GetWorkflowExecutionHistory",
+        temporal.proto.encode_get_workflow_execution_history_response(
+            temporal.proto.GetWorkflowExecutionHistoryResponse {
+                history: [nrc_can_event(11, "run-2")],
+                propagated_nexus_serialization_context: .Some(prop1.clone()),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "GetWorkflowExecutionHistory",
+        temporal.proto.encode_get_workflow_execution_history_response(
+            temporal.proto.GetWorkflowExecutionHistoryResponse {
+                history: [nrc_completed_event(2, move nrc_wrap_payload(native_wf, Payload.from_json("run2-native")))],
+                propagated_nexus_serialization_context: .None,
+            },
+        ),
+    )
+
+    // Case C: follow_runs switches to run 2's different context.
+    control.script_rpc_response(
+        .Workflow,
+        "GetWorkflowExecutionHistory",
+        temporal.proto.encode_get_workflow_execution_history_response(
+            temporal.proto.GetWorkflowExecutionHistoryResponse {
+                history: [nrc_can_event(12, "run-2b")],
+                propagated_nexus_serialization_context: .Some(prop1.clone()),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "GetWorkflowExecutionHistory",
+        temporal.proto.encode_get_workflow_execution_history_response(
+            temporal.proto.GetWorkflowExecutionHistoryResponse {
+                history: [nrc_completed_event(3, move nrc_wrap_payload(nx2, Payload.from_json("run2-nx2")))],
+                propagated_nexus_serialization_context: .Some(prop2.clone()),
+            },
+        ),
+    )
+
+    let wf_codec_stats = stats.share()
+    defer Shared.release_mutex(move wf_codec_stats)
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        NrcStrictCodec(wf_codec_stats),
+        FailureConverter.Default,
+        ExternalStorageDriver.None,
+        ClientInterceptor.Identity,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+
+        let h_paged = client.get_workflow_handle("wf-paged", "run-p1")?
+        assert h_paged.result<str>(client)? == "paged-ok"
+
+        let h_follow_native = client.get_workflow_handle("wf-follow-native", "run-1")?
+        assert h_follow_native.result<str>(client)? == "run2-native"
+
+        let h_follow_nx2 = client.get_workflow_handle("wf-follow-nx2", "run-1b")?
+        assert h_follow_nx2.result<str>(client)? == "run2-nx2"
+    }
+
+    let final_stats = Shared.with_mutex(stats) { s => (s.decode_calls, s.decode_contexts.clone()) }
+    assert final_stats.0 == 3
+    assert final_stats.1 == [
+        "nx:ep-wf-1:svc-wf-1:op-wf-1:false",
+        "wf:default:wf-follow-native:",
+        "nx:ep-wf-2:svc-wf-2:op-wf-2:false",
+    ]
+}
+
+test "update and update-with-start decode immediate and polled outcomes/failures exactly once with propagated context" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    let stats = Shared.new_mutex(NrcCodecStats {})
+    defer Shared.release_mutex(move stats)
+
+    let prop_u1 = nrc_make_prop("ep-u1", "svc-u1", "op-u1")
+    let nx_u1 = nrc_nexus_out("ep-u1", "svc-u1", "op-u1")
+    let prop_u2 = nrc_make_prop("ep-u2", "svc-u2", "op-u2")
+    let nx_u2 = nrc_nexus_out("ep-u2", "svc-u2", "op-u2")
+    let prop_u3 = nrc_make_prop("ep-u3", "svc-u3", "op-u3")
+    let nx_u3 = nrc_nexus_out("ep-u3", "svc-u3", "op-u3")
+
+    // 1. Immediate Update failure (must decode ONCE — zero double pass!).
+    control.script_rpc_response(
+        .Workflow,
+        "UpdateWorkflowExecution",
+        temporal.proto.encode_update_workflow_execution_response(
+            temporal.proto.UpdateWorkflowExecutionResponse {
+                stage: .Completed,
+                outcome: .Some(.Failure {
+                    failure: nrc_wrap_failure(nx_u1, "boom-imm", "ImmFail"),
+                }),
+                propagated_nexus_serialization_context: .Some(prop_u1.clone()),
+            },
+        ),
+    )
+
+    // 2. Immediate Update success cached on handle, decoded once on handle.result().
+    control.script_rpc_response(
+        .Workflow,
+        "UpdateWorkflowExecution",
+        temporal.proto.encode_update_workflow_execution_response(
+            temporal.proto.UpdateWorkflowExecutionResponse {
+                stage: .Completed,
+                outcome: .Some(.Success {
+                    payloads: [nrc_wrap_payload(nx_u1, Payload.from_json("imm-ok"))],
+                }),
+                propagated_nexus_serialization_context: .Some(prop_u1.clone()),
+            },
+        ),
+    )
+
+    // 3. Polled Update success using PollWorkflowExecutionUpdateResponse field 4.
+    control.script_rpc_response(
+        .Workflow,
+        "PollWorkflowExecutionUpdate",
+        temporal.proto.encode_poll_workflow_execution_update_response(
+            temporal.proto.PollWorkflowExecutionUpdateResponse {
+                stage: .Completed,
+                outcome: .Some(.Success {
+                    payloads: [nrc_wrap_payload(nx_u2, Payload.from_json("poll-ok"))],
+                }),
+                propagated_nexus_serialization_context: .Some(prop_u2.clone()),
+            },
+        ),
+    )
+
+    // 4. Update-with-Start immediate failure (must decode ONCE — zero double pass!).
+    control.script_rpc_response(
+        .Workflow,
+        "ExecuteMultiOperation",
+        temporal.proto.encode_execute_multi_operation_response(
+            temporal.proto.ExecuteMultiOperationResponse {
+                responses: [
+                    .StartWorkflow {
+                        response: temporal.proto.StartWorkflowExecutionResponse {
+                            run_id: "r-uws-fail",
+                            started: true,
+                        },
+                    },
+                    .UpdateWorkflow {
+                        response: temporal.proto.UpdateWorkflowExecutionResponse {
+                            stage: .Completed,
+                            outcome: .Some(.Failure {
+                                failure: nrc_wrap_failure(nx_u3, "boom-uws", "UwsFail"),
+                            }),
+                            propagated_nexus_serialization_context: .Some(prop_u3.clone()),
+                        },
+                    },
+                ],
+            },
+        ),
+    )
+
+    let upd_codec_stats = stats.share()
+    defer Shared.release_mutex(move upd_codec_stats)
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        NrcStrictCodec(upd_codec_stats),
+        FailureConverter.Default,
+        ExternalStorageDriver.None,
+        ClientInterceptor.Identity,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let wf = client.get_workflow_handle("wf-upd-ctx", "run-u1")?
+
+        let imm_fail_ok = try {
+            let _ = wf.start_update(
+                client,
+                "upd",
+                "arg",
+                UpdateWorkflowOptions.default().with_wait_for_stage(.Completed),
+            )?
+            false
+        } catch {
+            Failure { message: "boom-imm", .. } => true,
+            _ => ?,
+        }
+        assert imm_fail_ok
+
+        let imm_ok_handle = wf.start_update(
+            client,
+            "upd",
+            "arg",
+            UpdateWorkflowOptions.default().with_wait_for_stage(.Completed),
+        )?
+        assert imm_ok_handle.result<str>(client)? == "imm-ok"
+
+        let poll_handle = wf.get_update_handle("upd-poll")?
+        assert poll_handle.result<str>(client)? == "poll-ok"
+
+        let uws_fail_ok = try {
+            let _ = client.start_update_with_start(
+                "WfType",
+                "wf-in",
+                "upd",
+                "upd-in",
+                StartWorkflowOptions.new("wf-uws", "tq").with_id_conflict_policy(.UseExisting),
+                UpdateWorkflowOptions.default().with_wait_for_stage(.Completed),
+            )?
+            false
+        } catch {
+            Failure { message: "boom-uws", .. } => true,
+            _ => ?,
+        }
+        assert uws_fail_ok
+    }
+
+    let final_stats = Shared.with_mutex(stats) { s => (s.decode_calls, s.decode_contexts.clone()) }
+    // Exactly 1 decode for each of: imm_fail, imm_ok, poll_ok, uws_fail.
+    assert final_stats.0 == 4
+    assert final_stats.1 == [
+        "nx:ep-u1:svc-u1:op-u1:false",
+        "nx:ep-u1:svc-u1:op-u1:false",
+        "nx:ep-u2:svc-u2:op-u2:false",
+        "nx:ep-u3:svc-u3:op-u3:false",
+    ]
+}
+
+test "standalone activity result/failure uses field 3, pins run_id, rejects mismatch, and decodes offloaded result once" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    let stats = Shared.new_mutex(NrcCodecStats {})
+    defer Shared.release_mutex(move stats)
+    let store = MemoryExternalStore.new()
+    defer MemoryExternalStore.release(move store)
+
+    let converter = DataConverter.default().with_external_storage(
+        ExternalStorageConfig.default().with_payload_size_threshold(8),
+    )
+    let prop_sa = nrc_make_prop("ep-sa", "svc-sa", "op-sa")
+    let nx_sa = nrc_nexus_out("ep-sa", "svc-sa", "op-sa")
+
+    let setup_codec_stats = stats.share()
+    defer Shared.release_mutex(move setup_codec_stats)
+    let stored_payload: Vec<Payload> = provide {
+        PayloadConverter.Default,
+        NrcStrictCodec(setup_codec_stats),
+        ExternalStorageDriver.WithMemoryStore(store),
+        std.Log.Null,
+    } {
+        converter.to_payloads<str>(nx_sa, "external-activity-result-payload")?
+    }
+    let encode_count_after_setup = Shared.with_mutex(stats) { s => s.encode_calls }
+    assert encode_count_after_setup == 1
+
+    // 1. Multi-poll: page 1 pins run_id and delivers field 3; page 2 delivers offloaded outcome.
+    control.script_rpc_response(
+        .Workflow,
+        "PollActivityExecution",
+        temporal.proto.encode_poll_activity_execution_response(
+            temporal.proto.PollActivityExecutionResponse {
+                run_id: "sa-run-pinned",
+                outcome: .None,
+                propagated_nexus_serialization_context: .Some(prop_sa.clone()),
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "PollActivityExecution",
+        temporal.proto.encode_poll_activity_execution_response(
+            temporal.proto.PollActivityExecutionResponse {
+                run_id: "sa-run-pinned",
+                outcome: .Some(.Result { payloads: move stored_payload }),
+                propagated_nexus_serialization_context: .None,
+            },
+        ),
+    )
+
+    // 2. Conflicting run_id rejected.
+    control.script_rpc_response(
+        .Workflow,
+        "PollActivityExecution",
+        temporal.proto.encode_poll_activity_execution_response(
+            temporal.proto.PollActivityExecutionResponse {
+                run_id: "sa-run-wrong",
+                outcome: .Some(.Result { payloads: [] }),
+            },
+        ),
+    )
+
+    // 3. Failure decoded under field 3.
+    control.script_rpc_response(
+        .Workflow,
+        "PollActivityExecution",
+        temporal.proto.encode_poll_activity_execution_response(
+            temporal.proto.PollActivityExecutionResponse {
+                run_id: "sa-run-fail",
+                outcome: .Some(.Failure {
+                    failure: nrc_wrap_failure(nx_sa, "sa-boom", "SaFail"),
+                }),
+                propagated_nexus_serialization_context: .Some(prop_sa.clone()),
+            },
+        ),
+    )
+
+    let sa_codec_stats = stats.share()
+    defer Shared.release_mutex(move sa_codec_stats)
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        NrcStrictCodec(sa_codec_stats),
+        FailureConverter.Default,
+        ExternalStorageDriver.WithMemoryStore(store),
+        ClientInterceptor.Identity,
+        std.Log.Null,
+    } {
+        let client = Client.connect(
+            ClientConfig.from_target("127.0.0.1:7233").with_data_converter(converter),
+        )?
+        defer Client.close(move client)?
+
+        let h_unpinned = client.get_activity_handle("act-1")?
+        assert h_unpinned.result<str>(client)? == "external-activity-result-payload"
+
+        let h_pinned = client.get_activity_handle("act-2", "sa-run-expected")?
+        let mismatch_ok = try {
+            let _ = h_pinned.result<str>(client)?
+            false
+        } catch {
+            ClientError.UnexpectedResponse { rpc: "PollActivityExecution", .. } => true,
+            _ => ?,
+        }
+        assert mismatch_ok
+
+        let h_fail = client.get_activity_handle("act-3", "sa-run-fail")?
+        let fail_ok = try {
+            let _ = h_fail.result<str>(client)?
+            false
+        } catch {
+            Failure { message: "sa-boom", .. } => true,
+            _ => ?,
+        }
+        assert fail_ok
+    }
+
+    let final_stats = Shared.with_mutex(stats) { s =>
+        (s.encode_calls, s.decode_calls, s.decode_contexts.clone())
+    }
+    assert final_stats.0 == 1
+    assert final_stats.1 == 2
+    assert final_stats.2 == [
+        "nx:ep-sa:svc-sa:op-sa:false",
+        "nx:ep-sa:svc-sa:op-sa:false",
+    ]
+}
+
+test "standalone nexus fallback regression: retrieved handle with absent field 6 still describes to resolve output context" {
+    let control = MemoryCoreControl.new()
+    defer MemoryCoreControl.release(move control)
+    let stats = Shared.new_mutex(NrcCodecStats {})
+    defer Shared.release_mutex(move stats)
+
+    let nx_desc = nrc_nexus_out("ep-desc", "svc-desc", "op-desc")
+    control.script_rpc_response(
+        .Workflow,
+        "PollNexusOperationExecution",
+        temporal.proto.encode_poll_nexus_operation_execution_response(
+            temporal.proto.PollNexusOperationExecutionResponse {
+                run_id: "nx-run-1",
+                wait_stage: .Closed,
+                outcome: .Some(.Result {
+                    payload: nrc_wrap_payload(nx_desc, Payload.from_json("nx-fallback-ok")),
+                }),
+                propagated_context: .None,
+            },
+        ),
+    )
+    control.script_rpc_response(
+        .Workflow,
+        "DescribeNexusOperationExecution",
+        temporal.proto.encode_describe_nexus_operation_execution_response(
+            NexusOperationExecutionDescription {
+                run_id: "nx-run-1",
+                info: .Some(NexusOperationExecutionInfo {
+                    operation_id: "nx-op-1",
+                    run_id: "nx-run-1",
+                    endpoint: "ep-desc",
+                    service: "svc-desc",
+                    operation: "op-desc",
+                }),
+            },
+        )?,
+    )
+
+    let nx_codec_stats = stats.share()
+    defer Shared.release_mutex(move nx_codec_stats)
+    provide {
+        Core.Memory(control),
+        PayloadConverter.Default,
+        NrcStrictCodec(nx_codec_stats),
+        FailureConverter.Default,
+        ExternalStorageDriver.None,
+        ClientInterceptor.Identity,
+        std.Log.Null,
+    } {
+        let client = Client.connect(ClientConfig.from_target("127.0.0.1:7233"))?
+        defer Client.close(move client)?
+        let handle = client.get_nexus_operation_handle<str>("nx-op-1")?
+        assert handle.result(client)? == "nx-fallback-ok"
+    }
+
+    let calls = control.recorded_rpc_calls()
+    assert calls.len() == 2
+    assert calls[0].rpc == "PollNexusOperationExecution"
+    assert calls[1].rpc == "DescribeNexusOperationExecution"
+    let final_stats = Shared.with_mutex(stats) { s => (s.decode_calls, s.decode_contexts.clone()) }
+    assert final_stats.0 == 1
+    assert final_stats.1 == ["nx:ep-desc:svc-desc:op-desc:false"]
+}

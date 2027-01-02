@@ -62,7 +62,7 @@ priv fn poll_update_outcome_for_target(
     state: view Shared<Mutex<ClientState>>,
     target: UpdateHandleTarget,
     rpc_options: RpcOptions,
-) -> RawCloseOutcome needs { Core } fails { ClientError } {
+) -> (RawCloseOutcome, Option<PropagatedNexusSerializationContext>) needs { Core } fails { ClientError } {
     let snapshot = read_state_snapshot(state)
     let request = temporal.proto.PollWorkflowExecutionUpdateRequest {
         namespace_name: target.namespace_name.clone(),
@@ -77,6 +77,7 @@ priv fn poll_update_outcome_for_target(
         wait_policy: .Some(temporal.proto.WaitPolicy { lifecycle_stage: .Completed }),
     }
     let request_bytes = temporal.proto.encode_poll_workflow_execution_update_request(request)
+    let propagated_context: Option<PropagatedNexusSerializationContext> = .None
     loop {
         let response_bytes = invoke_state_rpc(
             state,
@@ -95,10 +96,19 @@ priv fn poll_update_outcome_for_target(
         } catch {
             err => fail map_payload_error(move err),
         }
+        if response.propagated_nexus_serialization_context.is_some() {
+            propagated_context = move response.propagated_nexus_serialization_context
+        }
         if response.outcome is .Some(outcome) {
             match move outcome {
-                .Success { payloads } => return .Completed { payloads: move payloads },
-                .Failure { failure } => return .Failed { failure: move failure },
+                .Success { payloads } => return (
+                    .Completed { payloads: move payloads },
+                    move propagated_context,
+                ),
+                .Failure { failure } => return (
+                    .Failed { failure: move failure },
+                    move propagated_context,
+                ),
                 .Unspecified => {}
             }
         }
@@ -117,7 +127,11 @@ priv fn finish_update_handle(
     move response: temporal.proto.UpdateWorkflowExecutionResponse,
     wait_for_stage: UpdateWorkflowExecutionLifecycleStage,
     rpc_options: RpcOptions,
-) -> UpdateHandle needs { Core } fails { Failure, ClientError } {
+    fallback_propagated_context: Option<PropagatedNexusSerializationContext> = .None,
+) -> UpdateHandle
+    needs { Core, FailureConverter, PayloadCodec, ExternalStorageDriver }
+    fails { Failure, ClientError }
+{
     let resolved = move target
     if response.update_ref is .Some(update_ref) {
         if !update_ref.update_id.is_empty() {
@@ -129,23 +143,53 @@ priv fn finish_update_handle(
             }
         }
     }
+    let cached_propagated_context: Option<PropagatedNexusSerializationContext> =
+        match move response.propagated_nexus_serialization_context {
+            .Some(ctx) => .Some(move ctx),
+            .None => fallback_propagated_context.clone(),
+        }
     let cached_outcome: Option<temporal.proto.UpdateOutcome> = match move response.outcome {
         .Some(outcome) => match move outcome {
-            .Failure { failure } => fail move failure,
+            .Failure { failure } => fail decode_update_failure_for_client(
+                state,
+                resolved.namespace_name,
+                resolved.workflow_id,
+                resolved.workflow_type,
+                cached_propagated_context,
+                failure,
+            )?,
             .Success { payloads } => .Some(.Success { payloads: move payloads }),
             .Unspecified => .None,
         },
         .None => .None,
     }
     if cached_outcome.is_none() && wait_for_stage == .Completed {
-        match poll_update_outcome_for_target(state, resolved, rpc_options)? {
+        let (polled_outcome, polled_context) = poll_update_outcome_for_target(
+            state,
+            resolved,
+            rpc_options,
+        )?
+        let effective_context: Option<PropagatedNexusSerializationContext> =
+            match move polled_context {
+                .Some(ctx) => .Some(move ctx),
+                .None => move cached_propagated_context,
+            }
+        match move polled_outcome {
             .Completed { payloads } => {
                 cached_outcome = .Some(.Success { payloads: move payloads })
+                cached_propagated_context = move effective_context
             }
-            .Failed { failure } => fail move failure,
+            .Failed { failure } => fail decode_update_failure_for_client(
+                state,
+                resolved.namespace_name,
+                resolved.workflow_id,
+                resolved.workflow_type,
+                effective_context,
+                failure,
+            )?,
         }
     }
-    make_update_handle(move resolved, move cached_outcome)
+    make_update_handle(move resolved, move cached_outcome, move cached_propagated_context)
 }
 
 priv fn start_update_payloads(
@@ -154,7 +198,10 @@ priv fn start_update_payloads(
     update_name: str,
     move args: Vec<Payload>,
     options: UpdateWorkflowOptions,
-) -> UpdateHandle needs { Core } fails { Failure, ClientError } {
+) -> UpdateHandle
+    needs { Core, FailureConverter, PayloadCodec, ExternalStorageDriver }
+    fails { Failure, ClientError }
+{
     let snapshot = read_state_snapshot(client.state)
     let target = UpdateHandleTarget {
         namespace_name: handle.namespace_name.clone(),
@@ -176,6 +223,7 @@ priv fn start_update_payloads(
         effective_request_id,
     )
     let request_bytes = temporal.proto.encode_update_workflow_execution_request(request)
+    let last_propagated: Option<PropagatedNexusSerializationContext> = .None
     loop {
         let response_bytes = invoke_state_rpc(
             client.state,
@@ -192,6 +240,9 @@ priv fn start_update_payloads(
         } catch {
             err => fail map_payload_error(move err),
         }
+        if response.propagated_nexus_serialization_context.is_some() {
+            last_propagated = response.propagated_nexus_serialization_context.clone()
+        }
         if update_stage_rank(response.stage) < max_start_retry_rank && response.outcome.is_none() {
             continue
         }
@@ -201,6 +252,7 @@ priv fn start_update_payloads(
             move response,
             options.wait_for_stage,
             options.rpc_options,
+            last_propagated,
         )?
     }
 }
@@ -224,23 +276,7 @@ priv fn start_update_values_unintercepted(
         context,
         Arguments.from_values(move input_values),
     )?
-    try { start_update_payloads(handle, client, update_name, move encoded_args, options)? } catch {
-        Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
-            fail decode_client_failure(
-                snapshot.data_converter,
-                context,
-                Failure {
-                    message: move message,
-                    source: move source,
-                    stack_trace: move stack_trace,
-                    encoded_attributes: move encoded_attributes,
-                    cause: move cause,
-                    info: move info,
-                },
-            )?
-        }
-        _ => ?,
-    }
+    start_update_payloads(handle, client, update_name, move encoded_args, options)?
 }
 
 /// Start a workflow update using either a typed `UpdateRef<Arg, Resp>`, a generated
@@ -268,12 +304,18 @@ priv fn poll_update_outcome(
     handle: UpdateHandle,
     client: Client,
     rpc_options: RpcOptions,
-) -> RawCloseOutcome needs { Core } fails { ClientError } {
+) -> (RawCloseOutcome, Option<PropagatedNexusSerializationContext>) needs { Core } fails { ClientError } {
     validate_rpc_options(rpc_options)?
     if handle.cached_outcome is .Some(cached) {
         match cached {
-            .Success { payloads } => return .Completed { payloads: payloads.clone() },
-            .Failure { failure } => return .Failed { failure: failure.clone() },
+            .Success { payloads } => return (
+                .Completed { payloads: payloads.clone() },
+                handle.cached_propagated_context.clone(),
+            ),
+            .Failure { failure } => return (
+                .Failed { failure: failure.clone() },
+                handle.cached_propagated_context.clone(),
+            ),
             .Unspecified => {}
         }
     }
@@ -284,7 +326,17 @@ priv fn poll_update_outcome(
         update_id: handle.update_id.clone(),
         workflow_type: handle.workflow_type.clone(),
     }
-    poll_update_outcome_for_target(client.state, target, rpc_options)?
+    let (outcome, polled_context) = poll_update_outcome_for_target(
+        client.state,
+        target,
+        rpc_options,
+    )?
+    let effective_context: Option<PropagatedNexusSerializationContext> =
+        match move polled_context {
+            .Some(ctx) => .Some(move ctx),
+            .None => handle.cached_propagated_context.clone(),
+        }
+    (move outcome, move effective_context)
 }
 
 /// Wait for this update to complete (or return the cached outcome if already completed
@@ -294,13 +346,14 @@ pub fn UpdateHandle.result<Resp: Data>(
     client: Client,
     rpc_options: RpcOptions = RpcOptions.default(),
 ) -> Resp needs { Core, PayloadConverter, PayloadCodec, FailureConverter, ExternalStorageDriver } fails { Failure, ClientError } {
-    let outcome = poll_update_outcome(handle, client, rpc_options)?
+    let (outcome, propagated_context) = poll_update_outcome(handle, client, rpc_options)?
     let (converter, context, payloads) = unwrap_decoded_close_outcome(
         client.state,
         handle.namespace_name,
         handle.workflow_id,
         handle.workflow_type,
         move outcome,
+        propagated_context,
     )?
     decode_data_for_client<Resp>(converter, context, move payloads)?
 }
@@ -328,13 +381,14 @@ pub fn WorkflowHandle.execute_update<Arg, Resp, T: UpdateTarget<Arg, Resp>>(
         move input_values,
         completed_options,
     )?
-    let outcome = poll_update_outcome(update_handle, client, rpc_options)?
+    let (outcome, propagated_context) = poll_update_outcome(update_handle, client, rpc_options)?
     let (converter, context, payloads) = unwrap_decoded_close_outcome(
         client.state,
         update_handle.namespace_name,
         update_handle.workflow_id,
         update_handle.workflow_type,
         move outcome,
+        propagated_context,
     )?
     decode_update_target_result_for_client<Arg, Resp, T>(converter, context, update, move payloads)?
 }
@@ -353,7 +407,10 @@ priv fn start_update_with_start_payloads(
     update_name: str,
     move update_args: Vec<Payload>,
     update_options: UpdateWorkflowOptions,
-) -> (WorkflowHandle, UpdateHandle) needs { Core } fails { Failure, ClientError } {
+) -> (WorkflowHandle, UpdateHandle)
+    needs { Core, FailureConverter, PayloadCodec, ExternalStorageDriver }
+    fails { Failure, ClientError }
+{
     let snapshot = read_state_snapshot(client.state)
     let start_request_id = resolve_request_id(start_options.request_id)
     let effective_update_id = resolve_update_id(update_options.update_id)
@@ -396,6 +453,7 @@ priv fn start_update_with_start_payloads(
     let merged_rpc_options = merge_rpc_options(start_options.rpc_options, update_options.rpc_options)
     let target_rank = update_stage_rank(update_options.wait_for_stage)
     let max_start_retry_rank = std.num.min(target_rank, update_stage_rank(.Accepted))
+    let last_propagated: Option<PropagatedNexusSerializationContext> = .None
 
     loop {
         let response_bytes = invoke_state_rpc(
@@ -445,6 +503,9 @@ priv fn start_update_with_start_payloads(
                 detail: "second multi-operation response was not UpdateWorkflow",
             },
         }
+        if update_resp.propagated_nexus_serialization_context.is_some() {
+            last_propagated = update_resp.propagated_nexus_serialization_context.clone()
+        }
         if update_stage_rank(update_resp.stage) < max_start_retry_rank
             && update_resp.outcome.is_none() {
             continue
@@ -459,6 +520,7 @@ priv fn start_update_with_start_payloads(
             move update_resp,
             update_options.wait_for_stage,
             merged_rpc_options,
+            last_propagated,
         )?
         let workflow_handle = make_started_workflow_handle(
             client,
@@ -506,35 +568,17 @@ priv fn start_update_with_start_values_unintercepted(
         start_options.static_summary,
         start_options.static_details,
     )?
-    try {
-        start_update_with_start_payloads(
-            client,
-            workflow_type,
-            start_options,
-            move encoded_wf_args,
-            move encoded_memo,
-            move encoded_user_metadata,
-            update_name,
-            move encoded_upd_args,
-            update_options,
-        )?
-    } catch {
-        Failure { message, source, stack_trace, encoded_attributes, cause, info } => {
-            fail decode_client_failure(
-                snapshot.data_converter,
-                context,
-                Failure {
-                    message: move message,
-                    source: move source,
-                    stack_trace: move stack_trace,
-                    encoded_attributes: move encoded_attributes,
-                    cause: move cause,
-                    info: move info,
-                },
-            )?
-        }
-        _ => ?,
-    }
+    start_update_with_start_payloads(
+        client,
+        workflow_type,
+        start_options,
+        move encoded_wf_args,
+        move encoded_memo,
+        move encoded_user_metadata,
+        update_name,
+        move encoded_upd_args,
+        update_options,
+    )?
 }
 
 /// Atomically start-or-reuse a workflow and start an update via `ExecuteMultiOperation`.
@@ -634,13 +678,18 @@ pub fn Client.execute_update_with_start<
         start_options,
         completed_options,
     )?
-    let outcome = poll_update_outcome(update_handle, client, poll_rpc_options)?
+    let (outcome, propagated_context) = poll_update_outcome(
+        update_handle,
+        client,
+        poll_rpc_options,
+    )?
     let (converter, context, payloads) = unwrap_decoded_close_outcome(
         client.state,
         update_handle.namespace_name,
         update_handle.workflow_id,
         update_handle.workflow_type,
         move outcome,
+        propagated_context,
     )?
     let value = decode_update_target_result_for_client<UpdArg, UpdResp, Upd>(
         converter,
